@@ -29,6 +29,12 @@
 //!    holds its lock. The launcher runs [`push_run`] once at run end while it still
 //!    holds the lock; `driver push` is the same step for a finished run.
 //!
+//! What the runs of a driver left in the project's git files is listed and logged
+//! ([`planted`]), and it stops nothing. Of the checkout a push reads the recorded branch and
+//! its commits, with `for-each-ref`, `ls-remote` and `fetch`. The first takes its settings
+//! from a folder of this program, and the git that answers the other two gets no transport
+//! while anything was found, so none of them starts what the checkout names.
+//!
 //! Every `git` and `gh` this module starts goes through [`super::process`], the one
 //! launcher spawn file. Synchronous, like the rest of the launcher: never call it
 //! from an `async fn`.
@@ -81,10 +87,6 @@ pub const KEY_LAUNCH_BRANCH: &str = "launch_branch";
 /// The `state.json` key holding the commit the first launch started from. Not set when the
 /// project had none.
 pub const KEY_LAUNCH_START_SHA: &str = "launch_start_sha";
-
-/// The reason a push is refused, and the run parked, when the driver planted
-/// something in the checkout that the host's own git could run (D-23).
-pub const REASON_PLANTED_GIT: &str = "planted_git_config";
 
 /// The mirror config key that pins the push URL.
 const PUSH_URL_KEY: &str = "gsdmm.pushUrl";
@@ -820,10 +822,11 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// Send the finished run's recorded branch tip to its reserved branch.
 ///
 /// The order is the decision; each step refuses before the next one can act:
-/// finished status, recorded branch, mirror and pinned URL, destination check, planted
-/// files, "nothing new", the question what the remote has, "already sent", fetch of the
-/// tip into a private mirror ref, credential scan of the tip's whole tree and of every
-/// commit the remote lacks, then the push itself, then the record.
+/// finished status, recorded branch, mirror and pinned URL, destination check, "nothing
+/// new", the question what the remote has, "already sent", fetch of the tip into a private
+/// mirror ref, credential scan of the tip's whole tree and of every commit the remote lacks,
+/// then the push itself, then the record. What the planted-file check finds is listed after
+/// the destination check and refuses nothing.
 ///
 /// `store` is the run's store, held by the caller together with the run lock.
 pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
@@ -833,12 +836,11 @@ pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
 /// [`push_run`] with the operator's `--ack-planted` decision.
 ///
 /// The decision is recorded first ([`accept_planted`]), so it also counts when nothing can be
-/// pushed. The planted-file gate then compares again and lists only what is newer than that.
+/// pushed. It changes nothing about whether the push goes.
 ///
-/// The gate (D-23) sits after the destination check and **before** the
-/// tip is looked up and fetched: both start `git-upload-pack` inside the driver-written
-/// repository, so a planted config must be found by reading files first (RESEARCH
-/// Pitfall 10).
+/// The checkout is compared before the tip is looked up and fetched: both start
+/// `git-upload-pack` in it, and whether that one may use a transport depends on what was found
+/// ([`planted_in`]).
 pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool) -> PushOutcome {
     let (branch, start_sha, prior) = {
         let state = store.state();
@@ -868,9 +870,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         (text(KEY_LAUNCH_BRANCH), text(KEY_LAUNCH_START_SHA), prior)
     };
     if ack_planted {
-        if let Err(detail) = accept_planted(ctx, store) {
-            return PushOutcome::Failed { detail };
-        }
+        accept_planted(ctx, store);
     }
     let Some(branch) = branch.filter(|b| plausible_branch(b)) else {
         return refused(
@@ -912,28 +912,18 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         );
     }
 
-    let planted = planted_findings(ctx);
+    let (planted, may_complete_itself) = planted_in(ctx);
     if !planted.is_empty() {
-        show_planted(&planted);
-        park(store, REASON_PLANTED_GIT);
+        show_findings("planted", &planted);
+        eprintln!(
+            "driver push: git could act on {} finding(s) in the checkout; the push goes on and \
+             starts none of them",
+            planted.len()
+        );
         log_event(
             store,
-            "push-refused",
-            vec![
-                ("reason", Some(REASON_PLANTED_GIT.to_owned())),
-                ("findings", Some(planted.len().to_string())),
-            ],
-        );
-        return refused(
-            REASON_PLANTED_GIT,
-            format!(
-                "{} git-relevant planted finding(s) in the checkout; nothing was fetched or \
-                 pushed and the run is parked; inspect them, then run `gsd-meta-manager \
-                 driver push {} {} --ack-planted`",
-                planted.len(),
-                ctx.alias,
-                ctx.run_id
-            ),
+            "push-planted",
+            vec![("findings", Some(planted.len().to_string()))],
         );
     }
 
@@ -957,7 +947,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         mirror: &mirror,
         url: &url,
         checkout: &ctx.project,
-        may_complete_itself: true,
+        may_complete_itself,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -981,9 +971,14 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
             }
             return PushOutcome::AlreadyPushed;
         }
-        TipPushed::FetchFailed { detail } | TipPushed::ScanFailed { detail } => {
-            return PushOutcome::Failed { detail }
+        TipPushed::FetchFailed { detail } => {
+            let is_told = may_complete_itself || branch_is_absent(&ctx.project, &branch);
+            let hint = if is_told { "" } else { MISSING_OBJECTS };
+            return PushOutcome::Failed {
+                detail: format!("{detail}{hint}"),
+            };
         }
+        TipPushed::ScanFailed { detail } => return PushOutcome::Failed { detail },
         TipPushed::SecretFound(found) => {
             // The reports cannot hold a secret (`Finding` has nowhere to put one).
             eprintln!("{}", found.rendered);
@@ -1040,8 +1035,14 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     PushOutcome::Pushed { dest, sha: tip }
 }
 
-/// What [`push_tip`] sends, and from where (quick 261103-f5y extracted it from
-/// [`push_run_with`] so a one-off run pushes through the same store-free core).
+/// Follows git's own reason when the tip could not be read and the git in the checkout had no
+/// transport: that reason does not say that an object is missing.
+const MISSING_OBJECTS: &str = "; objects may be missing in the project if it is a partial \
+    clone, and git may not fetch any there while the planted-file check has findings: look at \
+    them, run `git fetch --refetch --no-filter <remote>` in the project yourself, then push \
+    again";
+
+/// What [`push_tip`] sends, and from where. A one-off run pushes through the same core.
 pub(crate) struct TipPush<'a> {
     /// The launcher-owned bare mirror.
     pub mirror: &'a Path,
@@ -1050,7 +1051,7 @@ pub(crate) struct TipPush<'a> {
     /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
     pub checkout: &'a Path,
     /// Whether the git on that side may use a transport, for example to fetch an object it
-    /// does not have, as its own config says. `false` where an agent wrote the repository:
+    /// does not have, as its own config says. `false` where that config may be an agent's:
     /// both reads of it, the lookup of the branch and the fetch, then start nothing there
     /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
     pub may_complete_itself: bool,
@@ -1192,8 +1193,8 @@ impl SecretFound {
 /// what the last push sent, fetch the tip into the mirror's private ref, scan its whole
 /// tree and every commit and blob the remote lacks (SAFE-03), then push it to `dest` from
 /// the mirror to the pinned URL, one fixed refspec, no force. A remote that cannot be asked
-/// ends in [`TipPushed::PushFailed`], with nothing scanned or sent. The planted-file gate
-/// and the destination checks are the caller's and come first.
+/// ends in [`TipPushed::PushFailed`], with nothing scanned or sent. The destination check is
+/// the caller's and comes first.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let tip = match checkout_tip(req) {
         Ok(tip) => tip,
@@ -1492,38 +1493,49 @@ pub(crate) fn pinned_push_url(mirror: &Path) -> Option<String> {
     (pinned.success && plausible_url(&pinned.stdout)).then_some(pinned.stdout)
 }
 
-/// The git-relevant planted findings in the checkout right now, against the
-/// baseline recorded for the run (strict mode when there is none). File reads only.
-fn planted_findings(ctx: &PushContext) -> Vec<planted::Finding> {
+/// The findings in the checkout now that git could act on, compared with the run's baseline
+/// (strict mode without one), and whether the git there may complete itself
+/// ([`TipPush::may_complete_itself`]). Reads files only.
+///
+/// It may when its config is known to be the owner's: the run has a baseline, nothing was
+/// found, and no run of the project left anything open. A record of the project that cannot be
+/// used does not show that.
+fn planted_in(ctx: &PushContext) -> (Vec<planted::Finding>, bool) {
     let state_dir = run_state_dir_in(&ctx.driver_root, &ctx.project, &ctx.run_id);
     let baseline = planted::load_baseline(&state_dir).ok().flatten();
     let now = planted::snapshot(&ctx.project);
-    planted::findings(baseline.as_ref(), &now, &ctx.project)
-        .into_iter()
-        .filter(planted::Finding::is_git_relevant)
-        .collect()
+    let mut findings = planted::findings(baseline.as_ref(), &now, &ctx.project);
+    findings.retain(planted::Finding::is_git_relevant);
+    let is_the_owner_s = baseline.is_some()
+        && findings.is_empty()
+        && planted::across_runs::open_in(&ctx.driver_root, &ctx.project, &ctx.run_id)
+            .is_ok_and(|open| open.is_empty());
+    (findings, is_the_owner_s)
 }
 
-fn show_planted(found: &[planted::Finding]) {
+fn show_findings(word: &str, found: &[planted::Finding]) {
     for line in planted::render_bounded(found) {
-        eprintln!("driver push: planted: {line}");
+        eprintln!("driver push: {word}: {line}");
     }
 }
 
-/// Accept what stops the push of this run, and what earlier runs left open, for good
-/// ([`planted::across_runs::accept`]), and log it. `Err` says why that could not be saved.
-fn accept_planted(ctx: &PushContext, store: &mut RunStore) -> Result<(), String> {
-    let found = planted::across_runs::accept(&ctx.driver_root, &ctx.project, &ctx.run_id)
-        .map_err(|e| format!("the acknowledgment could not be saved: {e}"))?;
-    if !found.is_empty() {
-        show_planted(&found);
-        log_event(
-            store,
-            "push-ack-planted",
-            vec![("findings", Some(found.len().to_string()))],
-        );
+/// Accept what the runs of the project left open ([`planted::across_runs::accept`]), and log
+/// it. The push does not depend on it, so a failure is a warning.
+fn accept_planted(ctx: &PushContext, store: &mut RunStore) {
+    match planted::across_runs::accept(&ctx.driver_root, &ctx.project, &ctx.run_id) {
+        Ok(found) if found.is_empty() => {}
+        Ok(found) => {
+            show_findings("accepted", &found);
+            log_event(
+                store,
+                "push-ack-planted",
+                vec![("findings", Some(found.len().to_string()))],
+            );
+        }
+        Err(e) => eprintln!(
+            "driver push: warning: the findings could not be accepted ({e}); the push goes on"
+        ),
     }
-    Ok(())
 }
 
 /// A pull-request URL as `gh pr create` prints it: one `https://` word.
@@ -2127,6 +2139,38 @@ mod tests {
         assert!(!asked && !fetch.success, "{}", fetch.last_error);
         assert!(run(true, lookup_args).1, "the control");
         assert!(run(true, fetch_args).1, "the control");
+    }
+
+    #[test]
+    fn the_checkout_side_gets_a_protocol_only_when_nothing_was_found() {
+        use planted::across_runs;
+        let setup = PushSetup::new();
+        let project = fs::canonicalize(setup.project()).expect("path");
+        let ctx = PushContext {
+            project: project.clone(),
+            alias: "a".to_owned(),
+            run_id: "r".to_owned(),
+            driver_root: setup.dir.path().join("driver"),
+            open_pr: false,
+            policy: policy_for(None),
+        };
+        let may_complete_itself = || planted_in(&ctx).1;
+        assert!(!may_complete_itself(), "without a baseline");
+
+        across_runs::begin(&ctx.driver_root, &project, "r");
+        across_runs::settle(&ctx.driver_root, &project, "r").expect("settle");
+        assert!(may_complete_itself(), "compared and clean");
+
+        let config = project.join(".git/config");
+        let text = fs::read(&config).expect("config");
+        git_ok(&project, &["config", "alias.st", "status"]);
+        assert!(!may_complete_itself(), "with a finding");
+        fs::write(&config, text).expect("as it was");
+        assert!(may_complete_itself(), "clean again");
+
+        let record = setup.mirror.with_file_name(across_runs::RECORD_FILE);
+        fs::write(record, "{").expect("record");
+        assert!(!may_complete_itself(), "with a record that does not parse");
     }
 
     #[test]

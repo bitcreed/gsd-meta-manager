@@ -1454,7 +1454,7 @@ printf '%s\n' '{"type":"result","subtype":"success"}'
 "#;
 
 #[test]
-fn a_plant_during_the_launch_is_recorded_and_stops_the_push() {
+fn a_plant_during_the_launch_is_recorded_and_the_push_goes_on() {
     let fx = Fixture::new();
     git_project_with_claude_settings(&fx);
     fx.write_scenario(PLANT_DURING_LAUNCH);
@@ -1503,7 +1503,8 @@ fn a_plant_during_the_launch_is_recorded_and_stops_the_push() {
         lines[0]
     );
 
-    assert_eq!(state["status_reason"], "push-refused:planted_git_config");
+    assert_eq!(state["status"], "done", "{state}");
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}");
 }
 
 // ---------------------------------------------------------------- protections_absent (28.1-09, D-26, D-27)

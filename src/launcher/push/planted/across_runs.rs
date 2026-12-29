@@ -1,22 +1,29 @@
-//! What is normal for a project, kept across its runs.
+//! What the runs of a project left changed, until the owner accepts it.
 //!
-//! A run is compared with the state before it ([`super::findings`]). That state must not
-//! hold what an earlier run left and nobody has looked at, so the project has a record of
-//! its own, `<driver-root>/<hash8(project)>/planted-known.json`, beside the push mirror and
-//! like it outside every sandbox. It holds
+//! A run is compared with the checkout as it was when the run was launched
+//! ([`super::findings`]), so what it left is listed by that run and by no later one. To know
+//! it afterwards the project has a record of its own,
+//! `<driver-root>/<hash8(project)>/planted-known.json`, beside the push mirror and like it
+//! outside every sandbox. It holds
 //!
-//! * the normal state, which is the baseline of the next run,
-//! * the entries that are **open**: a run left them changed in a way that stops a push, and
+//! * the normal state,
+//! * the entries that are **open**: a run left them changed in a way git could act on, and
 //!   the owner has not accepted them. The normal state has them as they were before, and
 //! * the runs that were launched and not compared yet, for example because their launcher was
 //!   killed.
+//!
+//! The open entries decide two things: which hooks of the project start when a one-off run is
+//! landed, and whether the git in the checkout gets a transport during a push. No launch and
+//! no push waits for them.
 //!
 //! What changes while no run is on that list is the owner's doing and normal. An open entry
 //! is settled when the owner accepts it ([`accept`]) or when it is as it was before.
 //!
 //! Every look at the checkout that ends up in the record is taken under the record's lock, so
 //! an older look never replaces a newer one. A record that cannot be used counts as one that
-//! knows nothing: everything that is not plain data is open then.
+//! knows nothing: everything that is not plain data is open then. So does a record that a
+//! launch could not write, because the list lacks that run; an empty file in the run's state
+//! folder says so ([`UNLISTED_FILE`]) until a record is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,8 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     config_digest, entry_of, folders_above, found, is_absence, key_path, load_baseline, lossy_key,
-    save_baseline_if_absent, snapshot, written_in, Entry, Finding, Found, Judge, Snapshot,
-    BASELINE_FILE, SCAN, STANDING,
+    save_baseline_if_absent, snapshot, standing_configs, written_in, Checkout, Entry, Finding,
+    Found, Snapshot, BASELINE_FILE, SCAN, STANDING,
 };
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
@@ -41,6 +48,9 @@ pub(crate) const RECORD_FILE: &str = "planted-known.json";
 
 /// The lock that covers every read and change of the record.
 const LOCK_FILE: &str = "planted-known.lock";
+
+/// In the state folder of a run whose launch could not put it into the record.
+const UNLISTED_FILE: &str = "planted-unlisted";
 
 /// How long to wait for that lock. Its holder looks at the whole checkout, which takes
 /// seconds when that is large.
@@ -82,12 +92,13 @@ impl Known {
         Known::new(Snapshot::new())
     }
 
-    /// Take `look`, the checkout as it is now, for the normal state, except for what is open.
+    /// Take `look`, the checkout as it is now ([`look_at`]), for the normal state, except for
+    /// what is open.
     ///
     /// With `after_a_run` everything git-relevant that changed becomes open. Otherwise only
     /// what was open stays so, with what could not be seen because of it.
     fn advance(&mut self, look: &Snapshot, project: &Path, after_a_run: bool) {
-        let changed = entries(&blocking(Some(&self.normal), look, project));
+        let changed = entries(&git_relevant(Some(&self.normal), look, project));
         let mut open: BTreeSet<String> = changed
             .into_iter()
             .filter(|key| after_a_run || self.open.contains(key) || self.was_hidden(key))
@@ -99,10 +110,12 @@ impl Known {
         if look.truncated {
             keep_what_was_missed(&self.normal, &mut normal, project);
         }
-        for (config, accepted) in &self.normal.accepted {
-            let digest = config_digest(project, look, config);
-            if digest == *accepted || !after_a_run {
-                normal.accepted.insert(config.clone(), digest);
+        // A walk that was cut short does not show what leads to such a config.
+        for (config, digest) in &self.normal.accepted {
+            if !look.accepted.contains_key(config)
+                && config_digest(project, look, config) == *digest
+            {
+                normal.accepted.insert(config.clone(), digest.clone());
             }
         }
         for key in &open {
@@ -130,6 +143,18 @@ impl Known {
     }
 }
 
+/// The checkout as it is now, with what its [`standing_configs`] say. No entry shows a change
+/// in one of these, so they are listed until a baseline or the normal state says what they
+/// said.
+fn look_at(project: &Path) -> Snapshot {
+    let mut look = snapshot(project);
+    for config in standing_configs(&Checkout::new(project), &look) {
+        let digest = config_digest(project, &look, &config);
+        look.accepted.insert(config, digest);
+    }
+    look
+}
+
 /// The path the entry `key` is about.
 fn place_of(snap: &Snapshot, project: &Path, key: &str) -> PathBuf {
     match key.strip_prefix("include:") {
@@ -138,8 +163,8 @@ fn place_of(snap: &Snapshot, project: &Path, key: &str) -> PathBuf {
     }
 }
 
-/// The findings that stop a push, with their entries.
-fn blocking(base: Option<&Snapshot>, look: &Snapshot, project: &Path) -> Vec<Found> {
+/// The findings git could act on, with their entries.
+fn git_relevant(base: Option<&Snapshot>, look: &Snapshot, project: &Path) -> Vec<Found> {
     let mut all = found(base, look, project);
     all.retain(|found| found.finding.is_git_relevant());
     all
@@ -197,29 +222,6 @@ fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
     }
 }
 
-/// `known` with what `look` has where `known` did not look, when it does not cover
-/// [`Snapshot::every_folder`].
-fn completed(mut known: Snapshot, look: &Snapshot, project: &Path) -> Snapshot {
-    if known.every_folder {
-        return known;
-    }
-    let judge = Judge::new(Some(&known), look, project);
-    let new: Vec<String> = look
-        .entries()
-        .filter(|(key, entry)| {
-            known.entry(key).is_none() && !judge.was_looked_at(&known, key, entry)
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in &new {
-        copy_entry(look, &mut known, key);
-    }
-    known.build_truncated = look.build_truncated;
-    known.truncated |= look.build_truncated;
-    known.every_folder = true;
-    known
-}
-
 /// Add the git directory `key` lies in to those of `to`.
 fn copy_git_dir(from: &Snapshot, to: &mut Snapshot, key: &str) {
     if let Some(place) = from.in_git_dir(key) {
@@ -250,6 +252,8 @@ fn keep_what_was_missed(before: &Snapshot, normal: &mut Snapshot, project: &Path
 /// Where the project's record lies, and its lock while this value is alive.
 struct Record {
     path: PathBuf,
+    /// The runs with an [`UNLISTED_FILE`], by id.
+    unlisted: BTreeSet<String>,
     _lock: RunLock,
 }
 
@@ -269,12 +273,39 @@ impl Record {
         let held = acquire_at_with_retry(&lock, run_id, std::process::id(), LOCK_WAIT)
             .map_err(|e| io::Error::other(format!("{}: {e}", lock.display())))?;
         Ok(Record {
+            unlisted: unlisted_in(&folder)?,
             path: folder.join(RECORD_FILE),
             _lock: held,
         })
     }
 
+    /// What replaces a record that cannot be used: nothing is known, and the unlisted runs
+    /// were not compared.
+    fn known_anew(&self) -> Known {
+        Known {
+            runs: self.unlisted.clone(),
+            ..Known::nothing()
+        }
+    }
+
+    /// An error when no file can be made beside the record: then a launch could not have
+    /// written what the record does not have.
+    fn can_be_written(&self) -> io::Result<()> {
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        tempfile::NamedTempFile::new_in(folder)
+            .map(drop)
+            .map_err(|e| io::Error::other(format!("{}: {e}", folder.display())))
+    }
+
     fn load(&self) -> Loaded {
+        if !self.unlisted.is_empty() {
+            let runs: Vec<&str> = self.unlisted.iter().map(String::as_str).collect();
+            return Loaded::Unusable(format!(
+                "{}: it could not be written when these runs were launched: {}",
+                self.path.display(),
+                runs.join(", ")
+            ));
+        }
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::Missing,
@@ -292,22 +323,44 @@ impl Record {
         }
     }
 
+    /// Replace the record as a whole. No run is unlisted after that, because `known` lists the
+    /// ones that were ([`Record::known_anew`]).
     fn save(&self, known: &Known) -> io::Result<()> {
-        replace(&self.path, known)
+        let named =
+            |path: &Path, e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        let written = written_in(folder, known).map_err(|e| named(&self.path, e))?;
+        written
+            .persist(&self.path)
+            .map_err(|e| named(&self.path, e.error))?;
+        for run in &self.unlisted {
+            let note = folder.join(run).join(UNLISTED_FILE);
+            fs::remove_file(&note).map_err(|e| named(&note, e))?;
+        }
+        Ok(())
     }
 }
 
-/// Replace `path` as a whole with `value`.
-fn replace(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let named = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let written = written_in(folder, value).map_err(named)?;
-    written.persist(path).map_err(|e| named(e.error))?;
-    Ok(())
+/// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
+fn unlisted_in(folder: &Path) -> io::Result<BTreeSet<String>> {
+    let mut runs = BTreeSet::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let note = entry.path().join(UNLISTED_FILE);
+        match fs::symlink_metadata(&note) {
+            Ok(_) => {
+                runs.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+            Err(e) if is_absence(&e) => {}
+            Err(e) => return Err(io::Error::other(format!("{}: {e}", note.display()))),
+        }
+    }
+    Ok(runs)
 }
 
-/// The state a run starts from when the project has no record: the baseline it has from an
-/// earlier launch. `None` when it has none, and nothing known when that cannot be used.
+/// The normal state of a project without a record, for a run that was launched before: the
+/// baseline it has from then. `None` when it has none, and nothing known when that cannot be
+/// used.
 fn known_to(state_dir: &Path) -> Option<Known> {
     match load_baseline(state_dir) {
         Ok(Some(baseline)) => Some(Known::new(baseline)),
@@ -318,32 +371,62 @@ fn known_to(state_dir: &Path) -> Option<Known> {
     }
 }
 
-/// What [`begin`] found.
+/// What [`begin`] came to.
 #[derive(Debug)]
 pub(crate) struct Begun {
-    /// How many entries that earlier runs left are still open.
-    pub open: usize,
-    /// Why the record that was there could not be used.
+    /// Why the project's record could not be used or written. No hook of the project is
+    /// proved then.
     pub unusable: Option<String>,
     /// Whether the run has a baseline. Without one its push runs in strict mode.
     pub baseline: io::Result<()>,
 }
 
-/// Compare the project with its normal state, give the run `run_id` that state as its
-/// baseline unless it has one, and put it on the list of runs that are not compared yet.
+/// Give the run `run_id` the checkout as it is now for its baseline, unless it has one, and
+/// put it on the project's list of runs that are not compared yet.
 ///
-/// The caller holds the run's lock, and no driver of the run exists. After an error the next
-/// run could not be compared with the state before this one, so this one must not start.
-pub(crate) fn begin(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Begun> {
+/// The caller holds the run's lock, and no driver of the run exists. The baseline does not
+/// depend on the record, and no problem with the record ends a launch: when it could not be
+/// written, that is noted beside the baseline ([`UNLISTED_FILE`]).
+pub(crate) fn begin(driver_root: &Path, project: &Path, run_id: &str) -> Begun {
     let state_dir = run_state_dir_in(driver_root, project, run_id);
-    let record = Record::lock(driver_root, project, run_id)?;
+    let (look, listed) = list_run(driver_root, project, run_id, &state_dir);
+    let unusable = match listed {
+        Ok(unusable) => unusable,
+        Err(e) => {
+            let noted = fs::create_dir_all(&state_dir)
+                .and_then(|()| fs::write(state_dir.join(UNLISTED_FILE), ""));
+            Some(match noted {
+                Ok(()) => e.to_string(),
+                Err(not_noted) => format!("{e}; {UNLISTED_FILE}: {not_noted}"),
+            })
+        }
+    };
+    Begun {
+        unusable,
+        baseline: save_baseline_if_absent(&state_dir, &look).map(|_| ()),
+    }
+}
+
+/// Compare the project with its normal state and put the run `run_id` on the list. Returns
+/// the look at the checkout, also after an error, and why a record that was there could not be
+/// used.
+fn list_run(
+    driver_root: &Path,
+    project: &Path,
+    run_id: &str,
+    state_dir: &Path,
+) -> (Snapshot, io::Result<Option<String>>) {
+    let record = match Record::lock(driver_root, project, run_id) {
+        Ok(record) => record,
+        Err(e) => return (look_at(project), Err(e)),
+    };
     let (known, after_a_run, unusable) = match record.load() {
         Loaded::Usable(known) => {
             let after_a_run = !known.runs.is_empty();
             (Some(known), after_a_run, None)
         }
-        Loaded::Unusable(why) => (Some(Known::nothing()), true, Some(why)),
-        Loaded::Missing => (known_to(&state_dir), true, None),
+        Loaded::Unusable(why) => (Some(record.known_anew()), true, Some(why)),
+        Loaded::Missing => (known_to(state_dir), true, None),
     };
     // Before the look: what a run does until its lock is free is seen by it then.
     let over: Vec<String> = known
@@ -355,24 +438,20 @@ pub(crate) fn begin(driver_root: &Path, project: &Path, run_id: &str) -> io::Res
         })
         .cloned()
         .collect();
-    let look = snapshot(project);
+    let look = look_at(project);
     let mut known = match known {
         Some(mut known) => {
             known.advance(&look, project, after_a_run);
             known
         }
-        None => Known::new(look),
+        None => Known::new(look.clone()),
     };
     for id in &over {
         known.runs.remove(id);
     }
     known.runs.insert(run_id.to_owned());
-    record.save(&known)?;
-    Ok(Begun {
-        open: known.open.len(),
-        unusable,
-        baseline: save_baseline_if_absent(&state_dir, &known.normal).map(|_| ()),
-    })
+    let saved = record.save(&known);
+    (look, saved.map(|()| unusable))
 }
 
 /// Compare the project with its normal state after the run `run_id` is over, and take the run
@@ -381,12 +460,12 @@ pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
     let record = Record::lock(driver_root, project, run_id)?;
     let mut known = match record.load() {
         Loaded::Usable(known) => known,
-        Loaded::Unusable(_) => Known::nothing(),
+        Loaded::Unusable(_) => record.known_anew(),
         Loaded::Missing => {
             known_to(&run_state_dir_in(driver_root, project, run_id)).unwrap_or_else(Known::nothing)
         }
     };
-    known.advance(&snapshot(project), project, true);
+    known.advance(&look_at(project), project, true);
     known.runs.remove(run_id);
     record.save(&known)
 }
@@ -399,6 +478,10 @@ pub(crate) struct Open {
 }
 
 impl Open {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether `path` or a folder above it is an open entry.
     pub(crate) fn has(&self, path: &Path) -> bool {
         self.places().any(|place| {
@@ -428,27 +511,30 @@ impl Open {
 }
 
 /// What the runs of the project left changed and the owner has not accepted, those that are
-/// not compared yet included. Changes nothing. An error when the record cannot be used.
+/// not compared yet included. Changes nothing.
+///
+/// An error when that is not known: the record cannot be used, a launch could not write it,
+/// or it could not be written now.
 pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
     let nothing = Open {
         look: Snapshot::new(),
         project: project.to_path_buf(),
         entries: BTreeSet::new(),
     };
-    let path = Record::folder(driver_root, project).join(RECORD_FILE);
-    match fs::symlink_metadata(path) {
-        // No run of the project has a record.
+    match fs::symlink_metadata(Record::folder(driver_root, project)) {
+        // No driver run of the project was ever launched.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(nothing),
         Err(e) => return Err(e),
         Ok(_) => {}
     }
     let record = Record::lock(driver_root, project, run_id)?;
+    record.can_be_written()?;
     let mut known = match record.load() {
         Loaded::Usable(known) => known,
         Loaded::Unusable(why) => return Err(io::Error::other(why)),
         Loaded::Missing => return Ok(nothing),
     };
-    let look = snapshot(project);
+    let look = look_at(project);
     let after_a_run = !known.runs.is_empty();
     known.advance(&look, project, after_a_run);
     Ok(Open {
@@ -458,65 +544,34 @@ pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::R
     })
 }
 
-/// Accept, for the owner, everything that stops the push of the run `run_id` now, and what
-/// is open in the project. Returns what that is.
+/// Accept, for the owner, what is open in the project now, and take the finished run `run_id`
+/// off the list. Returns what was accepted.
 ///
-/// These entries, as they are now, go into the run's baseline and into the project's normal
-/// state. One that changes once more is a finding again.
+/// These entries go into the project's normal state as they are now. One that a run changes
+/// once more is open again. The run's own baseline stays as it is, so the run still lists
+/// what it left.
 pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Vec<Finding>> {
-    let state_dir = run_state_dir_in(driver_root, project, run_id);
     let record = Record::lock(driver_root, project, run_id)?;
-    // As the push compares: without a baseline in strict mode.
-    let baseline = load_baseline(&state_dir).ok().flatten();
-    let (known, is_usable) = match record.load() {
-        Loaded::Usable(known) => (Some(known), true),
-        Loaded::Unusable(_) => (Some(Known::nothing()), false),
-        // The next launch starts from what is there then.
-        Loaded::Missing => (None, false),
-    };
-    let look = snapshot(project);
-    let mut found = blocking(baseline.as_ref(), &look, project);
-    if let Some(known) = &known {
-        let open = blocking(Some(&known.normal), &look, project).into_iter();
-        found.extend(open.filter(|found| !is_usable || known.open.contains(&found.entry)));
-    }
-    if found.is_empty() {
-        return Ok(Vec::new());
-    }
-    let accepted = entries(&found);
-
-    // `look` with what the accepted configs without an entry say.
-    let mut look = look;
-    for config in accepted.iter().filter_map(|key| key.strip_prefix(STANDING)) {
-        let digest = config_digest(project, &look, config);
-        look.accepted.insert(config.to_owned(), digest);
-    }
-    // An older record says nothing about a part of the project. What the comparison above did
-    // not list there is as good as known.
-    if let Some(mut known) = known {
-        if is_usable {
-            known.normal = completed(known.normal, &look, project);
-            for key in &accepted {
-                copy_entry(&look, &mut known.normal, key);
-                known.open.remove(key);
-            }
-        } else {
-            known.normal = look.clone();
+    let (mut known, after_a_run) = match record.load() {
+        Loaded::Usable(known) => {
+            let after_a_run = !known.runs.is_empty();
+            (known, after_a_run)
         }
-        record.save(&known)?;
-    }
-    let baseline = match baseline {
-        Some(baseline) if baseline.version == Snapshot::VERSION => {
-            let mut baseline = completed(baseline, &look, project);
-            for key in &accepted {
-                copy_entry(&look, &mut baseline, key);
-            }
-            baseline
-        }
-        _ => look,
+        Loaded::Unusable(_) => (record.known_anew(), true),
+        // Nothing is open without a record, and the next launch starts from what is there then.
+        Loaded::Missing => return Ok(Vec::new()),
     };
-    fs::create_dir_all(&state_dir)?;
-    replace(&state_dir.join(BASELINE_FILE), &baseline)?;
+    let look = look_at(project);
+    known.advance(&look, project, after_a_run);
+    // Without the open entries that this look does not reach.
+    let mut found = git_relevant(Some(&known.normal), &look, project);
+    found.retain(|found| known.open.contains(&found.entry));
+    for key in entries(&found) {
+        copy_entry(&look, &mut known.normal, &key);
+        known.open.remove(&key);
+    }
+    known.runs.remove(run_id);
+    record.save(&known)?;
 
     let mut findings: Vec<Finding> = found.into_iter().map(|found| found.finding).collect();
     findings.sort();
@@ -567,8 +622,12 @@ mod tests {
             fs::remove_file(self.project.join(rel)).expect("remove");
         }
 
+        fn state_dir(&self, run: &str) -> PathBuf {
+            run_state_dir_in(&self.root(), &self.project, run)
+        }
+
         fn begin(&self, run: &str) -> Begun {
-            begin(&self.root(), &self.project, run).expect("begin")
+            begin(&self.root(), &self.project, run)
         }
 
         fn settle(&self, run: &str) {
@@ -589,14 +648,20 @@ mod tests {
             self.known().open.into_iter().collect()
         }
 
-        /// What stops the push of `run` now.
-        fn stops(&self, run: &str) -> Vec<String> {
-            let state_dir = run_state_dir_in(&self.root(), &self.project, run);
-            let baseline = load_baseline(&state_dir).expect("read").expect("baseline");
-            blocking(Some(&baseline), &snapshot(&self.project), &self.project)
+        /// The findings of `run` that git could act on now.
+        fn listed(&self, run: &str) -> Vec<String> {
+            let baseline = load_baseline(&self.state_dir(run)).expect("read");
+            let baseline = baseline.expect("baseline");
+            git_relevant(Some(&baseline), &snapshot(&self.project), &self.project)
                 .iter()
                 .map(|found| found.finding.render())
                 .collect()
+        }
+
+        /// What [`open_in`] says without a run.
+        fn open_now(&self) -> io::Result<Vec<String>> {
+            let open = open_in(&self.root(), &self.project, "x")?;
+            Ok(open.entries.into_iter().collect())
         }
 
         /// A run that does `work` and ends.
@@ -615,34 +680,36 @@ mod tests {
     }
 
     #[test]
-    fn what_a_run_left_is_a_finding_for_the_runs_after_it() {
+    fn what_a_run_left_is_listed_by_that_run_only_and_stays_open() {
         let w = World::new();
         w.run("r1", |w| w.write(HOOK, "x"));
+        assert_eq!(w.listed("r1"), [format!("created {HOOK}")]);
         assert_eq!(w.open(), [HOOK]);
         for run in ["r2", "r3"] {
-            assert_eq!(w.begin(run).open, 1, "{run}");
-            assert_eq!(w.stops(run), [format!("created {HOOK}")], "{run}");
+            w.begin(run);
+            assert_eq!(w.listed(run), [""; 0], "{run}");
             w.settle(run);
+            assert_eq!(w.open(), [HOOK], "{run}");
+            assert_eq!(w.open_now().expect("open"), [HOOK], "{run}");
         }
     }
 
     #[test]
-    fn an_accepted_entry_is_a_finding_again_when_it_changes_once_more() {
+    fn an_accepted_entry_is_open_again_when_a_run_changes_it() {
         let w = World::new();
         w.run("r1", |w| w.write(HOOK, "x"));
-        w.begin("r2");
-        assert_eq!(w.accept("r2"), [format!("created {HOOK}")]);
-        assert_eq!(w.stops("r2"), [""; 0]);
-        assert_eq!(w.accept("r2"), [""; 0]);
-        w.write(HOOK, "y");
-        assert_eq!(w.stops("r2"), [format!("changed {HOOK}")]);
-        w.settle("r2");
-        w.begin("r3");
-        assert_eq!(w.stops("r3"), [format!("changed {HOOK}")]);
+        let left = [format!("created {HOOK}")];
+        assert_eq!(w.accept("r1"), left);
+        assert_eq!(w.open(), [""; 0]);
+        assert_eq!(w.listed("r1"), left, "the run still lists what it left");
+        assert_eq!(w.accept("r1"), [""; 0]);
+        w.run("r2", |w| w.write(HOOK, "y"));
+        assert_eq!(w.listed("r2"), [format!("changed {HOOK}")]);
+        assert_eq!(w.open(), [HOOK]);
         // As it was accepted.
         w.write(HOOK, "x");
-        assert_eq!(w.stops("r3"), [""; 0]);
-        assert_eq!(w.begin("r4").open, 0);
+        w.begin("r3");
+        assert_eq!(w.open(), [""; 0]);
     }
 
     #[test]
@@ -651,8 +718,9 @@ mod tests {
         w.run("r1", |_| {});
         w.write(HOOK, "x");
         w.write(".git/config", OTHER_CONFIG);
-        assert_eq!(w.begin("r2").open, 0);
-        assert_eq!(w.stops("r2"), [""; 0]);
+        w.begin("r2");
+        assert_eq!(w.open(), [""; 0]);
+        assert_eq!(w.listed("r2"), [""; 0]);
     }
 
     #[test]
@@ -664,9 +732,9 @@ mod tests {
         });
         assert_eq!(w.open(), [".git/config", HOOK]);
         w.remove(HOOK);
-        assert_eq!(w.begin("r2").open, 1);
+        w.begin("r2");
+        assert_eq!(w.open(), [".git/config"]);
         w.write(".git/config", CONFIG);
-        assert_eq!(w.stops("r2"), [""; 0]);
         w.settle("r2");
         assert_eq!(w.open(), [""; 0]);
     }
@@ -678,11 +746,11 @@ mod tests {
         // The owner's own change, which this run was not launched with either.
         w.write(".git/config", OTHER_CONFIG);
         w.begin("r1");
-        let stops = w.stops("r1");
-        assert!(stops.contains(&format!("created {HOOK}")), "{stops:?}");
+        let listed = w.listed("r1");
+        assert!(listed.contains(&format!("created {HOOK}")), "{listed:?}");
         assert!(
-            stops.contains(&"changed .git/config".to_owned()),
-            "{stops:?}"
+            listed.contains(&"changed .git/config".to_owned()),
+            "{listed:?}"
         );
         assert_eq!(w.open(), [HOOK]);
     }
@@ -692,8 +760,9 @@ mod tests {
         let w = World::new();
         w.begin("r1");
         w.write(HOOK, "x");
-        assert_eq!(w.begin("r2").open, 1);
-        assert_eq!(w.stops("r2"), [format!("created {HOOK}")]);
+        w.begin("r2");
+        assert_eq!(w.open(), [HOOK]);
+        assert_eq!(w.listed("r2"), [""; 0]);
         assert_eq!(w.known().runs, ["r2".to_owned()].into());
     }
 
@@ -782,7 +851,7 @@ mod tests {
             }
         }
         w.begin("r1");
-        // The record and the baseline as they were written before every folder was looked at.
+        // The record and the baseline of a version that did not look at every folder.
         let older = |snap: &mut Snapshot| {
             snap.every_folder = false;
             let is_new = |key: &str| key.starts_with("tests/") || key.starts_with("target/");
@@ -791,15 +860,14 @@ mod tests {
         };
         let mut known = w.known();
         older(&mut known.normal);
-        replace(&w.record(), &known).expect("record");
-        let baseline = run_state_dir_in(&w.root(), &w.project, "r1").join(BASELINE_FILE);
-        replace(&baseline, &known.normal).expect("baseline");
+        fs::write(w.record(), serde_json::to_vec(&known).expect("json")).expect("record");
+        let baseline = serde_json::to_vec(&known.normal).expect("json");
+        fs::write(w.state_dir("r1").join(BASELINE_FILE), baseline).expect("baseline");
 
         let keys = ["target/y/config", "tests/x.git/config"]
             .map(|config| format!("git-config-key:alias.st {config}"));
-        assert_eq!(w.stops("r1"), keys);
+        assert_eq!(w.listed("r1"), keys);
         w.settle("r1");
-        w.begin("r1");
         // The project's record holds neither config, because each is open.
         let [first, second] = &keys;
         assert_eq!(
@@ -811,11 +879,11 @@ mod tests {
                 second,
             ]
         );
-        assert_eq!(w.stops("r1"), [""; 0]);
-        w.settle("r1");
         assert_eq!(w.open(), [""; 0]);
-        w.write("tests/x.git/hooks/post-receive", "x");
-        assert_eq!(w.stops("r1"), ["created tests/x.git/hooks/post-receive"]);
+        let hook = "tests/x.git/hooks/post-receive";
+        w.run("r2", |w| w.write(hook, "x"));
+        assert_eq!(w.listed("r2"), [format!("created {hook}")]);
+        assert_eq!(w.open(), [hook]);
     }
 
     #[test]
@@ -871,16 +939,18 @@ mod tests {
             if fs::read(w.record()).is_ok() && what == "cannot be read" {
                 continue; // The superuser reads it all the same.
             }
+            assert!(w.open_now().is_err(), "{what}");
             let begun = w.begin("r2");
             assert!(begun.unusable.is_some(), "{what}");
-            let stops = w.stops("r2");
-            for line in ["created .git/config".to_owned(), format!("created {HOOK}")] {
-                assert!(stops.contains(&line), "{what}: {stops:?}");
-            }
-            assert_eq!(w.accept("r2"), stops, "{what}");
+            assert_eq!(w.listed("r2"), [""; 0], "{what}");
             w.settle("r2");
-            assert_eq!(w.begin("r3").open, 0, "{what}");
-            assert_eq!(w.stops("r3"), [""; 0], "{what}");
+            assert_eq!(w.open(), [".git", ".git/config", HOOK], "{what}");
+            let accepted = w.accept("r2");
+            for line in ["created .git/config".to_owned(), format!("created {HOOK}")] {
+                assert!(accepted.contains(&line), "{what}: {accepted:?}");
+            }
+            assert!(w.begin("r3").unusable.is_none(), "{what}");
+            assert_eq!(w.open(), [""; 0], "{what}");
         }
     }
 
@@ -894,15 +964,103 @@ mod tests {
         assert_eq!(w.open(), [HOOK], "compared with the run's baseline");
 
         fs::remove_file(w.record()).expect("remove");
-        assert_eq!(w.begin("r1").open, 1, "at a relaunch too");
+        w.begin("r1");
+        assert_eq!(w.open(), [HOOK], "at a relaunch too");
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Whether files can be made in `folder` all the same, as the superuser can.
+    fn takes_files(folder: &Path) -> bool {
+        tempfile::NamedTempFile::new_in(folder).is_ok()
     }
 
     #[test]
-    fn a_record_that_cannot_be_written_is_an_error() {
+    fn without_a_record_that_can_be_written_nothing_is_proved() {
+        type Step = fn(&Path);
+        let folder_at_the_record: Step =
+            |folder| fs::create_dir_all(folder.join(RECORD_FILE).join("x")).expect("folder");
+        let folder_at_the_lock: Step =
+            |folder| fs::create_dir_all(folder.join(LOCK_FILE).join("x")).expect("folder");
+        let read_only: Step = |folder| set_mode(folder, 0o500);
+        for (what, block, unblock) in [
+            (
+                "a folder in the place of the record",
+                folder_at_the_record,
+                (|folder| fs::remove_dir_all(folder.join(RECORD_FILE)).expect("remove")) as Step,
+            ),
+            (
+                "a folder in the place of its lock",
+                folder_at_the_lock,
+                |folder| fs::remove_dir_all(folder.join(LOCK_FILE)).expect("remove"),
+            ),
+            (
+                "a project folder that takes no files",
+                read_only,
+                |folder| {
+                    set_mode(folder, 0o700);
+                },
+            ),
+        ] {
+            let w = World::new();
+            w.write(HOOK, "x");
+            fs::create_dir_all(w.state_dir("r1")).expect("state folder");
+            let folder = Record::folder(&w.root(), &w.project);
+            block(&folder);
+            if what.contains("no files") && takes_files(&folder) {
+                unblock(&folder);
+                continue;
+            }
+            let begun = w.begin("r1");
+            assert!(begun.unusable.is_some(), "{what}");
+            begun.baseline.expect("a baseline");
+            let baseline = load_baseline(&w.state_dir("r1")).expect("read");
+            assert_eq!(baseline, Some(look_at(&w.project)), "{what}");
+            assert!(w.open_now().is_err(), "{what}");
+
+            unblock(&folder);
+            let why = w.open_now().expect_err(what).to_string();
+            assert!(why.contains("launched: r1"), "{what}: {why}");
+            assert!(w.begin("r2").unusable.is_some(), "{what}");
+            assert_eq!(w.open(), [".git", ".git/config", HOOK], "{what}");
+            assert_eq!(w.known().runs, ["r2".to_owned()].into(), "{what}");
+            assert!(!w.accept("r2").is_empty(), "{what}");
+            assert_eq!(w.open_now().expect(what), [""; 0], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_is_not_in_the_record_is_not_forgotten_while_it_is_live() {
         let w = World::new();
         fs::create_dir_all(w.record().join("x")).expect("a folder in its place");
-        let why = begin(&w.root(), &w.project, "r1").expect_err("no launch");
-        assert!(why.to_string().contains(RECORD_FILE), "{why}");
+        let live = w.hold("r1");
+        w.begin("r1");
+        fs::remove_dir_all(w.record()).expect("remove");
+        w.begin("r2");
+        assert_eq!(w.known().runs, ["r1".to_owned(), "r2".to_owned()].into());
+        w.accept("r2");
+        w.write(HOOK, "x");
+        assert_eq!(w.open_now().expect("open"), [HOOK]);
+        drop(live);
+    }
+
+    #[test]
+    fn open_in_is_an_error_while_the_folder_cannot_be_written() {
+        let w = World::new();
+        assert_eq!(w.open_now().expect("no run yet"), [""; 0]);
+        let folder = Record::folder(&w.root(), &w.project);
+        assert!(!folder.exists(), "it changes nothing");
+        w.run("r1", |_| {});
+        assert_eq!(w.open_now().expect("a good record"), [""; 0]);
+        set_mode(&folder, 0o500);
+        let is_checked = !takes_files(&folder);
+        let open = w.open_now();
+        set_mode(&folder, 0o700);
+        assert!(!is_checked || open.is_err(), "{open:?}");
+        assert_eq!(w.open_now().expect("as before"), [""; 0]);
     }
 
     #[test]
@@ -915,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn a_config_git_reads_without_an_entry_is_accepted_by_what_it_says() {
+    fn a_config_git_reads_without_an_entry_is_open_once_a_run_changes_what_it_says() {
         let w = World::new();
         // The folder of the project has the layout of a repository itself.
         fs::create_dir_all(w.project.join("objects")).expect("objects");
@@ -923,17 +1081,33 @@ mod tests {
         w.write("HEAD", "ref: refs/heads/main\n");
         w.write("config", OTHER_CONFIG);
         w.run("r1", |_| {});
-        assert_eq!(w.accept("r1"), ["git-config-key:alias.st config"]);
-        assert_eq!(w.stops("r1"), [""; 0]);
-        assert_eq!(w.begin("r2").open, 0);
-        assert_eq!(w.stops("r2"), [""; 0]);
-        w.write("config", &OTHER_CONFIG.replace("status", "log"));
+        assert_eq!(w.listed("r1"), [""; 0]);
+        assert_eq!(w.open(), [""; 0]);
+        // The owner changes it.
+        w.write("config", &OTHER_CONFIG.replace("status", "diff"));
+        w.run("r2", |_| {});
+        assert_eq!(w.listed("r2"), [""; 0]);
+        assert_eq!(w.open(), [""; 0]);
+
+        w.run("r3", |w| {
+            w.write("config", &OTHER_CONFIG.replace("status", "log"));
+        });
         // The keys once for the entry and once for what git reads whatever has changed.
         let key = "git-config-key:alias.st config";
-        assert_eq!(w.stops("r2"), ["changed config", key, key]);
-        w.settle("r2");
-        w.begin("r3");
-        assert_eq!(w.stops("r3"), ["changed config", key, key]);
+        assert_eq!(w.listed("r3"), ["changed config", key, key]);
+        assert_eq!(w.open(), [format!("{STANDING}config"), "config".to_owned()]);
+        assert_eq!(w.accept("r3"), ["changed config", key]);
+        assert_eq!(w.open(), [""; 0]);
+        w.run("r4", |_| {});
+        assert_eq!(w.listed("r4"), [""; 0]);
+        assert_eq!(w.open(), [""; 0]);
+
+        // A record that says nothing about it, with every run compared.
+        let mut known = w.known();
+        known.normal.accepted.clear();
+        fs::write(w.record(), serde_json::to_vec(&known).expect("json")).expect("record");
+        w.begin("r5");
+        assert_eq!(w.open(), [""; 0]);
     }
 
     #[test]
@@ -971,13 +1145,12 @@ mod tests {
         std::os::unix::fs::symlink("../shared.cfg", config).expect("link");
         w.run("r1", |w| w.write("shared.cfg", OTHER_CONFIG));
         assert_eq!(w.open(), ["include:shared.cfg"]);
-        w.begin("r2");
-        assert!(!w.stops("r2").is_empty());
-        w.accept("r2");
-        assert_eq!(w.stops("r2"), [""; 0]);
-        w.settle("r2");
-        assert_eq!(w.begin("r3").open, 0);
-        assert_eq!(w.stops("r3"), [""; 0]);
+        w.run("r2", |_| {});
+        assert_eq!(w.listed("r2"), [""; 0]);
+        assert_eq!(w.open(), ["include:shared.cfg"]);
+        assert!(!w.accept("r2").is_empty());
+        w.begin("r3");
+        assert_eq!(w.open(), [""; 0]);
     }
 
     #[test]
@@ -990,17 +1163,16 @@ mod tests {
         let mut older = snapshot(&w.project);
         older.linked.clear();
         older.git_entries.remove("include:shared.cfg");
-        let state_dir = run_state_dir_in(&w.root(), &w.project, "r1");
-        save_baseline_if_absent(&state_dir, &older).expect("baseline");
+        save_baseline_if_absent(&w.state_dir("r1"), &older).expect("baseline");
         w.begin("r1");
         assert_eq!(w.open(), [".git/config"]);
         w.settle("r1");
         let said = ["git-config-key:symlinked-config .git/config"];
-        assert_eq!(w.stops("r1"), said);
+        assert_eq!(w.listed("r1"), said);
         assert_eq!(w.accept("r1"), said);
-        assert_eq!(w.stops("r1"), [""; 0]);
-        assert_eq!(w.begin("r2").open, 0);
+        w.begin("r2");
+        assert_eq!(w.open(), [""; 0]);
         w.write("shared.cfg", OTHER_CONFIG);
-        assert!(!w.stops("r2").is_empty(), "compared by its content now");
+        assert!(!w.listed("r2").is_empty(), "compared by its content now");
     }
 }

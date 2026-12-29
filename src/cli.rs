@@ -377,9 +377,9 @@ pub enum DriverAction {
         project: String,
         /// The run id: `.planning/meta-manager/drivers/<run-id>`
         run_id: String,
-        /// Accept the planted git files that were found in the checkout, after you
-        /// inspected them: they stop no push of this run or a later one any more, also
-        /// when nothing can be pushed now
+        /// Optional, no push waits for it: accept what driver runs left changed in the
+        /// project's git files, after you looked at it. A hook among it then starts again
+        /// when one-off runs that are started afterwards are landed
         #[arg(long)]
         ack_planted: bool,
     },
@@ -1550,6 +1550,24 @@ mod tests {
         match driver_action(&["push", "p28", "r28"]).expect("parses") {
             DriverAction::Push { ack_planted, .. } => assert!(!ack_planted),
             _ => panic!("not a push"),
+        }
+    }
+
+    #[test]
+    fn the_help_of_ack_planted_says_that_no_push_waits_for_it() {
+        use clap::CommandFactory;
+        let mut cli = Cli::command();
+        let push = cli
+            .find_subcommand_mut("driver")
+            .and_then(|driver| driver.find_subcommand_mut("push"))
+            .expect("driver push");
+        let help = push.render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "--ack-planted Optional, no push waits for it",
+            "one-off runs that are started afterwards",
+        ] {
+            assert!(help.contains(said), "{said:?} is not in {help}");
         }
     }
 

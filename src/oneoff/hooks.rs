@@ -6,6 +6,9 @@
 //! proved to be the one that was recorded, and when the landed commits do not touch it.
 //! Whatever cannot be proved does not start; the landing goes on and names it.
 //!
+//! What a driver run left changed is not the project's own until the owner accepts it
+//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is.
+//!
 //! * [`ForMerge`] is for the fast-forward of the checkout, the user's own git. While every
 //!   hook is proved that merge runs as the user would run it. Otherwise git takes its hooks
 //!   from a folder in the run dir, with one script for every hook that may start.
@@ -170,8 +173,10 @@ struct Command {
 
 /// Record the hooks `project` has in the run dir of a run that is about to start.
 ///
-/// No sandbox of the run exists yet. What an earlier run changed and the owner has not
-/// accepted (`driver_root` has the record of that) is not taken for the project's own.
+/// No sandbox of the run exists yet. What a driver run changed and the owner has not accepted
+/// (`driver_root` has the record of that) is not taken for the project's own. No hook is
+/// proved when that record cannot be read, when a launch could not write it, or when its
+/// folder cannot be written now.
 pub fn record(project: &Path, run_dir: &Path, driver_root: &Path) -> io::Result<()> {
     let project = fs::canonicalize(project)?;
     let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
@@ -1257,6 +1262,15 @@ fn line(name: &str, why: &str) -> String {
     )
 }
 
+/// Every reason that comes from the planted-file check has these words, also in the records
+/// of runs that are already there. [`message`] looks for them.
+const OF_THE_CHECK: &str = "the planted-file";
+
+/// How the owner accepts what the check has open.
+const HOW_TO_ACCEPT: &str = "a driver run may have left this behind; after you looked at it, \
+    accept it with `gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any \
+    finished driver run of the project; it counts for one-off runs that are started afterwards";
+
 /// The lines a landing's message has about the hooks that did not run.
 pub(super) fn message(not_run: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = not_run
@@ -1265,6 +1279,9 @@ pub(super) fn message(not_run: &[String]) -> Vec<String> {
         .collect();
     if !lines.is_empty() {
         lines.push("look at it first if you want to run it yourself".to_owned());
+    }
+    if not_run.iter().any(|hook| hook.contains(OF_THE_CHECK)) {
+        lines.push(HOW_TO_ACCEPT.to_owned());
     }
     lines
 }
@@ -1716,6 +1733,15 @@ mod tests {
         assert_eq!(landed.not_run.len(), 1, "{:?}", landed.not_run);
     }
 
+    /// The project's folder in the driver root, once a driver run was launched.
+    fn known_in(world: &World) -> PathBuf {
+        fs::read_dir(world.driver_root())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("drv").is_dir())
+            .unwrap()
+    }
+
     #[test]
     fn a_hook_with_an_open_finding_is_not_recorded_as_the_projects() {
         let other_hook: Step = |world| {
@@ -1724,13 +1750,18 @@ mod tests {
         };
         let other_config: Step = |world| config(world, "alias.st", "!git status");
         let unusable: Step = |world| {
-            let known = fs::read_dir(world.driver_root())
-                .unwrap()
-                .map(|entry| entry.unwrap().path().join(across_runs::RECORD_FILE))
-                .find(|path| path.exists())
-                .unwrap();
-            fs::write(known, "{").unwrap();
+            fs::write(known_in(world).join(across_runs::RECORD_FILE), "{").unwrap();
         };
+        // The launch finds a folder in the place of the record, which is gone afterwards.
+        let not_written: Step = |world| {
+            let record = known_in(world).join(across_runs::RECORD_FILE);
+            fs::remove_file(&record).unwrap();
+            fs::create_dir_all(record.join("x")).unwrap();
+            let begun = across_runs::begin(&world.driver_root(), &world.project, "drv");
+            assert!(begun.unusable.is_some());
+            fs::remove_dir_all(record).unwrap();
+        };
+        let read_only: Step = |world| mode(&known_in(world), 0o500);
         for (case, left, why, wanted) in [
             ("nothing", nothing as Step, "", BOTH),
             ("a hook", other_hook, "an open finding", OTHER),
@@ -1741,24 +1772,83 @@ mod tests {
                 &[],
             ),
             ("the record", unusable, "could not be used", &[]),
+            ("a launch", not_written, "could not be used", &[]),
+            ("the folder", read_only, "could not be used", &[]),
         ] {
             for is_compared in [true, false] {
                 let case = format!("{case}, compared {is_compared}");
                 let world = World::new();
                 plain(&world);
                 let (root, project) = (world.driver_root(), world.project.clone());
-                across_runs::begin(&root, &project, "drv").unwrap();
+                across_runs::begin(&root, &project, "drv");
                 left(&world);
+                let known = known_in(&world);
+                if case.starts_with("the folder") && tempfile::tempfile_in(&known).is_ok() {
+                    continue; // The superuser writes there all the same.
+                }
                 if is_compared && !why.contains("could not") {
                     across_runs::settle(&root, &project, "drv").unwrap();
                 }
                 world.finished_run(RUN);
+                mode(&known, 0o700);
                 let landed = land_now(world);
                 assert_eq!(ran(&landed.world), wanted, "{case}: {}", landed.said);
+                let has_reason = !why.is_empty();
                 let is_said = landed.names("post-merge", why);
-                assert_eq!(is_said, !why.is_empty(), "{case}: {}", landed.said);
+                assert_eq!(is_said, has_reason, "{case}: {}", landed.said);
+                let how = landed.said.matches("--ack-planted").count();
+                assert_eq!(how, usize::from(has_reason), "{case}: {}", landed.said);
             }
         }
+    }
+
+    #[test]
+    fn a_hook_a_driver_run_left_runs_after_it_was_accepted() {
+        let world = World::new();
+        plain(&world);
+        let (root, project) = (world.driver_root(), world.project.clone());
+        across_runs::begin(&root, &project, "drv");
+        let left = project.join(".git/hooks/post-merge");
+        script(&left, &notes(&world, "post-merge"));
+        across_runs::settle(&root, &project, "drv").unwrap();
+        // Two runs that start before the acceptance and one that starts after it.
+        let runs = [RUN, "oneoff-20260102-100000", "oneoff-20260103-100000"];
+        let start = |run: &str| {
+            testing::commit(&world.dead_run(run), &format!("{run}.txt"), "x\n");
+            world.finish(run);
+        };
+        start(runs[0]);
+        start(runs[1]);
+        for (n, run) in runs.iter().enumerate() {
+            if n == 1 {
+                let accepted = across_runs::accept(&root, &project, "drv").unwrap();
+                assert_eq!(accepted.len(), 1, "{accepted:?}");
+                start(runs[2]);
+            }
+            let _ = fs::remove_dir_all(ran_in(&world));
+            fs::create_dir_all(ran_in(&world)).unwrap();
+            let said = merge(&project, run, &LandOptions::new(Vec::new())).expect("landed");
+            let wanted = if n == 2 { BOTH } else { OTHER };
+            assert_eq!(ran(&world), wanted, "{run}: {said}");
+            assert_eq!(said.contains("--ack-planted"), n != 2, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_message_says_how_to_accept_only_what_the_check_has_open() {
+        let of_the_check = [
+            "post-merge (was an open finding of the planted-file check)",
+            "post-commit (the planted-file record could not be used: x)",
+        ]
+        .map(str::to_owned);
+        let lines = message(&of_the_check);
+        let how = |lines: &[String]| {
+            let is_how = |line: &&String| line.contains("--ack-planted");
+            lines.iter().filter(is_how).count()
+        };
+        assert_eq!(how(&lines), 1, "{lines:?}");
+        assert_eq!(how(&message(&["post-merge (was not there)".to_owned()])), 0);
+        assert!(message(&[]).is_empty());
     }
 
     #[test]
