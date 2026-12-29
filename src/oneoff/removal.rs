@@ -935,8 +935,9 @@ fn command_of<'a>(args: &[&'a str]) -> &'a str {
     args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"")
 }
 
-/// Hardened git in a working tree of the clone, with everything pinned that a clone's own
-/// config could use to hide a change. The only place where the proof runs git in a clone.
+/// Hardened git in a working tree of the clone, with the clone's own config and everything
+/// pinned that it could use to hide a change. The only place where the proof runs git in a
+/// clone, always after its planted-file check found nothing.
 fn run_in_tree(tree: &Tree, args: &[&str]) -> Result<push::GitRun, String> {
     may_ask_git(command_of(args))?;
     let git_dir = format!("--git-dir={}", tree.git_dir);
@@ -960,7 +961,11 @@ fn run_in_tree(tree: &Tree, args: &[&str]) -> Result<push::GitRun, String> {
         "core.quotePath=false",
     ];
     full.extend_from_slice(args);
-    Ok(push::git_in_clone(&tree.path, &full, READ_BUDGET))
+    Ok(push::agent_clone::git_for_the_removal_proof(
+        &tree.path,
+        &full,
+        READ_BUDGET,
+    ))
 }
 
 /// What git answers in a working tree of the clone. A failure, and a warning beside an

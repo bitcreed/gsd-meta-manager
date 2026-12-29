@@ -141,6 +141,31 @@ impl HostGitDir {
         ]
     }
 
+    /// Have git leave the files of the submodules `names` alone in the commands that use
+    /// the folder.
+    ///
+    /// This setting has priority over the `ignore` of a `.gitmodules`. With it git compares
+    /// the recorded commit of a submodule, but starts no git inside it to look at its files:
+    /// that one would use the submodule's own configuration.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn pass_over_submodules(&self, names: &[&str]) -> anyhow::Result<()> {
+        let path = self.folder.path().join("config");
+        let mut config =
+            std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        for name in names {
+            // git ends a name at the line end, and so would what is written here.
+            anyhow::ensure!(
+                !name.contains(['\n', '\0']),
+                "the name of a submodule has a line end in it"
+            );
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+            config.extend_from_slice(
+                format!("[submodule \"{name}\"]\n\tignore = dirty\n").as_bytes(),
+            );
+        }
+        write(&path, &config)
+    }
+
     /// Whether git can say which files of a checkout changed. It cannot where the
     /// project's own configuration defines a filter: a read does not run it, so git
     /// compares such a file in another form than the one that was committed.
@@ -384,6 +409,23 @@ mod tests {
              [extensions]\n\tobjectFormat = \"sha256\"\n\
              [core]\n\texcludesFile = \"a \\\"b\\\"\"\n"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn submodule_names_are_written_as_git_reads_them() {
+        let settings = settings_from(&entries(b"core.filemode\ntrue\0")).unwrap();
+        let made = HostGitDir::with_settings(Arc::new(settings)).unwrap();
+        made.pass_over_submodules(&["plain", "a.b", "a=b \"q\" \\x"])
+            .unwrap();
+        let config = made.folder.path().join("config");
+        let text = "[core]\n\tfileMode = \"true\"\n\
+            [submodule \"plain\"]\n\tignore = dirty\n\
+            [submodule \"a.b\"]\n\tignore = dirty\n\
+            [submodule \"a=b \\\"q\\\" \\\\x\"]\n\tignore = dirty\n";
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert!(made.pass_over_submodules(&["a\nb"]).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     }
 
     #[test]

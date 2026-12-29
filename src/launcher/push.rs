@@ -33,6 +33,7 @@
 //! launcher spawn file. Synchronous, like the rest of the launcher: never call it
 //! from an `async fn`.
 
+pub(crate) mod agent_clone;
 mod history;
 pub mod planted;
 mod remote;
@@ -44,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+pub(crate) use agent_clone::git_in_clone;
 use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -284,6 +286,17 @@ pub(crate) struct GitRun {
     pub(crate) last_error: String,
 }
 
+impl GitRun {
+    /// The failed run of a call for which git was not run.
+    fn not_run(why: &str) -> GitRun {
+        GitRun {
+            success: false,
+            stdout: String::new(),
+            last_error: redact_captured(why),
+        }
+    }
+}
+
 /// `args` with [`GIT_HARDENING`] in front of them.
 fn hardened_git_args(args: Vec<OsString>) -> Vec<OsString> {
     let mut full = os(GIT_HARDENING);
@@ -347,18 +360,26 @@ fn read_project(args: &[OsString]) -> Option<&Path> {
     if flag != "-C" {
         return None;
     }
-    let mut words = rest.iter().map(|word| word.to_string_lossy());
-    let subcommand = loop {
-        let word = words.next()?;
-        if word == "-c" {
-            words.next();
-        } else if !word.starts_with('-') {
-            break word;
-        }
-    };
-    let asks_the_repository =
-        subcommand == "rev-parse" && words.any(|word| ASKS_THE_REPOSITORY.contains(&word.as_ref()));
-    (PROJECT_READS.contains(&subcommand.as_ref()) && !asks_the_repository).then_some(Path::new(dir))
+    let at = subcommand_at(rest)?;
+    let named = |word: &OsStr, list: &[&str]| list.iter().any(|name| word == *name);
+    let asks_the_repository = rest[at] == "rev-parse"
+        && rest[at + 1..]
+            .iter()
+            .any(|word| named(word, ASKS_THE_REPOSITORY));
+    (named(&rest[at], PROJECT_READS) && !asks_the_repository).then_some(Path::new(dir))
+}
+
+/// Where the subcommand stands in `words`, the arguments behind `-C <dir>`.
+fn subcommand_at(words: &[impl AsRef<OsStr>]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let word = words.get(at)?.as_ref();
+        at += match word.as_encoded_bytes() {
+            b"-c" => 2,
+            [b'-', ..] => 1,
+            _ => return Some(at),
+        };
+    }
 }
 
 /// Run `git` with `args` (they name their repository), within `budget`.
@@ -419,7 +440,7 @@ impl GitCall<'_> {
 ///
 /// The error is the failed run of a read whose folder could not be made: git is not run.
 /// A call with `more_env` is for the mirror or for a clone an agent wrote, not for a
-/// project.
+/// project; a clone's folder comes with that environment ([`agent_clone`]).
 fn git_call<'a>(
     args: Vec<OsString>,
     more_env: &[(&'a str, &'a str)],
@@ -432,13 +453,7 @@ fn git_call<'a>(
     let project = read_project(&args).filter(|_| more_env.is_empty());
     let (settings, settings_env) = match project.map(project_settings).transpose() {
         Ok(made) => made.map_or((None, Vec::new()), |(made, env)| (Some(made), env)),
-        Err(error) => {
-            return Err(GitRun {
-                success: false,
-                stdout: String::new(),
-                last_error: redact_captured(&format!("{error:#}")),
-            })
-        }
+        Err(error) => return Err(GitRun::not_run(&format!("{error:#}"))),
     };
     Ok(GitCall {
         args: hardened_git_args(args),
@@ -564,29 +579,6 @@ pub(crate) fn git_in(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
     full.extend(os(args));
     git(full, budget)
-}
-
-/// The environment of a read in a clone a sandboxed agent wrote: [`MIRROR_ONLY_ENV`], and
-/// git fetches no missing object on demand.
-const AGENT_CLONE_ENV: &[(&str, &str)] = &[
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_SYSTEM", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_NO_LAZY_FETCH", "1"),
-];
-
-/// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, the host's
-/// global and system configuration off, lazy fetches off ([`AGENT_CLONE_ENV`]). The one
-/// wrapper for such clones.
-///
-/// It is the second line of defense. git older than 2.45 ignores `GIT_NO_LAZY_FETCH`, so
-/// the planted-file gate ([`planted`]) runs before the first call in a clone an agent has
-/// written to, and a clone with a git-relevant finding is not read at all. A read of the
-/// user's own project fetches nothing either: its folder ([`HostGitDir`]) names no remote.
-pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
-    let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
-    full.extend(os(args));
-    git_with_env(full, budget, AGENT_CLONE_ENV)
 }
 
 // ---------------------------------------------------------------- the mirror
@@ -1057,8 +1049,10 @@ pub(crate) struct TipPush<'a> {
     pub url: &'a str,
     /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
     pub checkout: &'a Path,
-    /// Whether that repository may first fetch objects it does not have, as its own config
-    /// says. No matter for git 2.45 and later, where it never does.
+    /// Whether the git on that side may use a transport, for example to fetch an object it
+    /// does not have, as its own config says. `false` where an agent wrote the repository:
+    /// both reads of it, the lookup of the branch and the fetch, then start nothing there
+    /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
     pub may_complete_itself: bool,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
@@ -1331,19 +1325,41 @@ const SHALLOW_REFUSED: &str = "the project was cloned without its whole history,
     (`git fetch --unshallow <url>`), push the project's branch to the remote, then push the run \
     again";
 
+/// `git --git-dir <mirror> <command...> <checkout> <what>`: a read of the checkout, which
+/// gets no transport unless it may complete itself.
+fn read_of_the_checkout(req: &TipPush<'_>, command: &[&str], what: String) -> Vec<OsString> {
+    let mut args = vec!["--git-dir".into(), req.mirror.as_os_str().to_owned()];
+    args.extend(os(command));
+    if !req.may_complete_itself {
+        args.push(agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL.into());
+    }
+    args.push(req.checkout.as_os_str().to_owned());
+    args.push(what.into());
+    args
+}
+
+/// The arguments of the lookup in [`checkout_tip`].
+fn lookup_args(req: &TipPush<'_>) -> Vec<OsString> {
+    read_of_the_checkout(req, &["ls-remote"], format!("refs/heads/{}", req.branch))
+}
+
+/// The arguments of the fetch in [`fetch_tip`].
+fn fetch_args(req: &TipPush<'_>) -> Vec<OsString> {
+    let command = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--update-shallow",
+    ];
+    let refspec = format!("+refs/heads/{}:{}", req.branch, req.private_ref);
+    read_of_the_checkout(req, &command, refspec)
+}
+
 /// The commit `branch` points to in the checkout, as git there names it.
 fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
     let reference = format!("refs/heads/{}", req.branch);
-    let listed = git(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "ls-remote".into(),
-            req.checkout.as_os_str().to_owned(),
-            reference.as_str().into(),
-        ],
-        GIT_FETCH,
-    );
+    let listed = git(lookup_args(req), GIT_FETCH);
     if !listed.success {
         return Err(listed.last_error);
     }
@@ -1363,22 +1379,7 @@ fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
 /// `--update-shallow` git leaves the ref as it was and still exits 0.
 fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
     let branch = req.branch;
-    let mut args: Vec<OsString> = vec![
-        "--git-dir".into(),
-        req.mirror.as_os_str().to_owned(),
-        "fetch".into(),
-        "--quiet".into(),
-        "--no-tags".into(),
-        "--no-recurse-submodules".into(),
-        "--update-shallow".into(),
-    ];
-    if !req.may_complete_itself {
-        // Without a protocol it may use, that side reaches no other repository.
-        args.push("--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack".into());
-    }
-    args.push(req.checkout.as_os_str().to_owned());
-    args.push(format!("+refs/heads/{branch}:{}", req.private_ref).into());
-    let fetch = git(args, GIT_FETCH);
+    let fetch = git(fetch_args(req), GIT_FETCH);
     if !fetch.success {
         return Err(format!(
             "could not fetch branch {branch} from the checkout: {}",
@@ -1904,9 +1905,15 @@ mod tests {
         ] {
             assert_eq!(names(other, &[]), common, "{other:?}");
         }
-        let clone: Vec<&str> = AGENT_CLONE_ENV.iter().map(|(name, _)| *name).collect();
+        let clone: Vec<&str> = agent_clone::AGENT_CLONE_ENV
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
         let wanted = [&common[..], &clone].concat();
-        assert_eq!(names(&["rev-parse", "HEAD"], AGENT_CLONE_ENV), wanted);
+        assert_eq!(
+            names(&["rev-parse", "HEAD"], agent_clone::AGENT_CLONE_ENV),
+            wanted
+        );
         let mirror = [
             OsString::from("--git-dir"),
             root.into_os_string(),
@@ -2089,6 +2096,40 @@ mod tests {
     }
 
     #[test]
+    fn both_reads_of_a_push_ask_no_other_repository() {
+        let partial = agent_clone::PartialClone::new();
+        let mirror = partial.receiver();
+        let run = |may_complete_itself: bool, args: fn(&TipPush<'_>) -> Vec<OsString>| {
+            let req = TipPush {
+                mirror: &mirror,
+                url: "file:///nowhere",
+                checkout: &partial.clone,
+                may_complete_itself,
+                branch: "main",
+                private_ref: "refs/gsdmm/r",
+                dest: RUN_REF,
+                start_sha: None,
+                scan_base: None,
+                prior_pushed_sha: None,
+                scan_dir: &mirror.with_file_name("scan"),
+            };
+            let run = git_with_env(args(&req), GIT_QUICK, &[("GIT_NO_LAZY_FETCH", "0")]);
+            (run, partial.asked())
+        };
+        let (lookup, asked) = run(false, lookup_args);
+        assert!(!asked, "{}", lookup.last_error);
+        assert!(
+            lookup.stdout.contains("refs/heads/main"),
+            "{}",
+            lookup.stdout
+        );
+        let (fetch, asked) = run(false, fetch_args);
+        assert!(!asked && !fetch.success, "{}", fetch.last_error);
+        assert!(run(true, lookup_args).1, "the control");
+        assert!(run(true, fetch_args).1, "the control");
+    }
+
+    #[test]
     fn a_run_branch_with_commits_on_top_is_already_pushed() {
         let setup = PushSetup::new();
         let tip = PushSetup::commit(&setup.project(), "feature");
@@ -2208,25 +2249,6 @@ mod tests {
                 "a {scope:?} scope reached a mirror-only call: {line}"
             );
         }
-    }
-
-    #[test]
-    fn a_clone_read_never_fetches_lazily_and_a_project_read_still_may() {
-        let repo = tempfile::tempdir().expect("repo");
-        git_ok(repo.path(), &["init", "--quiet"]);
-        let show = [
-            "-c",
-            "alias.show-env=!echo \"lazy=${GIT_NO_LAZY_FETCH-unset}\"",
-            "show-env",
-        ];
-        let clone = git_in_clone(repo.path(), &show, GIT_QUICK);
-        assert!(clone.success, "{}", clone.last_error);
-        assert_eq!(clone.stdout, "lazy=1");
-        let project = git_in(repo.path(), &show, GIT_QUICK);
-        assert!(project.success, "{}", project.last_error);
-        assert_eq!(project.stdout, "lazy=unset");
-        // Everything a mirror-only call switches off is off here too.
-        assert!(MIRROR_ONLY_ENV.iter().all(|v| AGENT_CLONE_ENV.contains(v)));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! [`World`] points the one-off root of its thread at its own directory, so a test calls
 //! the same functions the program calls. The clones are made as a launch makes them.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -33,7 +34,8 @@ impl Drop for World {
     }
 }
 
-/// Hardened git without the host's configuration, with a fixed identity.
+/// Hardened git with the repository's own configuration, without the host's, with a fixed
+/// identity.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let run = try_git(dir, args);
     assert!(run.success, "git {args:?}: {}", run.last_error);
@@ -42,9 +44,10 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
 
 /// [`git`] for a command that may fail.
 pub(crate) fn try_git(dir: &Path, args: &[&str]) -> push::GitRun {
-    let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
-    full.extend_from_slice(args);
-    push::git_in_clone(dir, &full, push::GIT_QUICK)
+    let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    full.extend(identity.iter().chain(args).map(OsString::from));
+    push::git_mirror_only(full, push::GIT_QUICK)
 }
 
 /// Make `at` in the working tree `dir` a submodule whose commit nobody has, and commit that.
