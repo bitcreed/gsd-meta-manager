@@ -46,13 +46,13 @@ fn copy_fixture(name: &str) -> (TempDir, PathBuf) {
     (dir, root)
 }
 
-fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
-    let (guard, root) = copy_fixture(name);
+/// The project copied to `root`, read as the entry `alias`.
+fn read_entry(root: &Path, alias: &str) -> ProjectEntry {
     let planning = root.join(".planning");
     let state = parse_project_state(&planning);
     let digest = read_owner_digest(&planning, &state, now(), 30);
     let progress = state.phase_progress();
-    let entry = ProjectEntry {
+    ProjectEntry {
         target: None,
         alias: Some(alias.to_string()),
         path: Some(PathBuf::from(format!("/fixture/{alias}"))),
@@ -62,7 +62,12 @@ fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
         phases_total: progress.total,
         digest,
         todos: Vec::new(),
-    };
+    }
+}
+
+fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
+    let (guard, root) = copy_fixture(name);
+    let entry = read_entry(&root, alias);
     (guard, entry)
 }
 
@@ -136,6 +141,32 @@ fn the_closes_after_line_follows_the_header() {
     assert!(lines[2].contains(" · unblock 5 (ph "), "{}", lines[2]);
     assert!(lines[2].contains(" · fix 1 (ph 25)"), "{}", lines[2]);
     assert!(lines[2].ends_with(" · not built ph 26"), "{}", lines[2]);
+}
+
+/// The totals line and the project line count fix work in the same unit, phases. The
+/// JSON gate keeps the number of failed checks.
+#[test]
+fn a_phase_with_ten_failed_checks_is_one_fix_phase_in_the_line() {
+    let (_guard, root) = copy_fixture("uat-gaps-merge");
+    // The gate counts built phases only, and a plan file makes the phase a built one.
+    std::fs::write(
+        root.join(".planning/phases/01-alpha/01-01-PLAN.md"),
+        "Plan body\n",
+    )
+    .unwrap();
+    let entry = read_entry(&root, "x");
+    for text in [
+        render_text(std::slice::from_ref(&entry), &Filters::default()),
+        render_digest(std::slice::from_ref(&entry), FOLD_DAYS),
+        render_project(&entry, &Filters::default(), FOLD_DAYS),
+    ] {
+        let first = text.lines().next().unwrap();
+        assert!(first.contains(" · fix 1 phase · "), "{text}");
+        assert!(text.contains(" closes after: fix 1 (ph 01)\n"), "{text}");
+        assert!(!text.contains("fix 10"), "{text}");
+    }
+    let doc = build_document(&[entry], &Filters::default(), FOLD_DAYS);
+    assert_eq!(doc["projects"][0]["milestone"]["closes_after"]["fix"], 10);
 }
 
 #[test]

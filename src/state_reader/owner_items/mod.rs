@@ -693,6 +693,8 @@ pub struct LanePhases {
 pub struct ClosesAfter {
     pub test: usize,
     pub decide: usize,
+    /// Failed checks and unreadable files, as the JSON prints them. The text counts
+    /// the phases in `lane_phases.fix` instead.
     pub fix: usize,
     pub blocked: usize,
     /// Open current-milestone phases with at least one plan, in phase order.

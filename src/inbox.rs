@@ -664,6 +664,9 @@ pub(crate) struct ClosesAfterClauses {
 /// the order test, decide, unblock, fix, zero lanes omitted; `no owner work` when all
 /// four are zero and phases are open; `not built ph …` for unbuilt phases. Each phase
 /// string is escaped and capped on its own.
+///
+/// The numbers have the units of the totals line: fix counts phases, the other lanes
+/// count checks and decisions. `gate.fix`, the failed checks, is for the JSON.
 pub(crate) fn closes_after_clauses(gate: &ClosesAfter, form: ClauseForm) -> ClosesAfterClauses {
     let phases = |list: &[String]| -> String {
         match form {
@@ -685,7 +688,7 @@ pub(crate) fn closes_after_clauses(gate: &ClosesAfter, form: ClauseForm) -> Clos
         ("test", gate.test, &gate.lane_phases.test),
         ("decide", gate.decide, &gate.lane_phases.decide),
         ("unblock", gate.blocked, &gate.lane_phases.blocked),
-        ("fix", gate.fix, &gate.lane_phases.fix),
+        ("fix", gate.lane_phases.fix.len(), &gate.lane_phases.fix),
     ];
     let mut out: Vec<String> = lanes
         .iter()
@@ -1971,6 +1974,43 @@ mod tests {
         );
         let none = closes_after_clauses(&ClosesAfter::default(), ClauseForm::Full);
         assert!(none.lanes.is_empty() && none.not_built.is_none());
+    }
+
+    #[test]
+    fn the_fix_clause_counts_phases_not_failed_checks() {
+        use crate::state_reader::owner_items::LanePhases;
+        let ph = |list: &[&str]| list.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let gate = ClosesAfter {
+            test: 12,
+            decide: 0,
+            fix: 16,
+            blocked: 5,
+            phases_open: ph(&["7", "8", "9", "10", "11"]),
+            not_built: Vec::new(),
+            lane_phases: LanePhases {
+                test: ph(&["7", "8", "11"]),
+                decide: Vec::new(),
+                fix: ph(&["9", "10"]),
+                blocked: ph(&["7", "8"]),
+            },
+        };
+        assert_eq!(
+            closes_after_clauses(&gate, ClauseForm::Full).lanes,
+            [
+                "test 12 (ph 7 8 11)",
+                "unblock 5 (ph 7 8)",
+                "fix 2 (ph 9 10)"
+            ]
+        );
+        assert_eq!(
+            closes_after_clauses(&gate, ClauseForm::PhasesCapped(1)).lanes[2],
+            "fix 2 (ph 9 \u{2026})"
+        );
+        assert_eq!(
+            closes_after_clauses(&gate, ClauseForm::CountsOnly).lanes,
+            ["test 12", "unblock 5", "fix 2"]
+        );
+        assert_eq!(closes_after_json(&gate)["fix"], 16);
     }
 
     #[test]
