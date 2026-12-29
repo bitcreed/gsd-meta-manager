@@ -68,7 +68,7 @@ use serde_json::Value;
 
 use super::config_dir::{run_state_dir_in, shell_quote};
 use super::process::{run_bounded_with_stderr, run_capped, run_to_file};
-use super::LauncherError;
+use super::{scope, LauncherError};
 use crate::config::DriverOptIn;
 use crate::driver::lock::ACQUIRE_RETRY_BUDGET;
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe};
@@ -95,7 +95,8 @@ pub const KEY_LAUNCH_BRANCH: &str = "launch_branch";
 /// The `state.json` key holding the commit the first launch started from. Not set when the
 /// project had none.
 pub const KEY_LAUNCH_START_SHA: &str = "launch_start_sha";
-/// `state.json` `extra` key: `true` when the first launch recorded neither of the two, because
+
+/// The `state.json` key that is `true` when the first launch recorded neither of the two, because
 /// the project's git data was not its own then. The next launch records the branch.
 pub const KEY_LAUNCH_UNREAD: &str = "launch_git_data_unread";
 
@@ -1062,8 +1063,23 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     PushOutcome::Pushed { dest, sha: tip }
 }
 
-/// The project's checkout as the source of a push, asked for anew each time.
+/// The project's checkout as the source of a push, asked for anew each time: no process of
+/// this run or of another driver run may still write there, and the git data has to be the
+/// project's own.
 fn project_as_source(ctx: &PushContext) -> Result<OwnGitData, NotServed> {
+    let run_dir = ctx.project.join(DRIVERS_REL).join(&ctx.run_id);
+    scope::units_of_driver_run(&run_dir)
+        .and_then(|units| scope::gone(&units))
+        .map_err(|detail| NotServed {
+            reason: "run_scope_up",
+            detail,
+        })?;
+    let run_id = ctx.run_id.as_str();
+    let (root, project) = (&ctx.driver_root, &ctx.project);
+    if let Some(other) = planted::across_runs::live_beside(root, project, Some(run_id)) {
+        let again = format!("gsd-meta-manager driver push {} {run_id}", ctx.alias);
+        return Err(NotServed::beside(&other, &again));
+    }
     own_project_data(&ctx.driver_root, &ctx.project).map_err(NotServed::git_data)
 }
 
@@ -1092,6 +1108,18 @@ pub(crate) struct NotServed {
 }
 
 impl NotServed {
+    /// The driver run `other` is or may be at work there. `again` is the command for this push.
+    pub fn beside(other: &str, again: &str) -> NotServed {
+        let other = crate::text::render_for_terminal(other);
+        NotServed {
+            reason: "driver_run_live",
+            detail: format!(
+                "the driver run {other} is or may be at work in the project, so nothing is sent \
+                 from there now; after it ends, run `{again}`"
+            ),
+        }
+    }
+
     /// The git data there is not its own.
     pub fn git_data(detail: String) -> NotServed {
         NotServed {

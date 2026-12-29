@@ -2895,7 +2895,7 @@ fn two_runs_in_a_row_push_with_nothing_listed() {
 }
 
 #[test]
-fn two_runs_at_the_same_time_push_with_nothing_listed() {
+fn a_run_is_pushed_after_the_other_run_of_the_project_ends() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");
     init_project(&fx, &origin.url());
@@ -2918,17 +2918,123 @@ fn two_runs_at_the_same_time_push_with_nothing_listed() {
     let started =
         launcher_support::wait_until(std::time::Duration::from_secs(30), || fx.scenario_started());
     let next = started.then(|| launch_next_run(&fx));
+    let sent = origin.refs();
     fx.release();
     let ended = launcher.wait_with_output().expect("the launcher ends");
     let next = next.expect("the launcher never reached its driver");
-    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+
+    // The one that ended while the other was at work sent nothing.
+    let said = stderr(&next);
+    let named = "the driver run r28 is or may be at work in the project";
+    assert!(said.contains(named), "{said}");
+    let again = format!("`gsd-meta-manager driver push {ALIAS} {NEXT_RUN}`");
+    assert!(said.contains(&again), "{said}");
+    assert!(!said.contains("--ack-planted"), "{said}");
+    assert_silent_about_git_data(&next);
+    assert_eq!(sent, "", "{said}");
+    let state = next_run_state(&fx);
+    assert_eq!(state["status"], "done", "{state}");
 
     assert!(ended.status.success(), "{}", stderr(&ended));
+    assert_silent_about_git_data(&ended);
     let state = fx.state_json();
     assert_eq!(state["status"], "done", "{state}\n{}", stderr(&ended));
     let listed = state.get("planted").and_then(|list| list.as_array());
     assert!(listed.is_none_or(Vec::is_empty), "{state}");
     assert_eq!(state["push"]["outcome"], "pushed", "{state}");
+
+    let mut push = fx.hermetic_command();
+    let pushed = push.args(["driver", "push", ALIAS, NEXT_RUN]).output();
+    let pushed = pushed.expect("spawn driver push");
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &pushed);
+}
+
+/// Replace the stand-in for `systemctl` with one that runs `answer` for `is-active`. Returns
+/// the one before it.
+fn answer_is_active(fx: &Fixture, answer: &str) -> String {
+    let before = fs::read_to_string(fx.shims().join("systemctl")).expect("the shim");
+    let shim = format!(
+        "#!/bin/sh\n[ \"$1\" = --user ] && shift\ncase \"$1\" in\n\
+         is-system-running) echo running;;\nis-active) {answer};;\nesac\n"
+    );
+    launcher_support::write_executable(&fx.shims(), "systemctl", &shim);
+    before
+}
+
+/// Launch a run that commits one file. `systemctl is-active` does what `answer` says, and a
+/// scope gets one second to go.
+fn launch_with_scope_answer(fx: &Fixture, answer: &str) -> (std::process::Output, String) {
+    fx.write_scenario(COMMIT_AND_END);
+    let before = answer_is_active(fx, answer);
+    let mut launch = fx.launch_command(RUN_ID, &[]);
+    launch.env("GSDMM_SCOPE_STOP_SECS", "1");
+    let launched = launch.output().expect("spawn driver launch");
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    (launched, before)
+}
+
+/// Nothing was sent because of the scope `said` about. It is once systemd says that it is gone.
+fn assert_pushed_once_the_scope_is_gone(answer: &str, said: &str) {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let (launched, shim) = launch_with_scope_answer(&fx, answer);
+    let state = fx.state_json();
+    let unit = state["connections"][0]["scope_unit"].as_str();
+    let unit = unit.unwrap_or_else(|| panic!("{state}"));
+    let by_hand = run_push(&fx);
+    assert_eq!(by_hand.status.code(), Some(1), "{}", stdout(&by_hand));
+    for push in [&launched, &by_hand] {
+        let text = stderr(push);
+        let refusal = text.lines().find(|line| line.contains("run_scope_up"));
+        let refusal = refusal.unwrap_or_else(|| panic!("no refusal in {text}"));
+        assert!(refusal.contains(&said.replace("UNIT", unit)), "{refusal}");
+        let way_out = format!("`systemctl --user stop {unit}`");
+        assert!(refusal.contains(&way_out), "{refusal}");
+        assert!(!text.contains("--ack-planted"), "{text}");
+    }
+    let state = fx.state_json();
+    assert_ne!(state["push"]["outcome"], "pushed", "{state}");
+    assert_eq!(origin.refs(), "");
+    let record = fx.state_dir().with_file_name("planted-known.json");
+    let record = fs::read_to_string(record).expect("the project's record");
+    let record: serde_json::Value = serde_json::from_str(&record).expect("the record parses");
+    assert_eq!(record["runs"], serde_json::json!([RUN_ID]), "not compared");
+
+    launcher_support::write_executable(&fx.shims(), "systemctl", &shim);
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_checkout_whose_scope_stays_up_is_not_served() {
+    assert_pushed_once_the_scope_is_gone("echo active", "the scope UNIT is still up");
+}
+
+#[test]
+fn a_checkout_whose_scope_cannot_be_asked_is_not_served() {
+    let said = "systemd could not say whether the scope UNIT is still up";
+    assert_pushed_once_the_scope_is_gone("exit 1", said);
+}
+
+#[test]
+fn a_scope_that_ends_late_is_waited_for() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let asked = fx.scratch.path().join("asked");
+    let answer = format!(
+        "echo x >> {0}; if [ $(wc -l < {0}) -le 3 ]; then echo active; else echo inactive; fi",
+        asked.display()
+    );
+    let (launched, _) = launch_with_scope_answer(&fx, &answer);
+    let asked = fs::read_to_string(asked).expect("systemd was asked");
+    assert!(asked.lines().count() > 3, "{asked}");
+    let state = fx.state_json();
+    let said = stderr(&launched);
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}\n{said}");
+    assert!(origin.branch("gsd-auto/p28/r28").is_some());
+    assert!(!said.contains("systemctl"), "{said}");
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use gsd_meta_manager::driverctl::serve::hash8;
+use gsd_meta_manager::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
 use launcher_support::{wait_until, write_executable, Fixture, ALIAS};
 use serde_json::Value;
 
@@ -1022,6 +1023,130 @@ fn a_clone_whose_git_data_is_in_another_place_is_not_read() {
     assert_eq!(branch_head(fx.project(), &id).as_deref(), Some(head));
     let merged = run(&fx, &["land", "merge", ALIAS, &id]);
     assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+}
+
+/// Replace the stand-in for `systemctl` with one for which every scope whose name matches
+/// `names` is active, also after a stop, and no other one is. Returns the one before it.
+fn scopes_stay_up(fx: &Fixture, names: &str) -> String {
+    let before = fs::read_to_string(fx.shims().join("systemctl")).unwrap();
+    let stays_up = format!(
+        "#!/bin/sh\n[ \"$1\" = --user ] && shift\ncase \"$1 $2\" in\n\
+         is-system-running*) echo running;;\n'is-active '{names}) echo active;;\n\
+         is-active*) echo inactive;;\nesac\n"
+    );
+    write_executable(&fx.shims(), "systemctl", &stays_up);
+    before
+}
+
+#[test]
+fn a_clone_whose_scope_stays_up_is_not_read() {
+    let fx = fixture();
+    let whole = scopes_stay_up(&fx, "*");
+    fx.write_scenario(&format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let mut command = task(&fx, &["run", ALIAS, "--text", "make it", "--foreground"]);
+    command.env("GSDMM_SCOPE_STOP_SECS", "1");
+    let out = command.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let record = status(&fx)["record"].clone();
+    let id = record["run_id"].as_str().unwrap().to_owned();
+    let unit = record["scope_unit"].as_str().unwrap();
+    assert_eq!(record["status"], "finished", "{record}");
+    assert!(record["head"].is_null(), "{record}");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    assert_eq!(branch_head(fx.project(), &id), None);
+    let why = record["unsettled"].as_str().unwrap_or_default();
+    assert!(why.contains(unit), "{record}");
+    for verb in ["merge", "push"] {
+        let out = run(&fx, &["land", verb, ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(1), "{verb}: {out:?}");
+    }
+
+    // Once it is gone the next scan reads the clone.
+    write_executable(&fx.shims(), "systemctl", &whole);
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    let record = status_of_run(&fx, &id)["record"].clone();
+    assert_eq!(record["commits"], 1, "{record}");
+    assert_eq!(
+        branch_head(fx.project(), &id).as_deref(),
+        record["head"].as_str(),
+        "{record}"
+    );
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+}
+
+#[test]
+fn an_older_clone_is_not_read_while_its_scope_is_up() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let (id, status) = quick_run(&fx);
+    let unit = status["record"]["scope_unit"].as_str().unwrap();
+    let whole = scopes_stay_up(&fx, "*");
+    let refs = git_text(fx.project(), &["for-each-ref"]);
+    for verb in ["merge", "push"] {
+        let out = run(&fx, &["land", verb, ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(1), "{verb}: {out:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(unit), "{verb}: {said}");
+    }
+    assert_eq!(git_text(fx.project(), &["for-each-ref"]), refs);
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+    write_executable(&fx.shims(), "systemctl", &whole);
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+}
+
+/// The lock of a driver run in the fixture's project, as its launcher holds it.
+fn hold_a_driver_run(fx: &Fixture, id: &str) -> gsd_meta_manager::driver::lock::RunLock {
+    use gsd_meta_manager::driver::lock::{acquire_at, run_lock_path};
+    let folder = fx.project().join(DRIVER_RUNS_REL).join(id);
+    fs::create_dir_all(&folder).unwrap();
+    let exclude = fx.project().join(".git/info/exclude");
+    fs::write(exclude, format!("{DRIVER_RUNS_REL}\n")).unwrap();
+    acquire_at(&run_lock_path(&folder), id, 1).expect("the lock")
+}
+
+/// A finished run whose clone was removed, so its work is only in the project.
+fn run_without_its_clone(fx: &Fixture) -> (String, String) {
+    let (id, status) = quick_run(fx);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    fs::remove_dir_all(run_dir(fx, &id).join("work")).unwrap();
+    assert_eq!(branch_head(fx.project(), &id).as_deref(), Some(&*head));
+    (id, head)
+}
+
+#[test]
+fn a_tracked_branch_is_pushed_after_the_driver_run_ends() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let (id, head) = run_without_its_clone(&fx);
+    let driver = hold_a_driver_run(&fx, "r1");
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("the driver run r1 is or may be at work"),
+        "{said}"
+    );
+    let again = format!("`gsd-meta-manager task land push {ALIAS} {id}`");
+    assert!(said.contains(&again), "{said}");
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+
+    drop(driver);
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+    assert_eq!(git_text(&origin, &["rev-parse", &dest]), head);
+}
+
+#[test]
+fn a_landing_does_not_wait_for_a_driver_run() {
+    let fx = fixture();
+    let (id, head) = run_without_its_clone(&fx);
+    let _driver = hold_a_driver_run(&fx, "r1");
+    let out = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
 }
 
@@ -2092,6 +2217,23 @@ fn assert_nothing_landed(fx: &Fixture, id: &str, tip: &str, out: &Output) -> Val
 }
 
 #[test]
+fn a_land_clone_whose_scope_stays_up_is_not_read() {
+    let fx = conflict_fixture();
+    let (id, _, tip) = conflicting_run(&fx, &merge_scenario(RESOLVES));
+    let whole = scopes_stay_up(&fx, "*-land*");
+    let mut landing = task(&fx, &["land", "merge", ALIAS, &id]);
+    landing.env("GSDMM_SCOPE_STOP_SECS", "1");
+    let out = landing.output().unwrap();
+    let after = assert_nothing_landed(&fx, &id, &tip, &out);
+    let why = after["record"]["land_failure"].to_string();
+    assert!(why.contains("the scope gsdmm-oneoff-"), "{after}");
+    assert!(why.contains("-land1-"), "{after}");
+    write_executable(&fx.shims(), "systemctl", &whole);
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+}
+
+#[test]
 fn a_failed_resolution_lands_nothing_and_keeps_the_branch() {
     let fx = conflict_fixture();
     let resolver = r#"
@@ -3109,6 +3251,24 @@ fn a_conflicting_resume_from_master_is_resolved_by_the_agent() {
     );
     // The resolver's spend is on the new run.
     assert!(record["spend_usd"].as_f64().unwrap() >= 0.5, "{done}");
+}
+
+#[test]
+fn a_run_whose_scope_is_up_is_not_resumed() {
+    let fx = fixture();
+    let (id, status) = paused_run(&fx);
+    let unit = status["record"]["scope_unit"].as_str().unwrap();
+    let whole = scopes_stay_up(&fx, "*");
+    let args = ["resume", ALIAS, "--run-id", &id, "--from", "branch"];
+    let refused = run(&fx, &args);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains(unit), "{said}");
+    assert!(status_of_run(&fx, &id)["record"]["resumed_by"].is_null());
+    write_executable(&fx.shims(), "systemctl", &whole);
+    fx.write_scenario(&format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let resumed = run(&fx, &args);
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
 }
 
 /// Resume the run `old` from the checkout's branch with a resolver that is `resolver`, and

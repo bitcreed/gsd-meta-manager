@@ -49,6 +49,7 @@ use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockPr
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
 use crate::driverctl::store::{RunState, STATE_FILE};
 use crate::launcher::config_dir::run_state_dir_in;
+use crate::launcher::scope;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 /// The record, in the project's folder of the driver root.
@@ -596,6 +597,50 @@ pub(crate) fn accepted_in(driver_root: &Path, project: &Path) -> Accepted {
     Accepted::Only(accepted)
 }
 
+/// Whether nothing of the run `id` works in the project any more: its launcher ended, and the
+/// scopes of its drivers are gone.
+fn is_over(project: &Path, id: &str) -> bool {
+    let run_dir = project.join(DRIVERS_REL).join(id);
+    let lock = probe_at(&run_lock_path(&run_dir));
+    matches!(lock, LockProbe::Free | LockProbe::Absent)
+        && scope::units_of_driver_run(&run_dir).is_ok_and(|units| scope::gone(&units).is_ok())
+}
+
+/// The id of a driver run, other than `except`, that is or may be working in `project`, a
+/// canonical path: its lock is held or cannot be probed, or it was not compared yet and is not
+/// proved to be over. Without a usable record that is asked about every run. Reads only.
+pub(crate) fn live_beside(
+    driver_root: &Path,
+    project: &Path,
+    except: Option<&str>,
+) -> Option<String> {
+    let drivers = project.join(DRIVERS_REL);
+    let Ok(folders) = folders_in(&drivers) else {
+        return Some(format!("in {}, which cannot be read", drivers.display()));
+    };
+    let id_of = |dir: &PathBuf| {
+        dir.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let ids: BTreeSet<String> = folders.iter().map(id_of).collect();
+    let is_locked = |id: &String| {
+        let lock = probe_at(&run_lock_path(&drivers.join(id)));
+        matches!(lock, LockProbe::Held | LockProbe::Unknown(_))
+    };
+    let is_other = |id: &&String| except != Some(id.as_str());
+    if let Some(id) = ids.iter().filter(is_other).find(|id| is_locked(id)) {
+        return Some(id.clone());
+    }
+    let to_ask = match load_unlocked(driver_root, project) {
+        Loaded::Usable(known) => known.runs,
+        Loaded::Missing | Loaded::Unusable(_) => ids,
+    };
+    let mut others = to_ask.iter().filter(is_other);
+    others.find(|id| !is_over(project, id)).cloned()
+}
+
 /// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
 fn unlisted_in(folder: &Path) -> io::Result<BTreeSet<String>> {
     let mut runs = BTreeSet::new();
@@ -691,10 +736,7 @@ fn list_run(
     let over: Vec<String> = known
         .iter()
         .flat_map(|known| &known.runs)
-        .filter(|id| {
-            let lock = run_lock_path(&project.join(DRIVERS_REL).join(id));
-            matches!(probe_at(&lock), LockProbe::Free | LockProbe::Absent)
-        })
+        .filter(|id| is_over(project, id))
         .cloned()
         .collect();
     let look = look_at(project);
@@ -1049,6 +1091,34 @@ mod tests {
         fs::create_dir(w.project.join(".git/commondir")).expect("folder");
         assert!(settle(&w.root(), &w.project, "r1").is_err());
         assert!(w.known().runs.contains("r1"));
+    }
+
+    #[test]
+    fn a_run_nobody_can_say_is_over_stays_on_the_list_and_counts_as_live() {
+        let w = World::new();
+        let beside = |run: Option<&str>| live_beside(&w.root(), &w.project, run);
+        assert_eq!(beside(None), None);
+        w.begin("r1");
+        assert_eq!(beside(Some("r1")), None, "a run is not beside itself");
+        assert_eq!(
+            beside(None),
+            None,
+            "its launcher is gone, and it had no scope"
+        );
+        let lock = w.hold("r1");
+        assert_eq!(beside(None).as_deref(), Some("r1"));
+        drop(lock);
+
+        let state = format!("{DRIVERS_REL}/r1/{STATE_FILE}");
+        w.write(&state, "{");
+        w.begin("r2");
+        assert!(w.known().runs.contains("r1"), "nobody knows its scopes");
+        assert_eq!(beside(Some("r2")).as_deref(), Some("r1"));
+        // Without a record every run is asked about.
+        fs::remove_file(w.record()).expect("remove");
+        assert_eq!(beside(Some("r2")).as_deref(), Some("r1"));
+        w.remove(&state);
+        assert_eq!(beside(Some("r2")), None);
     }
 
     #[test]

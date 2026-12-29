@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 
 use crate::driverctl::serve::hash8;
 use crate::launcher::process::run_bounded;
+use crate::launcher::scope::{ask, ScopeState};
 use crate::session_detector::parse_stat_starttime;
 use crate::text::render_for_terminal;
 
@@ -28,9 +29,6 @@ use super::launch::scope_unit;
 use super::merge::clean_text;
 use super::store::{started_at_of, RunRecord};
 use super::{LAND_DIR, REPORT_SUBDIR};
-
-/// How long `systemctl --user is-active` may take.
-const SCOPE_PROBE_BUDGET: Duration = Duration::from_secs(10);
 
 /// How long `lsof` may take.
 const LSOF_BUDGET: Duration = Duration::from_secs(30);
@@ -74,27 +72,6 @@ pub(crate) struct Run<'a> {
 
 // ------------------------------------------------------------------------------ scopes
 
-/// What the run's systemd scope unit says (I-09).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScopeState {
-    /// The record names no scope (an unsandboxed run, or one that died before it).
-    NoScope,
-    Inactive,
-    Active,
-    /// The probe did not answer, or the recorded unit is not the one this run would
-    /// have: never read as inactive.
-    Unprobeable,
-}
-
-/// The scope state `systemctl --user is-active` printed (`None`: it did not answer).
-pub(crate) fn scope_state_from(printed: Option<&str>) -> ScopeState {
-    match printed.map(str::trim) {
-        Some("active" | "activating" | "deactivating" | "reloading") => ScopeState::Active,
-        Some("inactive" | "failed") => ScopeState::Inactive,
-        _ => ScopeState::Unprobeable,
-    }
-}
-
 /// Probe the scope the record names. Only a unit equal to the one rebuilt from the run
 /// id and the project hash is passed to `systemctl` (I-09, T-o2r-08).
 pub(crate) fn probe_scope(project: &Path, record: &RunRecord) -> ScopeState {
@@ -104,25 +81,13 @@ pub(crate) fn probe_scope(project: &Path, record: &RunRecord) -> ScopeState {
     if *unit != unit_of(project, &record.run_id) {
         return ScopeState::Unprobeable;
     }
-    ask_systemd(unit)
+    ask(unit)
 }
 
 /// The scope unit a session of `unit_id` has in this project.
 fn unit_of(project: &Path, unit_id: &str) -> String {
     let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     format!("{}.scope", scope_unit(unit_id, &hash8(&project)))
-}
-
-fn ask_systemd(unit: &str) -> ScopeState {
-    let printed = run_bounded(
-        "systemctl",
-        &["--user".into(), "is-active".into(), unit.into()],
-        None,
-        &[],
-        SCOPE_PROBE_BUDGET,
-    )
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    scope_state_from(printed.as_deref())
 }
 
 /// `Err` with the reason when the scope `unit` is active or did not answer.
@@ -139,7 +104,7 @@ pub(crate) fn refuse_scope(unit: &str, state: ScopeState) -> Result<(), String> 
 
 /// `Err` when a scope of `run` is active, or cannot be asked. `holders` are the folders its
 /// clones are in.
-fn refuse_scopes(project: &Path, run: Run<'_>, holders: &[&Path]) -> Result<(), String> {
+pub(crate) fn refuse_scopes(project: &Path, run: Run<'_>, holders: &[&Path]) -> Result<(), String> {
     match run.record {
         Some(record) => refuse_scope(
             record.scope_unit.as_deref().unwrap_or_default(),
@@ -148,7 +113,7 @@ fn refuse_scopes(project: &Path, run: Run<'_>, holders: &[&Path]) -> Result<(), 
         None => {
             // Nobody knows whether the run had one: only a clear yes says something.
             let unit = unit_of(project, run.id);
-            if ask_systemd(&unit) == ScopeState::Active {
+            if ask(&unit) == ScopeState::Active {
                 refuse_scope(&unit, ScopeState::Active)?;
             }
         }
@@ -156,7 +121,7 @@ fn refuse_scopes(project: &Path, run: Run<'_>, holders: &[&Path]) -> Result<(), 
     for holder in holders {
         if let Some(attempt) = attempt_with_a_session(holder)? {
             let unit = unit_of(project, &format!("{}-land{attempt}", run.id));
-            refuse_scope(&unit, ask_systemd(&unit))?;
+            refuse_scope(&unit, ask(&unit))?;
         }
     }
     Ok(())

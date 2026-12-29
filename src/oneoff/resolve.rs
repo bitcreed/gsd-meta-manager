@@ -1091,6 +1091,7 @@ fn resolve_conflicts(
         }
     }
 
+    session.gone?;
     // C-15, in this order.
     let report_file = report_dir.join(REPORT_FILE);
     let report = match read_validated(&report_file) {

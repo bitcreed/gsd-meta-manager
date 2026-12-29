@@ -54,6 +54,7 @@ use crate::launch_target::shell_word;
 use crate::launcher::process::{run_undisturbed, Undisturbed};
 use crate::launcher::push::agent_clone::{own_clone_data, UPLOAD_PACK_WITHOUT_PROTOCOL};
 use crate::launcher::push::own_git::own_project_data;
+use crate::launcher::push::planted::across_runs;
 use crate::launcher::push::{
     self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, NotServed,
     TipPush, TipPushed,
@@ -61,7 +62,7 @@ use crate::launcher::push::{
 
 use super::cancel::StopKind;
 use super::hooks::{ForMerge, MERGE_ENV};
-use super::occupants::{InUse, Run};
+use super::occupants::{probe_scope, refuse_scope, InUse, Run};
 use super::removal::{
     finish_run_removals, first_of, give_names_back, has_clone, is_garbled, is_there, judge,
     may_ask_git, nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names,
@@ -1830,6 +1831,10 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
     let record = &view.record;
     let clone = view.run_dir.join(WORK_DIR);
     let clone_present = has_clone(&view.run_dir)?;
+    if clone_present {
+        let unit = record.scope_unit.as_deref().unwrap_or_default();
+        refuse_scope(unit, probe_scope(project, record))?;
+    }
     let merged_into = record
         .landed
         .iter()
@@ -2397,7 +2402,13 @@ fn push_locked(
         RunSource::Clone(clone) => own_clone_data(clone)
             .map_err(not_readable)
             .map_err(NotServed::git_data),
-        RunSource::Tracked => own_project_data(driver_root, project).map_err(NotServed::git_data),
+        RunSource::Tracked => {
+            if let Some(other) = across_runs::live_beside(driver_root, project, None) {
+                let again = format!("gsd-meta-manager task land push {alias} {run_id}");
+                return Err(NotServed::beside(&other, &again));
+            }
+            own_project_data(driver_root, project).map_err(NotServed::git_data)
+        }
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();

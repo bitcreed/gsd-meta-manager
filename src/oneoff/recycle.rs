@@ -33,7 +33,7 @@ use super::land::{
     take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
-use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
+use super::occupants::{probe_scope, refuse_scope, Run};
 use super::removal::{
     finish_clone_removal, finish_run_removals, give_branches_back, has_clone,
     has_clone_by_any_name, is_real_dir, judge, nobody_works_in, remove_host_file, remove_litter,
@@ -52,6 +52,7 @@ use super::{
     LAND_DIR, LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE,
     STREAM_FILE, WORK_DIR,
 };
+use crate::launcher::scope::ScopeState;
 
 /// How much of `stream.jsonl` a slimmed run keeps (D-A).
 pub const STREAM_KEEP_BYTES: u64 = 256 * 1024;
@@ -1489,7 +1490,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::occupants::{scope_state_from, stand_in};
+    use super::super::occupants::stand_in;
     use super::super::{Mode, BRANCH_PREFIX};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1690,23 +1691,6 @@ mod tests {
         assert!(!free(LiveState::Finished, true, ScopeState::NoScope));
         assert!(!free(LiveState::Running, true, ScopeState::NoScope));
         assert!(!free(LiveState::Preparing, true, ScopeState::NoScope));
-    }
-
-    #[test]
-    fn the_scope_probe_reads_systemctl_words_and_distrusts_anything_else() {
-        for active in ["active", "activating\n", "deactivating", "reloading"] {
-            assert_eq!(
-                scope_state_from(Some(active)),
-                ScopeState::Active,
-                "{active}"
-            );
-        }
-        for gone in ["inactive\n", "failed"] {
-            assert_eq!(scope_state_from(Some(gone)), ScopeState::Inactive, "{gone}");
-        }
-        assert_eq!(scope_state_from(Some("")), ScopeState::Unprobeable);
-        assert_eq!(scope_state_from(Some("what")), ScopeState::Unprobeable);
-        assert_eq!(scope_state_from(None), ScopeState::Unprobeable);
     }
 
     #[test]

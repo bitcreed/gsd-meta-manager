@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{kill_process, Pid, Signal};
 
 use super::process::run_bounded;
+use super::scope::plausible_scope;
 use super::LauncherError;
 use crate::driver::lock::{probe_at, read_holder_at, run_lock_path, LockProbe};
 use crate::driverctl::serve::{valid_run_id, validate_run_dir, DRIVERS_REL};
@@ -188,20 +189,6 @@ fn finished(run_dir: &Path, pid: u32) -> StopReport {
         Ok(_) | Err(_) => "unknown".to_owned(),
     };
     StopReport::SignalledLauncher { pid, final_status }
-}
-
-/// Whether `unit` is a scope this launcher could have created: the name goes to
-/// `systemctl` as an argument, so nothing option-shaped may reach it.
-fn plausible_scope(unit: &str) -> bool {
-    // A string rather than char arms: `crate::text` owns the one executable
-    // spelling of the identity alphabet's punctuation clause, and this is a
-    // different (systemd unit name) alphabet.
-    const UNIT_PUNCTUATION: &str = "-_.";
-    unit.starts_with("gsdmm-driver-")
-        && unit.ends_with(".scope")
-        && unit
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || UNIT_PUNCTUATION.contains(c))
 }
 
 /// Whether the state word `systemctl is-active` printed says that the scope is up, or

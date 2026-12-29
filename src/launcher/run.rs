@@ -91,7 +91,7 @@ use super::sandbox::{
     render_prompt, scope_unit_name, systemd_run_argv, LaunchPaths, RunDirMode, SandboxSpec,
     BRIDGE_PORT, MAX_PROMPT_BYTES,
 };
-use super::{LauncherError, SpentCap};
+use super::{scope, LauncherError, SpentCap};
 use crate::driver::direction::{direction_lock_path, sweep_stale_temps};
 use crate::driver::kill::{signal_group, DRIVER_TEARDOWN_GRACE};
 use crate::driver::lock::{
@@ -846,7 +846,15 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         match run_one_launch(&mut session, &mut ctx) {
             Ok(AfterLaunch::Relaunch) => {}
             Ok(AfterLaunch::Finished) => {
-                if let Err(e) = across_runs::settle(&ctx.driver_root, &ctx.project, &ctx.run_id) {
+                // Without this proof the run stays on the list of those that were not compared,
+                // and the push refuses by itself.
+                let is_over =
+                    scope::units_of_driver_run(&ctx.run_dir).and_then(|units| scope::end(&units));
+                if let Err(why) = is_over {
+                    eprintln!("driver launch: warning: {why}");
+                } else if let Err(e) =
+                    across_runs::settle(&ctx.driver_root, &ctx.project, &ctx.run_id)
+                {
                     eprintln!(
                         "driver launch: could not record the state of the project after the run \
                          ({e}); the next launch does it"
