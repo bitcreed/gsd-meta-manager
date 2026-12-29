@@ -301,6 +301,8 @@ $G add id_rsa
 $G commit -qm "add"
 $G rm -q id_rsa
 $G commit -qm "remove"
+printf '#!/bin/sh\n' > .git/hooks/pre-push
+chmod +x .git/hooks/pre-push
 gsd-meta-manager taskctl report --status done --headline "Did it" --changed "x" --verified "true: ok"
 printf '%s\n' '{{"type":"result","subtype":"success"}}'
 "#
@@ -310,6 +312,8 @@ printf '%s\n' '{{"type":"result","subtype":"success"}}'
     let id = started_id(&out);
     let finished = wait_finished(&fx);
     assert_eq!(finished["record"]["commits"], 2, "{finished}");
+    let note = note_of(&finished["record"], "the run's clone").unwrap_or_default();
+    assert!(note.contains(".git/hooks/pre-push"), "{finished}");
 
     let pushed = run(&fx, &["land", "push", ALIAS, &id]);
     assert_eq!(pushed.status.code(), Some(1), "{pushed:?}");
@@ -985,6 +989,30 @@ fn a_landing_goes_on_past_findings_and_names_them() {
     let record = &status_of_run(&fx, &id)["record"];
     let note = note_of(record, "the run's clone").unwrap_or_default();
     assert!(note.contains(".gitattributes"), "{record}");
+}
+
+#[test]
+fn a_run_that_leaves_a_repository_is_landed() {
+    let fx = fixture();
+    let leaves = "git init -q docs\n";
+    fx.write_scenario(&format!("{COMMITS_AND_REPORTS}{leaves}{ENDS}"));
+    let out = run(&fx, &["run", ALIAS, "--text", "docs", "--foreground"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let record = status(&fx)["record"].clone();
+    let id = record["run_id"].as_str().unwrap().to_owned();
+    let clone = run_dir(&fx, &id).join("work");
+    git(&clone, &["init", "-q", "--bare", "tests/new.git"]);
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let said = stdout_of(&merged);
+    for name in ["nested-git docs", "nested-git tests/new.git"] {
+        assert!(lists(&said, name), "{name}: {said}");
+    }
+    assert_eq!(
+        git_text(fx.project(), &["rev-parse", "main"]),
+        record["head"].as_str().unwrap()
+    );
 }
 
 #[test]
@@ -3070,7 +3098,7 @@ fn what_a_resolver_wrote_in_a_resume_is_a_finding() {
     assert!(run_dir(&fx, &new).join("work").is_dir(), "{merged:?}");
     let kept = status_of_run(&fx, &new)["record"]["kept"].clone();
     let reason = kept[0]["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("planted"), "{kept}");
+    assert!(reason.contains("created .git/hooks/pre-push"), "{kept}");
 }
 
 #[test]
@@ -4057,51 +4085,50 @@ fn recycle_an_orphan_run_dir_is_preserved_then_removed() {
 }
 
 #[test]
-fn recycle_an_orphan_with_a_planted_file_is_kept() {
+fn recycle_an_orphan_with_findings_is_preserved_and_its_folder_kept() {
     let fx = fixture();
-    let projects = project_dir(&fx);
-    fs::create_dir_all(&projects).unwrap();
-    let orphan = "oneoff-20200101-000000";
-    let dir = projects.join(orphan);
-    fs::create_dir(&dir).unwrap();
-    git(
-        &projects,
-        &[
-            "clone",
-            "-q",
-            "--no-hardlinks",
-            &fx.project().display().to_string(),
-            &dir.join("work").display().to_string(),
-        ],
-    );
+    let (orphan, dir) = old_orphan(&fx);
     let work = dir.join("work");
     git(
         &work,
         &["switch", "-q", "-c", &format!("gsd-oneoff/{orphan}")],
     );
-    // A program-running key in the clone's own config: `upload-pack` inside it would run
-    // it, so the planted-file gate (no baseline, strict mode) refuses the clone.
-    fs::write(work.join("orphan.txt"), "unpreserved").unwrap();
-    git(&work, &["add", "-A"]);
-    git(&work, &["commit", "-qm", "unpreserved"]);
-    let config = work.join(".git/config");
-    let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str("[core]\n\tfsmonitor = /bin/false\n");
-    fs::write(&config, text).unwrap();
-    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    fs::File::open(&dir)
-        .unwrap()
-        .set_modified(two_hours_ago)
-        .unwrap();
+    fs::write(work.join("orphan.txt"), "left behind").unwrap();
+    git(&work, &["add", "orphan.txt"]);
+    git(&work, &["commit", "-qm", "orphan work"]);
+    let tip = git_text(&work, &["rev-parse", "HEAD"]);
+    let plants = Plants::new(&fx, "orphan");
+    let planted = Command::new("sh")
+        .current_dir(&work)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-ec", &plants.lines()])
+        .status();
+    assert!(planted.unwrap().success());
+    make_two_hours_old(&dir);
 
-    let list = run(&fx, &["list", ALIAS]);
-    assert_eq!(list.status.code(), Some(0), "{list:?}");
-    assert!(
-        dir.join("work").is_dir(),
-        "unpreserved work is never deleted"
-    );
-    assert_eq!(branch_head(fx.project(), orphan), None);
-    assert!(String::from_utf8_lossy(&list.stderr).contains("planted"));
+    // The folder stays: at first the repository in the clone is the reason, then the rest.
+    let scan = |reason: &str| {
+        let list = run(&fx, &["list", ALIAS]);
+        assert_eq!(list.status.code(), Some(0), "{list:?}");
+        assert_eq!(branch_head(fx.project(), orphan), Some(tip.clone()));
+        assert!(work.join("orphan.txt").is_file(), "{list:?}");
+        let err = String::from_utf8_lossy(&list.stderr);
+        let kept = err
+            .lines()
+            .find(|line| line.contains("kept the orphan dir"));
+        assert!(kept.is_some_and(|line| line.contains(reason)), "{err}");
+        assert_eq!(plants.ran(), [""; 0], "{reason}");
+    };
+    scan("another repository inside, docs");
+    let refs = git_text(fx.project(), &["for-each-ref"]);
+    scan("another repository inside, docs");
+    assert_eq!(git_text(fx.project(), &["for-each-ref"]), refs);
+    let docs = fx.scratch.path().join("docs");
+    fs::rename(work.join("docs"), &docs).unwrap();
+    scan("planted finding(s) in the clone (");
+    fs::rename(docs, work.join("docs")).unwrap();
+    plants.assert_plain_git_runs_them(&work);
 }
 
 // ---------------------------------------------------------------- kept clones

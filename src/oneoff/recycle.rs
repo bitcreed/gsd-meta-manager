@@ -28,9 +28,9 @@ use crate::launcher::push;
 
 use super::hooks::{RECORD_FILE as HOOKS_FILE, SCRIPTS_PREFIX};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, is_run_branch,
-    land_lock_path, record_already_landed, recorded_branch, ref_commit, ref_commits_with,
-    scan_base, take_land_lock, track_branch, tracked_ref, try_land_lock,
+    clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
+    record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
+    take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
@@ -675,7 +675,10 @@ impl RecycleReport {
             (self.orphans_preserved, "tracked the work of {} orphan(s)"),
             (self.stale_files, "removed {} stale file(s)"),
             (self.aged_out, "aged out {} old record(s)"),
-            (self.kept_clones, "kept {} clone(s) with unpreserved work"),
+            (
+                self.kept_clones,
+                "kept {} clone(s) that could not be checked or hold something that is nowhere else",
+            ),
         ]
         .iter()
         .filter(|(n, _)| *n > 0)
@@ -1323,10 +1326,10 @@ fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
 
 /// A run-id-named directory without a `run.json` (I-10): left alone while any lock in it
 /// is held or it is younger than an hour; otherwise its work is preserved as
-/// `gsd-oneoff/<dirname>` (behind the planted-file gate) and the directory removed. A
-/// directory whose work cannot be preserved is kept and a warning says why. A directory
-/// that has a `run.json` this build cannot read is a run, not an orphan: nothing in it is
-/// touched, and a warning names the file.
+/// `gsd-oneoff/<dirname>` and the directory removed. A directory whose work cannot be
+/// preserved, or whose clone cannot be checked for more of it, is kept and a warning says why.
+/// A directory that has a `run.json` this build cannot read is a run, not an orphan: nothing in
+/// it is touched, and a warning names the file.
 fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let dir = project_dir.join(id);
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -1393,13 +1396,6 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
         Err(why) => return keep(&why),
     };
     if has_clone {
-        let findings = git_relevant_planted(&dir, &work);
-        if !findings.is_empty() {
-            return keep(&format!(
-                "{} git-relevant planted finding(s) in its clone",
-                findings.len()
-            ));
-        }
         let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
         let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
             Ok(found) => found.into_iter().next().flatten(),
@@ -1591,7 +1587,7 @@ mod tests {
                 &clone.display().to_string(),
             ],
         );
-        // A baseline of the clone, so the planted gate runs in normal (not strict) mode.
+        // Without a baseline the entries every clone has would count as new.
         push::planted::save_baseline_if_absent(&run_dir, &push::planted::snapshot(&clone)).unwrap();
         (root, project, run_dir, clone, base)
     }
@@ -1632,7 +1628,8 @@ mod tests {
         let (_root, project, run_dir, clone, base) = fixture();
         fs::write(clone.join(".gitattributes"), "* filter=x\n").unwrap();
         let why = clone_preserved(&project, &run_dir, &clone, Some(&base)).unwrap_err();
-        assert!(why.contains("planted"), "{why}");
+        assert!(why.contains("1 git-relevant planted finding(s)"), "{why}");
+        assert!(why.contains("created .gitattributes"), "{why}");
     }
 
     #[test]

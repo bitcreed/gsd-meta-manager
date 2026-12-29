@@ -815,14 +815,18 @@ fn prove_clone(
     refuse_other_repositories(&clone.now, &worktrees)?;
     unshown::refuse_files_in_git_dirs(&clone.now)?;
     let snapshot = planted::snapshot(&clone.now);
-    let findings = planted_findings(holder, &clone.now, &snapshot)
+    let findings: Vec<String> = planted_findings(holder, &clone.now, &snapshot)
         .iter()
         .filter(|finding| !names_an_own_worktree(finding, &clone.now, &worktrees))
-        .count();
-    if findings > 0 {
+        .map(planted::Finding::render)
+        .collect();
+    if !findings.is_empty() {
+        let named: Vec<&str> = findings.iter().map(String::as_str).collect();
         return Err(format!(
-            "{findings} git-relevant planted finding(s) in the clone; its commits cannot be \
-             checked safely"
+            "{} git-relevant planted finding(s) in the clone ({}); it stays, because it cannot \
+             be checked while they are there",
+            named.len(),
+            some_of(&named)
         ));
     }
     refuse_partial(&snapshot)?;
