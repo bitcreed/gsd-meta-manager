@@ -2494,25 +2494,40 @@ pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<Str
         id: run_id,
         record: view.as_ref().map(|view| &view.record),
     };
-    nobody_works_in(project, run, &run_dir, unrelated).map_err(|in_use| {
-        let InUse { why, unreadable } = in_use;
-        let then = if unreadable.is_empty() {
-            ". Try again once it has ended"
-        } else {
-            ""
-        };
-        NotDiscarded {
-            why: format!("{why}; nothing was discarded{then}"),
-            unreadable,
-        }
-    })?;
+    let nobody_is_there = || {
+        nobody_works_in(project, run, &run_dir, unrelated).map_err(|in_use| {
+            let InUse { why, unreadable } = in_use;
+            let then = if unreadable.is_empty() {
+                ". Try again once it has ended"
+            } else {
+                ""
+            };
+            NotDiscarded {
+                why: format!("{why}; nothing was discarded{then}"),
+                unreadable,
+            }
+        })
+    };
+    nobody_is_there()?;
     let authority = Authority::Discard { unrelated };
-    let subject = Subject::RunDir {
-        project_dir: &project_dir,
-        run,
+    let judged = || {
+        let subject = Subject::RunDir {
+            project_dir: &project_dir,
+            run,
+        };
+        judge(project, subject, authority)
     };
     let nothing = |why: String| format!("{why}; nothing was discarded");
-    let cleared = judge(project, subject, authority).map_err(nothing)?;
+    // `judge` looks at the processes again, and any that is about to end cannot be looked at
+    // for a moment. One that stays is named like one that was there before; when nobody is
+    // there any more, the folder is judged once more from the start.
+    let cleared = match judged() {
+        Ok(cleared) => cleared,
+        Err(_) => {
+            nobody_is_there()?;
+            judged().map_err(nothing)?
+        }
+    };
     // The branch goes first, and its fate is recorded before the folder goes, so a removal
     // that fails half-way leaves no stale ref in run.json.
     let branch = match &view {
@@ -3641,6 +3656,28 @@ mod tests {
             "cannot tell whether new (pid 23) works in the run's clone; nothing was discarded"
         );
         assert!(work.is_dir(), "it has its name back");
+        // The owner can be asked about it like about one that was there from the start.
+        assert_eq!(refused.unreadable, ["agent (pid 21)", "new (pid 23)"]);
+    }
+
+    /// On a busy machine there is nearly always a process that is about to end and cannot be
+    /// looked at for that moment.
+    #[test]
+    fn a_process_that_comes_and_goes_during_a_discard_does_not_stop_it() {
+        let world = World::new();
+        world.finished_run(RUN);
+        let mut looks = 0;
+        let answer = move || {
+            looks += 1;
+            match looks {
+                3 => Err("cannot tell whether new (pid 23) works in the run's clone".to_owned()),
+                _ => Ok(()),
+            }
+        };
+        let said = stand_in::says(answer, || discard(&world.project, RUN, &[]));
+        assert!(said.is_ok(), "{said:?}");
+        assert!(!world.dir(RUN).exists());
+        assert_eq!(world.tracked(RUN), None);
     }
 
     #[test]
