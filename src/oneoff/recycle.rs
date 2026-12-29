@@ -1636,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn settling_a_clone_with_a_finding_records_nothing_from_it() {
+    fn settling_a_clone_with_a_finding_reads_it_and_notes_the_finding() {
         let (_root, project, run_dir, clone, base) = fixture();
         let mut record = super::super::store::tests::record();
         record.base = Some(base);
@@ -1650,19 +1650,24 @@ mod tests {
         git(&clone, &["commit", "-qm", "work"]);
         fs::write(clone.join(".gitattributes"), "* text=auto\n").unwrap();
         settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
-        assert_eq!(record.head, None, "the clone was read");
-        assert_eq!(record.commits, None);
-        assert!(record.changed_files.is_empty(), "{record:?}");
-        assert_eq!(record.tracked_branch, None);
-        assert_eq!(ref_commit(&project, &tracked_ref(&id)), Ok(None));
-        let note = record.tracking_note.clone().unwrap_or_default();
-        assert!(note.contains("planted"), "{note}");
-        // The same clone without the finding is read and tracked.
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        assert_eq!(record.head.as_ref(), Some(&head));
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(record.changed_files, ["b.txt"]);
+        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
+        assert_eq!(record.tracking_note, None);
+        assert_eq!(ref_commit(&project, &tracked_ref(&id)), Ok(Some(head)));
+        let [note] = &record.warnings[..] else {
+            panic!("{:?}", record.warnings);
+        };
+        assert!(note.contains("created .gitattributes"), "{note}");
+        // Settling again changes nothing, and without the file the note goes.
+        let before = record.clone();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert_eq!(record, before);
         fs::remove_file(clone.join(".gitattributes")).unwrap();
         settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
-        assert!(record.head.is_some());
-        assert_eq!(record.commits, Some(1));
-        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
+        assert_eq!(record.warnings, [""; 0]);
     }
 
     #[test]
@@ -2654,9 +2659,8 @@ mod tests {
                 assert!(!said.contains("gone"), "{at}");
                 assert!(work.is_dir(), "{at}");
                 let why = land(&world).expect_err("nobody knows what the run made");
-                // A ref file that is not plain data stops the look before any git.
                 let reason = match what {
-                    "the work branch" => "planted finding",
+                    "the work branch" => "git gave no answer: could not read ",
                     _ => "git gave no answer: could not count the run's commits: fatal: ",
                 };
                 assert!(why.contains(reason), "{at}: {why}");
@@ -2715,23 +2719,21 @@ mod tests {
     }
 
     #[test]
-    fn a_run_whose_finding_is_gone_is_settled_by_the_scan() {
+    fn a_run_with_a_finding_is_settled_once_and_its_clone_goes_after_the_finding() {
         let world = World::new();
         let work = world.dead_run(RUN);
         let head = testing::commit(&work, "agent.txt", "agent\n");
         testing::put(&work, ".gitattributes", "* text=auto\n");
         recycle_project(&world.project);
         let record = world.record(RUN);
-        assert_eq!(record.head, None, "the clone was read");
-        // Nothing in the clone is written, and no git reads it, while the finding is there.
-        let object = world.hide_object(&work, &head);
+        assert_eq!(record.head.as_ref(), Some(&head));
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(world.tracked(RUN), Some(head));
+        assert!(work.is_dir(), "it cannot be checked");
         recycle_project(&world.project);
         assert_eq!(world.record(RUN), record);
-        object.back();
         fs::remove_file(work.join(".gitattributes")).unwrap();
         recycle_project(&world.project);
-        assert_eq!(world.record(RUN).commits, Some(1));
-        assert_eq!(world.tracked(RUN), Some(head));
         assert!(!work.exists(), "a crashed run's clone holds nothing now");
     }
 

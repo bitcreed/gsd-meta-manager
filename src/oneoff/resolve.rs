@@ -43,9 +43,10 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
-    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, status_in,
-    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, Target,
+    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, fetch_from,
+    git_relevant_planted, is_ancestor, is_in, landed_warning, one_line, record_already_landed,
+    ref_commit, status_in, tracked_ref, update_target, write_or_say, Forwarded, LandOptions,
+    NotLanded, RunSource, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -321,8 +322,8 @@ struct Land<'a> {
     /// `update-ref` with the expected old value and the working tree is never touched.
     checked_out: bool,
     /// Where the run's work is fetched from: the run's clone, or the project itself when
-    /// the clone was removed and `gsd-oneoff/<id>` holds the work (o2r, D-A).
-    source: &'a Path,
+    /// the clone was removed and `gsd-oneoff/<id>` holds the work.
+    source: &'a RunSource,
     opts: &'a LandOptions,
 }
 
@@ -336,13 +337,12 @@ impl Land<'_> {
 /// Land the run's `head` into `target_branch` of `project` with a merge commit, a
 /// resolver session resolving conflicts when there are any. `view` is the finished,
 /// landable run; the caller holds the run's land lock and has made every precondition
-/// check (the checkout is clean and on `target_branch` when `target.checked_out`, the
-/// planted gate is clean when the work comes from the run's clone).
+/// check (the checkout is clean and on `target_branch` when `target.checked_out`).
 pub(crate) fn land_by_merge(
     project: &Path,
     view: &OneoffView,
     target: &Target,
-    source: &Path,
+    source: &RunSource,
     opts: &LandOptions,
 ) -> Result<String, NotLanded> {
     let mut record = view.record.clone();
@@ -603,27 +603,19 @@ fn attempt(
         ));
     }
 
-    // The run's branch, from the run's own clone; the planted gate on that clone has
-    // passed before the landing started.
+    // The run's branch. This git needs a transport and reads the configuration of the land
+    // clone, which no session has written to yet.
     let reference = tracked_ref(land.run_id);
-    let fetch = push::git(
-        vec![
-            "-C".into(),
-            work.as_os_str().to_owned(),
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            land.source.as_os_str().to_owned(),
-            format!("{reference}:{reference}").into(),
-        ],
-        push::GIT_FETCH,
-    );
+    let not_fetched = |why: &str| fail(format!("could not fetch the run's branch: {why}"));
+    let from = match land.source.fetch_args(project) {
+        Ok(from) => from,
+        Err(why) => return not_fetched(&why),
+    };
+    let mut args = vec!["-C".into(), work.as_os_str().to_owned()];
+    args.extend(fetch_from(from, &format!("{reference}:{reference}")));
+    let fetch = push::git(args, push::GIT_FETCH);
     if !fetch.success {
-        return fail(format!(
-            "could not fetch the run's branch: {}",
-            fetch.last_error
-        ));
+        return not_fetched(&fetch.last_error);
     }
     if rev_of(&push::git_in_clone(
         &work,

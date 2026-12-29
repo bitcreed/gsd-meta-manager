@@ -62,8 +62,8 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    checked_out_branch, git_relevant_planted, landing_in_progress, push_in_progress,
-    ref_commits_with, take_land_lock, track_branch, tracked_ref,
+    checked_out_branch, git_relevant_planted, landing_in_progress, note_findings, push_in_progress,
+    ref_commits_with, take_land_lock, track_branch, tracked_ref, RUN_CLONE,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::Run;
@@ -1175,8 +1175,8 @@ fn finalize(
     record.outcome = Some(outcome);
     record.exit_code = rc;
 
-    // The planted-file gate, the work facts and the tracked branch (shared with crash
-    // recovery, quick 261103-o2r, D-B).
+    // The note about findings, the work facts and the tracked branch (shared with crash
+    // recovery).
     settle_work(
         ctx.project,
         ctx.run_dir,
@@ -1288,17 +1288,11 @@ fn warn_instead(record: &mut RunRecord, run_id: &str, now: Vec<String>) {
     record.warnings.extend(now);
 }
 
-/// The end of the `tracking_note` of a run whose clone was left unread because of planted
-/// files; the number of findings stands before it.
-pub(crate) const UNREAD_FOR_PLANTED: &str =
-    "git-relevant planted finding(s) in the clone; it was not read or tracked";
-
-/// Derive the work facts of a run from its clone and track its branch in the project:
-/// the planted-file gate first (file reads only). With a git-relevant finding nothing
-/// else happens: no git runs in the clone, the head and the commits stay unrecorded and
-/// the `tracking_note` says so. Otherwise the tip, the commit count, the changed files
-/// and the SUMMARY path are read with hardened git, and `track_branch` runs for a run
-/// with commits. A tracking failure is a `tracking_note`, never an error.
+/// Derive the work facts of a run from its clone and track its branch in the project. What the
+/// planted-file check finds becomes a note in the record and stops nothing. The tip, the
+/// commit count, the changed files and the SUMMARY path are read with hardened git, and
+/// `track_branch` runs for a run with commits; neither starts what the clone names. A tracking
+/// failure is a `tracking_note`, never an error.
 ///
 /// The facts are written all or not at all. When git gives no answer to one of the reads,
 /// `unsettled` says why, and the scan calls this again for the same record.
@@ -1313,15 +1307,7 @@ pub(crate) fn settle_work(
     mode: Mode,
     record: &mut RunRecord,
 ) {
-    // C-05: the planted-file gate reads files only. It decides whether git may touch the
-    // clone at all, for the reads below and for the tracking fetch (which starts
-    // `upload-pack` inside the agent's repository).
-    let planted_findings = git_relevant_planted(run_dir, work).len();
-    if planted_findings > 0 {
-        record.unsettled = None;
-        record.tracking_note = Some(format!("{planted_findings} {UNREAD_FOR_PLANTED}"));
-        return;
-    }
+    note_findings(record, RUN_CLONE, &git_relevant_planted(run_dir, work));
     let found = match read_work(work, &tracked_ref(run_id), record.base.as_deref()) {
         Ok(found) => found,
         Err(why) => {

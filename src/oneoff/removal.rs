@@ -1450,17 +1450,22 @@ pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<()
 
 /// The first of `names`, and how many more there are.
 pub(super) fn some_of(names: &[&str]) -> String {
+    first_of(names, NAMED)
+}
+
+/// The first `count` of `names`, and how many more there are.
+pub(super) fn first_of(names: &[&str], count: usize) -> String {
     let mut shown: Vec<String> = names
         .iter()
-        .take(NAMED)
+        .take(count)
         .map(|name| match clean_text(name, 100) {
             // Without quotes a blank at either end could not be seen.
             shown if name.trim() != *name => format!("\"{shown}\""),
             shown => shown,
         })
         .collect();
-    if names.len() > NAMED {
-        shown.push(format!("+{} more", names.len() - NAMED));
+    if names.len() > count {
+        shown.push(format!("+{} more", names.len() - count));
     }
     shown.join(", ")
 }
