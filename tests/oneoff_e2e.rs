@@ -767,6 +767,8 @@ done
     fn assert_plain_git_runs_them(&self, clone: &Path) {
         let file = git_text(clone, &["ls-files"]);
         let file = file.lines().next().unwrap();
+        // The program's own `status` may have looked at the file and recorded its time.
+        make_two_hours_old(&clone.join(file));
         for args in [
             &["status"][..],
             &["checkout", "-q", "-b", "control"],
@@ -1686,6 +1688,91 @@ const RESOLVES: &str = r#"
   gsd-meta-manager taskctl report --status done --headline resolved --verified "true: ok"
   printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":0.5}'
 "#;
+
+/// [`merge_scenario`] in which the run ends with the shell lines `run_leaves` and the
+/// resolver, once it has made and reported its merge, with `resolver_leaves`. The resolver
+/// adds `extra.txt` to the merge.
+fn leaving_scenario(run_leaves: &str, resolver_leaves: &str) -> String {
+    format!(
+        r#"
+set -e
+G="git -c user.name=t -c user.email=t@example.com"
+if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  printf 'merged\n' > shared.txt
+  echo resolver > extra.txt
+  $G add shared.txt extra.txt
+  $G commit -q --no-edit
+  gsd-meta-manager taskctl report --status done --headline resolved --verified "true: ok"
+  {resolver_leaves}
+else
+  echo run-side > shared.txt
+  $G add shared.txt
+  $G commit -qm "run edits shared"
+  gsd-meta-manager taskctl report --status done --headline "Edited shared" --verified "true: ok"
+  {run_leaves}
+fi
+{ENDS}
+"#
+    )
+}
+
+#[test]
+fn findings_in_the_land_clone_are_a_note_and_start_nothing() {
+    let fx = conflict_fixture();
+    fs::write(fx.project().join(".gitignore"), "docs/\n").unwrap();
+    git(fx.project(), &["add", ".gitignore"]);
+    git(fx.project(), &["commit", "-qm", "ignore docs"]);
+    let (by_run, by_resolver) = (Plants::new(&fx, "run"), Plants::new(&fx, "resolver"));
+    let scenario = leaving_scenario(&by_run.lines(), &by_resolver.lines());
+    let (id, status, tip) = conflicting_run(&fx, &scenario);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    let clone = run_dir(&fx, &id).join("work");
+    let land_clone = run_dir(&fx, &id).join("land/1/work");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(head_parents(fx.project())[1..], [tip, head]);
+    let landed = |file| fs::read_to_string(fx.project().join(file)).unwrap();
+    assert_eq!(landed("shared.txt"), "merged\n");
+    assert_eq!(landed("extra.txt"), "resolver\n");
+    assert_eq!(by_run.ran(), [""; 0]);
+    assert_eq!(by_resolver.ran(), [""; 0]);
+
+    let said = stdout_of(&merged);
+    let record = status_of_run(&fx, &id)["record"].clone();
+    assert_eq!(record["landed"][0]["how"], "resolved", "{record}");
+    for place in ["the run's clone", "land/1"] {
+        let line = format!("in {place}: ");
+        assert!(said.contains(&line), "{place}: {said}");
+        let note = note_of(&record, place).unwrap_or_else(|| panic!("{place}: {record}"));
+        for name in ["core.fsmonitor", "nested-git docs"] {
+            assert!(note.contains(name), "{name}: {note}");
+        }
+    }
+    let nested = said
+        .lines()
+        .filter(|l| l.ends_with("planted: nested-git docs/.git"));
+    assert_eq!(nested.count(), 2, "{said}");
+    by_run.assert_plain_git_runs_them(&clone);
+    by_resolver.assert_plain_git_runs_them(&land_clone);
+}
+
+#[test]
+fn a_land_clone_that_lacks_objects_starts_no_command_it_names() {
+    let fx = conflict_fixture();
+    let plants = Plants::new(&fx, "resolver");
+    let loses = loses_an_object("extra.txt", &plants.dir.join("ssh"));
+    let (id, _, tip) = conflicting_run(&fx, &leaving_scenario("", &loses));
+    let out = run_lazy(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("could not fetch the merge commit"), "{said}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), tip);
+    assert_eq!(plants.ran(), [""; 0]);
+    let land_clone = run_dir(&fx, &id).join("land/1/work");
+    plain_git(&land_clone, &["cat-file", "-p", "HEAD:extra.txt"]);
+    assert_eq!(plants.ran(), ["ssh"], "the control");
+}
 
 /// Start one run with `scenario` and wait for it; the project then edits `shared.txt`
 /// differently and commits, so the run's head is no fast-forward and conflicts.
@@ -2943,6 +3030,72 @@ fn a_conflicting_resume_from_master_is_resolved_by_the_agent() {
     assert!(record["spend_usd"].as_f64().unwrap() >= 0.5, "{done}");
 }
 
+/// Resume the run `old` from the checkout's branch with a resolver that is `resolver`, and
+/// wait for the new run. Returns its id and record.
+fn resumed_from_the_checkout(fx: &Fixture, old: &str, resolver: &str) -> (String, Value) {
+    fx.write_scenario(&resumed_scenario(resolver));
+    fs::write(fx.rec_dir().join("release"), "").unwrap();
+    let out = run(
+        fx,
+        &[
+            "resume", ALIAS, "--run-id", old, "--from", "master", "--detach",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let new = resumed_id(&out);
+    let record = wait_run_finished(fx, &new)["record"].clone();
+    assert_eq!(record["outcome"]["kind"], "finished", "{record}");
+    assert_eq!(record["commits"], 1, "{record}");
+    (new, record)
+}
+
+#[test]
+fn what_a_resolver_wrote_in_a_resume_is_a_finding() {
+    let fx = conflict_fixture();
+    let old = paused_conflicting_run(&fx);
+    let resolver = format!(
+        "  printf '#!/bin/sh\\n' > .git/hooks/pre-push\n  chmod +x .git/hooks/pre-push\n{RESOLVES}"
+    );
+    let (new, record) = resumed_from_the_checkout(&fx, &old, &resolver);
+    assert_eq!(record["resume_merge"]["how"], "resolved", "{record}");
+    let note = note_of(&record, "the run's clone").unwrap_or_default();
+    assert!(note.contains("created .git/hooks/pre-push"), "{record}");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &new]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(
+        git_text(fx.project(), &["rev-parse", "main"]),
+        record["head"].as_str().unwrap()
+    );
+    assert!(run_dir(&fx, &new).join("work").is_dir(), "{merged:?}");
+    let kept = status_of_run(&fx, &new)["record"]["kept"].clone();
+    let reason = kept[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("planted"), "{kept}");
+}
+
+#[test]
+fn what_the_checkout_brought_into_a_resume_is_no_finding() {
+    for conflicts in [false, true] {
+        let fx = conflict_fixture();
+        let old = if conflicts {
+            paused_conflicting_run(&fx)
+        } else {
+            paused_run(&fx).0
+        };
+        fs::write(fx.project().join(".gitattributes"), "*.bin binary\n").unwrap();
+        git(fx.project(), &["add", ".gitattributes"]);
+        git(fx.project(), &["commit", "-qm", "attributes"]);
+        let (new, record) = resumed_from_the_checkout(&fx, &old, RESOLVES);
+        let how = if conflicts { "resolved" } else { "merge" };
+        assert_eq!(record["resume_merge"]["how"], how, "{record}");
+        assert_eq!(note_of(&record, "the run's clone"), None, "{how}: {record}");
+
+        let merged = run(&fx, &["land", "merge", ALIAS, &new]);
+        assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+        assert!(!run_dir(&fx, &new).join("work").exists(), "{merged:?}");
+    }
+}
+
 #[test]
 fn a_failing_resume_merge_ends_the_run_failed_and_never_strands_its_predecessor() {
     let fx = conflict_fixture();
@@ -4080,10 +4233,10 @@ fn old_orphan(fx: &Fixture) -> (&'static str, PathBuf) {
     (id, dir)
 }
 
-fn make_two_hours_old(dir: &Path) {
+fn make_two_hours_old(path: &Path) {
     let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    let dir = fs::File::open(dir).unwrap();
-    dir.set_modified(two_hours_ago).unwrap();
+    let file = fs::File::open(path).unwrap();
+    file.set_modified(two_hours_ago).unwrap();
 }
 
 #[test]

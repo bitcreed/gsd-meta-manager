@@ -500,6 +500,14 @@ pub(crate) fn note_findings(record: &mut RunRecord, place: &str, found: &[plante
     record.warnings.extend(now);
 }
 
+/// Says that the state of `place` before a session could not be saved.
+pub(crate) fn no_baseline(place: &str, why: &std::io::Error) -> String {
+    format!(
+        "the state of {place} at the start could not be saved ({why}), so every entry there \
+         that git could act on counts as new"
+    )
+}
+
 /// Note in the record of `view` what is in the clone the landing reads, and return the lines
 /// for its message. Reads files only. The project itself is no clone of an agent's.
 fn note_findings_in_source(view: &mut OneoffView, source: &RunSource) -> Vec<String> {

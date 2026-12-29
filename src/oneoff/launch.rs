@@ -62,8 +62,8 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    checked_out_branch, git_relevant_planted, landing_in_progress, note_findings, push_in_progress,
-    ref_commits_with, take_land_lock, track_branch, tracked_ref, RUN_CLONE,
+    checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline, note_findings,
+    push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref, RUN_CLONE,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::Run;
@@ -464,11 +464,15 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         }
     }
 
-    // D-22 reused: the planted-file baseline of the clone, before any sandbox exists.
-    if let Err(e) = planted::save_baseline_if_absent(run_dir, &planted::snapshot(&work)) {
-        record.warnings.push(format!(
-            "no planted-file baseline ({e}); landing runs in strict mode"
-        ));
+    // The planted-file baseline of the clone, before any session writes there. When the merge
+    // above had a resolver session, it was taken before that one. If it could not be saved
+    // then, it is not made up for here: what the session wrote would count as normal.
+    let merge = record.resume_merge.as_ref();
+    let had_a_resolver = merge.is_some_and(|merge| !merge.attempts.is_empty());
+    if !had_a_resolver {
+        if let Err(e) = planted::save_baseline_if_absent(run_dir, &planted::snapshot(&work)) {
+            record.warnings.push(no_baseline(RUN_CLONE, &e));
+        }
     }
     // C-20: the push mirror and its pinned URL, before any sandbox exists.
     if let Some(root) = driver_root() {
