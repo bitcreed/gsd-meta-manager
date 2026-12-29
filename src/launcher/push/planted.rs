@@ -9,13 +9,18 @@
 //! git config). It starts no process and imports nothing from `super::process`;
 //! `tests/spawn_seam_guard.rs` keeps that true.
 //!
-//! Everything in a git directory of the project is compared with the baseline: in its own
-//! one, in those of its linked worktrees, of nested repositories and of submodules at any
-//! depth. What is new or changed there is a finding unless it is plain data (see
-//! [`plain`]), and nothing a walk meets ends it: not a link, not a file of an unexpected
-//! type, not an entry that cannot be read. Links in and above a git directory are recorded
-//! by their target and never walked through. A git config that is a link is also recorded by
-//! its content, because git reads it.
+//! Every folder a walk enters is asked whether git would take it for a git directory
+//! ([`plain::is_git_directory`]), whatever its name and at any depth. Each one that is, the
+//! project's own and those of its linked worktrees and submodules included, is walked and
+//! judged by one rule: what is new or changed in it is a finding unless it is plain data (see
+//! [`plain`]). Nothing a walk meets ends it: not a link, not a file of an unexpected type,
+//! not an entry that cannot be read. Links in and above a git directory are recorded by their
+//! target and never walked through. A git config that is a link is also recorded by its
+//! content, because git reads it.
+//!
+//! A repository that belongs to the project is known by its recorded entries, which are the
+//! same as in the baseline. Without a baseline its age is not asked for: its config is
+//! searched for keys that run a program, and its pointers have to lead where they belong.
 //!
 //! Files are never reverted, deleted or rewritten here: the guard reports, the
 //! push refuses, and the operator decides (the non-intrusive constraint).
@@ -41,7 +46,7 @@ use crate::text::render_for_terminal;
 pub(crate) mod across_runs;
 pub(crate) mod plain;
 
-use plain::{is_git_directory, Kind};
+use plain::{has_a_place, is_git_directory, Kind};
 
 /// Files whose content is hashed (D-21). Paths are relative to the checkout.
 pub const TRACKED_FILES: &[&str] = &[
@@ -56,8 +61,12 @@ pub const TRACKED_FILES: &[&str] = &[
     ".mcp.json",
 ];
 
-/// The entry of a checkout that has the layout of a repository itself, see
-/// [`is_git_directory`].
+/// The key of the project's own folder when git would take it for a git directory
+/// ([`is_git_directory`]).
+///
+/// It is walked and judged like any other one, as far as its entries have a place in a git
+/// directory ([`has_a_place`]). Everything else in it is the project itself and belongs to
+/// the walk of the checkout.
 const PROJECT_AS_REPOSITORY: &str = ".";
 
 /// The entry a finding about the entry limits of the walks belongs to. No path is written
@@ -80,14 +89,15 @@ pub const TRACKED_DIRS: &[&str] = &[
     ".claude/skills",
 ];
 
-/// Directory names the nested-repository walk never enters. A plant inside one of
-/// them is an accepted residual `[inferred — audit]`.
-pub const SKIP_DIR_NAMES: &[&str] = &["target", "node_modules", ".venv", "venv", "__pycache__"];
+/// Names of folders for what a build or a package manager makes. They are walked like every
+/// other folder, but last and with a budget of their own, so that a large one never keeps the
+/// project's own files from being walked. The names decide nothing else.
+pub const BUILD_DIR_NAMES: &[&str] = &["target", "node_modules", ".venv", "venv", "__pycache__"];
 
 /// The most directory entries one walk visits before it gives up and reports a
 /// truncation (a flood of files must not hide a plant silently). One million
 /// `[inferred — audit]`: large monorepos (`vendor`, `dist`, data directories) stay
-/// under it, and the walk costs a few seconds at that size (WR-08).
+/// under it, and a walk of that size costs a few seconds.
 ///
 /// Entries are visited in name order, and a directory holding more entries than the
 /// budget has left truncates the walk whole, before any of its entries is recorded.
@@ -95,7 +105,8 @@ pub const SKIP_DIR_NAMES: &[&str] = &["target", "node_modules", ".venv", "venv",
 /// file system lists a directory in, and a flood directory cannot make the push step
 /// hold more than `MAX_WALK_ENTRIES + 1` listing entries.
 ///
-/// The walk of the checkout and the walk of its git directories have this budget each.
+/// The walk of the checkout, the walk of its git directories and the walk of the folders in
+/// [`BUILD_DIR_NAMES`], with the git directories in them, have this budget each.
 pub const MAX_WALK_ENTRIES: usize = 1_000_000;
 
 /// The largest git config file that is parsed.
@@ -133,7 +144,8 @@ pub enum Entry {
 enum Owner {
     /// The project's own, `.git`.
     Project,
-    /// That of a repository in the checkout, `<folder>/.git`.
+    /// That of any other repository in the project: a folder of any name that
+    /// [`is_git_directory`] takes for one, and every folder named `.git`.
     Nested,
     /// That of a submodule, in a `modules` folder of another git directory.
     Submodule,
@@ -154,9 +166,18 @@ impl Owner {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitDir {
     owner: Owner,
-    /// Where it lies in the checkout when its key does not say so, because a `.git` on the
-    /// way is a pointer file or a link. A key as well.
+    /// Where the project's own one lies in the checkout when `.git` is a pointer file or a
+    /// link. A key as well. The key of any other one is its place.
     at: Option<String>,
+}
+
+impl GitDir {
+    fn nested() -> GitDir {
+        GitDir {
+            owner: Owner::Nested,
+            at: None,
+        }
+    }
 }
 
 /// A place in a git directory: the key of the directory, the directory, and the path in it.
@@ -189,6 +210,13 @@ pub struct Snapshot {
     /// The walk of the checkout did.
     #[serde(default)]
     checkout_truncated: bool,
+    /// The walk of the [`BUILD_DIR_NAMES`] did.
+    #[serde(default)]
+    build_truncated: bool,
+    /// Every folder was asked whether it is a git directory, and the [`BUILD_DIR_NAMES`] were
+    /// walked. What an older baseline did not look at: [`Judge::was_looked_at`].
+    #[serde(default)]
+    every_folder: bool,
     /// The git configs that are links, by the key of their entry, with the keys of what was
     /// recorded because of their content: the file the link leads to and what that includes.
     /// An older baseline has none.
@@ -213,18 +241,65 @@ impl Snapshot {
             truncated: false,
             git_truncated: false,
             checkout_truncated: false,
+            build_truncated: false,
+            every_folder: true,
             linked: BTreeMap::new(),
             accepted: BTreeMap::new(),
         }
     }
 
-    /// Whether the walk of the git directories and that of the checkout stopped early.
-    /// Version 1 had one limit for both.
-    fn cuts(&self) -> [bool; 2] {
-        match self.version {
+    /// Whether the walk of the git directories, that of the checkout and that of the build
+    /// folders stopped early. Version 1 had one limit for the first two, and nothing is known
+    /// of the third before the snapshot covered [`Self::every_folder`].
+    fn cuts(&self) -> [bool; 3] {
+        let [git, checkout] = match self.version {
             1 => [self.truncated; 2],
             _ => [self.git_truncated, self.checkout_truncated],
+        };
+        [git, checkout, self.build_truncated || !self.every_folder]
+    }
+
+    /// The keys of a snapshot that does not cover [`Self::every_folder`], as they are now: a
+    /// git directory that a `.git` leads to is named by its place and not by that `.git`.
+    /// `keys` are renamed as well.
+    fn named_by_place(mut self, keys: &mut BTreeSet<String>) -> Snapshot {
+        if self.every_folder {
+            return self;
         }
+        let old = self.clone();
+        let renamed = |key: &str| {
+            let place = old.in_git_dir(key).filter(|place| place.key != ".git")?;
+            let is_the_pointer = place.inside.is_empty()
+                && matches!(old.entry(key), Some(Entry::File(_) | Entry::Symlink(_)));
+            let at = place.at.filter(|_| !is_the_pointer)?;
+            Some(match place.inside {
+                "" => at.to_owned(),
+                inside => format!("{at}/{inside}"),
+            })
+        };
+        let name = |key: String| renamed(&key).unwrap_or(key);
+        *keys = std::mem::take(keys).into_iter().map(name).collect();
+        self.git_entries = self
+            .git_entries
+            .into_iter()
+            .map(|(key, entry)| (name(key), entry))
+            .collect();
+        self.linked = self
+            .linked
+            .into_iter()
+            .map(|(key, led_to)| (name(key), led_to))
+            .collect();
+        for dir in self.git_dirs.values() {
+            if let (Owner::Nested, Some(at)) = (dir.owner, &dir.at) {
+                self.git_entries.insert(at.clone(), Entry::Dir);
+            }
+        }
+        let by_place = |(key, dir): (String, GitDir)| match dir.at {
+            Some(at) if key != ".git" => (at, GitDir { at: None, ..dir }),
+            _ => (key, dir),
+        };
+        self.git_dirs = self.git_dirs.into_iter().map(by_place).collect();
+        self
     }
 
     fn entry(&self, key: &str) -> Option<&Entry> {
@@ -243,8 +318,44 @@ impl Snapshot {
                     inside: key[end..].trim_start_matches('/'),
                 });
             }
-            end = key[..end].rfind('/')?;
+            let Some(above) = key[..end].rfind('/') else {
+                return self.in_the_project_s_folder(key);
+            };
+            end = above;
         }
+    }
+
+    /// The place of `key` in the project's folder when that is a git directory itself, see
+    /// [`PROJECT_AS_REPOSITORY`].
+    fn in_the_project_s_folder<'a>(&'a self, key: &'a str) -> Option<InGitDir<'a>> {
+        let (dir, found) = self.git_dirs.get_key_value(PROJECT_AS_REPOSITORY)?;
+        let first = key.split('/').next().unwrap_or(key);
+        has_a_place(first).then_some(InGitDir {
+            key: dir,
+            owner: found.owner,
+            at: None,
+            inside: key,
+        })
+    }
+
+    /// The place of the folder `key` in the git directory around it.
+    fn around<'a>(&'a self, key: &'a str) -> Option<InGitDir<'a>> {
+        match key.rsplit_once('/') {
+            Some((above, _)) => self.in_git_dir(above).map(|place| InGitDir {
+                inside: match place.key {
+                    PROJECT_AS_REPOSITORY => key,
+                    dir => key[dir.len()..].trim_start_matches('/'),
+                },
+                ..place
+            }),
+            None if key == PROJECT_AS_REPOSITORY => None,
+            None => self.in_the_project_s_folder(key),
+        }
+    }
+
+    /// The recorded entries of both maps.
+    fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
+        self.git_entries.iter().chain(&self.files)
     }
 
     /// The path `key` names, through the pointer file a `.git` may be.
@@ -259,16 +370,19 @@ impl Snapshot {
         }
     }
 
-    /// The walk of the git directories stops here.
-    fn cut_git_walk(&mut self) {
+    /// The walk with this budget stops here.
+    fn cut(&mut self, budget: &Budget) {
         self.truncated = true;
-        self.git_truncated = true;
+        *self.cut_of(budget.walk) = true;
     }
 
-    /// The walk of the checkout stops here.
-    fn cut_checkout_walk(&mut self) {
-        self.truncated = true;
-        self.checkout_truncated = true;
+    /// Whether this walk stopped early.
+    fn cut_of(&mut self, walk: Walk) -> &mut bool {
+        match walk {
+            Walk::GitDirs => &mut self.git_truncated,
+            Walk::Checkout => &mut self.checkout_truncated,
+            Walk::BuildFolders => &mut self.build_truncated,
+        }
     }
 }
 
@@ -299,6 +413,8 @@ pub struct Finding {
     /// The path as [`path_key`] writes it; [`Finding::render`] shows it.
     pub path: String,
     pub kind: FindingKind,
+    /// Whether the path lies in a git directory, by the snapshot it came from.
+    in_git_dir: bool,
 }
 
 impl Finding {
@@ -314,9 +430,7 @@ impl Finding {
             | FindingKind::ScanTruncated => true,
             FindingKind::ScanIncomplete | FindingKind::Removed => false,
             FindingKind::Changed | FindingKind::Created => {
-                self.path.starts_with(".git/")
-                    || self.path.contains("/.git/")
-                    || self.path == ".gitattributes"
+                self.in_git_dir || self.path == ".gitattributes"
             }
         }
     }
@@ -420,15 +534,28 @@ pub fn snapshot(project: &Path) -> Snapshot {
     snapshot_with_limit(project, MAX_WALK_ENTRIES)
 }
 
+/// The walks, each with a limit of its own.
+#[derive(Clone, Copy)]
+enum Walk {
+    GitDirs,
+    Checkout,
+    BuildFolders,
+}
+
 /// A count of the directory entries visited by one walk.
 struct Budget {
+    walk: Walk,
     used: usize,
     limit: usize,
 }
 
 impl Budget {
-    fn new(limit: usize) -> Budget {
-        Budget { used: 0, limit }
+    fn new(walk: Walk, limit: usize) -> Budget {
+        Budget {
+            walk,
+            used: 0,
+            limit,
+        }
     }
 
     /// Count one entry; `false` once the limit is passed.
@@ -547,7 +674,9 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Hash every regular file below `rel` (symlinks are recorded, not followed). A
 /// directory that cannot be listed is recorded itself: git still runs a hook in one.
-/// Of the project's own hooks, samples are left out and folders are recorded too.
+/// Of the project's own hooks, samples are left out and folders are recorded too, also as
+/// git directories when they are. Below the other `rel`s a git directory is left to the
+/// walk of the checkout.
 ///
 /// Pre-order by file name; a directory that does not fit the remaining budget
 /// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
@@ -559,6 +688,16 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
     while let Some(dir) = stack.pop() {
         let key = |dir: &Path| path_key(&Path::new(rel).join(dir));
         let path = top.join(&dir);
+        match is_git_directory(&path) {
+            Ok(false) => {}
+            Ok(true) if is_hooks => {
+                snap.git_dirs.insert(key(&dir), GitDir::nested());
+            }
+            Ok(true) => continue,
+            Err(_) => {
+                snap.files.insert(key(&dir), Entry::Other);
+            }
+        }
         let entries = match list_dir_bounded(&path, budget) {
             Listing::Unreadable => {
                 if fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
@@ -566,13 +705,13 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
                 }
                 continue;
             }
-            Listing::OverBudget => return snap.cut_checkout_walk(),
+            Listing::OverBudget => return snap.cut(budget),
             Listing::Entries(entries) => entries,
         };
         let mut subdirs = Vec::new();
         for ent in entries {
             if !budget.take() {
-                return snap.cut_checkout_walk();
+                return snap.cut(budget);
             }
             let child = dir.join(ent.file_name());
             let Ok(kind) = ent.file_type() else {
@@ -588,7 +727,7 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
             if !kind.is_dir() || is_hooks {
                 snap.files.insert(key(&child), entry_of(&ent.path()));
             }
-            if kind.is_dir() {
+            if kind.is_dir() && (is_hooks || ent.file_name() != ".git") {
                 subdirs.push(child);
             }
         }
@@ -613,7 +752,8 @@ enum Within {
 /// A folder the walk of the git directories has yet to list.
 struct Folder {
     key: PathBuf,
-    /// Its place in the checkout, another one than `key` below a `.git` that is a pointer.
+    /// Its place in the checkout, another one than `key` when the project's own `.git` is a
+    /// pointer file or a link.
     at: PathBuf,
     within: Within,
 }
@@ -628,65 +768,117 @@ impl Folder {
     }
 }
 
-/// Record everything in the git directory `top` that is not plain data, and in those of the
-/// submodules and linked worktrees below it.
+/// Enter the git directory `key`, which lies at `at`, in the list.
+fn register_git_dir(project: &Path, key: &Path, at: &Path, owner: Owner, snap: &mut Snapshot) {
+    let name = git_dir_key(key);
+    let has = |name: &str| fs::symlink_metadata(project.join(at).join(name)).is_ok();
+    if owner == Owner::Worktree && has("HEAD") && !has("commondir") {
+        // git takes everything, its config included, from this directory alone.
+        snap.git_entries.insert(name.clone(), Entry::Dir);
+    }
+    let at = (key != at).then(|| path_key(at));
+    snap.git_dirs.insert(name, GitDir { owner, at });
+}
+
+/// The key of the git directory at `path`, which is empty for the project's own folder.
+fn git_dir_key(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        PROJECT_AS_REPOSITORY.to_owned()
+    } else {
+        path_key(path)
+    }
+}
+
+/// Record everything in the git directory `top` that is not plain data, and in the git
+/// directories below it, except in `own`, the project's.
 ///
 /// Plain data is passed over, and entered when it is a folder. Everything else is recorded:
 /// a folder is entered all the same and everything in it recorded, a link is never
-/// followed, and a folder that cannot be listed is recorded itself. In a `modules` folder a
-/// folder with the layout of a git directory ([`is_git_directory`]) is a submodule's, any
-/// other one is a part of a name.
+/// followed, and a folder that cannot be listed is recorded itself.
+///
+/// Every folder is asked whether it is a git directory ([`is_git_directory`]). In a `modules`
+/// folder it is a submodule's then, and any other folder there is a part of a name. One in
+/// another place for plain data is recorded and walked as a git directory. One in a folder
+/// that is recorded with everything in it anyway is entered in the list of git directories,
+/// so that its config is read as one.
+///
+/// Of the project's own folder only the entries that have a place in a git directory are
+/// looked at, see [`PROJECT_AS_REPOSITORY`].
 ///
 /// Pre-order by file name; a directory that does not fit the remaining budget
 /// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
-fn walk_git_dir(project: &Path, top: Folder, budget: &mut Budget, snap: &mut Snapshot) {
-    if snap.git_truncated {
+fn walk_git_dir(
+    project: &Path,
+    own: Option<&Path>,
+    top: Folder,
+    budget: &mut Budget,
+    snap: &mut Snapshot,
+) {
+    if let Within::GitDir(owner, _) = top.within {
+        register_git_dir(project, &top.key, &top.at, owner, snap);
+    }
+    if *snap.cut_of(budget.walk) {
         return;
     }
     let mut stack = vec![top];
     while let Some(Folder { key, at, within }) = stack.pop() {
         let path = project.join(&at);
-        let within = match within {
-            Within::Modules(false) if is_git_directory(&path) => {
-                Within::GitDir(Owner::Submodule, PathBuf::new())
-            }
-            other => other,
-        };
-        if let Within::GitDir(owner, inside) = &within {
-            if inside.as_os_str().is_empty() {
-                let name = path_key(&key);
-                let has = |name: &str| fs::symlink_metadata(path.join(name)).is_ok();
-                if *owner == Owner::Worktree && has("HEAD") && !has("commondir") {
-                    // git takes everything, its config included, from this directory alone.
-                    snap.git_entries.insert(name.clone(), Entry::Dir);
+        let is_top = matches!(&within, Within::GitDir(_, inside) if inside.as_os_str().is_empty());
+        let mut within = within;
+        if !is_top {
+            match is_git_directory(&path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let owner = match within {
+                        Within::Modules(false) => Owner::Submodule,
+                        _ => Owner::Nested,
+                    };
+                    register_git_dir(project, &key, &at, owner, snap);
+                    if owner == Owner::Nested {
+                        snap.git_entries.insert(path_key(&key), Entry::Dir);
+                    }
+                    if matches!(within, Within::Modules(false) | Within::GitDir(..)) {
+                        within = Within::GitDir(owner, PathBuf::new());
+                    }
                 }
-                let at = (key != at).then(|| path_key(&at));
-                snap.git_dirs.insert(name, GitDir { owner: *owner, at });
+                Err(_) => {
+                    snap.git_entries.insert(path_key(&key), Entry::Other);
+                }
             }
         }
+        let is_project = key.as_os_str().is_empty();
         let entries = match list_dir_bounded(&path, budget) {
             Listing::Unreadable => {
-                snap.git_entries.insert(path_key(&key), Entry::Other);
+                snap.git_entries.insert(git_dir_key(&key), Entry::Other);
                 continue;
             }
-            Listing::OverBudget => return snap.cut_git_walk(),
+            Listing::OverBudget => return snap.cut(budget),
             Listing::Entries(entries) => entries,
         };
         let mut folders = Vec::new();
         for ent in entries {
             if !budget.take() {
-                return snap.cut_git_walk();
+                return snap.cut(budget);
             }
             let name = ent.file_name();
+            if is_project && !name.to_str().is_some_and(has_a_place) {
+                continue;
+            }
             let child = key.join(&name);
             let Ok(is) = ent.file_type() else {
                 snap.git_entries.insert(path_key(&child), Entry::Other);
                 continue;
             };
+            if is.is_dir() && own == Some(&*at.join(&name)) {
+                continue;
+            }
             let next = match &within {
                 Within::Modules(_) if is.is_dir() => Some(Within::Modules(false)),
                 Within::Worktrees if is.is_dir() => {
-                    Some(Within::GitDir(Owner::Worktree, PathBuf::new()))
+                    let git_dir = Folder::git_dir(child, at.join(&name), Owner::Worktree);
+                    register_git_dir(project, &git_dir.key, &git_dir.at, Owner::Worktree, snap);
+                    folders.push(git_dir);
+                    continue;
                 }
                 Within::Modules(_) | Within::Worktrees | Within::Unknown => None,
                 Within::GitDir(owner, inside) => {
@@ -725,108 +917,115 @@ fn walk_git_dir(project: &Path, top: Folder, budget: &mut Budget, snap: &mut Sna
     }
 }
 
-/// Find every `.git` entry below the checkout except the root one, and walk the git
-/// directories among them ([`walk_git_dir`]): never through a symlink, never into
-/// [`SKIP_DIR_NAMES`] or into `own`, the project's git directory. A folder that cannot be
-/// listed is recorded itself.
+/// Walk the checkout: record every `.git` entry below its top, and hand every folder that is
+/// a git directory ([`is_git_directory`], and every folder named `.git`) to [`walk_git_dir`],
+/// where its key is its place. What lies in it is not walked as a part of the checkout as
+/// well. Never through a symlink, and never into `own`, the project's git directory. A folder
+/// that cannot be listed, or not be asked, is recorded itself.
 ///
-/// A `.git` that is a link or a pointer file is recorded, and the git directory it leads to
-/// is walked as well when it lies in the checkout and is not walked anyway.
+/// A `.git` that is a link or a pointer file is only recorded: the git directory it leads to
+/// is met at its place when it lies in the checkout.
 ///
-/// Pre-order by file name; a directory that does not fit the remaining budget
-/// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
+/// The [`BUILD_DIR_NAMES`] come last, in a walk of their own that also counts what is in the
+/// git directories it meets.
 fn walk_checkout(
-    checkout: &Checkout,
+    project: &Path,
     own: Option<&Path>,
     budget: &mut Budget,
     git_budget: &mut Budget,
+    build_budget: &mut Budget,
     snap: &mut Snapshot,
 ) {
-    let project = checkout.project;
-    let mut pointers = Vec::new();
-    let mut stack = vec![PathBuf::new()];
-    'walk: while let Some(dir) = stack.pop() {
-        let entries = match list_dir_bounded(&project.join(&dir), budget) {
-            Listing::Unreadable if dir.as_os_str().is_empty() => {
-                snap.cut_checkout_walk();
-                break;
-            }
+    let mut last = Vec::new();
+    let top = vec![PathBuf::new()];
+    walk_folders(
+        project,
+        own,
+        top,
+        budget,
+        Some((git_budget, &mut last)),
+        snap,
+    );
+    walk_folders(project, own, last, build_budget, None, snap);
+}
+
+/// One walk of [`walk_checkout`], from the folders `stack`, the last one first. `apart` are the
+/// budget for the git directories it meets and the list for the build folders it leaves out;
+/// without it they are part of this walk.
+///
+/// Pre-order by file name; a directory that does not fit the remaining budget
+/// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
+fn walk_folders(
+    project: &Path,
+    own: Option<&Path>,
+    mut stack: Vec<PathBuf>,
+    budget: &mut Budget,
+    mut apart: Option<(&mut Budget, &mut Vec<PathBuf>)>,
+    snap: &mut Snapshot,
+) {
+    let is_repository = snap.git_dirs.contains_key(PROJECT_AS_REPOSITORY);
+    while let Some(dir) = stack.pop() {
+        let is_top = dir.as_os_str().is_empty();
+        let path = project.join(&dir);
+        let is_git_dir = !is_top
+            && is_git_directory(&path).unwrap_or_else(|_| {
+                snap.git_entries.insert(path_key(&dir), Entry::Other);
+                false
+            });
+        if is_git_dir || dir.file_name().is_some_and(|name| name == ".git") {
+            snap.git_entries.insert(path_key(&dir), Entry::Dir);
+            let top = Folder::git_dir(dir.clone(), dir, Owner::Nested);
+            let budget = match &mut apart {
+                Some((git_budget, _)) => git_budget,
+                None => &mut *budget,
+            };
+            walk_git_dir(project, own, top, budget, snap);
+            continue;
+        }
+        let entries = match list_dir_bounded(&path, budget) {
+            Listing::Unreadable if is_top => return snap.cut(budget),
             Listing::Unreadable => {
                 snap.git_entries.insert(path_key(&dir), Entry::Other);
                 continue;
             }
-            Listing::OverBudget => {
-                snap.cut_checkout_walk();
-                break;
-            }
+            Listing::OverBudget => return snap.cut(budget),
             Listing::Entries(entries) => entries,
         };
         let mut subdirs = Vec::new();
         for ent in entries {
             if !budget.take() {
-                snap.cut_checkout_walk();
-                break 'walk;
+                return snap.cut(budget);
             }
             let name = ent.file_name();
             let child = dir.join(&name);
+            // Walked before, as the project's own or with its folder.
+            if is_top && (name == ".git" || (is_repository && has_a_place(&path_key(&child)))) {
+                continue;
+            }
             let Ok(kind) = ent.file_type() else {
                 snap.git_entries.insert(path_key(&child), Entry::Other);
                 continue;
             };
-            if name == ".git" {
-                if !dir.as_os_str().is_empty() {
-                    snap.git_entries
-                        .insert(path_key(&child), entry_of(&ent.path()));
-                    if kind.is_dir() {
-                        let top = Folder::git_dir(child.clone(), child, Owner::Nested);
-                        walk_git_dir(project, top, git_budget, snap);
-                    } else {
-                        pointers.push(child);
-                    }
-                }
+            let is_own = kind.is_dir() && own == Some(&*child);
+            if name == ".git" && (!kind.is_dir() || is_own) {
+                snap.git_entries
+                    .insert(path_key(&child), entry_of(&ent.path()));
+            }
+            if !kind.is_dir() || is_own {
                 continue;
             }
-            if kind.is_dir()
-                && !SKIP_DIR_NAMES.contains(&&*name.to_string_lossy())
-                && own != Some(&*child)
-            {
-                subdirs.push(child);
+            match &mut apart {
+                Some((_, last)) if is_build_folder(&name.to_string_lossy()) => last.push(child),
+                _ => subdirs.push(child),
             }
         }
         // Reverse name order, so the stack pops the subdirectories ascending.
         stack.extend(subdirs.into_iter().rev());
     }
-    // Last, when it is known what is walked anyway.
-    let mut walked: BTreeSet<PathBuf> = if pointers.is_empty() {
-        BTreeSet::new()
-    } else {
-        real_git_dirs(project, snap).into_keys().collect()
-    };
-    for pointer in pointers {
-        let Some(at) = checkout.git_dir_behind(&pointer) else {
-            continue;
-        };
-        let path = checkout.root.join(&at);
-        if path.ancestors().any(|dir| walked.contains(dir)) || !is_git_directory(&path) {
-            continue;
-        }
-        walked.insert(path);
-        let is_worktree = at
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "worktrees");
-        let owner = if is_worktree {
-            Owner::Worktree
-        } else {
-            Owner::Nested
-        };
-        walk_git_dir(
-            project,
-            Folder::git_dir(pointer, at, owner),
-            git_budget,
-            snap,
-        );
-    }
+}
+
+fn is_build_folder(name: &str) -> bool {
+    BUILD_DIR_NAMES.contains(&name)
 }
 
 /// The git directories of `snap` by their path with every link resolved.
@@ -838,6 +1037,23 @@ fn real_git_dirs<'a>(project: &Path, snap: &'a Snapshot) -> BTreeMap<PathBuf, &'
             Some((path, key.as_str()))
         })
         .collect()
+}
+
+/// The folders with a `.git` that is a pointer file or a link into the checkout, by the path
+/// of what it leads to. The project's own folder is not among them.
+fn pointers(checkout: &Checkout, snap: &Snapshot) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut all: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for (key, entry) in &snap.git_entries {
+        if !is_gitfile_place(key) || !matches!(entry, Entry::File(_) | Entry::Symlink(_)) {
+            continue;
+        }
+        let pointer = key_path(Path::new(""), key);
+        if let Some(at) = checkout.git_dir_behind(&pointer) {
+            let folder = checkout.root.join(pointer.parent().unwrap_or(&pointer));
+            all.entry(checkout.root.join(at)).or_default().push(folder);
+        }
+    }
+    all
 }
 
 /// The checkout and its path with every link resolved.
@@ -928,6 +1144,14 @@ impl<'a> Checkout<'a> {
         target.is_some() && target == repository
     }
 
+    /// Whether the `gitdir` of the worktree directory `git_dir` leads to a file in the project
+    /// that leads back to `git_dir`, both without links: the `.git` of its checkout.
+    fn is_own_gitdir(&self, git_dir: &Path) -> bool {
+        let file = self.pointer_target(&git_dir.join("gitdir"), b"");
+        let back = file.and_then(|file| self.pointer_target(&file, b"gitdir: "));
+        back.is_some() && back == fs::canonicalize(git_dir).ok()
+    }
+
     /// The config of the directory the `commondir` of `git_dir` names, links in the path
     /// resolved, as the findings name it.
     fn lent_config(&self, git_dir: &Path) -> Option<String> {
@@ -974,6 +1198,23 @@ impl<'a> Checkout<'a> {
         (is_free || names_it()).then_some(place)
     }
 
+    /// Whether the absolute `path` leads to a place that is neither the project's folder nor in
+    /// it. The folders above that place are also compared as folders, so another spelling of
+    /// the project's path counts as the same.
+    fn is_outside(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        let (Some(place), Ok(project)) = (resolved(path), id(&self.root)) else {
+            return false;
+        };
+        !place.starts_with(&self.root)
+            && place.ancestors().all(|folder| match id(folder) {
+                Ok(id) => id != project,
+                Err(e) => is_absence(&e),
+            })
+    }
+
     /// [`Self::submodule_place`] for the value git reads from the config of `git_dir`.
     fn submodule_place_in(&self, git_dir: &Path) -> Option<PathBuf> {
         let Some(Ok(text)) = read_config_through_links(&git_dir.join("config")) else {
@@ -985,12 +1226,43 @@ impl<'a> Checkout<'a> {
     }
 }
 
+/// The absolute `path` with every link resolved, as far as it exists. `None` when nobody can say
+/// where it leads: a link leads to nothing or in a circle, a folder that is not there is left
+/// again, or the answer depends on the process that asks, as below `/proc`.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut place = PathBuf::from("/");
+    let mut is_gone = false;
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir if is_gone => return None,
+            Component::ParentDir => {
+                place.pop();
+            }
+            Component::Normal(name) => {
+                place.push(name);
+                match fs::symlink_metadata(&place) {
+                    Ok(_) => place = fs::canonicalize(&place).ok()?,
+                    Err(e) if is_absence(&e) => is_gone = true,
+                    Err(_) => return None,
+                }
+                if ["/proc", "/dev"].iter().any(|top| place.starts_with(top)) {
+                    return None;
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(place)
+}
+
 /// Record the files directly in the folders that the `core.hooksPath` of a repository's
 /// config, or of a file it includes, names: for the repositories whose key `wanted` picks.
 ///
-/// Like git, a relative path starts at the checkout of the repository. A folder outside the
-/// project and a `~` path are not read, and one in a git directory is walked with that. A
-/// link on the way is recorded, and so is a folder that cannot be listed.
+/// Like git, a relative path starts at the checkout of the repository: at the folder of every
+/// `.git` that leads to it, and at the repository itself when it has another name. A folder
+/// outside the project and a `~` path are not read, and one in a git directory is walked with
+/// that. A link on the way is recorded, and so is a folder that cannot be listed.
 fn record_hook_folders(
     checkout: &Checkout,
     wanted: impl Fn(&str) -> bool,
@@ -998,6 +1270,7 @@ fn record_hook_folders(
     snap: &mut Snapshot,
 ) {
     let mut folders = BTreeSet::new();
+    let mut known = None;
     for (key, dir) in snap.git_dirs.iter().filter(|(key, _)| wanted(key)) {
         let git_dir = snap.path_of(checkout.project, key);
         let mut values = Vec::new();
@@ -1005,36 +1278,47 @@ fn record_hook_folders(
         if values.is_empty() {
             continue;
         }
-        let place = match dir.owner {
-            Owner::Project => Some(checkout.root.clone()),
-            Owner::Nested => checkout
-                .root
-                .join(key_path(Path::new(""), key))
-                .parent()
-                .map(Path::to_path_buf),
-            Owner::Submodule => checkout.submodule_place_in(&git_dir),
-            Owner::Worktree => None,
+        let places: Vec<PathBuf> = match dir.owner {
+            Owner::Project => vec![checkout.root.clone()],
+            Owner::Nested => {
+                let at = checkout.root.join(key_path(Path::new(""), key));
+                let mut places = known
+                    .get_or_insert_with(|| pointers(checkout, snap))
+                    .get(&normalize(&at))
+                    .cloned()
+                    .unwrap_or_default();
+                places.push(match at.parent() {
+                    Some(above) if base_name(key) == ".git" => above.to_path_buf(),
+                    _ => at,
+                });
+                places
+            }
+            Owner::Submodule => checkout.submodule_place_in(&git_dir).into_iter().collect(),
+            Owner::Worktree => Vec::new(),
         };
-        let Some(place) = place else { continue };
-        for value in values {
-            let path = normalize(&place.join(value));
-            let inside = [checkout.root.as_path(), checkout.project]
+        let named = values
+            .iter()
+            .flat_map(|value| places.iter().map(move |place| place.join(value)));
+        folders.extend(named.filter_map(|path| {
+            let path = normalize(&path);
+            [checkout.root.as_path(), checkout.project]
                 .iter()
-                .find_map(|root| path.strip_prefix(root).ok().map(Path::to_path_buf));
-            folders.extend(inside);
-        }
+                .find_map(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
+        }));
     }
     if folders.is_empty() {
         return;
     }
-    let git_dirs: BTreeSet<PathBuf> = real_git_dirs(checkout.project, snap).into_keys().collect();
+    let mut git_dirs: BTreeSet<PathBuf> =
+        real_git_dirs(checkout.project, snap).into_keys().collect();
+    git_dirs.remove(&checkout.root);
     for folder in folders {
         record_hook_folder(checkout, &git_dirs, &folder, budget, snap);
     }
 }
 
 /// [`record_hook_folders`] for one folder, relative to the checkout. What lies in one of
-/// `git_dirs` was walked with that.
+/// `git_dirs`, or has a place in the project's folder as one, was walked with that.
 fn record_hook_folder(
     checkout: &Checkout,
     git_dirs: &BTreeSet<PathBuf>,
@@ -1053,7 +1337,8 @@ fn record_hook_folder(
     let Ok(path) = fs::canonicalize(checkout.root.join(folder)) else {
         return;
     };
-    let is_walked = path.ancestors().any(|dir| git_dirs.contains(dir));
+    let is_walked = path.ancestors().any(|dir| git_dirs.contains(dir))
+        || snap.in_git_dir(&path_key(folder)).is_some();
     if is_walked || !path.starts_with(&checkout.root) || !path.is_dir() {
         return;
     }
@@ -1062,12 +1347,12 @@ fn record_hook_folder(
             snap.files.insert(path_key(folder), Entry::Other);
             return;
         }
-        Listing::OverBudget => return snap.cut_checkout_walk(),
+        Listing::OverBudget => return snap.cut(budget),
         Listing::Entries(entries) => entries,
     };
     for ent in entries {
         if !budget.take() {
-            return snap.cut_checkout_walk();
+            return snap.cut(budget);
         }
         let name = ent.file_name();
         let is_dir = ent.file_type().is_ok_and(|kind| kind.is_dir());
@@ -1123,9 +1408,8 @@ fn config_paths(snap: &Snapshot) -> Vec<String> {
         paths.push(".git/config".to_owned());
     }
     paths.extend(
-        snap.git_entries
-            .iter()
-            .filter(|(_, entry)| **entry != Entry::Absent)
+        snap.entries()
+            .filter(|(path, entry)| **entry != Entry::Absent && *path != ".git/config")
             .filter(|(path, _)| snap.in_git_dir(path).is_some_and(|at| is_config(at.inside)))
             .map(|(path, _)| path.clone()),
     );
@@ -1231,18 +1515,15 @@ fn behind_link(link: &Path) -> (PathBuf, Entry) {
 pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
     let mut snap = Snapshot::new();
     let checkout = Checkout::new(project);
-    let mut git_budget = Budget::new(limit);
-    let mut budget = Budget::new(limit);
+    let mut git_budget = Budget::new(Walk::GitDirs, limit);
+    let mut budget = Budget::new(Walk::Checkout, limit);
+    let mut build_budget = Budget::new(Walk::BuildFolders, limit);
     snap.git_entries
         .insert(".git".to_owned(), entry_of(&project.join(".git")));
     let own = checkout.own_git_dir();
     if let Some(at) = &own {
-        walk_git_dir(
-            project,
-            Folder::git_dir(PathBuf::from(".git"), at.clone(), Owner::Project),
-            &mut git_budget,
-            &mut snap,
-        );
+        let top = Folder::git_dir(PathBuf::from(".git"), at.clone(), Owner::Project);
+        walk_git_dir(project, Some(at), top, &mut git_budget, &mut snap);
     }
     for rel in TRACKED_FILES {
         let entry = entry_of(&snap.path_of(project, rel));
@@ -1251,18 +1532,28 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
     for rel in TRACKED_DIRS {
         walk_tracked_dir(project, rel, &mut budget, &mut snap);
     }
-    if is_git_directory(project) {
-        snap.git_entries
-            .insert(PROJECT_AS_REPOSITORY.to_owned(), Entry::Dir);
+    match is_git_directory(project) {
+        Ok(false) => {}
+        Ok(true) => {
+            snap.git_entries
+                .insert(PROJECT_AS_REPOSITORY.to_owned(), Entry::Dir);
+            let top = Folder::git_dir(PathBuf::new(), PathBuf::new(), Owner::Nested);
+            walk_git_dir(project, own.as_deref(), top, &mut git_budget, &mut snap);
+        }
+        Err(_) => {
+            snap.git_entries
+                .insert(PROJECT_AS_REPOSITORY.to_owned(), Entry::Other);
+        }
     }
     // Before the walk of the checkout, which may use up the budget.
     record_hook_folders(&checkout, is_below_own_git_dir, &mut budget, &mut snap);
     if !snap.checkout_truncated {
         walk_checkout(
-            &checkout,
+            project,
             own.as_deref(),
             &mut budget,
             &mut git_budget,
+            &mut build_budget,
             &mut snap,
         );
         record_hook_folders(
@@ -1585,14 +1876,13 @@ fn diff(base: &BTreeMap<String, Entry>, now: &BTreeMap<String, Entry>) -> Vec<(S
         .collect()
 }
 
-fn generic(path: &str, change: Change) -> Finding {
-    Finding {
-        path: path.to_owned(),
-        kind: match change {
+impl From<Change> for FindingKind {
+    fn from(change: Change) -> FindingKind {
+        match change {
             Change::Created => FindingKind::Created,
             Change::Removed => FindingKind::Removed,
             Change::Changed => FindingKind::Changed,
-        },
+        }
     }
 }
 
@@ -1681,50 +1971,68 @@ struct Judge<'a> {
     now: &'a Snapshot,
     /// The git directories there are now.
     git_dirs: BTreeMap<PathBuf, &'a str>,
-    /// Those of them that a `.git` leads to from elsewhere. Their path has no `.git` in it,
-    /// so git would write files of a commit into them.
+    /// Those of them that a `.git` leads to from elsewhere. Their path may have no `.git` in
+    /// it, and then git would write files of a commit into them.
     stores: BTreeSet<PathBuf>,
     /// The entry that is looked at.
     at: String,
     out: Vec<Found>,
     /// The configs whose keys are still to be read, each with the entry that is the reason.
     trees: Vec<(String, String)>,
+    /// The repositories in linked worktrees that are copies, see [`Self::is_a_copy`].
+    copies: BTreeSet<&'a str>,
 }
 
 impl<'a> Judge<'a> {
     fn new(base: Option<&'a Snapshot>, now: &'a Snapshot, project: &'a Path) -> Judge<'a> {
         let git_dirs = real_git_dirs(project, now);
-        let is_store = |key: &str| base_name(key) == ".git" && now.git_dirs[key].at.is_some();
-        Judge {
-            checkout: Checkout::new(project),
+        let checkout = Checkout::new(project);
+        let pointers = pointers(&checkout, now);
+        let mut judge = Judge {
+            checkout,
             base,
             now,
             stores: git_dirs
                 .iter()
-                .filter(|(_, key)| is_store(key))
+                .filter(|(path, key)| {
+                    now.git_dirs[**key].at.is_some() || pointers.contains_key(*path)
+                })
                 .map(|(path, _)| path.clone())
                 .collect(),
             git_dirs,
             at: String::new(),
             out: Vec::new(),
             trees: Vec::new(),
+            copies: BTreeSet::new(),
+        };
+        if let Some(base) = base {
+            judge.copies = now
+                .git_dirs
+                .iter()
+                .filter(|(key, dir)| {
+                    dir.owner == Owner::Nested
+                        && base.entry(key).is_none()
+                        && judge.is_a_copy(base, key)
+                })
+                .map(|(key, _)| key.as_str())
+                .collect();
         }
+        judge
     }
 
     fn push(&mut self, path: &str, kind: FindingKind) {
-        self.push_finding(Finding {
+        let finding = Finding {
             path: path.to_owned(),
             kind,
-        });
+            // What is below `.git` is read by its path also when that leads out of the checkout.
+            in_git_dir: self.place(path).is_some() || is_below_own_git_dir(path),
+        };
+        let entry = self.at.clone();
+        self.out.push(Found { finding, entry });
     }
 
     fn push_change(&mut self, path: &str, change: Change) {
-        self.push_finding(generic(path, change));
-    }
-
-    fn push_finding(&mut self, finding: Finding) {
-        let entry = self.at.clone();
-        self.out.push(Found { finding, entry });
+        self.push(path, change.into());
     }
 
     /// Read the keys of the config `rel` later.
@@ -1752,31 +2060,42 @@ impl<'a> Judge<'a> {
 
     // ------------------------------------------------ what the baseline had
 
-    /// [`diff`], with every path that `now` lacks looked at once more, see
-    /// [`Self::look_again`].
+    /// [`diff`] of one map of the two snapshots, with every path that `now` lacks looked at
+    /// once more, see [`Self::look_again`]. `others` are the other map of each: what is in the
+    /// tracked files of one and in a git directory of the other is compared all the same.
     fn changes(
         &self,
         base: &BTreeMap<String, Entry>,
         now: &BTreeMap<String, Entry>,
+        others: [&BTreeMap<String, Entry>; 2],
     ) -> Vec<(String, Change)> {
-        diff(base, now)
-            .into_iter()
-            .filter_map(|(path, change)| {
-                let change = match change {
-                    Change::Removed => self.look_again(&path, &base[&path])?,
-                    other => other,
-                };
-                Some((path, change))
-            })
-            .collect()
+        let [was, is] = others
+            .map(|map| move |path: &str| map.get(path).filter(|entry| **entry != Entry::Absent));
+        let mut all = Vec::new();
+        for (path, change) in diff(base, now) {
+            let change = match change {
+                // Compared with that map.
+                Change::Removed if is(&path).is_some() => None,
+                Change::Removed => self.look_again(&path, &base[&path]),
+                Change::Created => match was(&path) {
+                    Some(entry) if *entry == now[&path] => None,
+                    Some(_) => Some(Change::Changed),
+                    None => Some(change),
+                },
+                Change::Changed => Some(change),
+            };
+            all.extend(change.map(|change| (path, change)));
+        }
+        all
     }
 
     /// What became of an entry that the baseline had and no walk met now, or `None` when
     /// that is no change.
     ///
-    /// Only what is not there any more is [`Change::Removed`]. What is still there and the
-    /// same counts only where a walk had a reason to miss it, and what is plain data now is
-    /// not recorded. Anything else is out of a walk's reach, and so [`Change::Changed`].
+    /// Only what is not there any more is [`Change::Removed`], and what lay in a repository
+    /// that is none any more. What is still there and the same counts only where a walk had a
+    /// reason to miss it, and what is plain data now is not recorded. Anything else is out of
+    /// a walk's reach, and so [`Change::Changed`].
     fn look_again(&self, key: &str, was: &Entry) -> Option<Change> {
         let path = match key.strip_prefix("include:") {
             Some(included) => key_path(self.checkout.project, included),
@@ -1786,8 +2105,19 @@ impl<'a> Judge<'a> {
             Ok(_) if self.may_be_missed(key) && *was == entry_of(&path) => None,
             Ok(meta) if self.is_plain_now(key, was, &meta) => None,
             Err(e) if is_absence(&e) => Some(Change::Removed),
+            _ if self.was_in_a_repository(key) => Some(Change::Removed),
             _ => Some(Change::Changed),
         }
+    }
+
+    /// Whether `key` lay in a repository of the checkout that is an ordinary folder now, so
+    /// that nothing in it means anything to git.
+    fn was_in_a_repository(&self, key: &str) -> bool {
+        self.now.in_git_dir(key).is_none()
+            && self.place(key).is_some_and(|place| {
+                base_name(place.key) != ".git"
+                    && is_git_directory(&self.path_of(place.key)).is_ok_and(|is| !is)
+            })
     }
 
     /// Whether the walks can miss `key` although it is there: it is not found by a walk, the
@@ -1831,6 +2161,92 @@ impl<'a> Judge<'a> {
             Some(is_plain) => is_plain && !self.is_behind_a_link(key),
             None => *was == Entry::Other && meta.is_dir(),
         }
+    }
+
+    /// Whether a baseline that does not cover [`Snapshot::every_folder`] would hold `path`,
+    /// which is there now as `entry`.
+    ///
+    /// It looked at the project's own git directory, at the repositories in a folder named
+    /// `.git`, at what such a one leads to, and at the files below the [`TRACKED_DIRS`], but
+    /// at nothing in the [`BUILD_DIR_NAMES`]. It did not know a folder it could list but not
+    /// ask from any other one.
+    fn was_looked_at(&self, base: &Snapshot, path: &str, entry: &Entry) -> bool {
+        if path.starts_with("include:") || is_below_own_git_dir(path) {
+            return true;
+        }
+        if path == PROJECT_AS_REPOSITORY || (in_tracked_dir(path) && *entry != Entry::Dir) {
+            return true;
+        }
+        let folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+        let mut is_in_a_build_folder = false;
+        for folder in folders.chain([path]) {
+            if self.now.git_dirs.contains_key(folder) {
+                return base.git_dirs.contains_key(folder)
+                    || (base_name(folder) == ".git" && !is_in_a_build_folder);
+            }
+            is_in_a_build_folder |= is_build_folder(base_name(folder));
+        }
+        let is_in_the_project_s_folder = self.now.in_git_dir(path).is_some();
+        let is_listed = || *entry == Entry::Other && fs::read_dir(self.path_of(path)).is_ok();
+        !is_in_a_build_folder && !is_in_the_project_s_folder && !is_listed()
+    }
+
+    // ------------------------------------------------ copies in a linked worktree
+
+    /// Whether the repository `key` is one that git checked out in a linked worktree of the
+    /// project because the project tracks its files: the baseline has a repository at the same
+    /// place of the project's folder, every recorded entry of this one is there the same, and
+    /// no config in it has a key that runs a program.
+    ///
+    /// git tracks nothing below a `.git`, so one with that name in its path is no copy.
+    fn is_a_copy(&self, base: &Snapshot, key: &str) -> bool {
+        let Some(folder) = folders_above(key).find(|folder| self.is_a_worktree(folder)) else {
+            return false;
+        };
+        let place = &key[folder.len() + 1..];
+        let is_git = |name: &str| name.eq_ignore_ascii_case(".git");
+        if place.split('/').any(is_git) || !base.git_dirs.contains_key(place) {
+            return false;
+        }
+        let below = format!("{key}/");
+        let is_in = |path: &str| path == key || path.starts_with(&below);
+        let is_the_same = |path: &str, entry: &Entry| {
+            base.entry(&format!("{place}{}", &path[key.len()..])) == Some(entry)
+        };
+        let runs_nothing = |config: &String| {
+            let text = read_config(&self.path_of(config));
+            text.is_some_and(|text| text.is_ok_and(|text| exec_keys_in(&text).is_empty()))
+        };
+        self.now
+            .entries()
+            .filter(|(path, _)| is_in(path))
+            .all(|(path, entry)| is_the_same(path, entry))
+            && config_paths(self.now)
+                .iter()
+                .filter(|path| is_in(path))
+                .all(runs_nothing)
+    }
+
+    /// Whether `folder` is the checkout of a linked worktree of the project.
+    fn is_a_worktree(&self, folder: &str) -> bool {
+        let file = format!("{folder}/.git");
+        if !matches!(self.now.git_entries.get(&file), Some(Entry::File(_))) {
+            return false;
+        }
+        let target = self
+            .checkout
+            .pointer_target(&self.path_of(&file), b"gitdir: ");
+        let repository = target.as_deref().and_then(Path::parent);
+        let repository = repository.and_then(Path::parent);
+        repository.is_some_and(|dir| self.git_dirs.get(dir) == Some(&".git"))
+            && self.is_own_gitfile(&file)
+    }
+
+    /// Whether `path` is one of the [`Self::copies`] or lies in one.
+    fn is_in_a_copy(&self, path: &str) -> bool {
+        !self.copies.is_empty()
+            && (self.copies.contains(path)
+                || folders_above(path).any(|folder| self.copies.contains(folder)))
     }
 
     // ------------------------------------------------ pointers
@@ -1925,16 +2341,13 @@ impl<'a> Judge<'a> {
         if path == ".git" {
             return self.push(path, FindingKind::WorktreePointer);
         }
-        if path == PROJECT_AS_REPOSITORY {
-            if is_there {
-                self.push(path, FindingKind::NestedGit);
-            }
-            return;
-        }
         let place = self
             .place(path)
             .map(|place| (place.owner, place.key.to_owned(), place.inside.to_owned()));
         match place {
+            Some((Owner::Nested, _, inside)) if inside.is_empty() && !is_gitfile_place(path) => {
+                self.change_of_a_repository(path, change);
+            }
             Some((Owner::Worktree, _, inside)) if inside.is_empty() && !is_gitfile_place(path) => {
                 if is_there {
                     self.push(path, FindingKind::WorktreePointer);
@@ -1957,6 +2370,26 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// [`Self::entry_change`] for the folder `path`, which is a repository of any name, or was
+    /// one. In another git directory it is also an entry of that one.
+    fn change_of_a_repository(&mut self, path: &str, change: Change) {
+        let is_there = change != Change::Removed;
+        let is_plain = self.now.around(path).map(|place| {
+            let inside = key_path(Path::new(""), place.inside);
+            plain::is_plain(&self.path_of(place.key), place.owner.kind(), &inside)
+        });
+        if !is_there && path != PROJECT_AS_REPOSITORY || is_plain == Some(false) {
+            self.push_change(path, change);
+        }
+        let had = |base: &Snapshot| {
+            let known = base.git_dirs.get(path).map(|dir| dir.owner);
+            matches!(known, Some(Owner::Submodule | Owner::Worktree))
+        };
+        if is_there && !self.base.is_some_and(had) {
+            self.push(path, FindingKind::NestedGit);
+        }
+    }
+
     /// [`Self::entry_change`] for the entry at `inside` of the git directory `git_dir`.
     fn change_in_git_dir(
         &mut self,
@@ -1975,7 +2408,9 @@ impl<'a> Judge<'a> {
                 }
             }
             (Owner::Worktree, "gitdir") => {
-                if is_there && !(is_new && names_a_gitfile(&self.path_of(path))) {
+                // git writes the new place of a worktree that was moved.
+                let is_own = || is_new || self.checkout.is_own_gitdir(&self.path_of(git_dir));
+                if is_there && !(names_a_gitfile(&self.path_of(path)) && is_own()) {
                     self.push(path, FindingKind::WorktreePointer);
                 }
             }
@@ -2006,16 +2441,104 @@ impl<'a> Judge<'a> {
             _ => return self.push_change(path, Change::Created),
         };
         let place = self.place(path);
-        let others: Vec<String> = parse_config(&text)
+        let git_dir = place.as_ref().map(|place| self.path_of(place.key));
+        let keys = parse_config(&text);
+        let others: Vec<String> = keys
             .iter()
             .filter(|key| {
-                !plain::is_plain_key(key) && !self.is_own_worktree_key(place.as_ref(), key)
+                if self.is_own_worktree_key(place.as_ref(), key) {
+                    return false;
+                }
+                !plain::is_plain_key(key)
+                    || self.leads_into_the_project(git_dir.as_deref(), &keys, key)
             })
             .map(ConfigKey::full)
             .collect();
         for key in others {
             self.push(path, FindingKind::GitConfigKey(key));
         }
+    }
+
+    /// Whether `key` of `keys`, the config of a new submodule or worktree at `git_dir`, makes
+    /// git send to or fetch from a place in the project.
+    ///
+    /// Such a place is plain in one case: when it is the address of a submodule in the
+    /// project's own config, from where git copies it. That config is compared itself, and
+    /// `.gitmodules` is a tracked file and not asked.
+    fn leads_into_the_project(
+        &self,
+        git_dir: Option<&Path>,
+        keys: &[ConfigKey],
+        key: &ConfigKey,
+    ) -> bool {
+        let is_remote = |name: &str| {
+            keys.iter().any(|key| {
+                (key.section.as_str(), key.name.as_str()) == ("remote", "url")
+                    && key.sub.as_deref() == Some(name)
+                    && !key.value.is_empty()
+            })
+        };
+        let mut addresses = Vec::new();
+        match (key.section.as_str(), key.name.as_str()) {
+            ("remote", "url") if self.is_address_of_a_submodule(&key.value) => {}
+            ("remote", "url" | "pushurl") | ("branch", "remote" | "pushremote") => {
+                let is_judged_there =
+                    key.section == "branch" && (key.value == "." || is_remote(&key.value));
+                if !is_judged_there {
+                    addresses.extend([without_comment(&key.value), &key.value]);
+                }
+            }
+            _ => {}
+        }
+        // git takes the name of a remote without an address for one.
+        let name = key.sub.as_deref().unwrap_or_default();
+        if key.section == "remote" && key.name != "url" && !is_remote(name) {
+            addresses.push(name);
+        }
+        addresses
+            .into_iter()
+            .any(|text| !text.is_empty() && !self.is_elsewhere(git_dir, text))
+    }
+
+    /// Whether `text` is, to the letter, the address of a submodule in the project's own config.
+    fn is_address_of_a_submodule(&self, text: &str) -> bool {
+        let Some(Ok(config)) = read_config(&self.path_of(".git/config")) else {
+            return false;
+        };
+        parse_config(&config).iter().any(|key| {
+            (key.section.as_str(), key.name.as_str()) == ("submodule", "url")
+                && key.sub.is_some()
+                && key.value == text
+        })
+    }
+
+    /// Whether the address `text` leads to a server or to a path outside the project, however
+    /// git opens it: from the folder of the submodule or from its git directory, and also with
+    /// the ending `.git`. What cannot be resolved is not known to.
+    fn is_elsewhere(&self, git_dir: Option<&Path>, text: &str) -> bool {
+        let path = match plain::address(text) {
+            plain::Address::Server => return true,
+            plain::Address::Unclear => return false,
+            plain::Address::Path(path) => path,
+        };
+        let starts = if path.is_absolute() {
+            vec![PathBuf::new()]
+        } else {
+            let folder = git_dir.and_then(|dir| self.checkout.submodule_place_in(dir));
+            let (Some(git_dir), Some(folder)) = (git_dir, folder) else {
+                return false;
+            };
+            vec![folder, git_dir.to_path_buf()]
+        };
+        // Without a slash at the end.
+        let path: PathBuf = path.components().collect();
+        let mut with_ending = path.clone().into_os_string();
+        with_ending.push(".git");
+        let both = [path, PathBuf::from(with_ending)];
+        starts
+            .iter()
+            .flat_map(|start| both.iter().map(move |path| start.join(path)))
+            .all(|path| self.checkout.is_outside(&path))
     }
 
     // ------------------------------------------------ without a baseline
@@ -2057,12 +2580,7 @@ impl<'a> Judge<'a> {
                 owner: Owner::Worktree,
                 ..
             }) => matches!(entry, Entry::Dir) || is_unread(),
-            Some(InGitDir {
-                inside: "",
-                owner: Owner::Submodule,
-                ..
-            }) => is_unread(),
-            Some(InGitDir { inside: "", .. }) => false,
+            Some(InGitDir { inside: "", .. }) => is_unread(),
             Some(InGitDir {
                 inside: "commondir",
                 owner,
@@ -2185,15 +2703,16 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
     }
 }
 
-/// The configs that git would read although no entry of `now` is about them: that of the
-/// checkout when it has the layout of a repository itself, and that of every directory which
-/// a `commondir` names that belongs nowhere or leaves the checkout.
+/// The configs whose keys are listed until the owner accepts them, also when they were there
+/// at launch: that of the project's folder when it is a git directory itself, and that of
+/// every directory which a `commondir` names that belongs nowhere or leaves the checkout, about
+/// which no entry of `now` may be.
 fn standing_configs(checkout: &Checkout, now: &Snapshot) -> BTreeSet<String> {
     let mut configs = BTreeSet::new();
     if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
         configs.insert("config".to_owned());
     }
-    for path in now.git_entries.keys() {
+    for (path, _) in now.entries() {
         let Some(place) = now.in_git_dir(path) else {
             continue;
         };
@@ -2236,8 +2755,9 @@ fn config_digest(project: &Path, now: &Snapshot, rel: &str) -> String {
 /// With a baseline: every path whose entry differs, and the exec keys of every
 /// git config that is new or changed. In a git directory only what is not plain data has an
 /// entry. Without a baseline: strict mode, every git config found is scanned and every
-/// pointer that leaves the checkout's own `.git` is a finding. A baseline of version 1 is
-/// compared as far as it goes ([`recorded_by_version_1`]). Sorted by path, then kind.
+/// pointer that leaves the checkout's own `.git` is a finding. An older baseline is compared as
+/// far as it looked ([`Judge::was_looked_at`], [`recorded_by_version_1`]), and the rest is
+/// judged as without one. Sorted by path, then kind.
 pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Finding> {
     let found = found(baseline, now, project).into_iter();
     let mut out: Vec<Finding> = found.map(|found| found.finding).collect();
@@ -2253,7 +2773,7 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
         // A checkout that was too large for the same walk at launch is not a change the
         // driver made, so it does not park every push of the project behind
         // `--ack-planted`; with no baseline (strict mode) it still does.
-        let before = baseline.map_or([false; 2], Snapshot::cuts);
+        let before = baseline.map_or([false; 3], Snapshot::cuts);
         let is_new = now
             .cuts()
             .iter()
@@ -2270,12 +2790,13 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
     match baseline {
         Some(base) => {
             let is_old = base.version == 1;
-            let is_unrecorded = |path: &str, change: Change| {
-                is_old
+            let is_unrecorded = |judge: &Judge, path: &str, change: Change| {
+                !base.every_folder
                     && change == Change::Created
-                    && now
-                        .entry(path)
-                        .is_some_and(|entry| !recorded_by_version_1(base, now, path, entry))
+                    && now.entry(path).is_some_and(|entry| {
+                        !judge.was_looked_at(base, path, entry)
+                            || (is_old && !recorded_by_version_1(base, now, path, entry))
+                    })
             };
             let (was, is) = if is_old {
                 let is_recorded_sample = |path: &str, entry: &Entry| {
@@ -2289,24 +2810,36 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
             } else {
                 (Cow::Borrowed(&base.files), Cow::Borrowed(&now.files))
             };
-            for (path, change) in judge.changes(&was, &is) {
+            let others = [&base.git_entries, &now.git_entries];
+            for (path, change) in judge.changes(&was, &is, others) {
+                if change == Change::Created && judge.is_in_a_copy(&path) {
+                    continue;
+                }
                 judge.at.clone_from(&path);
-                if path == ".git/config" && change != Change::Removed {
+                let place = now.in_git_dir(&path);
+                let is_config = place.as_ref().is_some_and(|place| is_config(place.inside));
+                if (path == ".git/config" || is_config) && change != Change::Removed {
                     judge.read_later(&path);
                 }
-                if is_unrecorded(&path, change) {
+                if is_unrecorded(&judge, &path, change) {
                     continue;
                 }
                 judge.push_change(&path, change);
+                if place.is_some_and(|place| place.inside.is_empty() && place.key != ".git") {
+                    judge.push(&path, FindingKind::NestedGit);
+                }
             }
             let unread = judge.unread_links(base);
-            for (path, change) in judge.changes(&base.git_entries, &now.git_entries) {
-                if unread.contains(path.as_str()) {
+            for (path, change) in judge.changes(&base.git_entries, &now.git_entries, [&*was, &*is])
+            {
+                if unread.contains(path.as_str())
+                    || (change == Change::Created && judge.is_in_a_copy(&path))
+                {
                     continue;
                 }
                 judge.at.clone_from(&path);
                 let place = now.in_git_dir(&path).map(|place| place.inside.to_owned());
-                if is_unrecorded(&path, change) && place.as_deref() != Some("commondir") {
+                if is_unrecorded(&judge, &path, change) && place.as_deref() != Some("commondir") {
                     if place.as_deref().is_some_and(is_config) {
                         judge.read_later(&path);
                     } else if judge.is_strict_pointer(&path, &now.git_entries[&path]) {
@@ -2320,7 +2853,7 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
         None => {
             let configs = config_paths(now).into_iter();
             judge.trees.extend(configs.map(|path| (path.clone(), path)));
-            for (path, entry) in &now.git_entries {
+            for (path, entry) in now.entries() {
                 judge.at.clone_from(path);
                 if judge.is_strict_pointer(path, entry) {
                     judge.push(path, FindingKind::WorktreePointer);
@@ -2400,7 +2933,8 @@ pub fn load_baseline(state_dir: &Path) -> io::Result<Option<Snapshot>> {
     };
     Ok(serde_json::from_slice::<Snapshot>(&bytes)
         .ok()
-        .filter(|s| matches!(s.version, 1 | Snapshot::VERSION)))
+        .filter(|s| matches!(s.version, 1 | Snapshot::VERSION))
+        .map(|snap| snap.named_by_place(&mut BTreeSet::new())))
 }
 
 /// The findings as at most [`MAX_RECORDED`] lines; when there are more, the last
@@ -2425,6 +2959,15 @@ mod tests {
         fs::write(path, text).expect("write");
     }
 
+    /// A finding about a path in a git directory.
+    fn in_git_dir(path: &str, kind: FindingKind) -> Finding {
+        Finding {
+            path: path.to_owned(),
+            kind,
+            in_git_dir: true,
+        }
+    }
+
     #[test]
     fn exec_keys_cover_the_core_d22_list() {
         let text = "[core]\n\tfsmonitor = x\n\thooksPath = /h\n[alias]\n\tst = status\n[user]\n\tname = a\n";
@@ -2447,10 +2990,10 @@ mod tests {
         let now = snapshot(dir.path());
         let found = findings(Some(&base), &now, dir.path());
         assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
-        assert!(found.contains(&Finding {
-            path: ".git/config".to_owned(),
-            kind: FindingKind::GitConfigKey("core.fsmonitor".to_owned())
-        }));
+        assert!(found.contains(&in_git_dir(
+            ".git/config",
+            FindingKind::GitConfigKey("core.fsmonitor".to_owned())
+        )));
         assert!(found.iter().any(|f| f.kind == FindingKind::Changed));
     }
 
@@ -2459,13 +3002,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         write(dir.path(), ".git/config", "[core]\n\tfsmonitor = x\n");
         let found = findings(None, &snapshot(dir.path()), dir.path());
-        assert_eq!(
-            found,
-            [Finding {
-                path: ".git/config".to_owned(),
-                kind: FindingKind::GitConfigKey("core.fsmonitor".to_owned())
-            }]
-        );
+        let kind = FindingKind::GitConfigKey("core.fsmonitor".to_owned());
+        assert_eq!(found, [in_git_dir(".git/config", kind)]);
     }
 
     #[test]
@@ -2482,13 +3020,8 @@ mod tests {
         fs::create_dir_all(dir.path().join(".git")).expect("dirs");
         fs::write(dir.path().join(".git/config"), bytes).expect("write");
         let found = findings(None, &snapshot(dir.path()), dir.path());
-        assert_eq!(
-            found,
-            [Finding {
-                path: ".git/config".to_owned(),
-                kind: FindingKind::GitConfigKey("core.fsmonitor".to_owned())
-            }]
-        );
+        let kind = FindingKind::GitConfigKey("core.fsmonitor".to_owned());
+        assert_eq!(found, [in_git_dir(".git/config", kind)]);
     }
 
     #[test]
@@ -2789,20 +3322,106 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_git_under_a_skipped_directory_is_not_walked() {
-        let dir = fixture();
-        let base = snapshot(dir.path());
-        write(
-            dir.path(),
-            "target/x/.git/config",
-            "[core]\n\tfsmonitor = x\n",
-        );
-        write(
-            dir.path(),
-            "node_modules/y/.git/config",
-            "[core]\n\tfsmonitor = x\n",
-        );
-        assert!(findings(Some(&base), &snapshot(dir.path()), dir.path()).is_empty());
+    fn a_repository_in_a_build_or_dependency_folder_is_found_like_any_other() {
+        for name in BUILD_DIR_NAMES {
+            for at in [
+                format!("{name}/x/.git"),
+                format!("{name}/x.git"),
+                format!("a/{name}/b/{name}/x"),
+                (*name).to_owned(),
+            ] {
+                let dir = fixture();
+                let p = dir.path();
+                if at != *name {
+                    write(p, &format!("{name}/some/file"), "x");
+                }
+                let base = snapshot(p);
+                write_git_dir(p, &at, WITH_KEY);
+                let key = format!("git-config-key:core.fsmonitor {at}/config");
+                assert_eq!(
+                    blocking(&base, p),
+                    [
+                        vec![
+                            format!("nested-git {at}"),
+                            format!("created {at}/config"),
+                            key.clone(),
+                        ],
+                        vec![key],
+                    ]
+                );
+                // One the baseline has.
+                let base = snapshot(p);
+                assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), [""; 0]);
+                write(p, &format!("{at}/hooks/update"), "#!/bin/sh\n");
+                write(p, &format!("other/{name}/file"), "x");
+                let created = format!("created {at}/hooks/update");
+                assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), [created]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_folder_that_cannot_be_listed_is_a_finding() {
+        for at in ["target", "a/node_modules/b"] {
+            let dir = fixture();
+            let p = dir.path();
+            write(p, &format!("{at}/x"), "x");
+            let base = snapshot(p);
+            let mode = |mode| {
+                fs::set_permissions(p.join(at), fs::Permissions::from_mode(mode)).expect("mode");
+            };
+            mode(0o311);
+            let is_closed = fs::read_dir(p.join(at)).is_err();
+            let found = kinds(&findings(Some(&base), &snapshot(p), p));
+            let closed = snapshot(p);
+            let as_at_launch = kinds(&findings(Some(&closed), &snapshot(p), p));
+            let older = kinds(&findings(Some(&as_older(closed)), &snapshot(p), p));
+            mode(0o755);
+            if is_closed {
+                assert_eq!(found, [format!("unreadable {at}")]);
+                assert_eq!(as_at_launch, [""; 0]);
+                assert_eq!(older, [""; 0], "an older baseline did not look there");
+            }
+        }
+    }
+
+    #[test]
+    fn each_walk_has_a_limit_of_its_own() {
+        const LIMIT: usize = 30;
+        // In the folder that comes first by its name, and in a git directory there.
+        for flood in ["a/target/x", "a/target/x.git/objects/0a"] {
+            let dir = fixture();
+            let p = dir.path();
+            if flood.contains(".git") {
+                write_git_dir(p, "a/target/x.git", PLAIN);
+            }
+            write_git_dir(p, "z/nested/.git", PLAIN);
+            write_git_dir(p, "z/x.git", PLAIN);
+            let base = snapshot_with_limit(p, LIMIT);
+            assert_eq!(base.cuts(), [false; 3]);
+            for n in 0..2 * LIMIT {
+                write(p, &format!("{flood}/f{n}"), "x");
+            }
+            let cut = snapshot_with_limit(p, LIMIT);
+            assert_eq!(cut.cuts(), [false, false, true]);
+            assert!(cut.truncated);
+            let mut whole = cut.clone();
+            (whole.truncated, whole.build_truncated) = (false, false);
+            for snap in [&base, &whole] {
+                let others = |key: &&String| !key.starts_with("a/target");
+                let seen: Vec<&String> = snap.git_entries.keys().filter(others).collect();
+                let want: Vec<&String> = base.git_entries.keys().filter(others).collect();
+                assert_eq!(seen, want, "the other walks are whole");
+            }
+            for (baseline, line) in [
+                (Some(&base), "scan-truncated ."),
+                (Some(&cut), "scan-incomplete ."),
+                (Some(&as_older(base.clone())), "scan-incomplete ."),
+                (None, "scan-truncated ."),
+            ] {
+                assert_eq!(kinds(&findings(baseline, &cut, p)), [line]);
+            }
+        }
     }
 
     #[test]
@@ -2970,10 +3589,7 @@ mod tests {
     #[test]
     fn the_record_is_bounded() {
         let many: Vec<Finding> = (0..25)
-            .map(|i| Finding {
-                path: format!("p{i:02}"),
-                kind: FindingKind::Changed,
-            })
+            .map(|i| in_git_dir(&format!("p{i:02}"), FindingKind::Changed))
             .collect();
         let lines = render_bounded(&many);
         assert_eq!(lines.len(), MAX_RECORDED);
@@ -3016,6 +3632,7 @@ mod tests {
         snap.git_dirs.clear();
         snap.linked.clear();
         (snap.git_truncated, snap.checkout_truncated) = (false, false);
+        (snap.build_truncated, snap.every_folder) = (false, false);
         snap.files.retain(|path, entry| {
             TRACKED_FILES.contains(&path.as_str())
                 || (*entry != Entry::Dir && TRACKED_DIRS.iter().any(|dir| path.starts_with(dir)))
@@ -3028,6 +3645,24 @@ mod tests {
                     && !path.contains("/modules/")
                     && matches!(base_name(path), "commondir" | "gitdir" | "config.worktree"))
         });
+        snap
+    }
+
+    /// `snap` as version 3 recorded it before it covered [`Snapshot::every_folder`].
+    fn as_older(mut snap: Snapshot) -> Snapshot {
+        (snap.build_truncated, snap.every_folder) = (false, false);
+        let is_in_build =
+            |key: &str| !is_below_own_git_dir(key) && key.split('/').any(is_build_folder);
+        let all = snap.git_dirs.clone();
+        snap.git_dirs.retain(|key, dir| {
+            !is_in_build(key) && (dir.owner != Owner::Nested || base_name(key) == ".git")
+        });
+        let is_left_out = |key: &str| {
+            let is_new = |dir: &str| all.contains_key(dir) && !snap.git_dirs.contains_key(dir);
+            is_new(key) || folders_above(key).any(is_new)
+        };
+        snap.git_entries
+            .retain(|key, _| !is_in_build(key) && !is_left_out(key));
         snap
     }
 
@@ -3684,12 +4319,13 @@ mod tests {
         assert!(findings(None, &snapshot(p), p).is_empty(), "three of them");
         fs::create_dir(p.join("refs")).expect("refs");
         let now = snapshot(p);
-        for baseline in [Some(&base), None] {
+        let (own, key) = ("nested-git .", "git-config-key:core.fsmonitor config");
+        for (baseline, want) in [
+            (Some(&base), &[own, "created config", key][..]),
+            (None, &[own, key]),
+        ] {
             let found = findings(baseline, &now, p);
-            assert_eq!(
-                kinds(&found),
-                ["nested-git .", "git-config-key:core.fsmonitor config"]
-            );
+            assert_eq!(kinds(&found), want);
             assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
         }
         // Version 1 did not look for this, so only the keys of the config are listed.
@@ -3702,7 +4338,10 @@ mod tests {
         fs::remove_dir(p.join("refs")).expect("remove");
         fs::remove_dir(p.join("objects")).expect("remove");
         write(p, "commondir", "elsewhere\n");
-        assert!(kinds(&findings(Some(&base), &snapshot(p), p)).contains(&"nested-git .".to_owned()));
+        assert_eq!(
+            kinds(&findings(Some(&base), &snapshot(p), p)),
+            [own, "created commondir", "created config", key]
+        );
     }
 
     #[test]
@@ -3824,10 +4463,7 @@ mod tests {
 
     #[test]
     fn a_finding_line_shows_no_invisible_characters() {
-        let finding = |path: &str, kind| Finding {
-            path: path.to_owned(),
-            kind,
-        };
+        let finding = in_git_dir;
         assert_eq!(
             finding("a\u{202e}b\u{200b}c\nd", FindingKind::Changed).render(),
             "changed aU+202EbU+200Bc\u{b7}d"
@@ -3886,6 +4522,11 @@ mod tests {
             if is_known {
                 want.push(format!("changed {sub}/config"));
             }
+            // At its new place it is a repository like any other.
+            let at = sub.replace(moved, "elsewhere/x");
+            want.push(format!("nested-git {at}"));
+            want.push(format!("created {at}/config"));
+            want.push(format!("created {at}/hooks/post-checkout"));
             assert_eq!(compared, want, "{moved}");
             assert_eq!(strict, [format!("worktree-pointer {moved}")]);
         }
@@ -3901,7 +4542,12 @@ mod tests {
         symlink("target/v", p.join("vendor")).expect("link");
         assert_eq!(
             blocking(&base, p)[0],
-            ["nested-git vendor/x/.git", "changed vendor/x/.git/config",]
+            [
+                "nested-git target/v/x/.git",
+                "created target/v/x/.git/config",
+                "nested-git vendor/x/.git",
+                "changed vendor/x/.git/config",
+            ]
         );
     }
 
@@ -4092,7 +4738,9 @@ mod tests {
             if std::os::unix::net::UnixListener::bind(&socket).is_ok() {
                 want.push(format!("created {git_dir}/socket"));
             }
-            want.sort();
+            want.push(format!("nested-git {inner}"));
+            // By the path first.
+            want.sort_by_key(|line| line.split_once(' ').map(|(_, path)| path.to_owned()));
             assert_eq!(blocking(&base, p)[0], want);
             let with = snapshot(p);
             assert_eq!(kinds(&findings(Some(&with), &snapshot(p), p)), [""; 0]);
@@ -4177,7 +4825,8 @@ mod tests {
 
     #[test]
     fn a_git_directory_behind_a_pointer_or_a_link_is_compared_in_full() {
-        for (at, name) in [(".git", ".git"), ("nested/.git", "nested/.git")] {
+        // The project's own one is named by its `.git`, any other one by its place.
+        for (at, name) in [(".git", ".git"), ("nested/.git", "store")] {
             for is_link in [false, true] {
                 let dir = tempfile::tempdir().expect("dir");
                 let p = dir.path();
@@ -4399,6 +5048,172 @@ mod tests {
     }
 
     #[test]
+    fn the_remotes_of_a_new_submodule_lead_to_no_place_in_the_project() {
+        const CONFIG: &str = ".git/modules/lib/config";
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let project = fs::canonicalize(dir.path()).expect("path");
+        let p = project.as_path();
+        write_git_dir(p, "data/x.git", PLAIN);
+        symlink(p, out.join("link")).expect("link");
+        symlink(p.join("data/x.git"), out.join("other.git")).expect("link");
+        symlink("gone", out.join("nothing")).expect("link");
+        let base = snapshot(p);
+        write_submodule(p, ".git/modules/lib", "lib");
+        let own = fs::read_to_string(p.join(CONFIG)).expect("config");
+        let judged = |more: &str| {
+            write(p, CONFIG, &format!("{own}{more}"));
+            let found = findings(Some(&base), &snapshot(p), p);
+            assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+            kinds(&found)
+        };
+        let (p_, out_) = (p.display(), out.display());
+        let name = p.file_name().expect("name").to_string_lossy();
+
+        // Each key with an address in every notation.
+        type Config = fn(&str) -> String;
+        let keys: [(&str, Config); 4] = [
+            ("remote.origin.url", |to| {
+                format!("[remote \"origin\"]\n\turl = {to}\n")
+            }),
+            ("remote.origin.pushurl", |to| {
+                format!(
+                    "[remote \"origin\"]\n\turl = https://example.invalid/x\n\tpushurl = {to}\n"
+                )
+            }),
+            ("branch.main.remote", |to| {
+                format!("[branch \"main\"]\n\tremote = {to}\n")
+            }),
+            ("branch.main.pushremote", |to| {
+                format!("[branch \"main\"]\n\tpushRemote = {to}\n")
+            }),
+        ];
+        let inside = [
+            format!("{p_}/data/x.git"),
+            format!("{p_}/data/x"),
+            format!("{p_}/none/there"),
+            format!("{p_}"),
+            format!("{p_}/"),
+            format!("/{p_}//data/./x.git"),
+            format!("{p_}/../{name}/data/x.git"),
+            format!("file://{p_}/data/x.git"),
+            format!(
+                "file://{}/data/%78.git",
+                p_.to_string().replace("tmp", "%74mp")
+            ),
+            format!("{out_}/link/data/x.git"),
+            format!("{out_}/other"),
+            "../data/x.git".to_owned(),
+            "../data/x.git # a comment".to_owned(),
+            "\"../data/x.git\"".to_owned(),
+            "data".to_owned(),
+            "./a:b".to_owned(),
+            "a/b://c".to_owned(),
+            "..".to_owned(),
+            // Only from the git directory.
+            "../../../data/x.git".to_owned(),
+            // Where these lead is not known.
+            "~/x.git".to_owned(),
+            format!("{out_}/nothing"),
+            format!("{out_}/none/../../x"),
+            "/proc/self/cwd/x".to_owned(),
+        ];
+        for (key, config) in keys {
+            let finding = [format!("git-config-key:{key} {CONFIG}")];
+            for to in &inside {
+                assert_eq!(judged(&config(to)), finding, "{key} = {to}");
+            }
+            for to in [
+                "https://example.invalid/x.git".to_owned(),
+                "ssh://git@example.invalid/x.git".to_owned(),
+                "git@example.invalid:x/y.git".to_owned(),
+                format!("{out_}"),
+                format!("{out_}/none/x.git"),
+                format!("file://{out_}/x.git"),
+                format!("{p_}-more/x.git"),
+                format!("{}x.git", "../".repeat(20)),
+                String::new(),
+            ] {
+                assert_eq!(judged(&config(&to)), [""; 0], "{key} = {to}");
+            }
+        }
+
+        // For a branch: this repository, and a remote with an address of its own.
+        let remote = "[remote \"up\"]\n\turl = https://example.invalid/x\n\tfetch = +a:b\n";
+        for to in [".", "up"] {
+            let more = format!("{remote}[branch \"main\"]\n\tremote = {to}\n\tpushRemote = {to}\n");
+            assert_eq!(judged(&more), [""; 0], "{to}");
+        }
+        // The name of a remote without one is an address.
+        for name in ["origin", "../data/x.git"] {
+            let more = format!("[remote \"{name}\"]\n\tfetch = +a:b\n");
+            let finding = format!("git-config-key:remote.{name}.fetch {CONFIG}");
+            assert_eq!(judged(&more), [finding]);
+        }
+        // An address that is written in another way.
+        for key in ["insteadOf", "pushInsteadOf"] {
+            let more = format!("[url \"{p_}/data/\"]\n\t{key} = https://example.invalid/\n");
+            let found = judged(&more);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with("git-config-key:url."), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_place_in_the_project_is_known_by_the_folder_and_not_by_its_spelling() {
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let p = fs::canonicalize(dir.path()).expect("path");
+        // As on a file system that takes two spellings for one name: no resolved path starts
+        // with this one, which is the same folder.
+        symlink(&p, out.join("spelling")).expect("link");
+        let checkout = Checkout {
+            project: &p,
+            root: out.join("spelling"),
+        };
+        for inside in ["", "data/x.git", ".git/config"] {
+            assert!(!checkout.is_outside(&p.join(inside)), "{inside:?}");
+        }
+        assert!(checkout.is_outside(&out.join("x.git")));
+    }
+
+    #[test]
+    fn an_address_from_the_project_s_own_config_is_plain_for_the_remote_of_a_submodule() {
+        const CONFIG: &str = ".git/modules/lib/config";
+        let dir = fixture();
+        let project = fs::canonicalize(dir.path()).expect("path");
+        let p = project.as_path();
+        let kept = format!("{}/data/x.git", p.display());
+        let own = format!("{PLAIN}[submodule \"lib\"]\n\turl = {kept}\n");
+        write(p, ".git/config", &own);
+        write(
+            p,
+            ".gitmodules",
+            "[submodule \"lib\"]\n\turl = ../data/y.git\n",
+        );
+        let base = snapshot(p);
+        write_submodule(p, ".git/modules/lib", "lib");
+        let config = fs::read_to_string(p.join(CONFIG)).expect("config");
+        for (key, to, is_plain) in [
+            ("url", kept.clone(), true),
+            ("url", format!("{kept}/"), false),
+            ("url", "../data/y.git".to_owned(), false),
+            ("pushurl", kept.clone(), false),
+        ] {
+            let more =
+                format!("[remote \"origin\"]\n\turl = https://example.invalid/x\n\t{key} = {to}\n");
+            write(p, CONFIG, &format!("{config}{more}"));
+            let want = match is_plain {
+                true => Vec::new(),
+                false => vec![format!("git-config-key:remote.origin.{key} {CONFIG}")],
+            };
+            assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), want, "{to}");
+        }
+    }
+
+    #[test]
     fn a_new_submodule_config_with_an_ordinary_update_does_not_block() {
         const SUB: &str = ".git/worktrees/w/modules/lib";
         let path = format!("{SUB}/config");
@@ -4541,6 +5356,61 @@ mod tests {
             };
             assert_eq!(blocking(&base, p)[0], want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_changed_pointer_of_a_worktree_leads_to_a_git_file_that_leads_back() {
+        const PATH: &str = ".git/worktrees/w/gitdir";
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let p = &fs::canonicalize(dir.path()).expect("path");
+        let own = format!("gitdir: {}/.git/worktrees/w\n", p.display());
+        write(p, PATH, &format!("{}/before/.git\n", p.display()));
+        write(p, "moved/.git", &own);
+        write(p, "relative/.git", "gitdir: ../.git/worktrees/w\n");
+        write(p, "moved/git", &own);
+        write(p, "elsewhere/.git", "gitdir: ../.git/worktrees/x\n");
+        write(p, "no-pointer/.git", "x\n");
+        fs::create_dir_all(p.join("folder/.git")).expect("folder");
+        write(&out, ".git", &own);
+        symlink("moved", p.join("link")).expect("link");
+        fs::create_dir(p.join("linked")).expect("folder");
+        symlink("../moved/.git", p.join("linked/.git")).expect("link");
+        let base = snapshot(p);
+        for (text, blocks) in [
+            (format!("{}/moved/.git\n", p.display()), false),
+            ("../../../moved/.git\n".to_owned(), false),
+            ("../../../relative/.git\n".to_owned(), false),
+            ("../../../moved/git\n".to_owned(), true),
+            ("../../../elsewhere/.git\n".to_owned(), true),
+            ("../../../no-pointer/.git\n".to_owned(), true),
+            ("../../../folder/.git\n".to_owned(), true),
+            ("../../../gone/.git\n".to_owned(), true),
+            ("../../../link/.git\n".to_owned(), true),
+            ("../../../linked/.git\n".to_owned(), true),
+            (format!("{}/.git\n", out.display()), true),
+            (
+                "../../../moved/.git\n../../../moved/.git\n".to_owned(),
+                true,
+            ),
+            (String::new(), true),
+        ] {
+            write(p, PATH, &text);
+            let want: &[&str] = if blocks {
+                &["worktree-pointer .git/worktrees/w/gitdir"]
+            } else {
+                &[]
+            };
+            let found = kinds(&findings(Some(&base), &snapshot(p), p));
+            assert_eq!(found, want, "{text:?}");
+        }
+        remove(&p.join(PATH));
+        symlink("../../../moved/.git", p.join(PATH)).expect("link");
+        assert_eq!(
+            blocking(&base, p)[0],
+            ["worktree-pointer .git/worktrees/w/gitdir"]
+        );
     }
 
     #[test]
@@ -4873,5 +5743,681 @@ mod tests {
             let strict = kinds(&findings(None, &now, p));
             assert!(strict.contains(&found[0]), "{at}: {strict:?}");
         }
+    }
+
+    // ------------------------------------------------ repositories of any name
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// `lines` about the project's own git directory, as they read for the one at `at`.
+    fn moved_to(at: &str, lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.replace(".git/", &format!("{at}/")))
+            .collect()
+    }
+
+    #[test]
+    fn a_folder_laid_out_as_a_repository_is_compared_like_the_project_s_own() {
+        type Change = fn(&Path, &str);
+        // With the folder for the attributes, so that only the change is new in each case.
+        let lay_out = |p: &Path, at: &str| {
+            write_git_dir(p, at, PLAIN);
+            fs::create_dir_all(p.join(at).join("info")).expect("info");
+        };
+        let changes: [(&str, Change); 7] = [
+            ("a key in the config", |p, at| {
+                write(p, &format!("{at}/config"), WITH_KEY);
+            }),
+            ("a hook", |p, at| {
+                write(p, &format!("{at}/hooks/post-checkout"), "#!/bin/sh\n");
+            }),
+            ("a name git does not know", |p, at| {
+                write(p, &format!("{at}/tool"), "x");
+            }),
+            ("a folder git does not know", |p, at| {
+                write(p, &format!("{at}/tools/a"), "x");
+            }),
+            ("a link", |p, at| {
+                symlink("elsewhere", p.join(at).join("gc.log")).expect("link");
+            }),
+            ("attributes", |p, at| {
+                write(p, &format!("{at}/info/attributes"), "*.x filter=x\n");
+            }),
+            ("a commit", |p, at| {
+                write(p, &format!("{at}/refs/heads/x"), &format!("{ID}\n"));
+                write(p, &format!("{at}/objects/01/{}", &ID[2..]), "x");
+                write(p, &format!("{at}/COMMIT_EDITMSG"), "x\n");
+            }),
+        ];
+        for (at, is_recorded_whole) in [
+            ("docs", false),
+            ("new", false),
+            ("x.git", false),
+            ("a/b/c/deep", false),
+            (".git/lfs/tmp/x", false),
+            ("nested/.git/lfs/cache/x", false),
+            (".git/store/x", true),
+            (".git/hooks/x", true),
+        ] {
+            let dir = full_fixture();
+            let p = dir.path();
+            write(p, "docs/a.md", "a\n");
+            let without = snapshot(p);
+            lay_out(p, at);
+            let found = findings(Some(&without), &snapshot(p), p);
+            let lines = kinds(&found);
+            for line in [format!("nested-git {at}"), format!("created {at}/config")] {
+                assert!(lines.contains(&line), "{line}: {lines:?}");
+            }
+            assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+            write(p, &format!("{at}/config"), WITH_KEY);
+            let key = format!("git-config-key:core.fsmonitor {at}/config");
+            for lines in blocking(&without, p) {
+                assert!(lines.contains(&key), "{key}: {lines:?}");
+            }
+
+            for (what, change) in changes {
+                let dir = full_fixture();
+                let p = dir.path();
+                write(p, "docs/a.md", "a\n");
+                lay_out(p, at);
+                let base = snapshot(p);
+                assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), [""; 0]);
+                change(p, ".git");
+                let own = findings(Some(&base), &snapshot(p), p);
+                assert!(own.iter().all(Finding::is_git_relevant), "{own:?}");
+                assert_eq!(own.is_empty(), what == "a commit", "{what}: {own:?}");
+
+                let dir = full_fixture();
+                let p = dir.path();
+                write(p, "docs/a.md", "a\n");
+                lay_out(p, at);
+                let base = snapshot(p);
+                change(p, at);
+                let found = findings(Some(&base), &snapshot(p), p);
+                assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+                if is_recorded_whole && what == "a commit" {
+                    assert!(!found.is_empty(), "{at}: everything in it is recorded");
+                } else {
+                    assert_eq!(kinds(&found), moved_to(at, &kinds(&own)), "{at}: {what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_the_baseline_has_lists_nothing_while_it_is_unchanged() {
+        for at in [
+            "tests/x.git",
+            "docs",
+            ".claude/skills/x.git",
+            ".git/lfs/tmp/x",
+        ] {
+            let dir = full_fixture();
+            let p = dir.path();
+            write_git_dir(p, at, WITH_KEY);
+            write(p, &format!("{at}/hooks/post-receive"), "#!/bin/sh\n");
+            write(p, &format!("{at}/refs/.gitkeep"), "");
+            let base = snapshot(p);
+            let judged = || kinds(&findings(Some(&base), &snapshot(p), p));
+            assert_eq!(judged(), [""; 0], "{at}");
+            write(p, &format!("{at}/refs/heads/main"), &format!("{ID}\n"));
+            write(p, &format!("{at}/objects/01/{}", &ID[2..]), "x");
+            write(p, &format!("{at}/logs/HEAD"), "");
+            assert_eq!(judged(), [""; 0], "{at}: a commit in it");
+        }
+    }
+
+    #[test]
+    fn without_a_baseline_a_repository_is_judged_by_its_config_and_pointers() {
+        for at in [
+            "docs",
+            "a/x.git",
+            ".git/lfs/tmp/x",
+            ".git/store/x",
+            ".git/hooks/x",
+        ] {
+            let dir = full_fixture();
+            let p = dir.path();
+            write_git_dir(p, at, PLAIN);
+            write(p, &format!("{at}/hooks/post-receive"), "#!/bin/sh\n");
+            let strict = || kinds(&findings(None, &snapshot(p), p));
+            assert_eq!(strict(), [""; 0], "{at}");
+            write(p, &format!("{at}/config"), WITH_KEY);
+            let key = format!("git-config-key:core.fsmonitor {at}/config");
+            assert_eq!(strict(), std::slice::from_ref(&key), "{at}");
+            write(p, &format!("{at}/commondir"), "../elsewhere\n");
+            let pointer = format!("worktree-pointer {at}/commondir");
+            assert!(strict().contains(&pointer), "{at}: {:?}", strict());
+        }
+    }
+
+    #[test]
+    fn a_repository_has_one_name() {
+        for is_link in [false, true] {
+            let dir = fixture();
+            let p = dir.path();
+            write_git_dir(p, "data/store", PLAIN);
+            write(p, "data/store/hooks/post-commit", "#!/bin/sh\n");
+            let bare = snapshot(p);
+            for at in ["one", "two"] {
+                fs::create_dir(p.join(at)).expect("folder");
+                if is_link {
+                    symlink("../data/store", p.join(at).join(".git")).expect("link");
+                } else {
+                    write(p, &format!("{at}/.git"), "gitdir: ../data/store\n");
+                }
+            }
+            let base = snapshot(p);
+            let names: Vec<&String> = base.git_dirs.keys().collect();
+            assert_eq!(names, [".git", ".git/worktrees/w", "data/store"]);
+            // The pointers alone are new.
+            let kind = if is_link {
+                "nested-git"
+            } else {
+                "worktree-pointer"
+            };
+            assert_eq!(
+                kinds(&findings(Some(&bare), &base, p)),
+                [format!("{kind} one/.git"), format!("{kind} two/.git")]
+            );
+            write(p, "data/store/hooks/post-commit", "#!/bin/sh\n# more\n");
+            let changed = "changed data/store/hooks/post-commit";
+            assert_eq!(blocking(&base, p)[0], [changed]);
+            // Without the pointers it is still the same one.
+            for at in ["one", "two"] {
+                fs::remove_dir_all(p.join(at)).expect("remove");
+            }
+            assert_eq!(blocking(&base, p)[0], [changed]);
+        }
+    }
+
+    #[test]
+    fn the_project_s_git_directory_is_met_once_wherever_it_lies() {
+        for at in [
+            "store",
+            "nested/.git",
+            "nested/.git/modules/x",
+            "x.git/store/own",
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let p = dir.path();
+            write_git_dir(p, "nested/.git", PLAIN);
+            write_git_dir(p, "x.git", PLAIN);
+            write_git_dir(p, at, PLAIN);
+            write(p, ".git", &format!("gitdir: {at}\n"));
+            let base = snapshot(p);
+            assert_eq!(base.git_dirs[".git"].at.as_deref(), Some(at));
+            assert!(!base.git_dirs.contains_key(at), "{at}");
+            write(p, &format!("{at}/config"), WITH_KEY);
+            assert_eq!(
+                blocking(&base, p)[0],
+                [
+                    "changed .git/config",
+                    "git-config-key:core.fsmonitor .git/config"
+                ],
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_no_repository_any_more_is_gone_as_one() {
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, "docs", PLAIN);
+        write(p, "docs/hooks/post-commit", "#!/bin/sh\n");
+        write_git_dir(p, "docs/modules/lib", PLAIN);
+        let base = snapshot(p);
+        fs::remove_file(p.join("docs/HEAD")).expect("remove");
+        let found = findings(Some(&base), &snapshot(p), p);
+        assert_eq!(kinds(&found), ["removed docs/hooks/post-commit"]);
+        assert!(!found.iter().any(Finding::is_git_relevant), "{found:?}");
+        fs::remove_dir_all(p.join("docs")).expect("remove");
+        let found = findings(Some(&base), &snapshot(p), p);
+        assert!(
+            kinds(&found).contains(&"removed docs".to_owned()),
+            "{found:?}"
+        );
+        assert!(!found.iter().any(Finding::is_git_relevant), "{found:?}");
+    }
+
+    #[test]
+    fn what_git_lfs_keeps_for_a_while_is_no_program_and_no_repository() {
+        for folder in ["tmp", "incomplete", "cache"] {
+            for git_dir in REPOSITORIES {
+                let dir = full_fixture();
+                let p = dir.path();
+                let base = snapshot(p);
+                let judged = || kinds(&findings(Some(&base), &snapshot(p), p));
+                let at = format!("{git_dir}/lfs/{folder}");
+                for name in ["a", "deep/b", "c.lock"] {
+                    let file = format!("{at}/{name}");
+                    write(p, &file, "x");
+                    assert_eq!(judged(), [""; 0], "{file}");
+                    let mode = |mode| {
+                        fs::set_permissions(p.join(&file), fs::Permissions::from_mode(mode))
+                            .expect("mode");
+                    };
+                    mode(0o755);
+                    assert_eq!(judged(), [format!("created {file}")]);
+                    mode(0o644);
+                }
+                write_git_dir(p, &format!("{at}/r"), PLAIN);
+                let found = findings(Some(&base), &snapshot(p), p);
+                assert_eq!(
+                    kinds(&found),
+                    [
+                        format!("nested-git {at}/r"),
+                        format!("created {at}/r/config")
+                    ]
+                );
+                assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_project_s_folder_as_a_repository_is_compared_like_any_other() {
+        for with_git in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let p = dir.path();
+            write_git_dir(p, ".", PLAIN);
+            if with_git {
+                write_git_dir(p, ".git", PLAIN);
+            }
+            write(p, "src/a.rs", "a\n");
+            write_git_dir(p, "tests/x.git", PLAIN);
+            let base = snapshot(p);
+            let judged = || {
+                let found = findings(Some(&base), &snapshot(p), p);
+                assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+                kinds(&found)
+            };
+            assert_eq!(judged(), [""; 0]);
+            // The project's own files, and a commit.
+            write(p, "src/b.rs", "b\n");
+            write(p, "Makefile", "all:\n");
+            write(p, "refs/heads/x", &format!("{ID}\n"));
+            write(p, &format!("objects/01/{}", &ID[2..]), "x");
+            assert_eq!(judged(), [""; 0]);
+
+            write(p, "hooks/post-commit", "#!/bin/sh\n");
+            assert_eq!(judged(), ["created hooks/post-commit"]);
+            remove(&p.join("hooks/post-commit"));
+            write(p, "objects/info/alternates", "/elsewhere\n");
+            assert_eq!(judged(), ["created objects/info/alternates"]);
+            remove(&p.join("objects/info/alternates"));
+            symlink("elsewhere", p.join("modules")).expect("link");
+            assert_eq!(judged(), ["created modules"]);
+            remove(&p.join("modules"));
+            write(p, "config", WITH_KEY);
+            assert_eq!(
+                judged(),
+                ["changed config", "git-config-key:core.fsmonitor config"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_nobody_can_say_it_of_is_a_finding() {
+        let dir = fixture();
+        let p = dir.path();
+        write(p, "docs/a.md", "a\n");
+        fs::create_dir_all(p.join(".git/objects/0a")).expect("folder");
+        let base = snapshot(p);
+        for at in ["docs", ".git/objects/0a"] {
+            let mode = |mode| {
+                fs::set_permissions(p.join(at), fs::Permissions::from_mode(mode)).expect("mode");
+            };
+            mode(0o600);
+            let is_closed = is_git_directory(&p.join(at)).is_err();
+            let [found, _] = blocking(&base, p);
+            mode(0o755);
+            if is_closed {
+                let kind = if at == "docs" {
+                    "unreadable"
+                } else {
+                    "created"
+                };
+                assert_eq!(found, [format!("{kind} {at}")]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_relative_hooks_folder_starts_at_every_checkout_of_a_repository() {
+        for (at, pointer, folder) in [
+            ("store", Some("nested/.git"), "nested/own"),
+            ("store", None, "store/own"),
+            ("nested/.git", None, "nested/own"),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            write_git_dir(p, at, "[core]\n\thooksPath = own\n");
+            if let Some(pointer) = pointer {
+                write(p, pointer, &format!("gitdir: ../{at}\n"));
+            }
+            write(p, &format!("{folder}/pre-commit"), "#!/bin/sh\n");
+            let base = snapshot(p);
+            write(p, &format!("{folder}/pre-commit"), "#!/bin/sh\n# more\n");
+            let found = kinds(&findings(Some(&base), &snapshot(p), p));
+            assert_eq!(found, [format!("changed {folder}/pre-commit")]);
+        }
+    }
+
+    #[test]
+    fn a_new_submodule_is_not_placed_over_a_repository_a_pointer_leads_to() {
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, "data/store", PLAIN);
+        write(p, "nested/.git", "gitdir: ../data/store\n");
+        let base = snapshot(p);
+        write_submodule(p, ".git/modules/lib", "data/store/info/x");
+        let found = blocking(&base, p)[0].clone();
+        let key = "git-config-key:core.worktree .git/modules/lib/config";
+        assert!(found.contains(&key.to_owned()), "{found:?}");
+    }
+
+    #[test]
+    fn a_repository_among_the_tracked_files_is_compared_as_one() {
+        let dir = fixture();
+        let p = dir.path();
+        write(p, ".claude/skills/x/SKILL.md", "x\n");
+        write_git_dir(p, ".claude/skills/x/.git", PLAIN);
+        write_git_dir(p, ".claude/skills/y.git", PLAIN);
+        let base = snapshot(p);
+        let judged = || kinds(&findings(Some(&base), &snapshot(p), p));
+        for at in [".claude/skills/x/.git", ".claude/skills/y.git"] {
+            write(p, &format!("{at}/COMMIT_EDITMSG"), "x\n");
+            write(p, &format!("{at}/refs/heads/x"), &format!("{ID}\n"));
+        }
+        assert_eq!(judged(), [""; 0], "a commit in each");
+        write(p, ".claude/skills/y.git/hooks/update", "#!/bin/sh\n");
+        write(p, ".claude/skills/x/SKILL.md", "y\n");
+        assert_eq!(
+            judged(),
+            [
+                "changed .claude/skills/x/SKILL.md",
+                "created .claude/skills/y.git/hooks/update",
+            ]
+        );
+        assert_eq!(blocking(&base, p)[0].len(), 1, "a skill does not block");
+    }
+
+    // ------------------------------------------------ older baselines
+
+    /// A project with bare repositories as fixtures, one of them below the skills, and with
+    /// repositories in a build folder.
+    fn project_with_repositories() -> tempfile::TempDir {
+        let dir = fixture();
+        let p = dir.path();
+        write(p, "docs/a.md", "a\n");
+        write_git_dir(p, "nested/.git", PLAIN);
+        for at in [
+            "tests/one.git",
+            "tests/deep/two",
+            ".claude/skills/s/three.git",
+            "target/x/.git",
+            "target/four.git",
+        ] {
+            write_git_dir(p, at, PLAIN);
+            write(p, &format!("{at}/hooks/post-receive"), "#!/bin/sh\n");
+            write(p, &format!("{at}/refs/.gitkeep"), "");
+        }
+        write(p, "target/y/.git", "gitdir: ../four.git\n");
+        dir
+    }
+
+    #[test]
+    fn an_older_baseline_is_judged_as_far_as_it_looked() {
+        let as_first: fn(Snapshot) -> Snapshot = |snap| as_version_1(as_older(snap));
+        for as_it_was in [as_first, as_older] {
+            let dir = project_with_repositories();
+            let p = dir.path();
+            // In strict mode a pointer to a repository that is not its own is a finding.
+            fs::remove_file(p.join("target/y/.git")).expect("remove");
+            let state = tempfile::tempdir().expect("state");
+            let mut old = as_it_was(snapshot(p));
+            // Below the skills it recorded every file as one of the project's.
+            for inside in ["HEAD", "config", "hooks/post-receive", "refs/.gitkeep"] {
+                let file = format!(".claude/skills/s/three.git/{inside}");
+                let entry = entry_of(&p.join(&file));
+                old.files.insert(file, entry);
+            }
+            let version = old.version;
+            assert!(save_baseline_if_absent(state.path(), &old).expect("save"));
+            let base = load_baseline(state.path()).expect("load").expect("one");
+            assert!(!base.every_folder);
+            let judged = || kinds(&findings(Some(&base), &snapshot(p), p));
+            assert_eq!(judged(), [""; 0], "version {version}: unchanged");
+
+            for at in [
+                "tests/one.git",
+                "tests/deep/two",
+                "target/x/.git",
+                "target/four.git",
+            ] {
+                write(p, &format!("{at}/config"), WITH_KEY);
+                let key = format!("git-config-key:core.fsmonitor {at}/config");
+                assert_eq!(judged(), [key], "version {version}");
+                write(p, &format!("{at}/config"), PLAIN);
+                write(p, &format!("{at}/commondir"), "../nested/.git\n");
+                let line = format!("{at}/commondir");
+                assert!(
+                    judged().iter().any(|found| found.ends_with(&line)),
+                    "version {version}: {:?}",
+                    judged()
+                );
+                remove(&p.join(at).join("commondir"));
+            }
+
+            // What it did look at.
+            for (file, text, want) in [
+                (
+                    ".git/hooks/pre-push",
+                    "#!/bin/sh\n",
+                    &["created .git/hooks/pre-push"][..],
+                ),
+                (
+                    "nested/.git/config",
+                    WITH_KEY,
+                    &[
+                        "changed nested/.git/config",
+                        "git-config-key:core.fsmonitor nested/.git/config",
+                    ],
+                ),
+                (
+                    "docs/.git",
+                    "gitdir: /elsewhere\n",
+                    &["worktree-pointer docs/.git"],
+                ),
+                (
+                    ".claude/skills/s/three.git/hooks/update",
+                    "x\n",
+                    &["created .claude/skills/s/three.git/hooks/update"],
+                ),
+            ] {
+                let before = fs::read(p.join(file)).ok();
+                write(p, file, text);
+                assert_eq!(judged(), want, "version {version}");
+                match before {
+                    Some(before) => fs::write(p.join(file), before).expect("write"),
+                    None => fs::remove_file(p.join(file)).expect("remove"),
+                }
+            }
+            assert_eq!(judged(), [""; 0], "version {version}: as it was");
+        }
+    }
+
+    #[test]
+    fn an_older_baseline_names_a_git_directory_by_the_pointer_that_led_to_it() {
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, "data/store", PLAIN);
+        write_git_dir(p, "data/store/modules/lib", PLAIN);
+        write(p, "data/store/hooks/post-commit", "#!/bin/sh\n");
+        write(p, "nested/.git", "gitdir: ../data/store\n");
+        let now = snapshot(p);
+        assert!(now.git_dirs.contains_key("data/store/modules/lib"));
+
+        let to_old = |key: &str| key.replacen("data/store", "nested/.git", 1);
+        let mut old = now.clone();
+        old.every_folder = false;
+        old.git_entries.remove("data/store");
+        let entries = std::mem::take(&mut old.git_entries).into_iter();
+        old.git_entries = entries.map(|(key, entry)| (to_old(&key), entry)).collect();
+        let dirs = std::mem::take(&mut old.git_dirs).into_iter();
+        old.git_dirs = dirs
+            .map(|(key, mut dir)| {
+                if key.starts_with("data/") {
+                    dir.at = Some(key.clone());
+                }
+                (to_old(&key), dir)
+            })
+            .collect();
+        assert!(old
+            .git_entries
+            .contains_key("nested/.git/hooks/post-commit"));
+
+        let mut open = BTreeSet::from(["nested/.git/config", "nested/.git"].map(str::to_owned));
+        let mut base = old.named_by_place(&mut open);
+        let names = open.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(names, ["data/store/config", "nested/.git"]);
+        assert_eq!(kinds(&findings(Some(&base), &now, p)), [""; 0]);
+        write(p, "data/store/hooks/update", "#!/bin/sh\n");
+        let created = ["created data/store/hooks/update"];
+        assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), created);
+        base.every_folder = true;
+        assert_eq!(base, now, "the same as one that is written now");
+    }
+
+    // ------------------------------------------------ copies in a linked worktree
+
+    #[test]
+    fn a_repository_in_a_new_worktree_is_a_copy_only_when_it_is_the_same() {
+        type Change = fn(&Path);
+        const TREE: &str = "trees/n";
+        // `TREE` with the fixtures of the project, `change` applied.
+        let judged = |fixture_config: &str, change: Change| {
+            let dir = fixture();
+            let p = dir.path();
+            for top in [".", TREE] {
+                if top == TREE {
+                    let base = snapshot(p);
+                    write(p, ".git/worktrees/n/HEAD", "ref: refs/heads/n\n");
+                    write(p, ".git/worktrees/n/commondir", "../..\n");
+                    let gitdir = format!("{}/{TREE}/.git\n", p.display());
+                    write(p, ".git/worktrees/n/gitdir", &gitdir);
+                    write(p, "trees/n/.git", "gitdir: ../../.git/worktrees/n\n");
+                    lay_out_fixtures(p, top, fixture_config);
+                    change(p);
+                    return kinds(&findings(Some(&base), &snapshot(p), p));
+                }
+                lay_out_fixtures(p, top, fixture_config);
+            }
+            unreachable!("the worktree is the last")
+        };
+        fn lay_out_fixtures(p: &Path, top: &str, config: &str) {
+            for at in ["tests/one.git", "lib/two"] {
+                write_git_dir(p, &format!("{top}/{at}"), config);
+                write(p, &format!("{top}/{at}/hooks/update"), "#!/bin/sh\n");
+            }
+        }
+
+        assert_eq!(judged(PLAIN, |_| {}), [""; 0]);
+        // Less than the project has, and plain data.
+        let less: Change = |p| {
+            remove(&p.join("trees/n/tests/one.git/hooks/update"));
+            write(p, "trees/n/lib/two/refs/heads/x", &format!("{ID}\n"));
+        };
+        assert_eq!(judged(PLAIN, less), [""; 0]);
+
+        let new = |at: &str, more: &[&str]| {
+            let mut want = vec![format!("nested-git {at}"), format!("created {at}/config")];
+            want.extend(more.iter().map(|line| line.replace("AT", at)));
+            want.push(format!("created {at}/hooks/update"));
+            want.sort_by_key(|line| line.split_once(' ').map(|(_, path)| path.to_owned()));
+            want
+        };
+        let one = "trees/n/tests/one.git";
+        let cases: [(&str, Change, &[&str]); 5] = [
+            (
+                "another config",
+                |p| write(p, "trees/n/tests/one.git/config", "[core]\n\tbare = true\n"),
+                &[],
+            ),
+            (
+                "another hook",
+                |p| write(p, "trees/n/tests/one.git/hooks/update", "x\n"),
+                &[],
+            ),
+            (
+                "one more entry",
+                |p| write(p, "trees/n/tests/one.git/hooks/post-receive", "x\n"),
+                &["created AT/hooks/post-receive"],
+            ),
+            (
+                "one more repository in it",
+                |p| write_git_dir(p, "trees/n/tests/one.git/lfs/tmp/x", PLAIN),
+                &["nested-git AT/lfs/tmp/x", "created AT/lfs/tmp/x/config"],
+            ),
+            (
+                "a link in place of a file",
+                |p| {
+                    remove(&p.join("trees/n/tests/one.git/hooks/update"));
+                    symlink("../config", p.join("trees/n/tests/one.git/hooks/update"))
+                        .expect("link");
+                },
+                &[],
+            ),
+        ];
+        for (what, change, more) in cases {
+            assert_eq!(judged(PLAIN, change), new(one, more), "{what}");
+        }
+
+        // A key that runs a program makes every one of them new.
+        let with_key = judged(WITH_KEY, |_| {});
+        for at in [one, "trees/n/lib/two"] {
+            for line in new(at, &["git-config-key:core.fsmonitor AT/config"]) {
+                assert!(with_key.contains(&line), "{line}: {with_key:?}");
+            }
+        }
+
+        // At another place, below a `.git`, and in a folder that is no worktree.
+        let elsewhere = judged(PLAIN, |p| {
+            move_to(p, "trees/n/tests/one.git", "trees/n/other/one.git");
+        });
+        assert_eq!(elsewhere, new("trees/n/other/one.git", &[]));
+        let no_worktree = judged(PLAIN, |p| {
+            move_to(p, "trees/n/tests/one.git", "trees/m/tests/one.git");
+            write(p, "trees/m/.git", "gitdir: ../../.git/worktrees/n\n");
+            remove(&p.join(".git/worktrees/n/commondir"));
+        });
+        for at in ["trees/m/tests/one.git", "trees/n/lib/two"] {
+            for line in new(at, &[]) {
+                assert!(no_worktree.contains(&line), "{line}: {no_worktree:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_checkout_in_a_new_worktree_is_no_copy() {
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, "nested/.git", PLAIN);
+        let base = snapshot(p);
+        write(p, ".git/worktrees/n/HEAD", "ref: refs/heads/n\n");
+        write(p, ".git/worktrees/n/commondir", "../..\n");
+        write(p, "trees/n/.git", "gitdir: ../../.git/worktrees/n\n");
+        write_git_dir(p, "trees/n/nested/.git", PLAIN);
+        assert_eq!(
+            kinds(&findings(Some(&base), &snapshot(p), p)),
+            [
+                "nested-git trees/n/nested/.git",
+                "created trees/n/nested/.git/config",
+            ]
+        );
     }
 }
