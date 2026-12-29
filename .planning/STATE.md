@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-29T16:13:54.375Z"
+last_updated: "2026-12-29T22:01:37.148Z"
 last_activity: 2026-12-22
 last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
-state_head: 2e96b0b5bb40ebc2ea0db4e8e1ab114480b6c8b2
+state_head: 31ba071cae97003177c376660d259faecd3a61a1
 progress:
   total_phases: 7
   completed_phases: 1
@@ -284,6 +284,10 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261226-t22 | Audit gsdmm routing, settle and gsd-tools usage against gsd-core v1.26.0 (strict argument checking, find-phase, init.quick, capability list), write the v1.26.0 sync record delta and archive the v1.25.0 delta | 2026-12-28 | 54df29b1 | .planning/quick/261226-t22-audit-gsdmm-routing-settle-and-gsd-tools-usage-against-gsd-c |
 | 261227-o2l | Review findings round 3, set 7a: the planted-file check judges every repository of the project by one rule | 2026-12-28 | 885b7ec2 | .planning/quick/261227-o2l-review-findings-round-3-set-7a-the-planted-file-check-judges |
 | 3 | Refused one-off landing says how to keep the work; discard copes with processes that end meanwhile | 2026-12-29 | 2e96b0b5 | — |
+| 261229-gc0 | Clone git: every git the program runs in or against an agent-written clone or checkout starts nothing named there, proved by marker-file tests | 2026-12-29 | 62336faa | .planning/quick/261229-gc0-clone-git-every-git-the-program-runs-in-or-against-an-agent |
+| 261229-gc1 | Driver: planted-file findings are a notice for push and launch, not a stop; open entries only decide which hooks may run at a landing | 2026-12-29 | 6362d020 | .planning/quick/261229-gc1-driver-planted-file-findings-are-a-notice-for-push-and-launc |
+| 261229-gc2 | One-off runs: planted-file findings are a note and no longer stop settling, tracking, merge, push, orphan preserving or the resolver | 2026-12-29 | e07f129d | .planning/quick/261229-gc2-one-off-runs-planted-file-findings-are-a-note-and-no-longer |
+| 261229-gc3 | Docs, README and module comments say what the planted-file check does now, including the residual risks | 2026-12-29 | e4b9d427 | .planning/quick/261229-gc3-docs-readme-and-module-comments-say-what-the-planted-file-ch |
 
 ## Deferred Items
 
