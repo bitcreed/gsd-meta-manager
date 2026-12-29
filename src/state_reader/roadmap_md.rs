@@ -3858,23 +3858,11 @@ mod tests {
     }
 
     #[test]
-    fn test_depends_on_is_read_from_this_repositorys_own_roadmap() {
-        // The v2.0 milestone archive, not the live ROADMAP.md: closing a
-        // milestone collapses the live roadmap's phases into a closed
-        // `<details>` block, while the archive is a permanent, committed copy
-        // of the roadmap these phases were declared in.
-        let roadmap = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".planning")
-            .join("milestones")
-            .join("v2.0-ROADMAP.md");
-        // `expect`, not an early return (IN-07). This file is committed and
-        // always present, so the escape hatch bought nothing and cost the one
-        // thing the rest of this phase's guards are careful about: a test that
-        // cannot read its own subject must fail, not pass having checked
-        // nothing.
-        let content = std::fs::read_to_string(&roadmap)
-            .expect("this repository ships its own .planning/milestones/v2.0-ROADMAP.md");
-        let phases = parse_roadmap_phases(&content, PhaseIdConvention::Legacy);
+    fn test_depends_on_is_read_from_this_projects_own_roadmap() {
+        let phases = parse_roadmap_phases(
+            include_str!("../../tests/fixtures/own-roadmaps/v2.0-ROADMAP.md"),
+            PhaseIdConvention::Legacy,
+        );
         let find = |number: &str| {
             phases
                 .iter()
@@ -6312,16 +6300,12 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert!(parse_shipped_phases(bare, PhaseIdConvention::Legacy).is_empty());
     }
 
-    /// This repository's own v1.0-v1.2 history is written as bare
+    /// This project's own v1.0-v1.2 history is written as bare
     /// `Phase 01: Name (3 plans, complete)` lines inside SHIPPED collapses.
     #[test]
-    fn this_repositorys_own_shipped_history_parses_as_shipped_phases() {
-        let roadmap = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".planning")
-            .join("ROADMAP.md");
-        let content = std::fs::read_to_string(&roadmap)
-            .expect("this repository ships its own .planning/ROADMAP.md");
-        let shipped = parse_shipped_phases(&content, PhaseIdConvention::Legacy);
+    fn this_projects_own_shipped_history_parses_as_shipped_phases() {
+        let content = include_str!("../../tests/fixtures/own-roadmaps/ROADMAP.md");
+        let shipped = parse_shipped_phases(content, PhaseIdConvention::Legacy);
         let expected: Vec<String> = (1..=13).map(|n| format!("{n:02}")).collect();
         let numbers = numbers_of(&shipped);
         assert!(
@@ -6334,10 +6318,14 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert!(first.completed);
 
         let live: std::collections::HashSet<String> =
-            parse_roadmap_phases(&content, PhaseIdConvention::Legacy)
+            parse_roadmap_phases(content, PhaseIdConvention::Legacy)
                 .iter()
                 .map(|p| phase_key(&p.number))
                 .collect();
+        assert!(
+            live.contains(&phase_key("34")),
+            "the open milestone's phases are read, so the check below has a list to look in"
+        );
         for id in &expected {
             assert!(
                 !live.contains(&phase_key(id)),

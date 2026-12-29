@@ -25,6 +25,9 @@ be taken back. Do all of the following before creating the tag, in this order.
      `.planning/STATE-ARCHIVE.md`, by their date. The heading and the table header stay in
      STATE.md, because new rows are appended there.
    - Check that every row is in exactly one of the two files.
+
+   `.planning/` is a repository of its own, so commit this there:
+   `git -C .planning commit -m "docs: ship vX.Y.Z" -- STATE.md STATE-ARCHIVE.md`.
 5. **Commit the release**: `chore(release): vX.Y.Z — <milestone name>`. The body lists every
    quick task and phase of the milestone and the deferred dependency bumps.
 6. **Create an annotated tag with the full changelog in its body**, not only a title:

@@ -98,7 +98,8 @@ See `docs/TESTING.md` for testing specifics.
   run this script once on a machine without GSD before `cargo test`.
 - `launcher-acceptance.sh`, `prompt-acceptance.sh` -- live acceptance harnesses that
   drive the real `driver` with real `bwrap`, `systemd-run` and `claude`. Their `run`
-  mode spends real money; `selftest` and `check` do not.
+  mode spends real money; `selftest` and `check` do not. All modes read prompts, spikes and
+  evidence from the maintainer's `.planning/`, which is not in this repository.
 
 ## Running the App
 
@@ -285,7 +286,8 @@ optional; use it for the "why" when the diff alone is not self-explanatory.
 Per the `AGENTS.md` "GSD Workflow Enforcement" section, file-changing operations
 should start through a GSD command (`/gsd-quick`, `/gsd-debug`, or
 `/gsd-execute-phase`) so the planning artifacts in `.planning/` stay in sync with
-the commit history. The commit scope (`quick-...`, phase number, ...) ties each
+the commit history. That folder is the maintainer's and not in this repository (see
+"Planning files" in `AGENTS.md`). The commit scope (`quick-...`, phase number, ...) ties each
 commit back to the planning artifact that authorized it.
 
 ## Branch Conventions

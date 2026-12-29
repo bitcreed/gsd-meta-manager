@@ -45,13 +45,22 @@ Start file changes through a GSD command, so that planning artifacts and commits
 - `/gsd-debug` for investigation and bug fixing
 - `/gsd-execute-phase` for planned phase work
 
+## Planning files
+
+`.planning/` is a git repository of its own inside this one, and this repository ignores it: it is public, the planning is not. GSD therefore skips its own planning commits (`commit_docs: false`).
+
+- After a GSD command, commit what it changed there: `git -C .planning add -A -- <paths>`, then `git -C .planning commit -m "docs(...): ..." -- <paths>`.
+- A new worktree does not contain `.planning/`. GSD passes plans by absolute path and copies a worktree's summary back when it merges, so parallel execution needs no change. Read any other planning file from the main checkout.
+- Never add planning files here, not even with `git add -f`. What a test needs goes to `tests/fixtures/`, without names from private projects.
+- A commit from before the split still holds the folder. Check one out in a worktree, never in the main checkout: switching back would delete the live files.
+
 ## Where to read more
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components and data flow. Read it before adding a module.
 - [docs/TESTING.md](docs/TESTING.md): test layout, live tests, the oracle.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): setup, logs, commit conventions.
 - [docs/GSD-CORE-SYNC.md](docs/GSD-CORE-SYNC.md): how to sync against a new gsd-core.
-- [.planning/PROJECT.md](.planning/PROJECT.md): requirements and decisions.
+- `.planning/PROJECT.md` (main checkout only): requirements and decisions.
 
 ## Release Process
 

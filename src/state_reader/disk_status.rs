@@ -4095,7 +4095,8 @@ mod tests {
     #[test]
     fn test_phase_19_stale_continue_here_marker_is_not_blocking() {
         // The concrete regression the stale-marker note describes, read from
-        // this repository's own planning directory rather than a fixture.
+        // this project's own planning directory rather than a fixture. That is a
+        // repository of its own, so most checkouts do not have it.
         let planning = Path::new(env!("CARGO_MANIFEST_DIR")).join(".planning");
         let Some(phase_19) = find_phase_dir(&planning, "19") else {
             // Archived away by a future milestone: the fixtures above still

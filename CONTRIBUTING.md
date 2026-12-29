@@ -82,9 +82,9 @@ Keep the subject line under ~72 characters and use the imperative mood
 4. Push your branch and open a PR against `bitcreed/gsd-meta-manager:master`.
 5. Describe what changed and why in the PR body. Link any related issue.
 
-You don't need to use any particular planning workflow to contribute — the
-`.planning/` directory in this repo is the maintainer's internal process, not
-a requirement for external contributors. Just open a PR with a clear
+You don't need to use any particular planning workflow to contribute. The
+maintainer plans with GSD in a `.planning/` folder that is not part of this
+repository (git ignores it). Just open a PR with a clear
 description and tests where applicable.
 
 ## License

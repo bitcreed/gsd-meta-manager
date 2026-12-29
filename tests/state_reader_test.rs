@@ -896,59 +896,42 @@ fn test_error_and_failed_project_statuses_read_as_a_gate() {
     }
 }
 
-#[test]
-fn test_this_repositorys_own_planning_dir_reads_without_panicking() {
+/// `Complete` is a conjunction (DRIVE-05): it never coexists with a non-passing
+/// verification. Returns how many phases were looked at.
+fn assert_complete_means_verified(planning: &std::path::Path) -> usize {
     use gsd_meta_manager::state_reader::disk_status::DiskStatus;
 
-    // Every new read pointed at real data, including the stale phase-19 marker.
-    //
-    // An assertion, not an early return (IN-07): this directory is committed and
-    // always present, so a `return` here would turn "the reader could not find
-    // its subject" into a pass — the vacuous shape every other guard in this
-    // phase is written to avoid.
-    let planning = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".planning");
-    assert!(
-        planning.is_dir(),
-        "this repository ships its own .planning/ directory; if it is missing, \
-         every assertion below would be checking nothing"
-    );
-    let state = parse_project_state(&planning);
-    // Between milestones the live ROADMAP.md lists no active phases (the
-    // closed milestone is collapsed into a `<details>` block), so the phase
-    // assertions read the permanent v2.0 archive instead of the live file.
-    let archived = std::fs::read_to_string(planning.join("milestones/v2.0-ROADMAP.md"))
-        .expect("this repository ships its own .planning/milestones/v2.0-ROADMAP.md");
-    let phases = gsd_meta_manager::state_reader::roadmap_md::parse_roadmap_phases(
-        &archived,
-        PhaseIdConvention::Legacy,
-    );
-    assert!(
-        !phases.is_empty(),
-        "the archived roadmap declares phases; if this is empty the reader found \
-         nothing to assert against and the checks below are vacuous"
-    );
-    // Task 3: the roadmap's declared dependencies survive parsing, where the
-    // router's dependency condition will read them.
-    let phase_20 = phases.iter().find(|p| p.number == "20");
-    if let Some(phase) = phase_20 {
-        assert_eq!(
-            phase.depends_on,
-            vec!["16", "17", "19"],
-            "the dependency condition must read what the roadmap DECLARES; a \
-             numbering heuristic would have said `19` alone"
-        );
-    }
+    let state = parse_project_state(planning);
     for (number, inference) in &state.phase_disk_statuses {
-        // The DRIVE-05 invariant itself, over real artifacts: Complete is a
-        // conjunction, so it can never coexist with a non-passing verification.
         if inference.status == DiskStatus::Complete {
             assert!(
                 inference.verification_status.is_passed() || !inference.has_verification,
-                "phase {number} reads Complete while its verification status is \
-                 {:?}",
+                "{}: phase {number} reads Complete while its verification status is {:?}",
+                planning.display(),
                 inference.verification_status
             );
         }
+    }
+    state.phase_disk_statuses.len()
+}
+
+#[test]
+fn a_complete_phase_of_a_real_planning_folder_has_no_failing_verification() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut phases = 0;
+    for entry in fs::read_dir(repo.join("tests/fixtures/owner")).expect("the owner fixtures") {
+        let planning = entry.expect("a fixture").path().join(".planning");
+        if planning.is_dir() {
+            phases += assert_complete_means_verified(&planning);
+        }
+    }
+    assert!(phases > 0, "no fixture has a phase, so nothing was checked");
+
+    // This project's own folder is a separate repository: present on the maintainer's
+    // machine only, and then real data on top of the fixtures.
+    let own = repo.join(".planning");
+    if own.is_dir() {
+        assert_complete_means_verified(&own);
     }
 }
 

@@ -1,6 +1,10 @@
 /.claude/worktrees/
 /target/
 
+# The planning files are a repository of their own (AGENTS.md, "Planning files"). Anchored, so that
+# the `.planning/` folders under tests/fixtures/ stay tracked.
+/.planning/
+
 # Raw transcripts hold absolute host paths: redact one before promoting it to tests/fixtures/.
 # By name, so that it also holds after a milestone archive has moved the phase folder.
 transcripts-raw/
