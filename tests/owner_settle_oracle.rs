@@ -7,7 +7,7 @@
 //!
 //! 1. `query init.verify-work` finds the phase for the argument every outcome builds;
 //! 2. verify-work's own argument parse (the four lines pinned below, asserted
-//!    verbatim against the installed `verify-work.md`; gsd-core 1.25.0, #6684, takes
+//!    verbatim against the installed `verify-work.md`; gsd-core 1.26.0, #6684, takes
 //!    only the first token as the phase argument and prints a notice for the rest)
 //!    gives the command's own phase token, no stderr output and the group's own
 //!    workstream, even for hostile check text, and prints that notice;
@@ -50,12 +50,12 @@ use tempfile::TempDir;
 const ALLOW_MISSING_ORACLE: &str = "GSD_META_MANAGER_ALLOW_MISSING_ORACLE";
 
 /// verify-work's workstream parse, verbatim from `workflows/verify-work.md`
-/// (gsd-core 1.25.0, step `initialize`). A sync that rewords it fails
+/// (gsd-core 1.26.0, step `initialize`). A sync that rewords it fails
 /// [`the_installed_verify_work_still_parses_arguments_this_way`] loudly.
 const WS_PIPELINE: &str = r#"GSD_WS=$(echo " $GSD_ARGS" | sed -nE 's/.* --ws +["'\'']?([A-Za-z0-9][A-Za-z0-9._-]*).*/--ws \1/p' | head -1)"#;
 
 /// verify-work's text left after the `--ws` words are removed, verbatim from the same
-/// step (gsd-core 1.25.0, #6684).
+/// step (gsd-core 1.26.0, #6684).
 const TXT_PIPELINE: &str = r#"_GSD_TXT=$(echo "$GSD_ARGS" | tr -d '\r' | sed -E 's/--ws[[:space:]]+("[^"]*"|'\''[^'\'']*'\''|[A-Za-z0-9._-]+)/ /g')"#;
 
 /// verify-work's phase argument: the first token of that text (#6684; gsd-core 1.24.0
