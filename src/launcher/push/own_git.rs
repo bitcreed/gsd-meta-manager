@@ -818,7 +818,6 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     use super::*;
-    use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
 
     const ID: &str = "0123456789012345678901234567890123456789\n";
 
@@ -1155,8 +1154,11 @@ mod tests {
         assert_eq!(leads_of(&w.project(), Whose::Clone), Ok(Leads::new()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pipe_where_git_reads_is_an_error() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+
         for entry in [
             ".git/HEAD",
             ".git/config",
