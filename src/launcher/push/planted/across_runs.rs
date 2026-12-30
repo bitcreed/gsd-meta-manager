@@ -139,7 +139,7 @@ enum Loaded {
     Missing,
     /// It is there and cannot be used, for this reason.
     Unusable(String),
-    Usable(Known),
+    Usable(Box<Known>),
 }
 
 /// What reading the record came to, once it is used up.
@@ -456,7 +456,7 @@ fn load_from(path: &Path, unlisted: &BTreeSet<String>) -> Loaded {
             if known.version == Known::VERSION && known.normal.version == Snapshot::VERSION =>
         {
             known.normal = known.normal.named_by_place(&mut known.open);
-            Loaded::Usable(known)
+            Loaded::Usable(Box::new(known))
         }
         Ok(_) => Loaded::Unusable(format!("{}: unknown version", path.display())),
         Err(e) => Loaded::Unusable(format!("{}: {e}", path.display())),
@@ -577,7 +577,7 @@ pub(crate) fn accepted_in(driver_root: &Path, project: &Path) -> Accepted {
         Loaded::Missing if !had_runs(driver_root, project) => return Accepted::Everything,
         Loaded::Missing => (Known::nothing(), WasRead::Missing),
         Loaded::Unusable(_) => (Known::nothing(), WasRead::Unusable),
-        Loaded::Usable(known) => (known, WasRead::Usable),
+        Loaded::Usable(known) => (*known, WasRead::Usable),
     };
     let accepted = match (&known.own, known.runs.is_empty()) {
         (Some(own), false) => own.accepted.clone(),
@@ -724,7 +724,7 @@ fn list_run(
     let (known, after_a_run, unusable, was_read) = match record.load() {
         Loaded::Usable(known) => {
             let after_a_run = !known.runs.is_empty();
-            (Some(known), after_a_run, None, WasRead::Usable)
+            (Some(*known), after_a_run, None, WasRead::Usable)
         }
         Loaded::Unusable(why) => {
             let anew = record.known_anew();
@@ -764,7 +764,7 @@ fn list_run(
 pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<()> {
     let record = Record::lock(driver_root, project, run_id)?;
     let (mut known, was_read) = match record.load() {
-        Loaded::Usable(known) => (known, WasRead::Usable),
+        Loaded::Usable(known) => (*known, WasRead::Usable),
         Loaded::Unusable(_) => (record.known_anew(), WasRead::Unusable),
         Loaded::Missing => {
             let state_dir = run_state_dir_in(driver_root, project, run_id);
@@ -842,7 +842,7 @@ pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::R
     let record = Record::lock(driver_root, project, run_id)?;
     record.can_be_written()?;
     let mut known = match record.load() {
-        Loaded::Usable(known) => known,
+        Loaded::Usable(known) => *known,
         Loaded::Unusable(why) => return Err(io::Error::other(why)),
         Loaded::Missing => return Ok(nothing),
     };
@@ -868,7 +868,7 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
     let (mut known, after_a_run, was_read) = match record.load() {
         Loaded::Usable(known) => {
             let after_a_run = !known.runs.is_empty();
-            (known, after_a_run, WasRead::Usable)
+            (*known, after_a_run, WasRead::Usable)
         }
         Loaded::Unusable(_) => (record.known_anew(), true, WasRead::Unusable),
         // Nothing is open without a record, and the next launch starts from what is there then.

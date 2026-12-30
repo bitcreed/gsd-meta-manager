@@ -1146,7 +1146,8 @@ mod tests {
 
     #[test]
     fn a_folder_that_git_does_not_take_is_refused() {
-        let break_it: [(&str, fn(&Path)); 4] = [
+        type Break = fn(&Path);
+        let break_it: [(&str, Break); 4] = [
             (".git/HEAD", |at| fs::write(at, "nothing\n").expect("write")),
             (".git/HEAD", |at| fs::remove_file(at).expect("remove")),
             (".git/refs", |at| fs::remove_dir_all(at).expect("remove")),

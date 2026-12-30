@@ -976,7 +976,7 @@ fn record_push_basis(session: &Session, project: &Path, root: &Path) {
         return;
     }
     let (branch, sha) = match push::current_branch_and_sha(project) {
-        Some((branch, sha)) => (branch, Some(sha).filter(|_| !is_late)),
+        Some((branch, sha)) => (branch, (!is_late).then_some(sha)),
         None => (push::unborn_branch(project), None),
     };
     let mut store = lock_store(&session.store);
