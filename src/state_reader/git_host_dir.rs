@@ -180,6 +180,7 @@ impl HostGitDir {
 
     /// The remote that has the objects a partial clone lacks, if the settings name exactly
     /// one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn promisor_remote(&self) -> Option<&str> {
         match self.settings.promisors.as_slice() {
             [only] => Some(only),
