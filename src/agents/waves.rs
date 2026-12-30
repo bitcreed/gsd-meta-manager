@@ -38,6 +38,7 @@ use super::{AgentLiveness, AgentRow, ProjectAgents};
 use crate::state_reader::disk_status::{plan_index, DiskInference};
 use crate::state_reader::phase_identity::{self, IdentityContext};
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
+use crate::state_reader::workstreams::WorkstreamState;
 use crate::state_reader::ProjectState;
 
 /// The phase half of a [`PlanRef`] (D-15, D-16): a numeric, decimal or `M-NN`
@@ -366,7 +367,7 @@ impl WaveRow {
 /// Everything a renderer needs, and nothing it has to compute: the dashboard
 /// (25-04) and the Agents sub-view (25-05) read these fields and
 /// [`AgentView::summary_forms`] only.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AgentView {
     /// The active phase when it is a number (the vote's winner, else the
     /// project's active phase); `None` for a custom or bracket phase, which
@@ -425,6 +426,13 @@ pub struct AgentView {
     /// always empty inside a workstream's view. A workstream phase reads its
     /// own scope's view and never the project's bare-number one.
     pub workstreams: BTreeMap<String, AgentView>,
+    /// The workstreams only a linked worktree holds, in name order: the scopes their
+    /// phases are listed under. Each is empty but for its name and the project's
+    /// identity, because the worktree's own planning files are not read; its phases
+    /// and plans are in [`Self::workstreams`]. They stay out of
+    /// [`ProjectState::workstreams`], which the driver and the inbox read: unmerged
+    /// work must not steer a run in main. Always empty inside a workstream's view.
+    pub worktree_workstreams: Vec<WorkstreamState>,
 }
 
 /// Strip the punctuation a sentence wraps around a captured token.
@@ -638,33 +646,62 @@ fn tally(row: &mut WaveRow, state: PlanState) {
 /// or rows gets its own nested view in [`AgentView::workstreams`], derived the
 /// same way from that workstream's parsed state (I-4: with no attributed row
 /// its active phase falls back to that state's own).
+///
+/// A workstream the scan flags as only on a linked worktree, and that `state` does not
+/// have, becomes a scope of its own in [`AgentView::worktree_workstreams`] with a nested
+/// view, when it has a phase to show. The flag decides, not the absence from `state`:
+/// while the project's state is not loaded yet, none of its workstreams are in it.
 pub fn derive(agents: &ProjectAgents, state: &ProjectState) -> AgentView {
     let mut view = derive_scope(agents, state, None);
     for ws in &state.workstreams {
-        let entry = agents.workstreams.iter().find(|w| w.name == ws.name);
-        let rows: Vec<AgentRow> = agents
-            .rows
-            .iter()
-            .filter(|r| r.workstream.as_deref() == Some(ws.name.as_str()))
-            .cloned()
-            .collect();
-        if entry.is_none() && rows.is_empty() {
-            continue;
+        if let Some(nested) = workstream_view(agents, &ws.name, &ws.state) {
+            view.workstreams.insert(ws.name.clone(), nested);
         }
-        let scoped = ProjectAgents {
-            rows,
-            scanned_at: agents.scanned_at,
-            unmerged: entry.map(|e| e.unmerged.clone()).unwrap_or_default(),
-            worktree_phases: entry.map(|e| e.worktree_phases.clone()).unwrap_or_default(),
-            worktree_plans: entry.map(|e| e.worktree_plans.clone()).unwrap_or_default(),
-            ..ProjectAgents::default()
+    }
+    let worktree_only = agents
+        .workstreams
+        .iter()
+        .filter(|entry| entry.worktree_only && !entry.worktree_phases.is_empty())
+        .filter(|entry| !state.workstreams.iter().any(|ws| ws.name == entry.name));
+    for entry in worktree_only {
+        let scope = WorkstreamState {
+            name: entry.name.clone(),
+            state: ProjectState {
+                identity: state.identity.clone(),
+                ..ProjectState::default()
+            },
+            ..WorkstreamState::default()
         };
-        view.workstreams.insert(
-            ws.name.clone(),
-            derive_scope(&scoped, &ws.state, Some(&ws.name)),
-        );
+        if let Some(nested) = workstream_view(agents, &scope.name, &scope.state) {
+            view.workstreams.insert(scope.name.clone(), nested);
+            view.worktree_workstreams.push(scope);
+        }
     }
     view
+}
+
+/// The nested view of the workstream `name`, read against `state`; `None` when the scan
+/// has neither lists nor rows for it.
+fn workstream_view(agents: &ProjectAgents, name: &str, state: &ProjectState) -> Option<AgentView> {
+    let entry = agents.workstreams.iter().find(|w| w.name == name);
+    let rows: Vec<AgentRow> = agents
+        .rows
+        .iter()
+        .filter(|r| r.workstream.as_deref() == Some(name))
+        .cloned()
+        .collect();
+    if entry.is_none() && rows.is_empty() {
+        return None;
+    }
+    let scoped = ProjectAgents {
+        rows,
+        scanned_at: agents.scanned_at,
+        unmerged: entry.map(|e| e.unmerged.clone()).unwrap_or_default(),
+        worktree_phases: entry.map(|e| e.worktree_phases.clone()).unwrap_or_default(),
+        worktree_plans: entry.map(|e| e.worktree_plans.clone()).unwrap_or_default(),
+        ..ProjectAgents::default()
+    };
+    Some(derive_scope(&scoped, state, Some(name)))
 }
 
 /// One scope's view: attribution rows are those whose `workstream` equals
@@ -835,6 +872,7 @@ fn derive_scope(
         workstream: workstream.map(str::to_string),
         identity: identity.clone(),
         workstreams: BTreeMap::new(),
+        worktree_workstreams: Vec::new(),
     }
 }
 
@@ -925,9 +963,18 @@ impl AgentView {
         u32::try_from(self.unmerged.len()).unwrap_or(u32::MAX)
     }
 
-    /// How many roadmap phases exist only in a linked worktree.
+    /// How many phases exist only in a linked worktree: the scope's own, and those of the
+    /// workstreams main does not have ([`Self::worktree_workstreams`]). A phase that a
+    /// workstream of main's lacks is not counted: that workstream has a dashboard line of
+    /// its own.
     pub fn pending_worktree_phases(&self) -> u32 {
-        u32::try_from(self.worktree_phases.len()).unwrap_or(u32::MAX)
+        let in_workstreams: usize = self
+            .worktree_workstreams
+            .iter()
+            .filter_map(|ws| self.workstreams.get(&ws.name))
+            .map(|view| view.worktree_phases.len())
+            .sum();
+        u32::try_from(self.worktree_phases.len() + in_workstreams).unwrap_or(u32::MAX)
     }
 
     /// The unmerged item for the plan `stem` names (`13-02-slug` finds
@@ -1016,7 +1063,8 @@ impl AgentView {
     /// `S stalled`; with only stalled rows `S stalled`; with neither, no forms, and
     /// the cell is left alone. The word `stalled` is in no form of a running view:
     /// the dashboard draws every form that contains it in yellow. Phases that only a
-    /// worktree has add a wider form in front, `forms[0] ∙ N wt phases`.
+    /// worktree has ([`Self::pending_worktree_phases`]) add a wider form in front,
+    /// `forms[0] ∙ N wt phases`.
     pub fn summary_forms(&self) -> Vec<String> {
         let mut forms = self.base_summary_forms();
         let w = self.pending_worktree_phases();

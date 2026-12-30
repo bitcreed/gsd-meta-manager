@@ -48,7 +48,7 @@ pub mod worktree_phases;
 pub mod worktree_plans;
 pub mod worktrees;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -283,7 +283,8 @@ pub struct AgentRow {
     pub summary_in_worktree: bool,
     /// The workstream directory the row's plan belongs to, resolved at scan
     /// time by [`workstream_scope::resolve`]; `None` for the project or an
-    /// unattributed row. Identity only, never drawn.
+    /// unattributed row. Identity only: no row draws it. A workstream only a linked
+    /// worktree has is named here too.
     pub workstream: Option<String>,
 }
 
@@ -315,8 +316,9 @@ pub struct ProjectAgents {
     /// Display-only: never merged into `ProjectState`.
     pub worktree_plans: Vec<worktree_plans::WorktreePlans>,
     /// Each workstream's own unmerged work, worktree-only phases and
-    /// worktree-held plans (quick 261023-05i), sorted by name. An entry exists
-    /// only when at least one of its lists is non-empty. The project's own
+    /// worktree-held plans, sorted by name: the project's workstreams and those
+    /// only a linked worktree has ([`WorkstreamAgents::worktree_only`]). An entry
+    /// exists only when at least one of its lists is non-empty. The project's own
     /// lists above never hold workstream data, and the reverse.
     pub workstreams: Vec<WorkstreamAgents>,
 }
@@ -325,8 +327,11 @@ pub struct ProjectAgents {
 /// project, detected inside `.planning/workstreams/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkstreamAgents {
-    /// The workstream directory name. Identity only, never drawn.
+    /// The workstream directory name. It is drawn when `worktree_only` is set, and
+    /// is third-party text there: the renderer escapes it.
     pub name: String,
+    /// No copy in main: its phases come from linked worktrees alone.
+    pub worktree_only: bool,
     /// See [`ProjectAgents::unmerged`].
     pub unmerged: Vec<unmerged::UnmergedItem>,
     /// See [`ProjectAgents::worktree_phases`].
@@ -452,12 +457,32 @@ pub fn scan_project_with_probe(
 
     let base_sha = core.base_sha.as_deref();
     let planning = project_root.join(".planning");
-    let workstream_names = workstream_scope::names(&planning);
+    let mut workstream_names = workstream_scope::names(&planning);
+    // Workstreams of an unmerged branch are scopes like the project's own, so an
+    // agent on one of their plans is not attributed to the project.
+    let worktree_only =
+        workstream_scope::worktree_only_names(&core, project_root, &workstream_names);
+    workstream_names.extend(worktree_only.iter().cloned());
+    workstream_names.sort();
     // The phase identity of the project and of each workstream, read once per
     // scan (T-40-11): custom and bracket ids are attributed and looked up
     // through it (D-15, D-16).
     let scopes = workstream_scope::ScopeIdentities::load(&planning, &workstream_names);
     let identity = scopes.get(None);
+    // The phases a worktree-only workstream took from the project stay the project's: in
+    // the lists below, and for the agents that work on them.
+    let moved: HashMap<&str, BTreeSet<String>> = worktree_only
+        .iter()
+        .map(|name| {
+            let phases = workstream_scope::moved_phases(&core, project_root, name, identity);
+            (name.as_str(), phases)
+        })
+        .collect();
+    let is_moved = |workstream: &str, phase: &str| {
+        moved
+            .get(workstream)
+            .is_some_and(|phases| phases.contains(&identity.key(phase)))
+    };
     // (Scope, phase) → its directory relative to the scope's planning
     // directory in main, or `None` when main has no directory for it.
     // `find_phase_dir_with` runs at most once per distinct pair per scan.
@@ -508,12 +533,18 @@ pub fn scan_project_with_probe(
             let workstream = plan.as_ref().and_then(|plan| {
                 let branch = wt.branch.as_ref().map(Untrusted::as_raw_for_logic_only);
                 let texts: Vec<&str> = description.into_iter().chain(branch).collect();
+                let phase = plan.phase.to_string();
+                let names: Vec<String> = workstream_names
+                    .iter()
+                    .filter(|name| !is_moved(name, &phase))
+                    .cloned()
+                    .collect();
                 workstream_scope::resolve_with(
                     plan,
                     &texts,
                     &wt_planning,
                     &planning,
-                    &workstream_names,
+                    &names,
                     &scopes,
                 )
             });
@@ -586,12 +617,23 @@ pub fn scan_project_with_probe(
         .iter()
         .filter_map(|name| {
             let rel = Path::new(".planning").join("workstreams").join(name);
-            let entry = WorkstreamAgents {
+            let mut entry = WorkstreamAgents {
                 name: name.clone(),
+                worktree_only: worktree_only.contains(name),
                 unmerged: unmerged::detect_in(&core, &rows, project_root, &rel),
                 worktree_phases: worktree_phases::detect_in(&core, &rows, project_root, &rel),
                 worktree_plans: worktree_plans::detect_in(&core, project_root, &rel),
             };
+            entry.unmerged.retain(|item| match &item.key {
+                unmerged::UnmergedKey::Plan(plan) => !is_moved(name, &plan.phase.to_string()),
+                unmerged::UnmergedKey::Quick(_) => true,
+            });
+            entry
+                .worktree_phases
+                .retain(|phase| !is_moved(name, &phase.id));
+            entry
+                .worktree_plans
+                .retain(|plans| !is_moved(name, &plans.key));
             let empty = entry.unmerged.is_empty()
                 && entry.worktree_phases.is_empty()
                 && entry.worktree_plans.is_empty();

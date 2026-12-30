@@ -246,6 +246,10 @@ widens it to the full width under a one-line breadcrumb.
   It opens like any other phase, with its plans from the worktree and every wave
   open. `e` on it does not queue a command until it is merged, because a queued
   command runs in main; `e` on one of its plans opens the worktree's file.
+  A whole workstream that only a linked worktree has is listed after the project's
+  own workstreams, named by its directory, with its phases marked the same way. Both
+  kinds count as `N wt phases` in the dashboard's Status cell. Such a workstream
+  leaves this list once main has it or has archived it.
 - **Worktree-only plans.** Plans that exist only in a linked git worktree (main's
   phase directory is empty or absent) still show in the Waves pane, titled
   `plans in worktree <name> (<branch>)`, and count on the Roadmap with an `@<ref>`

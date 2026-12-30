@@ -3501,13 +3501,14 @@ impl App {
                     // Worktree-held plans are something to show too, in the
                     // Phases pane and on the Roadmap (quick 261014-0jv); the
                     // dashboard cell is unchanged because `summary_forms`
-                    // yields no form for them (ID-10). The same goes for a
-                    // workstream's own lists (quick 261023-05i): a scan entry
-                    // exists only when one of them is non-empty, and the
-                    // dashboard cell reads the project's view alone (I-5).
-                    // A phase only a worktree holds is something to show even
-                    // without plans or agents: on the Roadmap, on the Phases tab
-                    // and in the dashboard's Status cell.
+                    // yields no form for them (ID-10). The same goes for the
+                    // lists of a workstream main has: a scan entry exists only
+                    // when one of them is non-empty, and the Status cell does not
+                    // count them, because that workstream has a dashboard line of
+                    // its own. A phase only a worktree holds is something to show
+                    // even without plans or agents: on the Roadmap, on the Phases
+                    // tab and, for the project itself and for a workstream main
+                    // does not have, in the Status cell.
                     if agents.rows.is_empty()
                         && agents.worktreeless.is_empty()
                         && agents.unmerged.is_empty()
@@ -9395,35 +9396,111 @@ mod tests {
         assert!(screen.contains("1 wt phase"), "{screen}");
     }
 
-    /// Main's roadmap stops at phase 41 and a linked worktree holds phase 42 with four
-    /// plans and four summaries: from the scan's own detectors to the drawn screen, Enter
-    /// on the Roadmap opens phase 42 on the Phases tab with all four plans.
-    #[tokio::test]
-    async fn enter_on_a_worktree_only_phase_lists_its_plans() {
-        use crate::agents::{worktree_phases, worktree_plans, worktrees, ProjectAgents};
+    /// Phase `id` that only a worktree holds, without plans.
+    fn context_phase(id: &str) -> crate::agents::worktree_phases::WorktreePhase {
         use crate::text::Untrusted;
+        crate::agents::worktree_phases::WorktreePhase {
+            id: id.to_string(),
+            name: Untrusted::from_untrusted_source("new-work".into()),
+            stage: crate::agents::worktree_phases::WorktreeStage::Context,
+            plans_done: 0,
+            plans_total: 0,
+            worktree: PathBuf::from("/nonexistent/tide"),
+            short_ref: Untrusted::from_untrusted_source("tide".into()),
+            state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+        }
+    }
 
+    /// The dashboard before and after a scan that found `own` phases in the project and
+    /// phases 71 and 72 in the workstream `v3-tide-tables`, which main has or has not.
+    fn dashboard_with_tide_tables(
+        own: Vec<crate::agents::worktree_phases::WorktreePhase>,
+        worktree_only: bool,
+    ) -> (String, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let mut state = wave_state();
+        if !worktree_only {
+            state
+                .workstreams
+                .push(crate::state_reader::workstreams::WorkstreamState {
+                    name: "v3-tide-tables".to_string(),
+                    ..Default::default()
+                });
+        }
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+        app.ctx.recompute_filtered_aliases();
+        let before = render_top_screen(&app);
+        let agents = crate::agents::ProjectAgents {
+            worktree_phases: own,
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: "v3-tide-tables".to_string(),
+                worktree_only,
+                worktree_phases: vec![context_phase("71"), context_phase("72")],
+                ..Default::default()
+            }],
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        app.ctx.recompute_filtered_aliases();
+        (before, render_top_screen(&app))
+    }
+
+    /// The phases of a workstream main does not have count in the Status cell, with those
+    /// of the project itself. A workstream main has draws a line of its own and leaves the
+    /// project's row as it was.
+    #[tokio::test]
+    async fn the_status_cell_counts_worktree_only_workstream_phases() {
+        let (_, screen) = dashboard_with_tide_tables(Vec::new(), true);
+        assert!(screen.contains("2 wt phases"), "{screen}");
+        let (_, screen) = dashboard_with_tide_tables(vec![context_phase("42")], true);
+        assert!(screen.contains("3 wt phases"), "{screen}");
+        let (before, screen) = dashboard_with_tide_tables(Vec::new(), false);
+        assert_eq!(screen, before);
+    }
+
+    /// A main folder whose roadmap stops at phase 41.
+    fn main_with_two_phases() -> tempfile::TempDir {
         let main = tempfile::tempdir().expect("main");
         let planning = main.path().join(".planning");
         std::fs::create_dir_all(planning.join("phases")).expect("main phases");
         let roadmap = "# Roadmap\n\n## Phases\n\n- [x] **Phase 40: One** - a\n\
                        - [ ] **Phase 41: Two** - b\n";
         std::fs::write(planning.join("ROADMAP.md"), roadmap).expect("roadmap");
-        let holder = tempfile::tempdir().expect("holder");
-        let phase_dir = holder.path().join(".planning/phases/42-the-sample-record");
-        std::fs::create_dir_all(&phase_dir).expect("holder phase");
-        for n in 1..=4 {
+        main
+    }
+
+    /// Write `plans` plans of phase `number` to `phase_dir`, the first `done` of them with
+    /// a summary.
+    fn put_plans(phase_dir: &std::path::Path, number: u32, plans: u32, done: u32) {
+        std::fs::create_dir_all(phase_dir).expect("holder phase");
+        for n in 1..=plans {
             let plan = format!("---\nwave: {n}\n---\n\n<objective>\nStep {n}\n</objective>\n");
-            std::fs::write(phase_dir.join(format!("42-0{n}-PLAN.md")), plan).expect("plan");
-            let summary = phase_dir.join(format!("42-0{n}-SUMMARY.md"));
-            std::fs::write(summary, "---\nstatus: complete\n---\n").expect("summary");
+            std::fs::write(phase_dir.join(format!("{number}-0{n}-PLAN.md")), plan).expect("plan");
+            if n <= done {
+                let summary = phase_dir.join(format!("{number}-0{n}-SUMMARY.md"));
+                std::fs::write(summary, "---\nstatus: complete\n---\n").expect("summary");
+            }
         }
-        let core = worktrees::CoreScan {
-            main_worktree: Some(main.path().to_path_buf()),
+    }
+
+    /// The core scan of `main` with one linked worktree, `holder`, on `sample-tracker`.
+    fn core_with_holder(
+        main: &std::path::Path,
+        holder: &std::path::Path,
+    ) -> crate::agents::worktrees::CoreScan {
+        use crate::agents::worktrees::{CoreScan, CoreWorktree};
+        CoreScan {
+            main_worktree: Some(main.to_path_buf()),
             base_sha: None,
-            worktrees: vec![worktrees::CoreWorktree {
-                path: holder.path().to_path_buf(),
-                branch: Some(Untrusted::from_untrusted_source("sample-tracker".into())),
+            worktrees: vec![CoreWorktree {
+                path: holder.to_path_buf(),
+                branch: Some(crate::text::Untrusted::from_untrusted_source(
+                    "sample-tracker".into(),
+                )),
                 locked: None,
                 prunable: false,
                 agent_pattern: false,
@@ -9432,17 +9509,16 @@ mod tests {
                 ledger_plans: Vec::new(),
             }],
             project_rel: PathBuf::new(),
-        };
-        let agents = ProjectAgents {
-            worktree_phases: worktree_phases::detect(&core, &[], main.path()),
-            worktree_plans: worktree_plans::detect(&core, main.path()),
-            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
-            ..Default::default()
-        };
+        }
+    }
 
-        let (mut app, _rx) = obs_app(main.path());
-        let before = crate::state_reader::parse_project_state(&planning);
-        let state = before.clone();
+    /// The app on the Roadmap of `main` after the scan answered with `agents`.
+    fn app_on_roadmap(
+        main: &std::path::Path,
+        agents: crate::agents::ProjectAgents,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        let (mut app, rx) = obs_app(main);
+        let state = crate::state_reader::parse_project_state(&main.join(".planning"));
         app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
         let screen = crate::ui::screens::detail::DetailScreen::opened_on(
             OBS_ALIAS.to_string(),
@@ -9453,6 +9529,30 @@ mod tests {
         app.update(Action::AgentsScanned {
             per_project: vec![(OBS_ALIAS.to_string(), agents)],
         });
+        (app, rx)
+    }
+
+    /// Main's roadmap stops at phase 41 and a linked worktree holds phase 42 with four
+    /// plans and four summaries: from the scan's own detectors to the drawn screen, Enter
+    /// on the Roadmap opens phase 42 on the Phases tab with all four plans.
+    #[tokio::test]
+    async fn enter_on_a_worktree_only_phase_lists_its_plans() {
+        use crate::agents::{worktree_phases, worktree_plans, ProjectAgents};
+
+        let main = main_with_two_phases();
+        let holder = tempfile::tempdir().expect("holder");
+        let phase_dir = holder.path().join(".planning/phases/42-the-sample-record");
+        put_plans(&phase_dir, 42, 4, 4);
+        let core = core_with_holder(main.path(), holder.path());
+        let agents = ProjectAgents {
+            worktree_phases: worktree_phases::detect(&core, &[], main.path()),
+            worktree_plans: worktree_plans::detect(&core, main.path()),
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+
+        let before = crate::state_reader::parse_project_state(&main.path().join(".planning"));
+        let (mut app, _rx) = app_on_roadmap(main.path(), agents);
         press(&mut app, KeyCode::Char('G'));
         press(&mut app, KeyCode::Enter);
 
@@ -9467,6 +9567,79 @@ mod tests {
         );
         for plan in ["42-01", "42-02", "42-03", "42-04"] {
             assert!(drawn.contains(plan), "{plan} is missing:\n{drawn}");
+        }
+        assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
+    }
+
+    /// A linked worktree holds a workstream main does not have: the Roadmap draws a band
+    /// for it with both phases, and Enter on the last one opens it on the Phases tab with
+    /// its plan. The project's own state, which the driver reads, stays as it was.
+    #[tokio::test]
+    async fn enter_on_a_worktree_only_workstream_phase_lists_its_plans() {
+        use crate::agents::{
+            unmerged, workstream_scope, worktree_phases, worktree_plans, ProjectAgents,
+            WorkstreamAgents,
+        };
+
+        let main = main_with_two_phases();
+        // The milestone gives the project's phases a band, which comes before the
+        // workstream's.
+        let state = "---\nmilestone: v2.0\nmilestone_name: Harbor\n---\n";
+        std::fs::write(main.path().join(".planning/STATE.md"), state).expect("state");
+        let holder = tempfile::tempdir().expect("holder");
+        let phases = holder
+            .path()
+            .join(".planning/workstreams/v3-tide-tables/phases");
+        put_plans(&phases.join("71-harbor-map"), 71, 2, 2);
+        put_plans(&phases.join("72-surge-alerts"), 72, 1, 0);
+        let core = core_with_holder(main.path(), holder.path());
+        let names = workstream_scope::worktree_only_names(&core, main.path(), &[]);
+        let workstreams = names.into_iter().map(|name| {
+            let rel = std::path::Path::new(".planning/workstreams").join(&name);
+            WorkstreamAgents {
+                name,
+                worktree_only: true,
+                unmerged: unmerged::detect_in(&core, &[], main.path(), &rel),
+                worktree_phases: worktree_phases::detect_in(&core, &[], main.path(), &rel),
+                worktree_plans: worktree_plans::detect_in(&core, main.path(), &rel),
+            }
+        });
+        let agents = ProjectAgents {
+            workstreams: workstreams.collect(),
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+
+        let before = crate::state_reader::parse_project_state(&main.path().join(".planning"));
+        let (mut app, _rx) = app_on_roadmap(main.path(), agents);
+        press(&mut app, KeyCode::Char('G'));
+        for (phase, back) in [
+            ("72  surge-alerts", KeyCode::Char('k')),
+            ("71  harbor-map", KeyCode::Char('j')),
+        ] {
+            let drawn = render_top_screen_at(&app, 140, 40);
+            assert!(drawn.contains("\u{25be} ws v3-tide-tables"), "{drawn}");
+            let row = drawn.lines().find(|line| line.contains(phase));
+            let row = row.unwrap_or_else(|| panic!("{phase} is missing:\n{drawn}"));
+            assert!(
+                row.contains('\u{25ba}'),
+                "{phase} is not selected:\n{drawn}"
+            );
+            assert!(drawn.contains("@sample-"), "{phase}:\n{drawn}");
+            press(&mut app, back);
+        }
+        press(&mut app, KeyCode::Enter);
+
+        let drawn = render_top_screen_at(&app, 140, 40);
+        let row = drawn.lines().find(|line| line.contains("> ws v3-tide"));
+        let row = row.unwrap_or_else(|| panic!("no selected row:\n{drawn}"));
+        assert!(row.contains("P72:"), "{drawn}");
+        for text in [
+            "only on worktree @sample-tracker",
+            "workstream v3-tide-tables",
+            "72-01",
+        ] {
+            assert!(drawn.contains(text), "{text} is missing:\n{drawn}");
         }
         assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
     }

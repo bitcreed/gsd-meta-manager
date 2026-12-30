@@ -3922,8 +3922,9 @@ fn disk_badge(
 ///   would double count the SUMMARYs `k` already counts.
 ///
 /// * **Parallel workstreams** (debug session `workstreams-not-surfaced`): after
-///   the project's own bands, ONE band per workstream under
-///   `state.workstreams` — `ws v0.14 — Voice Mechanic` — holding that
+///   the project's own bands, ONE band per workstream of
+///   [`listed_workstreams`] — `ws v0.14 — Voice Mechanic`, or the directory name of
+///   a workstream only a linked worktree has — holding that
 ///   workstream's own roadmap entries, each node scoped to it
 ///   ([`roadmap_graph::Scope`]) so a workstream's `Phase 16` is not the
 ///   project's and its dependencies resolve inside it. A workstream's current
@@ -3961,6 +3962,8 @@ pub(crate) fn roadmap_model_at(
     use crate::state_reader::phase_num::phase_key;
     use crate::state_reader::roadmap_md;
 
+    // Every list below that goes over the workstreams is parallel to this one.
+    let workstreams = listed_workstreams(state, view);
     let shipped = roadmap_md::shipped_milestones(&state.milestones, &state.milestone);
     let mut bands: Vec<roadmap_graph::BandInput> = state
         .milestones
@@ -4064,10 +4067,8 @@ pub(crate) fn roadmap_model_at(
     };
     let ghosts = ghost_facts(state, view);
     let ghost_count = ghosts.len();
-    // The same for each workstream, from its own nested view. Parallel to
-    // `state.workstreams`.
-    let ws_ghosts: Vec<Vec<GhostNode>> = state
-        .workstreams
+    // The same for each workstream, from its own nested view.
+    let ws_ghosts: Vec<Vec<GhostNode>> = workstreams
         .iter()
         .map(|ws| ghost_facts(&ws.state, scope_view(view, Some(ws))))
         .collect();
@@ -4123,8 +4124,7 @@ pub(crate) fn roadmap_model_at(
     // Parallel workstreams: one scoped band each, then its phases. Appended
     // last, so every index the passes below compute for the project's own
     // nodes (`shipped_count`, the ghosts) is unchanged.
-    let scopes: Vec<roadmap_graph::Scope> = state
-        .workstreams
+    let scopes: Vec<roadmap_graph::Scope> = workstreams
         .iter()
         .map(|ws| roadmap_graph::Scope {
             id: ws.name.clone(),
@@ -4134,7 +4134,7 @@ pub(crate) fn roadmap_model_at(
         })
         .collect();
     let mut nodes: Vec<roadmap_graph::ListNode<'_>> = nodes;
-    for ((ws, scope), ws_ghost) in state.workstreams.iter().zip(&scopes).zip(&ws_ghosts) {
+    for ((ws, scope), ws_ghost) in workstreams.iter().zip(&scopes).zip(&ws_ghosts) {
         let owner = &ws.state;
         let ws_view = view.and_then(|v| v.workstreams.get(&ws.name));
         let band = bands.len();
@@ -4274,7 +4274,7 @@ pub(crate) fn roadmap_model_at(
             }
         }
         // A workstream's ghosts the same way, matched by their scoped key.
-        for (ws, ws_ghost) in state.workstreams.iter().zip(&ws_ghosts) {
+        for (ws, ws_ghost) in workstreams.iter().zip(&ws_ghosts) {
             for (id, ..) in ws_ghost {
                 let key = state_reader::workstreams::scoped_phase_key(Some(&ws.name), id);
                 if let Some(u) = model.phases.iter().position(|f| f.key == key) {
@@ -4299,8 +4299,7 @@ pub(crate) fn roadmap_model_at(
     // `numbered` says whether prose may draw the id behind `P` (quick 261201-nhc).
     for facts in &mut model.phases {
         let identity = match (&facts.scope, facts.key.split_once('/')) {
-            (Some(_), Some((dir, _))) => state
-                .workstreams
+            (Some(_), Some((dir, _))) => workstreams
                 .iter()
                 .find(|ws| ws.name == dir)
                 .map(|ws| &ws.state.identity),
@@ -4380,6 +4379,22 @@ fn scope_view<'a>(
         None => view,
         Some(ws) => view?.workstreams.get(&ws.name),
     }
+}
+
+/// The workstreams the Roadmap and the Phases tab list, in list order: main's, then those
+/// only a linked worktree holds ([`AgentView::worktree_workstreams`]). Main stays
+/// authoritative: a name `state` has is never taken from the view, whose scan can be older
+/// than the state.
+fn listed_workstreams<'a>(
+    state: &'a state_reader::ProjectState,
+    view: Option<&'a AgentView>,
+) -> Vec<&'a state_reader::workstreams::WorkstreamState> {
+    let in_main = |name: &str| state.workstreams.iter().any(|ws| ws.name == name);
+    let held = view
+        .into_iter()
+        .flat_map(|view| &view.worktree_workstreams)
+        .filter(|ws| !in_main(&ws.name));
+    state.workstreams.iter().chain(held).collect()
 }
 
 /// The phases of one scope that only a linked worktree holds: those of the scope's own
@@ -4511,15 +4526,18 @@ impl<'a> PhaseRow<'a> {
     }
 }
 
-/// Every phase the Phases tab lists, in list order: the project's own, then each
-/// workstream's, and in each scope behind the roadmap's phases those that only a linked
-/// worktree holds.
+/// Every phase the Phases tab lists, in list order: the project's own, then those of each
+/// workstream of [`listed_workstreams`], and in each scope behind the roadmap's phases
+/// those that only a linked worktree holds.
 fn phase_rows<'a>(
     state: &'a state_reader::ProjectState,
     view: Option<&'a AgentView>,
 ) -> Vec<PhaseRow<'a>> {
     let mut rows = Vec::new();
-    for (workstream, owner) in state.scopes() {
+    let workstreams = listed_workstreams(state, view);
+    let scopes = std::iter::once((None, state))
+        .chain(workstreams.into_iter().map(|ws| (Some(ws), &ws.state)));
+    for (workstream, owner) in scopes {
         let view = scope_view(view, workstream);
         let listed = owner.phases.iter().map(PhaseSource::Listed);
         let held = worktree_only_phases(owner, view);
@@ -40721,6 +40739,52 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");
     }
 
+    /// The scan answered while main did not have the workstream yet, and the state is from
+    /// after the merge: main's copy is drawn, and nothing twice.
+    #[test]
+    fn a_worktree_only_workstream_main_has_by_now_is_drawn_once() {
+        use crate::state_reader::{workstreams::WorkstreamState, ProjectState};
+        const TIDE: &str = "v3-tide-tables";
+        let agents = crate::agents::ProjectAgents {
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: TIDE.to_string(),
+                worktree_only: true,
+                worktree_phases: vec![worktree_only_phase("71"), worktree_only_phase("72")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = ProjectState::default();
+        let view = crate::agents::waves::derive(&agents, &state);
+        let drawn = |state: &ProjectState| {
+            let rows = phase_rows(state, Some(&view));
+            let rows: Vec<String> = rows.iter().map(PhaseRow::key).collect();
+            let model = roadmap_model_for(state, None, true, Some(&view));
+            let keys: Vec<String> = model.phases.iter().map(|p| p.key.clone()).collect();
+            (model.bands.len(), rows, keys)
+        };
+        let keys = ["71", "72"].map(|id| format!("{TIDE}/{id}")).to_vec();
+        assert_eq!(drawn(&state), (1, keys.clone(), keys.clone()));
+        let held = phase_rows(&state, Some(&view));
+        assert!(held.iter().all(|row| row.worktree_only().is_some()));
+
+        state.workstreams = vec![WorkstreamState {
+            name: TIDE.to_string(),
+            state: ProjectState {
+                phases: vec![
+                    phase_fixture("71", "Harbor map"),
+                    phase_fixture("72", "Surge alerts"),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        assert_eq!(view.worktree_workstreams.len(), 1);
+        assert_eq!(drawn(&state), (1, keys.clone(), keys));
+        let listed = phase_rows(&state, Some(&view));
+        assert!(listed.iter().all(|row| row.worktree_only().is_none()));
+    }
+
     /// The rows are the project's phases, then each workstream's in name order, every one
     /// with a distinct key: v0.13's Phase 16 is not the project's. For a project without
     /// workstreams they are exactly its phases.
@@ -41190,6 +41254,44 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
                 2,
                 "the id and the ref: {said}"
             );
+        }
+    }
+
+    /// The scan reports no such name, and the screen does not depend on that: the name is
+    /// an agent's directory, drawn on both tabs.
+    #[test]
+    fn hostile_worktree_only_workstream_name_reaches_no_cell_unescaped() {
+        let name = "tide\u{202E}x\u{1b}[31m";
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let agents = crate::agents::ProjectAgents {
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: name.to_string(),
+                worktree_only: true,
+                worktree_phases: vec![worktree_only_phase("71")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let view = crate::agents::waves::derive(&agents, &ctx.project_states[TEST_ALIAS]);
+        assert_eq!(view.worktree_workstreams[0].name, name);
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        for tab in [DetailSubView::Pipeline, DetailSubView::RoadmapViz] {
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), tab.clone());
+            screen.focus = DetailFocus::Content;
+            press(&mut screen, &mut ctx, KeyCode::Char('G'));
+            for focus in [DetailFocus::Content, DetailFocus::Pane] {
+                screen.focus = focus;
+                for width in [60, 100, 160] {
+                    let text = render_detail_to_text_at(&screen, &ctx, width, 30);
+                    for bad in ['\u{1b}', '\u{202E}'] {
+                        assert!(!text.contains(bad), "{bad:?}, {tab:?}, {width}:\n{text:?}");
+                    }
+                    // What is escaped is still drawn, so the name did get here.
+                    assert!(width < 160 || text.contains("U+202E"), "{tab:?}:\n{text}");
+                }
+            }
         }
     }
 
