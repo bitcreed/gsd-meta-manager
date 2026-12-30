@@ -888,6 +888,103 @@ fn the_diff_of_a_merge_a_partial_clone_lacks_is_an_error_that_names_the_object()
     assert_eq!(files_below(&objects), before, "nothing was fetched");
 }
 
+/// The setting is the user's own, and the programs are those of the submodule.
+#[test]
+fn a_diff_view_starts_no_program_of_a_submodule() {
+    use gsd_meta_manager::oneoff::land::{export_merge_diff, merge_diff};
+    let name = "a_diff_view_starts_no_program_of_a_submodule";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let project = folder.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let marks = folder.join("marks");
+    std::fs::create_dir(&marks).unwrap();
+    let made = Command::new("sh")
+        .current_dir(&folder)
+        .arg("-euc")
+        .arg(
+            r#"for name in external ssh; do
+                printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$PWD/marks/$name" > "$name"
+                chmod +x "$name"
+            done
+            top=$PWD
+            git init -q library; cd library
+            echo one > lib.txt; git add .; git commit -q -m one; cd ../project
+            git init -q; echo a > a.txt; git add .; git commit -q -m a
+            git -c protocol.file.allow=always submodule --quiet add ../library lib
+            git commit -q -m "add a submodule"
+            git switch -q -c side
+            echo two > lib/lib.txt; git -C lib commit -q -a -m two
+            git add lib; git commit -q -m "move the submodule"
+            git switch -q main; git merge -q --no-ff -m merged side
+            git -C lib config diff.external "$top/external""#,
+        )
+        .output()
+        .expect("sh");
+    assert!(made.status.success(), "{made:?}");
+    let id = |of: &str| git_says(&project, &["rev-parse", of]).trim().to_owned();
+    let (merge, before, after) = (id("HEAD"), id("HEAD~1:lib"), id("HEAD:lib"));
+    let marks_left = || {
+        let found = files_below(&marks);
+        for mark in &found {
+            std::fs::remove_file(mark).unwrap();
+        }
+        let names = found.iter().map(|mark| mark.file_name().unwrap());
+        names.map(|name| name.to_owned()).collect::<Vec<_>>()
+    };
+    marks_left();
+    let plain_diff = || {
+        Command::new("git")
+            .current_dir(&project)
+            .args(["diff", &before_and_after(&merge)])
+            .output()
+            .expect("git runs");
+    };
+    let run_dir = folder.join("run");
+    std::fs::create_dir(&run_dir).unwrap();
+
+    for (setting, program) in [("diff", "external"), ("log", "ssh")] {
+        git_says(&project, &["config", "--global", "diff.submodule", setting]);
+        if program == "ssh" {
+            // The submodule lacks the commit and names a way to get it.
+            let lib = project.join("lib");
+            for (key, value) in [
+                ("core.repositoryFormatVersion", "1"),
+                ("extensions.partialClone", "origin"),
+                ("remote.origin.promisor", "true"),
+                ("remote.origin.url", "ssh://host.invalid/library"),
+                ("core.sshCommand", folder.join("ssh").to_str().unwrap()),
+            ] {
+                git_says(&lib, &["config", key, value]);
+            }
+            let object = format!(".git/modules/lib/objects/{}/{}", &after[..2], &after[2..]);
+            std::fs::remove_file(project.join(object)).unwrap();
+        }
+        let shown = merge_diff(&project, &merge, &[]).expect("the diff of the merge");
+        let file = export_merge_diff(&project, &run_dir, &merge).expect("the exported diff");
+        let exported = std::fs::read_to_string(file).unwrap();
+        for diff in [shown.join("\n"), exported] {
+            for id in [&before, &after] {
+                assert!(
+                    diff.contains(id.as_str()),
+                    "{setting}: {id} is not in {diff}"
+                );
+            }
+        }
+        let detail = block_on(load_commit_detail(&project, &merge));
+        assert!(detail.is_ok(), "{setting}: {detail:?}");
+        assert!(marks_left().is_empty(), "{setting}");
+        plain_diff();
+        assert_eq!(marks_left(), [program], "the control");
+    }
+}
+
+/// The range from the first parent of `merge` to it.
+fn before_and_after(merge: &str) -> String {
+    format!("{merge}^1..{merge}")
+}
+
 #[test]
 fn a_filter_of_the_project_makes_the_change_count_unknown() {
     let name = "a_filter_of_the_project_makes_the_change_count_unknown";

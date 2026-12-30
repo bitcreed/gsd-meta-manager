@@ -43,7 +43,8 @@ use crate::text::render_for_terminal;
 /// ([`COMMITS_AS_THEY_ARE`](super::COMMITS_AS_THEY_ARE)) and no commit-graph
 /// ([`NO_COMMIT_GRAPH`](super::NO_COMMIT_GRAPH)); this is in the option because git takes such
 /// variables and settings out of the environment of the git it starts there.
-/// Replace refs never count in `upload-pack`.
+/// Replace refs never count in `upload-pack`. git 2.45 and later fetches no object that a partial
+/// clone lacks while it serves.
 pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
     "--upload-pack=GIT_GRAFT_FILE= git -c core.multiPackIndex=false -c core.commitGraph=false \
      upload-pack --strict";

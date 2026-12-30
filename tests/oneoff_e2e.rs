@@ -5074,6 +5074,12 @@ fn fixture_to_drive() -> Fixture {
 /// A driver run in the project of [`fixture_to_drive`] that ends after the shell lines `work`, so from now on the
 /// project is one an agent worked in.
 fn drive(fx: &Fixture, work: &str) {
+    drive_and_look_at_nothing(fx, work);
+    assert_eq!(git_text(fx.project(), &["status", "--porcelain"]), "");
+}
+
+/// [`drive`] without a git of the test afterwards.
+fn drive_and_look_at_nothing(fx: &Fixture, work: &str) {
     let shared = git_text(fx.project(), &["rev-parse", "--git-common-dir"]);
     let exclude = fx.project().join(shared).join("info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
@@ -5085,7 +5091,6 @@ fn drive(fx: &Fixture, work: &str) {
     let launched = fx.launch(&[]);
     assert!(launched.status.success(), "{launched:?}");
     assert!(fx.rec_dir().join("driven").exists(), "{launched:?}");
-    assert_eq!(git_text(fx.project(), &["status", "--porcelain"]), "");
 }
 
 /// Run `scenario` to its end as a task and return the run's id and record.
@@ -5866,4 +5871,223 @@ fn a_one_off_in_a_shallow_project_is_landed() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------- submodules of the project
+
+/// Settings of the user with which git looks into submodules wherever it can.
+const LOOKS_INTO_SUBMODULES: &str = "[submodule]\n\trecurse = true\n\
+    [diff]\n\tsubmodule = diff\n\tignoreSubmodules = none\n\
+    [status]\n\tsubmoduleSummary = true\n\
+    [merge]\n\tautoStash = true\n\
+    [fetch]\n\trecurseSubmodules = true\n";
+
+/// Commit a repository in the project at `library`, as a submodule or only as its commit.
+fn add_library(fx: &Fixture, is_listed: bool) {
+    let (project, source) = (fx.project(), other_repository(fx));
+    let source = source.display().to_string();
+    let allowed = ["-c", "protocol.file.allow=always"];
+    let add: &[&str] = match is_listed {
+        true => &["submodule", "--quiet", "add", &source, "library"],
+        false => &["clone", "-q", &source, "library"],
+    };
+    git(project, &[&allowed, add].concat());
+    git(project, &["add", "library"]);
+    git(project, &["commit", "-qm", "add a library"]);
+    assert_eq!(project.join(".gitmodules").exists(), is_listed);
+}
+
+/// Shell lines of a driver run that has the repository at `library` name the `clean` of
+/// `plants` as a filter, for a file git has to read again.
+fn filter_in_the_library(plants: &Plants) -> String {
+    format!(
+        "at=$(git -C library rev-parse --absolute-git-dir)\n\
+         git -C library config filter.planted.clean '{}'\nmkdir -p \"$at/info\"\n\
+         echo '* filter=planted' > \"$at/info/attributes\"\n\
+         touch -t 200101010000 library/private.txt",
+        plants.dir.join("clean").display()
+    )
+}
+
+/// Commit in the repository at `library`. Returns the commit.
+fn move_library(fx: &Fixture) -> String {
+    let library = fx.project().join("library");
+    git(&library, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git_text(&library, &["rev-parse", "HEAD"])
+}
+
+fn assert_no_program_of_the_library_at_a_landing(is_listed: bool) {
+    for moved_on in [false, true] {
+        let fx = with_identity(fixture_to_drive());
+        let project = fx.project();
+        add_library(&fx, is_listed);
+        fs::write(fx.home().join(".gitconfig"), LOOKS_INTO_SUBMODULES).unwrap();
+        let plants = Plants::new(&fx, "library");
+        drive_and_look_at_nothing(&fx, &filter_in_the_library(&plants));
+        assert_eq!(plants.ran(), [""; 0], "the driver run");
+        let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+        assert_eq!(plants.ran(), [""; 0], "the run");
+        let head = record["head"].as_str().unwrap();
+        if moved_on {
+            fs::write(project.join("unrelated.txt"), "x").unwrap();
+            git(project, &["add", "unrelated.txt"]);
+            git(project, &["commit", "-qm", "moved on"]);
+            // The commit looked into the library.
+            plants.ran();
+            make_two_hours_old(&project.join("library/private.txt"));
+        }
+
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+        assert_eq!(plants.ran(), [""; 0], "the landing, moved on: {moved_on}");
+        let how = &status_of_run(&fx, &id)["record"]["landed"][0]["how"];
+        assert_eq!(*how, if moved_on { "merge" } else { "ff" });
+        let parents = head_parents(project);
+        assert!(parents.iter().any(|id| id == head), "{parents:?}");
+        assert!(project.join("made.txt").is_file());
+
+        plain_git(project, &["status"]);
+        assert_eq!(plants.ran(), ["clean"], "the control");
+    }
+}
+
+#[test]
+fn a_landing_starts_no_program_of_a_submodule() {
+    assert_no_program_of_the_library_at_a_landing(true);
+}
+
+#[test]
+fn a_landing_starts_no_program_of_a_nested_repository() {
+    assert_no_program_of_the_library_at_a_landing(false);
+}
+
+/// `land merge` of the run `id` stops at a checkout that is not clean, and `main` stays.
+fn assert_stopped_by_a_change(fx: &Fixture, id: &str) {
+    let main = git_text(fx.project(), &["rev-parse", "main"]);
+    let out = run(fx, &["land", "merge", ALIAS, id]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = texts(&out);
+    assert!(said.contains("uncommitted or untracked changes"), "{said}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), main);
+}
+
+/// `land merge` of the run `id` fast-forwards `main` and says nothing about the checkout.
+fn assert_landed_as_usual(fx: &Fixture, id: &str, record: &Value) {
+    let out = run(fx, &["land", "merge", ALIAS, id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = texts(&out);
+    for word in ["library", "submodule", "uncommitted"] {
+        assert!(!said.contains(word), "{said}");
+    }
+    let main = git_text(fx.project(), &["rev-parse", "main"]);
+    assert_eq!(record["head"], main.as_str());
+}
+
+#[test]
+fn a_moved_submodule_commit_stops_a_landing() {
+    let fx = fixture();
+    add_library(&fx, true);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    move_library(&fx);
+    assert_stopped_by_a_change(&fx, &id);
+    git(fx.project(), &["add", "library"]);
+    assert_stopped_by_a_change(&fx, &id);
+
+    git(fx.project(), &["reset", "-q", "--", "library"]);
+    let library = fx.project().join("library");
+    git(&library, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert_landed_as_usual(&fx, &id, &record);
+}
+
+#[test]
+fn a_submodule_the_owner_ignores_does_not_stop_a_landing() {
+    let fx = fixture();
+    add_library(&fx, true);
+    let project = fx.project();
+    let ignore = ["-f", ".gitmodules", "submodule.library.ignore", "all"];
+    git(project, &[&["config"], &ignore[..]].concat());
+    git(project, &["commit", "-q", "-m", "ignore it", ".gitmodules"]);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let there = move_library(&fx);
+    let staged = format!("160000,{there},library");
+    git(project, &["update-index", "--cacheinfo", &staged]);
+    assert_stopped_by_a_change(&fx, &id);
+
+    git(project, &["reset", "-q", "--", "library"]);
+    assert_landed_as_usual(&fx, &id, &record);
+    let library = project.join("library");
+    assert_eq!(git_text(&library, &["rev-parse", "HEAD"]), there);
+}
+
+#[test]
+fn changed_files_in_a_submodule_do_not_stop_a_landing() {
+    let fx = fixture();
+    add_library(&fx, true);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let library = fx.project().join("library");
+    fs::write(library.join("private.txt"), "changed\n").unwrap();
+    fs::write(library.join("new.txt"), "new\n").unwrap();
+    assert_landed_as_usual(&fx, &id, &record);
+    let status = git_text(&library, &["status", "--porcelain"]);
+    assert_eq!(status, "M private.txt\n?? new.txt");
+    let changed = fs::read_to_string(library.join("private.txt")).unwrap();
+    assert_eq!(changed, "changed\n");
+}
+
+// ---------------------------------------------------------------- a partial clone as project
+
+/// Make the project a clone that left the file contents out and lacks an old version of a
+/// file. Returns its origin.
+fn as_partial_clone(fx: &Fixture) -> PathBuf {
+    let (root, project) = (fx.scratch.path(), fx.project());
+    fs::write(project.join("old.txt"), "the old version\n").unwrap();
+    git(project, &["add", "old.txt"]);
+    git(project, &["commit", "-qm", "old"]);
+    fs::write(project.join("old.txt"), "the new version\n").unwrap();
+    git(project, &["commit", "-qam", "new"]);
+    let from = project.display().to_string();
+    git(root, &["clone", "-q", "--bare", &from, "origin.git"]);
+    let origin = root.join("origin.git");
+    for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        git(&origin, &["config", key, "true"]);
+    }
+    let url = format!("file://{}", origin.display());
+    git(
+        root,
+        &["clone", "-q", "--filter=blob:none", &url, "partial-clone"],
+    );
+    fs::remove_dir_all(project.join(".git")).unwrap();
+    fs::rename(root.join("partial-clone/.git"), project.join(".git")).unwrap();
+    git(project, &["reset", "-q", "--hard"]);
+    origin
+}
+
+#[test]
+fn a_task_of_a_partial_clone_is_pushed_after_its_objects_are_fetched() {
+    let fx = fixture();
+    let origin = as_partial_clone(&fx);
+    let old = git_text(&origin, &["rev-parse", "main~1:old.txt"]);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+    let refs = git_text(&origin, &["for-each-ref"]);
+
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = texts(&out);
+    assert!(said.contains("objects may be missing"), "{said}");
+    let command = "git fetch --refetch --no-filter origin";
+    assert!(said.contains(&format!("`{command}`")), "{said}");
+    assert_eq!(git_text(&origin, &["for-each-ref"]), refs);
+
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    git(fx.project(), &words);
+    let clone = run_dir(&fx, &id).join("work");
+    let lacks_it = !plain_git(&clone, &["cat-file", "-e", &old])
+        .status
+        .success();
+    assert!(lacks_it, "the clone was made before");
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let pushed = git_text(&origin, &["rev-parse", &dest]);
+    assert_eq!(record["head"], pushed.as_str());
 }
