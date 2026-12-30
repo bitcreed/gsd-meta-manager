@@ -224,26 +224,34 @@ pub(crate) fn own_project_data(driver_root: &Path, project: &Path) -> Result<Own
     own_git_data(&project, Whose::Project, &accepted, &around)
 }
 
-/// Whether the `.git` file of `root` makes it a linked worktree of the repository in which its
-/// git directory lies: the `gitdir` there names this checkout, and the `commondir` there leads
-/// to the repository around it. Then these two leads are what `git worktree add` wrote.
+/// The leads by which the `.git` file of `root` names a git directory outside it that leads back
+/// to this folder: what `git worktree add` or `git submodule` wrote. Otherwise none.
+///
+/// That of a linked worktree lies in the `worktrees` folder of the repository to which its
+/// `commondir` leads, and its `gitdir` names this `.git` file. That of a submodule has no
+/// `commondir`, and the `core.worktree` in its `config` names this folder.
 ///
 /// Only for a git directory outside `root`, where nothing that works in `root` writes.
-pub(super) fn leads_of_a_linked_worktree(root: &Path) -> Leads {
+pub(super) fn leads_that_come_back(root: &Path) -> Leads {
     let mut walk = Walk::new(root, Whose::Project);
     let Ok(Some((git_dir, common))) = walk.git_dirs() else {
         return Leads::new();
     };
-    let around = git_dir.parent().filter(|dir| dir.ends_with("worktrees"));
-    let names_this_checkout = || {
-        let text = walk.whole(&git_dir.join("gitdir")).ok().flatten()?;
-        let file = git_dir.join(path_of(without_line_end(&text)));
-        Some(fs::canonicalize(file).ok()? == root.join(".git"))
+    let text_of = |name: &str| walk.whole(&git_dir.join(name)).ok().flatten();
+    let is_a_worktree = || {
+        let around = git_dir.parent().filter(|dir| dir.ends_with("worktrees"));
+        let file = text_of("gitdir").map(|text| git_dir.join(path_of(without_line_end(&text))));
+        around.and_then(Path::parent) == Some(&common)
+            && file.and_then(|file| fs::canonicalize(file).ok()) == Some(root.join(".git"))
     };
-    let is_one = !git_dir.starts_with(root)
-        && around.and_then(Path::parent) == Some(&common)
-        && names_this_checkout() == Some(true);
-    if is_one {
+    let is_a_submodule = || {
+        let config = parse_config(&String::from_utf8_lossy(&text_of("config")?));
+        let named = config.into_iter().rfind(|key| key.is_worktree())?;
+        Some(fs::canonicalize(git_dir.join(named.value)).ok()? == root)
+    };
+    let has_only_a_git_file = walk.leads.iter().all(|lead| lead.kind == LeadKind::GitFile);
+    let comes_back = is_a_worktree() || (has_only_a_git_file && is_a_submodule() == Some(true));
+    if comes_back && !git_dir.starts_with(root) {
         walk.leads
     } else {
         Leads::new()
@@ -324,9 +332,11 @@ pub(super) fn refusal(lead: &Lead, whose: Whose) -> String {
             format!("the name of another git directory ({to})"),
             "delete it",
         ),
-        LeadKind::Alternate if whose == Whose::Clone => {
-            (format!("a list of objects elsewhere ({to})"), "delete it")
-        }
+        LeadKind::Alternate if whose == Whose::Clone => (
+            format!("a list of objects elsewhere ({to})"),
+            "delete it; if it is a list your project used, run `git repack -a -d` in the clone \
+             first",
+        ),
         LeadKind::Alternate => (
             format!("a list of objects elsewhere ({to})"),
             "delete it; if it is your own, run `git repack -a -d` first",
@@ -1292,6 +1302,15 @@ mod tests {
                  it is your own, run `git repack -a -d` first",
             ),
             (
+                Whose::Clone,
+                LeadKind::Alternate,
+                ".git/objects/info/alternates",
+                "/x",
+                ".git/objects/info/alternates in the clone is a list of objects elsewhere \
+                 (/x), so its git data is not its own and git is not run there; delete it; if \
+                 it is a list your project used, run `git repack -a -d` in the clone first",
+            ),
+            (
                 Whose::Project,
                 LeadKind::Link,
                 "/y/refs",
@@ -1352,19 +1371,56 @@ mod tests {
             &format!("{side}/gitdir"),
             &format!("{}\n", dot_git.display()),
         );
-        let leads = leads_of_a_linked_worktree(&w.project());
+        let leads = leads_that_come_back(&w.project());
         assert_eq!(leads.len(), 2, "{leads:?}");
         assert_eq!(w.leads(), leads);
         assert!(w.check(leads).is_ok());
 
         w.write(&format!("{side}/gitdir"), "/elsewhere/.git\n");
-        assert_eq!(leads_of_a_linked_worktree(&w.project()), Leads::new());
+        assert_eq!(leads_that_come_back(&w.project()), Leads::new());
         w.write(
             &format!("{side}/gitdir"),
             &format!("{}\n", dot_git.display()),
         );
         w.lay_out("third/.git");
         w.write(&format!("{side}/commondir"), "../../../../third/.git\n");
-        assert_eq!(leads_of_a_linked_worktree(&w.project()), Leads::new());
+        assert_eq!(leads_that_come_back(&w.project()), Leads::new());
+    }
+
+    #[test]
+    fn only_a_submodule_s_git_directory_that_names_this_folder_comes_back() {
+        let w = World::new();
+        fs::remove_dir_all(w.project().join(".git")).expect("remove");
+        let of = |to: &str| format!("[core]\n\tbare = false\n\tworktree = {to}\n");
+        let (here, lib) = (of("../../../../p"), "other/.git/modules/lib");
+        let (config, commondir) = (format!("{lib}/config"), format!("{lib}/commondir"));
+        w.lay_out(lib);
+        w.write("p/.git", "gitdir: ../other/.git/modules/lib\n");
+        w.write(&config, &here);
+        let leads = leads_that_come_back(&w.project());
+        assert_eq!(leads.len(), 1, "{leads:?}");
+        assert_eq!(w.leads(), leads);
+        assert!(w.check(leads).is_ok());
+
+        let none = |what: &str| {
+            let leads = leads_that_come_back(&w.project());
+            assert_eq!(leads, Leads::new(), "{what}");
+        };
+        w.write(&config, &of("../../../../other"));
+        none("another folder");
+        w.write(&config, &format!("{here}\tworktree = ../../..\n"));
+        none("another folder last");
+        w.write(&config, "[core]\n\tbare = false\n");
+        none("no folder");
+        w.write(&config, &here);
+        w.write(&commondir, ".\n");
+        none("a common directory");
+        fs::remove_file(w.top().join(&commondir)).expect("remove");
+        assert_eq!(leads_that_come_back(&w.project()).len(), 1);
+
+        w.lay_out("p/store");
+        w.write("p/store/config", &of(".."));
+        w.write("p/.git", "gitdir: store\n");
+        none("a git directory in the project");
     }
 }

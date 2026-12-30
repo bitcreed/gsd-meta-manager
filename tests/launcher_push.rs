@@ -4214,6 +4214,40 @@ fn a_link_where_the_worktree_directory_of_an_inner_project_was_is_refused() {
     }
 }
 
+#[test]
+fn a_moved_submodule_project_is_known_by_its_git_directory() {
+    let fx = Fixture::new();
+    let scratch = fs::canonicalize(fx.scratch.path()).expect("scratch");
+    let (before, after) = (scratch.join("super"), scratch.join("moved"));
+    fs::create_dir(&before).expect("superproject");
+    git(&before, &["init", "--quiet", "-b", "work"]);
+    set_identity(&before);
+    for name in ["lib", "two"] {
+        let (_, url) = library(&scratch, &format!("{name}-source"));
+        add_submodule(&before, &url, name);
+        set_identity(&before.join(name));
+    }
+    let exclude = before.join(".git/modules/lib/info/exclude");
+    fs::write(exclude, "/.planning/\n").expect("exclude");
+    register(&fx, "s", &before.join("lib"));
+    fx.write_scenario(COMMIT_AND_END);
+    let mut launch = launch_in(&fx, "s", &before.join("lib"), "s1");
+    let launched = launch.arg("--unsandboxed").output();
+    let launched = launched.expect("spawn driver launch");
+    assert!(launched.status.success(), "{}", stderr(&launched));
+
+    fs::rename(&before, &after).expect("move");
+    register(&fx, "s", &after.join("lib"));
+    served_one_off(&fx, "s", "x.txt");
+
+    let two = after.join("two");
+    let refs = refs_of(&two);
+    fs::write(after.join("lib/.git"), "gitdir: ../.git/modules/two\n").expect("pointer");
+    let said = assert_inner_one_off_refused(&fx, "s", &two, &refs);
+    let named = "is the name of another git directory";
+    assert!(said.contains(named), "{said}");
+}
+
 /// A driver that waits after its commit until the test lets it go on.
 fn waiting() -> String {
     leaving(

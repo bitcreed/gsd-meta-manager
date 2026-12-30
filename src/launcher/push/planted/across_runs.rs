@@ -49,8 +49,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::super::own_git::{
-    folders_leading_to, leads_of, leads_of_a_linked_worktree, leads_with, places_of, Accepted,
-    Lead, Leads, Whose,
+    folders_leading_to, leads_of, leads_that_come_back, leads_with, places_of, Accepted, Lead,
+    Leads, Whose,
 };
 use super::{
     config_digest, entry_of, folders_above, found, is_absence, is_recorded, key_path,
@@ -576,9 +576,9 @@ fn proved_by_baselines(driver_root: &Path, project: &Path, leads: &Leads) -> Lea
 
 /// The `leads` that are known to be the owner's without a record of them: those whose entry is
 /// the same in each of the `snapshots`, of which there is at least one, and not `open`, and
-/// those of a checkout that is a linked worktree of a repository outside it.
+/// those that name a git directory outside the project that leads back to it.
 fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet<String>) -> Leads {
-    let of_a_worktree = leads_of_a_linked_worktree(project);
+    let that_come_back = leads_that_come_back(project);
     let names = RecordedNames::new(project);
     let was_there = |lead: &Lead| {
         let key = names.key_of(&lead.entry);
@@ -588,7 +588,7 @@ fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet
             && !snapshots.is_empty()
             && snapshots.iter().all(|snap| snap.entry(&key) == Some(&now))
     };
-    let is_proved = |lead: &&Lead| of_a_worktree.contains(lead) || was_there(lead);
+    let is_proved = |lead: &&Lead| that_come_back.contains(lead) || was_there(lead);
     leads.iter().filter(is_proved).cloned().collect()
 }
 
