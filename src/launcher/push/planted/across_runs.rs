@@ -58,9 +58,12 @@ use super::{
     way_to, written_in, Checkout, Entry, Finding, Found, RecordedNames, Snapshot, BASELINE_FILE,
     SCAN, STANDING,
 };
-use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
+use crate::driver::lock::{
+    acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock, ACQUIRE_RETRY_BUDGET,
+};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
 use crate::driverctl::store::{RunState, STATE_FILE};
+use crate::error::LockError;
 use crate::launcher::config_dir::run_state_dir_in;
 use crate::launcher::scope;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
@@ -748,12 +751,44 @@ fn accepted_beside_own_runs(driver_root: &Path, project: &Path) -> Accepted {
     Accepted::Only(accepted)
 }
 
+/// Take the lock that says that the launcher of the run `run_id` is at work, in the run's state
+/// folder. The kernel frees it when the launcher ends.
+///
+/// The run's own lock lies in the project, where a driver can move it away with the folder it is
+/// in. No sandboxed driver sees this one.
+pub(crate) fn hold_at_work(
+    driver_root: &Path,
+    project: &Path,
+    run_id: &str,
+) -> Result<RunLock, LockError> {
+    let state_dir = run_state_dir_in(driver_root, project, run_id);
+    fs::create_dir_all(&state_dir).map_err(|e| LockError::Unavailable {
+        detail: format!("could not create {}: {e}", state_dir.display()),
+    })?;
+    acquire_at_with_retry(
+        &run_lock_path(&state_dir),
+        run_id,
+        std::process::id(),
+        ACQUIRE_RETRY_BUDGET,
+    )
+}
+
+/// Whether the launcher of the run `id` is or may be at work: one of its two locks
+/// ([`hold_at_work`]) is held or cannot be probed.
+fn has_a_launcher(driver_root: &Path, project: &Path, id: &str) -> bool {
+    let run_dir = project.join(DRIVERS_REL).join(id);
+    let state_dir = run_state_dir_in(driver_root, project, id);
+    [run_dir, state_dir].iter().any(|folder| {
+        let lock = probe_at(&run_lock_path(folder));
+        matches!(lock, LockProbe::Held | LockProbe::Unknown(_))
+    })
+}
+
 /// Whether nothing of the run `id` works in the project any more: its launcher ended, and the
 /// scopes of its drivers are gone.
-fn is_over(project: &Path, id: &str) -> bool {
+fn is_over(driver_root: &Path, project: &Path, id: &str) -> bool {
     let run_dir = project.join(DRIVERS_REL).join(id);
-    let lock = probe_at(&run_lock_path(&run_dir));
-    matches!(lock, LockProbe::Free | LockProbe::Absent)
+    !has_a_launcher(driver_root, project, id)
         && scope::units_of_driver_run(&run_dir).is_ok_and(|units| scope::gone(&units).is_ok())
 }
 
@@ -776,26 +811,23 @@ pub(crate) fn live_beside(
 }
 
 /// The id of a driver run of `project`, other than `except`, that is or may be at work: its
-/// lock is held or cannot be probed, or it was not compared yet and is not proved to be over.
-/// Without a usable record that is asked about every run.
+/// launcher is, or it was not compared yet and is not proved to be over. Without a usable record
+/// that is asked about every run that has a folder in the project or under the driver root.
 fn live_in(driver_root: &Path, project: &Path, except: Option<&str>) -> Option<String> {
-    let drivers = project.join(DRIVERS_REL);
-    let Ok(folders) = folders_in(&drivers) else {
-        return Some(format!("in {}, which cannot be read", drivers.display()));
-    };
-    let id_of = |dir: &PathBuf| {
-        dir.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let ids: BTreeSet<String> = folders.iter().map(id_of).collect();
-    let is_locked = |id: &String| {
-        let lock = probe_at(&run_lock_path(&drivers.join(id)));
-        matches!(lock, LockProbe::Held | LockProbe::Unknown(_))
-    };
+    let mut ids = BTreeSet::new();
+    for folder in [
+        project.join(DRIVERS_REL),
+        Record::folder(driver_root, project),
+    ] {
+        let Ok(runs) = folders_in(&folder) else {
+            return Some(format!("in {}, which cannot be read", folder.display()));
+        };
+        let names = runs.iter().filter_map(|run| run.file_name());
+        ids.extend(names.map(|name| name.to_string_lossy().into_owned()));
+    }
     let is_other = |id: &&String| except != Some(id.as_str());
-    if let Some(id) = ids.iter().filter(is_other).find(|id| is_locked(id)) {
+    let has_a_launcher = |id: &&String| has_a_launcher(driver_root, project, id);
+    if let Some(id) = ids.iter().filter(is_other).find(has_a_launcher) {
         return Some(id.clone());
     }
     let to_ask = match load_unlocked(driver_root, project) {
@@ -803,7 +835,9 @@ fn live_in(driver_root: &Path, project: &Path, except: Option<&str>) -> Option<S
         Loaded::Missing | Loaded::Unusable(_) => ids,
     };
     let mut others = to_ask.iter().filter(is_other);
-    others.find(|id| !is_over(project, id)).cloned()
+    others
+        .find(|id| !is_over(driver_root, project, id))
+        .cloned()
 }
 
 /// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
@@ -901,7 +935,7 @@ fn list_run(
     let over: Vec<String> = known
         .iter()
         .flat_map(|known| &known.runs)
-        .filter(|id| is_over(project, id))
+        .filter(|id| is_over(driver_root, project, id))
         .cloned()
         .collect();
     let look = look_at(project);
@@ -1104,7 +1138,7 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::lock::acquire_at;
+    use crate::driver::lock::{acquire_at, probe_after_release};
     use crate::launcher::push::planted::{findings, snapshot_with_limit};
 
     const CONFIG: &str = "[core]\n\tbare = false\n";
@@ -1518,6 +1552,40 @@ mod tests {
         }
         drop(lock);
         assert_eq!(live_beside(&w.root(), &nested, None), None);
+    }
+
+    #[test]
+    fn a_run_that_moved_its_folder_away_is_at_work_while_its_launcher_is() {
+        let w = with_an_inner_one();
+        let nested = w.project.join("nested");
+        let at_work = hold_at_work(&w.root(), &w.project, "r1").expect("lock");
+        w.begin("r1");
+        assert!(!w.project.join(DRIVERS_REL).exists());
+        let beside = |project: &Path, except| live_beside(&w.root(), project, except);
+        assert_eq!(beside(&w.project, None).as_deref(), Some("r1"));
+        let named = format!("r1 of {}", w.project.display());
+        assert_eq!(beside(&nested, None), Some(named));
+        assert_eq!(beside(&w.project, Some("r1")), None);
+
+        w.begin("r2");
+        assert!(w.known().runs.contains("r1"), "it was not compared");
+        // Without a record every run is asked about.
+        fs::remove_file(w.record()).expect("remove");
+        assert_eq!(beside(&w.project, Some("r2")).as_deref(), Some("r1"));
+
+        drop(at_work);
+        let lock = run_lock_path(&w.state_dir("r1"));
+        assert_eq!(probe_after_release(&lock), LockProbe::Free);
+        assert_eq!(
+            beside(&w.project, None),
+            None,
+            "the folder of a run may be gone"
+        );
+        assert_eq!(beside(&nested, None), None);
+
+        fs::remove_file(&lock).expect("remove");
+        fs::create_dir(&lock).expect("folder");
+        assert_eq!(beside(&w.project, None).as_deref(), Some("r1"), "not known");
     }
 
     #[test]

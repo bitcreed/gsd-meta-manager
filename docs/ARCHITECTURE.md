@@ -319,7 +319,8 @@ async runtime exists, except where the TUI calls it through `spawn_blocking`.
 
 **Driver launcher (`src/launcher/`, `src/driverctl/`, `src/driver/`).** `driver launch` runs
 one headless `claude -p` driver inside `bwrap` under `systemd-run --user --scope`. The launcher
-process holds the per-run lock (`launcher.lock`, `flock`-based, no pid file), embeds the
+process holds the per-run lock (`launcher.lock`, `flock`-based, no pid file) in the run's folder and a
+second one in its state folder under the driver root, which no sandbox shows, embeds the
 `driverctl` `RunStore` and serves its unix socket from a thread, seeds a per-run
 `CLAUDE_CONFIG_DIR`, resolves the OAuth token and builds the sandbox argv. `launcher::sandbox`
 builds those command lines as pure functions; `launcher::egress` is the per-run egress server

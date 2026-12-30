@@ -4258,8 +4258,14 @@ fn waiting() -> String {
 
 /// Do `work` while the driver run `a1` of the project at `p` is at work, and let that end.
 fn while_a_run_works<T>(fx: &Fixture, p: &Path, work: impl FnOnce() -> T) -> T {
+    while_a_run_does(fx, p, &waiting(), work)
+}
+
+/// [`while_a_run_works`] with a driver that does what `doing` says, which waits as [`waiting`]
+/// does.
+fn while_a_run_does<T>(fx: &Fixture, p: &Path, doing: &str, work: impl FnOnce() -> T) -> T {
     let scenario = fx.scratch.path().join("waiting.sh");
-    fs::write(&scenario, waiting()).expect("scenario");
+    fs::write(&scenario, doing).expect("scenario");
     let mut launcher = launch_in(fx, ALIAS, p, "a1")
         // Its own file: the runs beside it replace the shared one.
         .env("FAKE_CLAUDE_SCENARIO", &scenario)
@@ -4299,6 +4305,28 @@ fn a_push_of_an_inner_project_waits_for_the_run_around_it() {
     assert!(!said.contains("git data"), "{said}");
     let tip = git(&n, &["rev-parse", "work"]);
     assert_eq!(remote.branch("gsd-auto/n/n1"), Some(tip), "{said}");
+}
+
+#[test]
+fn a_run_that_moved_its_folder_away_is_waited_for() {
+    let (fx, remote, p, n) = with_an_inner_project();
+    let folder = ".planning/meta-manager";
+    let doing = waiting()
+        .replace("touch \"", &format!("mv {folder} .planning/kept\ntouch \""))
+        .replace(
+            "driverctl log end",
+            &format!("mv .planning/kept {folder}\ndriverctl log end"),
+        );
+    let said = while_a_run_does(&fx, &p, &doing, || {
+        assert!(!p.join(folder).exists(), "the run moved it away");
+        let said = drive_in(&fx, "n", &n, "n1", COMMIT_AND_END);
+        assert_eq!(remote.refs(), "", "{said}");
+        said
+    });
+    let named = format!("the driver run a1 of {} is or may be at work", p.display());
+    assert!(said.contains(&named), "{said}");
+    let (is_pushed, said) = command(&fx, &["driver", "push", "n", "n1"]);
+    assert!(is_pushed, "{said}");
 }
 
 #[test]
