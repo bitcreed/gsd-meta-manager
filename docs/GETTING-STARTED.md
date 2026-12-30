@@ -12,7 +12,7 @@ see [CONFIGURATION.md](CONFIGURATION.md); for system internals see
 |-------------|---------|-------|
 | Rust toolchain | `>=1.89` (stable) | Required to build the binary. Includes `cargo`. Install via [rustup](https://rustup.rs). The crate declares `rust-version = "1.89"`, which is the highest `rust-version` across the locked dependency graph (1.89.0, set by `uuid`). `resolver = "3"` keeps `cargo update` at versions that fit it, and CI's `msrv` job compiles on it before publishing. |
 | (Linux only) A C compiler | any | The Linux-only TLS egress dependency (`rustls` with the `aws-lc-rs` provider) builds AWS-LC from C/asm sources. macOS and Windows builds need no C compiler. |
-| Git | any recent | Needed to clone the repository. |
+| Git | any recent; 2.27 or newer to land a one-off run in the checked-out branch | Needed to clone the repository. The Git tab, the driver and the one-off runs start it too. |
 | A terminal | any | crossterm targets Linux, macOS, and Windows. A truecolor terminal is recommended for the dashboard colors. |
 | (Optional) `tmux` or `herdr` | any | Required only for focusing an existing Claude session, or opening a launched one, inside the multiplexer you are running in. |
 | (Optional) An editor on `$PATH` | — | Required only for opening files from the TUI. Fallback chain is `$VISUAL` → `$EDITOR` → `vi`. |

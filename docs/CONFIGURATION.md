@@ -140,6 +140,7 @@ The binary itself does not require any environment variables to start. It does, 
 | `GSDMM_ONEOFF_IDLE_SETTLE_SECS` | Tests only | `src/oneoff/session.rs` (`idle_settle_from_env`) | Shortens how long a one-off session may stay quiet, with nothing outstanding and no agent report, before the launcher closes the agent's input (integer 1-600 seconds; default 120). Read once by the launcher daemon at session start. |
 | `GSDMM_ONEOFF_STOP_GRACE_SECS` | Tests only | `src/oneoff/cancel.rs` (`stop_grace_from_env`) | Shortens the one-off hard cut's grace between SIGTERM and SIGKILL (integer 1-600 seconds; default 10). Read by the launcher daemon (and a landing) at session start. |
 | `GSDMM_ONEOFF_PAUSE_GRACE_SECS` | Tests only | `src/oneoff/cancel.rs` (`pause_grace_from_env`) | Shortens how long a one-off pause may take before the launcher cuts the run hard (integer 1-600 seconds; default 300). Read at session start. |
+| `GSDMM_SCOPE_STOP_SECS` | Tests only | `src/launcher/scope.rs` (`end`) | Shortens how long the launcher waits for the systemd scope of a run that ended to go away, before it refuses to run git on the run's checkout or clone (integer 1-600 seconds; default 30). Read when a session ends. |
 
 Editor fallback chain: `$VISUAL` → `$EDITOR` → `vi`.
 
@@ -350,7 +351,9 @@ old run had left (refused below $0.25 with "no budget left to resume; pass --bud
 mode, model, task and wall clock are the old run's, and `--unsandboxed` is never
 inherited. `task resume` stays in the terminal unless `--detach`; the TUI always detaches.
 It refuses a live run, a landed run, a run that finished on its own (land it instead), a
-run with commits whose branch is not tracked in the project (its work is not there), and
+run with commits whose branch is not tracked in the project (its work is not there), a run whose
+systemd scope is still up or cannot be asked about, a project whose git data is not its own
+(see [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), and
 a second resume of the same run (checked and recorded under the old run's `land.lock`, so
 two resumes cannot interleave). For a run whose landing was paused, `task resume` takes no
 `--from`: it retries `task land merge`. `task status` shows `resumed:` and `resume:`
@@ -432,8 +435,12 @@ project path>/<run-id>/` (`~/.local/share/...` on Linux): `run.lock` (the run's 
 lock, see "Several at once"), `run.json` (the host's record), `stream.jsonl` (the agent's stream-json output, credential-redacted),
 `launch.log`, `injections.jsonl` and `inbox/` (host-only, see above), `project-hooks.json` (the
 hooks your project had when the run was started, see "Hooks at a landing"), `report/report.json`, `land/<n>/` (the attempts of a merge landing, see "Landing") with `land.lock`, the per-run config dir and `work/`, a
-`git clone --no-hardlinks` of the project on branch `gsd-oneoff/<run-id>`. The
-clone copies the whole object store, so each run costs about the repository's
+`git clone --no-hardlinks` of the project on branch `gsd-oneoff/<run-id>`. Beside `work/`, here and in
+each `land/<n>/`, `own-git.json` says what may lead out of the clone's git data, and `own-shallow`,
+only when the project's history is cut, where the clone's is; both go with the clone (see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)). The
+clone copies the whole object store, except one the project itself takes from elsewhere
+(`objects/info/alternates`), which the clone then shares. So each run costs about the repository's
 size on disk until it lands (a merge landing or a push) or is discarded: a successful
 landing then removes the clone and the resolver clones, when nothing in them is lost (see
 "What is never deleted unasked"), the per-run config dir and every
@@ -486,13 +493,17 @@ named or recorded or checked out: those are the runs' own, and they go once thei
 another branch. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
 would add one, a live run, no head, no commits or a clone that cannot be read, see "Tracked
-branches" below, each refuse and change nothing). What the planted-file check finds in the clone
+branches" below, each refuse and change nothing). Clean means what plain `git status` says, with one
+difference: changed files inside a submodule do not count. A submodule at another commit does, unless
+you have git ignore it wholly (`ignore = all`). Landing in the checked-out branch needs git 2.27 or newer. Every landing
+refuses while the git data of your project or of the clone is not its own (see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)). What the planted-file check finds in the clone
 (see [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#planted-file-guard)) is no reason to refuse: the output
 lists it, a line among the `warnings` in `run.json` names it, and nothing the landing runs in or
 against the clone starts it. When the branch is NOT
 checked out, your working tree, your index and your checked-out branch are never touched and
 a dirty tree is no obstacle: a
-fast-forward is `git update-ref refs/heads/<branch> <new> <old>` with the expected old
+fast-forward is `git update-ref --no-deref refs/heads/<branch> <new> <old>` with the expected old
 value, and a merge commit is made in the private land clone and then moved the same
 way. It refuses, changing nothing, when the run was dispatched on a detached HEAD and
 no `--into` is given, when the recorded branch was deleted since (the message says to
@@ -535,13 +546,14 @@ three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
   landing needs the sandbox: the resolver never runs unsandboxed.
 
 The launcher never trusts the resolver's report alone. It lands the merge only when the report is a valid `done` with a
-`--verified` item, the merge commit's parents are exactly your branch's tip and the
-run's head, the tree is clean and no conflict marker (`<<<<<<<` or `>>>>>>>` at the
+`--verified` item, the merge commit names exactly your branch's tip and the
+run's head as its parents, the tree is clean and no conflict marker (`<<<<<<<` or `>>>>>>>` at the
 start of a line) is left in the conflicted files. What the planted-file check finds in the land
 clone is listed. An untracked file or repository in it is still a reason to refuse, because the tree
 is not clean then. Then it fetches the merge commit into
-your project and, while your checkout is still clean, on the same branch and at the
-same tip, runs your own `git merge --ff-only` on it, with the same hooks as for `ff`: your
+your project by its id and reads the parents there once more. Both times they are taken from the text of
+the commit itself, so no replace ref, graft or commit-graph changes them. While your checkout is still
+clean, on the same branch and at the same tip, the launcher then runs your own `git merge --ff-only` on it, with the same hooks as for `ff`: your
 tree changes only at that last step. If the branch moved in the meantime the whole merge is redone on the new tip
 in a new attempt dir, at most 3 attempts in total, then it refuses with "the target kept
 moving". When the checkout is dirty at the last step, the landing refuses and keeps the resolved
@@ -591,11 +603,19 @@ merge, or an hour later when a hook was left running.
 The same holds for hooks that your git config defines (`hook.<name>.command`, git 2.54 and later):
 one starts when its settings and the files its command names are as they were, and the landed
 commits change none of these files. That goes for the final merge and for every other git command
-with which the launcher writes to your project for a run (the fetch of its branch, moving a branch
-that is not checked out, renaming and deleting the run's branch). Those start no hook of the hooks
-folder.
+with which the launcher writes to your project for a run (the fetch of its commits, making the run's
+branch, moving a branch that is not checked out, renaming and deleting the run's branch). Those start no
+hook of the hooks folder.
 
-**While the checkout is updated.** The `git merge --ff-only` that updates your checkout runs
+A hook that runs at the merge sees the settings of that merge: no replace refs, no grafts, no
+commit-graph, no maintenance, and `submodule.recurse=false`.
+
+**While the checkout is updated.** The `git merge --ff-only` that updates your checkout stashes nothing
+and does not check out submodules, whatever your settings say. After a landing that moves a submodule to
+another commit, run `git submodule update`; until then the checkout counts as changed for the next
+landing. The merge ignores replace refs and grafts, and starts no maintenance: the next git command you
+type does that. So a project whose own graft hides missing objects cannot be landed into, and one that
+replaces its own HEAD commit can look changed. The merge runs
 to its end: it has a process group of its own, so Ctrl-C does not reach it, and no time limit
 ends it. Its hooks and filters cannot read from the terminal. A second Ctrl-C ends
 `task land merge` and leaves git to finish alone; the next `task list` or landing then records
@@ -620,7 +640,10 @@ files of the run and of the runs it continues. A `resolved` landing also prints
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened. Findings of the planted-file check are listed and the
 push goes on. It refuses a live run, a run without a recorded head or commits, a clone that cannot be
-read, a project without a pinned push URL and a credential. The scan covers the files of the head and every commit the remote does not have yet, your own
+read, git data of the project or the clone that is not its own (see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), a project without a pinned push URL and a
+credential. When it takes the work from your project's own branch, it also refuses while a driver run is
+or may be at work there, and prints the command to repeat. The scan covers the files of the head and every commit the remote does not have yet, your own
 included, so a credential that a later commit removed still refuses the push, until the
 run's branch is rewritten. The remote is asked for its branches and tags first; when it
 does not answer, nothing is pushed. Objects over 1 MiB and what comes after 64 MiB are not
@@ -644,8 +667,11 @@ a push-only run with no such branch keeps its clone and the output says so. A sl
 run still lands and pushes: with its clone gone, `merge` (the fast-forward and the
 resolver path alike) and a repeated `push` take the work from `gsd-oneoff/<run-id>` in
 the project once it points at the recorded head. That is your own repository, so no clone is
-looked at. The push gives git there no transport, so in a partial clone that lacks an object of the run
-it fails. A `push` of a run that a merge landing already slimmed is
+looked at. When the project is a partial clone, objects of the run may be missing, and git fetches none
+while it serves a push. The push then fails and names the command that completes the project,
+`git fetch --refetch --no-filter <remote>`. That fetch uses the project's own settings, so look at what the
+planted-file check found there first. Then push again: when the run's clone still lacks the objects, the
+push goes once more from `gsd-oneoff/<run-id>` in the project. A `push` of a run that a merge landing already slimmed is
 refused with "the run's clone was removed after it landed in <branch>; its work is in
 <branch>". `discard` deletes the run dir once the run is not live, with every commit and
 file in it, and the run's tracked branch
@@ -665,7 +691,9 @@ whole, or a process that cannot be looked at and is not named. The folder is set
 goes, so a discard that cannot begin leaves both. It also removes a run dir whose record is missing or cannot be read, once no lock
 in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id>` branch
 then stays, because its head was not recorded, and the output names the command that deletes
-it. A discard that was cut short is finished by the next one or the next scan. A landing that succeeds
+it. While the project's git data is not its own (see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), the run dir goes and the branch stays, and the output
+says why. A discard that was cut short is finished by the next one or the next scan. A landing that succeeds
 deletes the tracked branch, whatever is checked out, once it has checked that the branch
 the run landed in is not below `gsd-oneoff/` and contains the run's head: the work is then
 reachable from there. A branch
@@ -688,7 +716,7 @@ and, for a merge or resolved landing, the exact command to see what the merge br
 merge's first parent without ever holding all of git's output: the TUI reads the totals
 (`git diff --shortstat`), a per-file summary (`--numstat`, at most 2000 files, then
 `... N more files`) and the hunks (at most 5000 lines and 512 KiB, after which git is
-killed; a drawn line is cut at 1000 characters). The view is the `conflicted:` header, the summary, the hunks and, when the
+killed; a drawn line is cut at 1000 characters). A submodule is shown as its two commit ids. The view is the `conflicted:` header, the summary, the hunks and, when the
 hunks were cut, a last line `truncated — N more file(s), ~M more line(s)` counted from
 the totals. `o` streams the complete diff straight from git into
 `<run-dir>/land/merge-<sha12>.diff` (mode 0600, a symlink at that path is refused) and
@@ -721,9 +749,9 @@ cannot be read it exits 1 and says where the run dir is. Parallel `/gsd-quick` r
 that, and a later merge of their STATE.md rows is yours to resolve.
 
 **Tracked branches.** When a run finishes with commits, the
-launcher fetches the clone's branch into your project as
-`refs/heads/gsd-oneoff/<run-id>` (hardened git, no tags, no submodule recursion),
-checks that it equals the recorded head, and records it as `tracked_branch` in
+launcher fetches the recorded head by its commit id from the clone into your project (hardened git, no
+tags, no submodule recursion), checks that it came with its whole history, makes the branch
+`refs/heads/gsd-oneoff/<run-id>` there, and records it as `tracked_branch` in
 `run.json`; `git branch --no-merged` then lists unmerged one-off work. A branch of
 that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits or no head gets no
@@ -732,8 +760,10 @@ tracked like any other, and a line among its `warnings` names them. None of them
 the clone takes its settings from a folder of the launcher's, does not go into submodules or nested
 repositories, and has no transport.
 
-The launcher does not read a clone whose git data is not its own (`.git` is not a real directory or
-names another one, or something in it that git would read or write through is a link), whose list of
+The launcher runs no git in a clone while the systemd scope of its run is up or cannot be asked about, nor
+in one whose git data is not its own (`.git` is not a real directory or names another one, or something in it
+leads elsewhere: a list of alternates, a link, a symbolic ref; see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), whose list of
 submodules (`.gitmodules`) git cannot read, or whose git settings it cannot take over (a `config`,
 `shallow` or `info/` file that is not a regular file or is over 1 MiB, or an unknown repository
 extension). Such a run stays unsettled with the reason, as described below, and is not landed or pushed.
@@ -809,7 +839,8 @@ run that needs it) and does the following.
   older versions used)
   and untouched for more than an hour (the daemon creates its directory before its lock)
   has its clone's commits preserved as `gsd-oneoff/<dirname>` first, also with findings (a branch of
-  the clone that git cannot read keeps the directory and warns), and is then
+  the clone that git cannot read keeps the directory and warns, and so do a scope of the run that is
+  up and git data of the clone or the project that is not its own), and is then
   removed when nothing else in it is lost. With findings the directory stays, with a warning. A
   directory whose `run.json` is there but cannot be read (damaged, or written by a newer version) is not an orphan: it
   stays until you discard it, with a warning that names the file. Other entries are never
@@ -829,6 +860,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
   seconds is waited for. This is asked before the clone is set aside and once more after that.
   A process that cannot be looked at and may be of the run counts as one that works in the
   clone. Only an explicit discard can carry your word that it has nothing to do with the run.
+- The git data of the project and of the clone is its own (see
+  [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)): otherwise neither proves anything.
 - The planted-file check finds nothing in the clone that git could act on and saw all of it, and no
   other git repository and no worktree outside the clone hangs on it. Only this removal depends on the
   check: a run with findings lands, and its clone stays until they are gone or you discard the
