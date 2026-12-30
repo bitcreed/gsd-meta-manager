@@ -464,3 +464,201 @@ fn a_worktree_only_workstream_is_scanned_with_its_phases() {
     assert_eq!(view.worktree_workstreams.len(), 1);
     assert_eq!(view.worktree_workstreams[0].name, TIDE);
 }
+
+/// Commit everything in `root`.
+fn commit_all(root: &Path, message: &str) {
+    assert!(git(root, &["add", "-A", ".planning"]), "git add");
+    assert!(
+        git(root, &["commit", "-m", message, "--quiet"]),
+        "git commit"
+    );
+}
+
+/// Main archived the workstream; a worktree from before still has it, with one phase more.
+/// It stays archived, also under the name `workstream complete` gives a second archive.
+#[test]
+fn an_archived_workstream_does_not_return_as_a_worktree_only_workstream() {
+    for archive in [
+        "ws-v3-tide-tables-2026-03-14",
+        "ws-v3-tide-tables-2026-03-14-2",
+    ] {
+        let Some((_tmp, root)) = workstream_repo() else {
+            return;
+        };
+        put_tide_tables(&root);
+        commit_all(&root, "tide tables");
+        let stale = add_worktree(&root, "gsd/tide-tables", ".claude/worktrees/tide");
+        put(
+            &stale,
+            &format!(".planning/workstreams/{TIDE}/phases/73-moon-dial/73-01-PLAN.md"),
+            "# plan\n",
+        );
+        let milestones = root.join(".planning/milestones");
+        std::fs::create_dir_all(&milestones).expect("milestones");
+        std::fs::rename(
+            root.join(".planning/workstreams").join(TIDE),
+            milestones.join(archive),
+        )
+        .expect("archive");
+        commit_all(&root, "archive");
+
+        let scan = scan(&root);
+        assert!(entry(&scan, TIDE).is_none(), "{archive}: {scan:?}");
+    }
+}
+
+/// Once main has the workstream too, it is main's.
+#[test]
+fn a_merged_workstream_is_no_worktree_only_workstream() {
+    let Some((_tmp, root)) = workstream_repo() else {
+        return;
+    };
+    let tide = add_worktree(&root, "gsd/tide-tables", ".claude/worktrees/tide");
+    put_tide_tables(&tide);
+    commit_all(&tide, "tide tables");
+    assert!(entry(&scan(&root), TIDE).is_some_and(|ws| ws.worktree_only));
+
+    assert!(git(
+        &root,
+        &["merge", "--quiet", "--ff-only", "gsd/tide-tables"]
+    ));
+    let scan = scan(&root);
+    assert!(entry(&scan, TIDE).is_none(), "{scan:?}");
+    let state = parse_project_state(&root.join(".planning"));
+    let view = waves::derive(&scan, &state);
+    assert!(view.worktree_workstreams.is_empty());
+
+    // The worktree goes on: main's workstream has a phase only the worktree holds.
+    put(
+        &tide,
+        &format!(".planning/workstreams/{TIDE}/phases/73-moon-dial/73-01-PLAN.md"),
+        "# plan\n",
+    );
+    let scan = scan_project_with(&root, &[], SystemTime::now());
+    let ws = entry(&scan, TIDE).expect("a phase main lacks");
+    assert!(!ws.worktree_only);
+    assert_eq!(phase_ids(ws), ["73"]);
+    assert!(waves::derive(&scan, &state).worktree_workstreams.is_empty());
+}
+
+/// Two worktrees hold the same workstream: it is there once, and its phase is the copy
+/// that is further along.
+#[test]
+fn a_worktree_only_workstream_in_two_worktrees_is_listed_once() {
+    let Some((_tmp, root)) = workstream_repo() else {
+        return;
+    };
+    let dir = format!(".planning/workstreams/{TIDE}/phases/71-harbor-map");
+    let behind = add_worktree(&root, "gsd/behind", ".claude/worktrees/behind");
+    let further = add_worktree(&root, "gsd/further", ".claude/worktrees/further");
+    for wt in [&behind, &further] {
+        put(wt, &format!("{dir}/71-01-PLAN.md"), "# plan\n");
+    }
+    put(&further, &format!("{dir}/71-01-SUMMARY.md"), "# summary\n");
+
+    let scan = scan(&root);
+    let entries = scan.workstreams.iter().filter(|ws| ws.name == TIDE);
+    assert_eq!(entries.count(), 1);
+    let ws = entry(&scan, TIDE).expect("an entry");
+    assert_eq!(phase_ids(ws), ["71"]);
+    let phase = &ws.worktree_phases[0];
+    assert_eq!(phase.short_ref.as_raw_for_logic_only(), "further");
+    assert_eq!((phase.plans_done, phase.plans_total), (1, 1));
+}
+
+/// A branch without a worktree, and a worktree whose directory is gone, hold nothing.
+#[test]
+fn a_worktree_only_workstream_goes_with_its_worktree() {
+    let Some((_tmp, root)) = workstream_repo() else {
+        return;
+    };
+    let path = ".claude/worktrees/tide";
+    let tide = add_worktree(&root, "gsd/tide-tables", path);
+    put_tide_tables(&tide);
+    commit_all(&tide, "tide tables");
+    assert!(entry(&scan(&root), TIDE).is_some());
+
+    // git lists a worktree whose directory was deleted by hand as prunable.
+    std::fs::remove_dir_all(&tide).expect("delete the worktree's directory");
+    assert!(entry(&scan(&root), TIDE).is_none());
+
+    assert!(git(&root, &["worktree", "prune"]));
+    assert!(git(
+        &root,
+        &["worktree", "add", "--quiet", path, "gsd/tide-tables"]
+    ));
+    assert!(entry(&scan(&root), TIDE).is_some());
+    assert!(git(&root, &["worktree", "remove", "--force", path]));
+    assert!(git(
+        &root,
+        &["rev-parse", "--verify", "--quiet", "gsd/tide-tables"]
+    ));
+    assert!(entry(&scan(&root), TIDE).is_none());
+}
+
+/// A branch that moved the project's own phases into a workstream (`workstream create`
+/// does that to a project without workstreams) adds none of them a second time, and an
+/// agent there stays with the project. A new phase next to them shows, and so does one
+/// that only shares its number with a phase of the project.
+#[test]
+fn a_worktree_only_workstream_leaves_out_phases_moved_from_the_project() {
+    const PHASE: &str = "16-raw-can-button-replay-poc";
+    let Some((_tmp, root)) = workstream_repo() else {
+        return;
+    };
+    let mover = add_agent_worktree(&root, "agent-p16-01-1790386401");
+    let phases = format!(".planning/workstreams/{TIDE}/phases");
+    std::fs::create_dir_all(mover.join(&phases)).expect("the workstream");
+    std::fs::rename(
+        mover.join(".planning/phases").join(PHASE),
+        mover.join(&phases).join(PHASE),
+    )
+    .expect("move the phase");
+    put(
+        &mover,
+        &format!("{phases}/{PHASE}/16-01-SUMMARY.md"),
+        "# summary\n",
+    );
+
+    let moved_only = scan(&root);
+    assert!(entry(&moved_only, TIDE).is_none(), "{moved_only:?}");
+    let row = row_of(&moved_only, "agent-p16-01-1790386401");
+    assert_eq!(row.plan, Some(plan("16-01")));
+    assert_eq!(row.workstream, None);
+
+    put(
+        &mover,
+        &format!("{phases}/73-moon-dial/73-01-PLAN.md"),
+        "# plan\n",
+    );
+    let with_new = scan(&root);
+    let ws = entry(&with_new, TIDE).expect("the new phase");
+    assert_eq!(phase_ids(ws), ["73"]);
+    let keys: Vec<&str> = ws.worktree_plans.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, ["73"]);
+    assert!(ws.unmerged.is_empty(), "{:?}", ws.unmerged);
+
+    // Main archives the phase: it still has it.
+    let archive = root.join(".planning/milestones/v0.12-phases");
+    std::fs::create_dir_all(&archive).expect("archive");
+    std::fs::rename(
+        root.join(".planning/phases").join(PHASE),
+        archive.join(PHASE),
+    )
+    .expect("archive the phase");
+    assert_eq!(
+        phase_ids(entry(&scan(&root), TIDE).expect("an entry")),
+        ["73"]
+    );
+
+    // Another worktree's workstream has a phase 16 of its own.
+    let other = add_worktree(&root, "gsd/other", ".claude/worktrees/other");
+    put(
+        &other,
+        ".planning/workstreams/v5-dry-dock/phases/16-crane-plan/16-01-PLAN.md",
+        "# plan\n",
+    );
+    let ws = scan(&root);
+    let ws = entry(&ws, "v5-dry-dock").expect("a workstream of its own");
+    assert_eq!(phase_ids(ws), ["16"]);
+}

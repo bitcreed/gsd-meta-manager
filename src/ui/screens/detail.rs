@@ -4527,8 +4527,8 @@ impl<'a> PhaseRow<'a> {
 }
 
 /// Every phase the Phases tab lists, in list order: the project's own, then those of each
-/// workstream of [`listed_workstreams`], and in each scope behind the roadmap's phases those that only a linked
-/// worktree holds.
+/// workstream of [`listed_workstreams`], and in each scope behind the roadmap's phases
+/// those that only a linked worktree holds.
 fn phase_rows<'a>(
     state: &'a state_reader::ProjectState,
     view: Option<&'a AgentView>,
@@ -40737,6 +40737,52 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
         assert_eq!(keys.last(), Some(&in_ws14));
         let distinct: std::collections::HashSet<&String> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+    }
+
+    /// The scan answered while main did not have the workstream yet, and the state is from
+    /// after the merge: main's copy is drawn, and nothing twice.
+    #[test]
+    fn a_worktree_only_workstream_main_has_by_now_is_drawn_once() {
+        use crate::state_reader::{workstreams::WorkstreamState, ProjectState};
+        const TIDE: &str = "v3-tide-tables";
+        let agents = crate::agents::ProjectAgents {
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: TIDE.to_string(),
+                worktree_only: true,
+                worktree_phases: vec![worktree_only_phase("71"), worktree_only_phase("72")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = ProjectState::default();
+        let view = crate::agents::waves::derive(&agents, &state);
+        let drawn = |state: &ProjectState| {
+            let rows = phase_rows(state, Some(&view));
+            let rows: Vec<String> = rows.iter().map(PhaseRow::key).collect();
+            let model = roadmap_model_for(state, None, true, Some(&view));
+            let keys: Vec<String> = model.phases.iter().map(|p| p.key.clone()).collect();
+            (model.bands.len(), rows, keys)
+        };
+        let keys = ["71", "72"].map(|id| format!("{TIDE}/{id}")).to_vec();
+        assert_eq!(drawn(&state), (1, keys.clone(), keys.clone()));
+        let held = phase_rows(&state, Some(&view));
+        assert!(held.iter().all(|row| row.worktree_only().is_some()));
+
+        state.workstreams = vec![WorkstreamState {
+            name: TIDE.to_string(),
+            state: ProjectState {
+                phases: vec![
+                    phase_fixture("71", "Harbor map"),
+                    phase_fixture("72", "Surge alerts"),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        assert_eq!(view.worktree_workstreams.len(), 1);
+        assert_eq!(drawn(&state), (1, keys.clone(), keys));
+        let listed = phase_rows(&state, Some(&view));
+        assert!(listed.iter().all(|row| row.worktree_only().is_none()));
     }
 
     /// The rows are the project's phases, then each workstream's in name order, every one

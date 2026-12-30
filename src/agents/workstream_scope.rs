@@ -16,10 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use super::waves::{plan_ref_of_stem, PlanRef};
-use super::{unmerged, worktrees};
+use super::{unmerged, worktree_phases, worktrees};
 use crate::state_reader::disk_status;
+use crate::state_reader::owner_items::is_workstream_name;
 use crate::state_reader::phase_identity::IdentityContext;
 
 /// The UTF-8 sub-directory names of `planning/workstreams`, sorted. Files are
@@ -37,36 +41,135 @@ pub fn names(planning: &Path) -> Vec<String> {
     out
 }
 
-/// The workstreams that only a linked worktree holds: the sub-directory names of
-/// `.planning/workstreams` in each live worktree that neither `known` (the
-/// project's own list, [`names`]) nor main has, sorted, each once.
+/// The workstreams that only a linked worktree holds, sorted, each once: the
+/// sub-directory names of `.planning/workstreams` in each live worktree that neither
+/// `known` (the project's own list, [`names`]) nor main has, and that main has not
+/// archived ([`is_archive_of`]).
 ///
-/// Main is asked besides `known`, because a project can be registered at a linked
-/// worktree, and then `known` is not main's list. Nothing is read without a live
-/// linked worktree.
+/// * Main is asked besides `known`, because a project can be registered at a linked
+///   worktree, and then `known` is not main's list.
+/// * When main's `workstreams` or `milestones` is there but cannot be listed, no name
+///   is returned: unknown is not "main does not have it".
+/// * A name must be one GSD accepts, because an agent can create any directory in its
+///   worktree. A link is skipped, as `load_workstreams` skips one of main's: it would
+///   show one workstream under two names.
+/// * Nothing is read without a live linked worktree.
+///
+/// Names alone leave three limits:
+///
+/// * a name used again after main archived it stays hidden until it is merged;
+/// * a workstream main deleted or renamed without archiving it still shows from a stale
+///   worktree, which looks the same as a new one;
+/// * a phase that only the worktree's ROADMAP.md declares (custom phase naming) is not
+///   recognized, because that file is not read.
 pub fn worktree_only_names(
     core: &worktrees::CoreScan,
     project_root: &Path,
     known: &[String],
 ) -> Vec<String> {
-    let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
-    let live: Vec<&Path> = core
-        .worktrees
-        .iter()
-        .filter(|wt| !wt.prunable && wt.path != main_root)
-        .map(|wt| wt.path.as_path())
-        .collect();
+    let live = live_worktrees(core, project_root);
     if live.is_empty() {
         return Vec::new();
     }
-    let planning = Path::new(".planning");
-    let in_main = names(&core.in_checkout(main_root, planning));
+    let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
+    let main_planning = core.in_checkout(main_root, Path::new(".planning"));
+    let (Some(in_main), Some(milestones)) = (
+        entries_if_known(&main_planning.join("workstreams")),
+        entries_if_known(&main_planning.join("milestones")),
+    ) else {
+        return Vec::new();
+    };
     let found: BTreeSet<String> = live
         .into_iter()
-        .flat_map(|path| names(&core.in_checkout(path, planning)))
+        .flat_map(|path| real_subdirs(&core.in_checkout(path, Path::new(".planning/workstreams"))))
+        .filter(|name| is_workstream_name(name))
         .filter(|name| !known.contains(name) && !in_main.contains(name))
+        .filter(|name| !milestones.iter().any(|entry| is_archive_of(entry, name)))
         .collect();
     found.into_iter().collect()
+}
+
+/// The roots of the linked worktrees that have a directory and are not main's.
+fn live_worktrees<'a>(core: &'a worktrees::CoreScan, project_root: &Path) -> Vec<&'a Path> {
+    let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
+    core.worktrees
+        .iter()
+        .filter(|wt| !wt.prunable && wt.path != main_root)
+        .map(|wt| wt.path.as_path())
+        .collect()
+}
+
+/// The entry names of `dir`; empty when there is no `dir`, and `None` when what it
+/// holds cannot be told.
+fn entries_if_known(dir: &Path) -> Option<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        // A name that is not UTF-8 equals no workstream name.
+        names.extend(entry.ok()?.file_name().into_string().ok());
+    }
+    Some(names)
+}
+
+/// The names of the directories in `dir` that are no links; empty when it cannot be read.
+fn real_subdirs(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// Whether `entry` of `.planning/milestones` is the archive of the workstream `name`.
+///
+/// gsd-core's `workstream complete` moves a workstream to `ws-<name>-<YYYY-MM-DD>`, with
+/// `-1`, `-2`, … behind it when that exists. It is matched from the name's side: a name
+/// can hold dashes and dates itself, so the archive's name cannot be taken apart.
+fn is_archive_of(entry: &str, name: &str) -> bool {
+    static DATED: OnceLock<Regex> = OnceLock::new();
+    let dated = DATED.get_or_init(|| {
+        Regex::new(r"^-[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?$").expect("static regex")
+    });
+    entry
+        .strip_prefix("ws-")
+        .and_then(|rest| rest.strip_prefix(name))
+        .is_some_and(|rest| dated.is_match(rest))
+}
+
+/// The keys (under the project's `identity`) of the phases in the worktree-only workstream
+/// `name` that a linked worktree only moved there: main has the same phase directory among
+/// the project's own phases, live or archived, and the worktree has not.
+///
+/// gsd-core's `workstream create` moves the phases of a project without workstreams into
+/// one, so on such a branch every phase of main would show a second time. Number and slug
+/// must both match, because workstreams number their phases on their own.
+pub fn moved_phases(
+    core: &worktrees::CoreScan,
+    project_root: &Path,
+    name: &str,
+    identity: &IdentityContext,
+) -> BTreeSet<String> {
+    let planning = Path::new(".planning");
+    let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
+    let in_main = worktree_phases::phase_dirs(&core.in_checkout(main_root, planning), identity);
+    let mut moved = BTreeSet::new();
+    for path in live_worktrees(core, project_root) {
+        let base = core.in_checkout(path, planning);
+        let own = worktree_phases::phase_dirs(&base, identity);
+        let held = worktree_phases::phase_dirs(&scope_planning(&base, Some(name)), identity);
+        let missing = held
+            .into_iter()
+            .filter(|dir| in_main.contains(dir) && !own.contains(dir));
+        moved.extend(missing.map(|(key, _)| key));
+    }
+    moved
 }
 
 /// A scope's planning directory under `base` (a `.planning` directory, main's
@@ -173,7 +276,8 @@ pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Optio
 ///    only on positive evidence or uniqueness.
 ///
 /// Entry names only; no file is opened, and the names come from `read_dir` of
-/// main and of the linked worktrees, never from `texts`. With no workstreams nothing is read at all.
+/// main and of the linked worktrees, never from `texts`. With no workstreams
+/// nothing is read at all.
 #[cfg(test)]
 pub fn resolve(
     plan: &PlanRef,
@@ -447,5 +551,107 @@ mod tests {
             scope_planning(base, Some("v1")),
             Path::new("/p/.planning/workstreams/v1")
         );
+    }
+
+    const TIDE: &str = "v3-tide-tables";
+
+    /// `main` and one live linked worktree of it.
+    fn core(main: &Path, holder: &Path) -> worktrees::CoreScan {
+        worktrees::CoreScan {
+            main_worktree: Some(main.to_path_buf()),
+            base_sha: None,
+            worktrees: vec![worktrees::CoreWorktree {
+                path: holder.to_path_buf(),
+                branch: None,
+                locked: None,
+                prunable: false,
+                agent_pattern: false,
+                agent_id: None,
+                branch_plan: None,
+                ledger_plans: Vec::new(),
+            }],
+            project_rel: PathBuf::new(),
+        }
+    }
+
+    /// A main without workstreams and a worktree with `v3-tide-tables`.
+    fn tide_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(main.join(".planning/phases")).unwrap();
+        std::fs::create_dir_all(wt.join(".planning/workstreams").join(TIDE)).unwrap();
+        (tmp, main, wt)
+    }
+
+    fn held(main: &Path, wt: &Path) -> Vec<String> {
+        worktree_only_names(&core(main, wt), main, &[])
+    }
+
+    #[test]
+    fn the_archive_of_a_worktree_only_workstream_is_told_from_that_of_another() {
+        for (archive, hidden) in [
+            ("ws-v3-tide-tables-2026-03-14", true),
+            ("ws-v3-tide-tables-2026-03-14-2", true),
+            ("ws-v3-tide-tables-2026-03-14-12", true),
+            // Of `v3-tide-tables-beta` and of `v3-tide-tables-2026-03-14`.
+            ("ws-v3-tide-tables-beta-2026-03-14", false),
+            ("ws-v3-tide-tables-2026-03-14-2026-05-01", false),
+            ("ws-v3-tide-tables", false),
+            ("ws-v3-tide-tables-2026-03", false),
+            ("ws-v3-tide-tables-2026-03-14-b", false),
+            ("v3-tide-tables-2026-03-14", false),
+            ("ws-other-2026-03-14", false),
+        ] {
+            let (_tmp, main, wt) = tide_fixture();
+            std::fs::create_dir_all(main.join(".planning/milestones").join(archive)).unwrap();
+            let expected: &[&str] = if hidden { &[] } else { &[TIDE] };
+            assert_eq!(held(&main, &wt), expected, "{archive}");
+        }
+    }
+
+    /// What main cannot say is not "main does not have it".
+    #[test]
+    fn an_unreadable_main_reports_no_worktree_only_workstream() {
+        for unreadable in ["milestones", "workstreams"] {
+            let (_tmp, main, wt) = tide_fixture();
+            assert_eq!(held(&main, &wt), [TIDE]);
+            std::fs::write(main.join(".planning").join(unreadable), "").unwrap();
+            assert!(held(&main, &wt).is_empty(), "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_only_workstream_needs_a_name_gsd_accepts() {
+        let (_tmp, main, wt) = tide_fixture();
+        let workstreams = wt.join(".planning/workstreams");
+        for name in ["bad name", "-x", "a\u{1b}[31mb", "caf\u{e9}"] {
+            // A file system can refuse such a name; then there is nothing to report.
+            let _ = std::fs::create_dir(workstreams.join(name));
+        }
+        std::fs::write(workstreams.join("README.md"), "").unwrap();
+        assert_eq!(held(&main, &wt), [TIDE]);
+    }
+
+    /// A link would show one workstream under two names.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_no_worktree_only_workstream() {
+        let (_tmp, main, wt) = tide_fixture();
+        let link = wt.join(".planning/workstreams/v4-alias");
+        std::os::unix::fs::symlink(TIDE, &link).unwrap();
+        assert!(link.is_dir());
+        assert_eq!(held(&main, &wt), [TIDE]);
+    }
+
+    /// The project can be registered at a linked worktree: main's workstreams are not the
+    /// project's then, and are still not worktree-only.
+    #[test]
+    fn main_is_asked_for_a_worktree_only_workstream_besides_the_project() {
+        let (_tmp, main, wt) = tide_fixture();
+        let known = vec![TIDE.to_string()];
+        assert!(worktree_only_names(&core(&main, &wt), &wt, &known).is_empty());
+        std::fs::create_dir_all(main.join(".planning/workstreams").join(TIDE)).unwrap();
+        assert!(worktree_only_names(&core(&main, &wt), &wt, &[]).is_empty());
     }
 }

@@ -127,24 +127,33 @@ fn main_keys(main_planning: &Path) -> BTreeSet<String> {
     main_keys_with(main_planning, &IdentityContext::default())
 }
 
-/// The phase keys main holds under `main_planning` (its `phases/` and every
-/// `milestones/*-phases/`), compared through the identity key.
+/// The phase keys main holds under `main_planning` ([`phase_dirs`]).
 fn main_keys_with(main_planning: &Path, identity: &IdentityContext) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+    let dirs = phase_dirs(main_planning, identity).into_iter();
+    dirs.map(|(key, _)| key).collect()
+}
+
+/// The phases that have a directory under `planning` (its `phases/` and every
+/// `milestones/*-phases/`): the key, compared through the identity key, and the slug.
+pub(super) fn phase_dirs(
+    planning: &Path,
+    identity: &IdentityContext,
+) -> BTreeSet<(String, String)> {
+    let mut found = BTreeSet::new();
     let mut add = |root: &Path| {
         for (name, dir) in subdirs(root) {
-            if let Some((id, _)) = split_dir_marked(&name, &dir, identity) {
-                keys.insert(identity.key(&id));
+            if let Some((id, slug)) = split_dir_marked(&name, &dir, identity) {
+                found.insert((identity.key(&id), slug));
             }
         }
     };
-    add(&main_planning.join("phases"));
-    for (name, dir) in subdirs(&main_planning.join("milestones")) {
+    add(&planning.join("phases"));
+    for (name, dir) in subdirs(&planning.join("milestones")) {
         if name.ends_with("-phases") {
             add(&dir);
         }
     }
-    keys
+    found
 }
 
 /// Classify a phase directory's entry names.
