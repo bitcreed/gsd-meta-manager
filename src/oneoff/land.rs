@@ -706,12 +706,41 @@ pub(crate) fn fetch_from(
     args
 }
 
+/// Whether `commit` is in `project` with everything before it. A fetch from a source that
+/// leaves history out can bring a commit without its parents and still end well.
+///
+/// The branches and tags of the project are taken to be whole, up to where the project itself
+/// is cut.
+pub(crate) fn arrived_whole(project: &Path, commit: &str) -> Result<(), String> {
+    let args = [
+        "rev-list",
+        "--count",
+        commit,
+        "--not",
+        "--branches",
+        "--tags",
+    ];
+    let counted = git_in(project, &args);
+    if counted.success && counted.stdout.parse::<u64>().is_ok() {
+        return Ok(());
+    }
+    let short = &commit[..commit.len().min(12)];
+    let why = match counted.last_error.as_str() {
+        "" => "git ended without a word".to_owned(),
+        why => push::redact_urls(why),
+    };
+    Err(format!(
+        "{short} did not arrive with its whole history: {why}"
+    ))
+}
+
 /// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
 /// `git branch --no-merged` shows unmerged work (quick 261103-hx7, D-02, C-06).
 ///
-/// `Ok(ref)` when the branch was made or already pointed at `head`; `Err(note)` says why
-/// not. A branch that points elsewhere is never overwritten (the refspec has no `+`),
-/// and the fetch starts nothing that the clone names ([`from_agent_clone`]).
+/// `Ok(ref)` when the branch was made or already pointed at `head`; `Err(note)` says why not.
+/// The commit is fetched by its id, so that no fetch writes a ref, and the fetch starts nothing
+/// that the clone names ([`from_agent_clone`]). The branch is then made only where nothing has
+/// its name: one that is there is not overwritten, and no symbolic ref is followed.
 pub(crate) fn track_branch(
     project: &Path,
     work: &Path,
@@ -719,14 +748,17 @@ pub(crate) fn track_branch(
     head: &str,
 ) -> Result<String, String> {
     let reference = tracked_ref(run_id);
+    let taken = |at: &str| {
+        format!(
+            "a branch {BRANCH_PREFIX}{run_id} already exists at {}; not overwritten",
+            &at[..at.len().min(12)]
+        )
+    };
     if let Some(existing) = own_branch(project, run_id)? {
         return if existing == head {
             Ok(reference)
         } else {
-            Err(format!(
-                "a branch {BRANCH_PREFIX}{run_id} already exists at {}; not overwritten",
-                &existing[..existing.len().min(12)]
-            ))
+            Err(taken(&existing))
         };
     }
     let not_fetched = |why: &str| {
@@ -735,18 +767,33 @@ pub(crate) fn track_branch(
     };
     let source = from_agent_clone(work).map_err(|why| not_fetched(&why))?;
     step("track the run's branch");
-    let args = fetch_from(source, &format!("{reference}:{reference}"));
+    let args = fetch_from(source, head);
     let fetch = super::hooks::git_for_run(project, run_id, &args, push::GIT_FETCH);
     if !fetch.success {
         return Err(not_fetched(&fetch.last_error));
     }
+    // FETCH_HEAD is not asked: another run of the project may settle at the same time.
+    arrived_whole(project, head).map_err(|why| not_fetched(&why))?;
+    step("make the run's branch");
+    let message = format!("gsd-meta-manager: track {run_id}");
+    // The empty old value says that there is no ref of this name yet.
+    let args = [
+        "update-ref",
+        "--no-deref",
+        "-m",
+        &message,
+        &reference,
+        head,
+        "",
+    ];
+    let made = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
     match ref_commit(project, &reference)? {
         Some(sha) if sha == head => Ok(reference),
-        Some(sha) => Err(format!(
-            "the fetched branch is at {}, not the recorded head; not tracked",
-            &sha[..sha.len().min(12)]
+        Some(sha) => Err(taken(&sha)),
+        None => Err(format!(
+            "could not make the branch {BRANCH_PREFIX}{run_id}: {}",
+            push::redact_urls(&made.last_error)
         )),
-        None => Err("the fetch made no branch; not tracked".to_owned()),
     }
 }
 
@@ -1309,7 +1356,7 @@ fn may_have_landed(why: &str) -> String {
 /// Move `branch` of `project` from `old` to `new` with `git update-ref` and the expected
 /// old value, never touching a working tree or an index (quick 261103-o2r, D-C, I-05).
 /// The tip and the uses of the branch are read again right before; any change refuses
-/// with nothing changed.
+/// with nothing changed. A symbolic ref is not followed: `branch` is the name of a branch.
 pub(crate) fn update_target(
     project: &Path,
     branch: &str,
@@ -1340,7 +1387,15 @@ pub(crate) fn update_target(
     let updated = super::hooks::git_for_run(
         project,
         run_id,
-        &["update-ref", "-m", &message, &reference, new, old],
+        &[
+            "update-ref",
+            "--no-deref",
+            "-m",
+            &message,
+            &reference,
+            new,
+            old,
+        ],
         push::GIT_QUICK,
     );
     // The branch itself says whether the landing happened, not git's exit status. That only
@@ -2012,6 +2067,7 @@ fn merge_locked(
         let why = "the fetched tip is not the recorded head; nothing was merged";
         return Err(why.to_owned().into());
     }
+    arrived_whole(project, &head).map_err(|why| format!("{why}; nothing was merged"))?;
     let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? else {
         return Err(format!("the branch {:?} no longer exists", target.branch).into());
     };
@@ -3855,6 +3911,26 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_arrived_only_with_everything_before_it() {
+        let world = World::new();
+        testing::commit(&world.project, "b.txt", "two\n");
+        let parent = world.main();
+        testing::commit(&world.project, "c.txt", "three\n");
+        let head = world.main();
+        testing::git(&world.project, &["switch", "-q", "-c", "old", "HEAD~2"]);
+        testing::git(&world.project, &["branch", "-q", "-D", "main"]);
+        assert_eq!(arrived_whole(&world.project, &head), Ok(()));
+        let object = format!(".git/objects/{}/{}", &parent[..2], &parent[2..]);
+        fs::remove_file(world.project.join(object)).unwrap();
+        let why = arrived_whole(&world.project, &head).unwrap_err();
+        assert!(
+            why.contains("did not arrive with its whole history"),
+            "{why}"
+        );
+        assert!(why.contains("revision walk"), "git's words: {why}");
+    }
+
+    #[test]
     fn a_landing_that_git_gives_no_answer_about_refuses_and_merges_nothing() {
         for (diverged, questions) in [(false, 2_usize), (true, 4)] {
             for n in 0..questions {
@@ -3982,6 +4058,27 @@ mod tests {
                 landed_in_main_as(&world, &head, &said);
             }
         }
+    }
+
+    #[test]
+    fn a_target_that_becomes_a_symbolic_ref_is_not_followed() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let base = world.main();
+        for name in ["next", "other"] {
+            testing::git(&world.project, &["branch", name]);
+        }
+        let project = world.project.clone();
+        let alias = move |step: &str| {
+            if step == "move the target branch" {
+                let to = ["symbolic-ref", "refs/heads/next", "refs/heads/other"];
+                testing::git(&project, &to);
+            }
+        };
+        stops::during(alias, || land_into(&world, "next")).unwrap();
+        let at = |name: &str| testing::git(&world.project, &["rev-parse", name]);
+        assert_eq!(at("refs/heads/other"), base);
+        assert_eq!(at("refs/heads/next"), head);
     }
 
     #[test]

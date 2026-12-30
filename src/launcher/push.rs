@@ -306,6 +306,12 @@ const NO_MULTI_PACK_INDEX: [&str; 2] = ["-c", "core.multiPackIndex=false"];
 pub(crate) const COMMITS_AS_THEY_ARE: &[(&str, &str)] =
     &[("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "")];
 
+/// A commit-graph states the parents, the tree and the date of a commit a second time, and git
+/// takes them from there when it has one. So a question whose answer decides something is asked
+/// without it, where an agent may have written. It is no part of [`GIT_HARDENING`]: the
+/// dashboard only shows, and only the program's own git writes in the mirror.
+pub(crate) const NO_COMMIT_GRAPH: &[&str] = &["-c", "core.commitGraph=false"];
+
 /// A command starts no maintenance when it ends.
 pub(crate) const NO_MAINTENANCE: &[&str] = &["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
@@ -489,7 +495,12 @@ fn git_call<'a>(
         Err(error) => return Err(GitRun::not_run(&format!("{error:#}"))),
     };
     let args = match settings {
-        Some(_) => os(&NO_MULTI_PACK_INDEX).into_iter().chain(args).collect(),
+        Some(_) => {
+            let mut full = os(&NO_MULTI_PACK_INDEX);
+            full.extend(os(NO_COMMIT_GRAPH));
+            full.extend(args);
+            full
+        }
         None => args,
     };
     Ok(GitCall {

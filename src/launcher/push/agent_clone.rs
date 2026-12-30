@@ -35,7 +35,10 @@ use super::own_git::{
     Leads, OwnGitData, Whose, UPLOAD_PACK_OF_PROJECT,
 };
 use super::planted::written_in;
-use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK, NO_MAINTENANCE};
+use super::{
+    git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK, NO_COMMIT_GRAPH,
+    NO_MAINTENANCE,
+};
 use crate::state_reader::git_host_dir::HostGitDir;
 
 /// The environment of git in a clone an agent wrote: that of a mirror-only call
@@ -78,7 +81,8 @@ const CLONE_SETTINGS: &[&str] = &[
 /// take the directory from [`own_clone_data`], or from
 /// [`own_project_data`](super::own_git::own_project_data).
 pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
-    "--upload-pack=GIT_GRAFT_FILE= GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false upload-pack --strict";
+    "--upload-pack=GIT_GRAFT_FILE= GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false \
+     -c core.commitGraph=false upload-pack --strict";
 
 /// What the launcher put into a clone that leads out of its git data, beside the clone in its
 /// holder folder, which the sandbox does not let the agent write.
@@ -171,6 +175,7 @@ impl CloneCall {
     fn run(&self, args: &[&str], budget: Duration) -> GitRun {
         let mut full = os(&["-C", &self.clone]);
         full.extend(os(CLONE_SETTINGS));
+        full.extend(os(NO_COMMIT_GRAPH));
         full.extend(os(NO_MAINTENANCE));
         let mut args = args.to_vec();
         if let Some(at) = subcommand_at(&args) {
@@ -410,8 +415,8 @@ fn recorded_leads(clone: &Path) -> Result<Leads, String> {
     }
 }
 
-/// `git -C <dir> <args...>` with the clone's own configuration, without the host's and
-/// without a transport.
+/// `git -C <dir> <args...>` with the clone's own configuration, without the host's, without a
+/// transport and without the clone's commit-graph.
 ///
 /// Only for the proof that a clone may be deleted (`src/oneoff/removal.rs`): it names the
 /// git directory itself, it also works in renamed clones and in linked worktrees, and it
@@ -419,6 +424,7 @@ fn recorded_leads(clone: &Path) -> Result<Leads, String> {
 /// [`git_in_clone`].
 pub(crate) fn git_for_the_removal_proof(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
+    full.extend(os(NO_COMMIT_GRAPH));
     full.extend(os(args));
     git_with_env(full, budget, AGENT_CLONE_ENV)
 }

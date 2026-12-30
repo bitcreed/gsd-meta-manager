@@ -378,11 +378,12 @@ pub(super) const MERGE_ENV: &[(&str, &str)] = &[
     push::COMMITS_AS_THEY_ARE[1],
 ];
 
-/// The settings of every git that writes in the project, before the others. Without the grafts
-/// ([`push::COMMITS_AS_THEY_ARE`]) its maintenance would clean away what only a graft of the
-/// user holds. The next command he types does the maintenance.
+/// The settings of every git that writes in the project, before the others. The commit-graph
+/// there may be a driver run's. Without the grafts ([`push::COMMITS_AS_THEY_ARE`]) maintenance
+/// would clean away what only a graft of the user holds; the next command he types does it.
 fn settings() -> Vec<OsString> {
-    push::NO_MAINTENANCE.iter().map(OsString::from).collect()
+    let settings = push::NO_COMMIT_GRAPH.iter().chain(push::NO_MAINTENANCE);
+    settings.map(OsString::from).collect()
 }
 
 // ----------------------------------------------------------------------------- looking at files

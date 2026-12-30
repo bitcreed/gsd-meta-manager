@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gsd_meta_manager::driverctl::serve::hash8;
 use gsd_meta_manager::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
-use launcher_support::{wait_until, write_executable, Fixture, ALIAS};
+use launcher_support::{misstate_commit, wait_until, write_executable, Fixture, ALIAS};
 use serde_json::Value;
 
 const TODO: &str = "2026-11-03-demo.md";
@@ -5583,7 +5583,14 @@ fn a_history_the_project_is_told_wrong_is_no_landing() {
     let replace: Tells = |project, commit, parent, head| {
         git(project, &["replace", "--graft", commit, parent, head]);
     };
-    for (row, tells) in [("a graft", graft), ("a replace ref", replace)] {
+    let graph: Tells = |project, commit, parent, head| {
+        misstate_commit(&project.join(".git"), commit, &[parent, head], None);
+    };
+    for (row, tells) in [
+        ("a graft", graft),
+        ("a replace ref", replace),
+        ("a commit-graph", graph),
+    ] {
         let fx = with_identity(fixture());
         let (id, status) = quick_run(&fx);
         let head = status["record"]["head"].as_str().unwrap().to_owned();
@@ -5678,4 +5685,73 @@ fn a_landing_leaves_history_that_only_a_graft_holds() {
     let from = git_dir.display().to_string();
     git(&copy, &["fetch", "-q", &from, "main"]);
     assert_eq!(packs(&copy), 1, "the control");
+}
+
+#[test]
+fn a_commit_only_the_clone_has_keeps_it_whatever_its_commit_graph_says() {
+    let fx = fixture();
+    let side = r#"
+base=$(git rev-parse HEAD~1)
+side=$(GIT_COMMITTER_DATE="@1000000000 +0000" $G commit-tree -p "$base" -m side "$base^{tree}")
+git update-ref --create-reflog refs/heads/side "$side"
+"#;
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{side}{ENDS}"));
+    let clone = run_dir(&fx, &id).join("work");
+    let of = |name: &str| git_text(&clone, &["rev-parse", name]);
+    let (head, side) = (record["head"].as_str().unwrap(), of("side"));
+    misstate_commit(&clone.join(".git"), head, &[&of("HEAD~1"), &side], None);
+    let shown = git_text(&clone, &["rev-list", "--parents", "-n", "1", head]);
+    assert!(shown.ends_with(&side), "the control: {shown}");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+    assert!(clone.is_dir(), "{merged:?}");
+    let kept = status_of_run(&fx, &id)["record"]["kept"].clone();
+    let reason = kept[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(&side[..12]), "{kept}");
+}
+
+#[test]
+fn a_staged_change_is_seen_whatever_the_commit_graph_says() {
+    let fx = fixture();
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let project = fx.project();
+    fs::write(project.join("staged.txt"), "the owner's\n").unwrap();
+    git(project, &["add", "staged.txt"]);
+    let (tip, tree) = (
+        git_text(project, &["rev-parse", "main"]),
+        git_text(project, &["write-tree"]),
+    );
+    misstate_commit(&project.join(".git"), &tip, &[], Some(&tree));
+    let plain = git_text(project, &["status", "--porcelain"]);
+    assert_eq!(plain, "", "the control");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let said = texts(&merged);
+    assert!(said.contains("uncommitted or untracked changes"), "{said}");
+    assert_eq!(git_text(project, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_run_is_not_tracked_through_a_symbolic_ref() {
+    let fx = fixture();
+    let made = format!(
+        "git -C '{}' symbolic-ref \"$(git symbolic-ref HEAD)\" refs/heads/elsewhere\n",
+        fx.project().display()
+    );
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{made}{ENDS}"));
+    let head = record["head"].as_str().unwrap();
+    let branches = git_text(fx.project(), &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(branches, "refs/heads/main");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    let note = record["tracking_note"].as_str().unwrap();
+    assert!(note.contains("dangling symref"), "{note}");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+    let branches = git_text(fx.project(), &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(branches, "refs/heads/main");
 }

@@ -45,11 +45,11 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, fetch_from,
-    findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in, landed_warning,
-    no_baseline, note_findings, one_line, record_already_landed, ref_commit, status_in,
-    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, RunSource,
-    RunsGit, Target, RUN_CLONE,
+    arrived_whole, checked_out_branch, clear_tracking_after_landing, fast_forward_checkout,
+    fetch_from, findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in,
+    landed_warning, no_baseline, note_findings, one_line, record_already_landed, ref_commit,
+    status_in, tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded,
+    RunSource, RunsGit, Target, RUN_CLONE,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -1175,6 +1175,7 @@ fn fast_forward(
     {
         return Err("the fetched merge commit is not the one that was checked".to_owned());
     }
+    arrived_whole(project, merge_sha).map_err(|why| format!("{why}; nothing was merged"))?;
     let git = |args: &[&str]| pgit(project, args);
     if merge_of(&git, merge_sha, tip, land.head)?.is_none() {
         return Err(
