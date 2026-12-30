@@ -94,6 +94,8 @@ pub mod push;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod scope;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod stop;
 
 /// The protection words `host::protections_absent` reports (D-27, corrected by RESEARCH

@@ -30,10 +30,16 @@
 //!    holds the lock; `driver push` is the same step for a finished run.
 //!
 //! What the runs of a driver left in the project's git files is listed and logged
-//! ([`planted`]), and it stops nothing. Of the checkout a push reads the recorded branch and
-//! its commits, with `for-each-ref`, `ls-remote` and `fetch`. The first takes its settings
-//! from a folder of this program, and the git that answers the other two gets no transport
-//! while anything was found, so none of them starts what the checkout names.
+//! ([`planted`]), and it stops nothing, with one exception: git data that is not the
+//! project's own ([`own_git`]). git would follow it into another repository and send that
+//! one's commits. So before the first git reads the checkout, and again after the tip was
+//! fetched, the project's git data is asked for; the refusal names the entry and the way out.
+//!
+//! Of the checkout a push reads the recorded branch and its commits, with `for-each-ref`,
+//! `ls-remote` and `fetch`. The first takes its settings from a folder of this program, and
+//! the git that answers the other two gets no transport while anything was found, so none of
+//! them starts what the checkout names. Their source is the git directory itself, and git
+//! looks for no other one.
 //!
 //! Every `git` and `gh` this module starts goes through [`super::process`], the one
 //! launcher spawn file. Synchronous, like the rest of the launcher: never call it
@@ -41,6 +47,7 @@
 
 pub(crate) mod agent_clone;
 mod history;
+pub(crate) mod own_git;
 pub mod planted;
 mod remote;
 
@@ -54,13 +61,14 @@ use std::time::{Duration, Instant};
 pub(crate) use agent_clone::git_in_clone;
 use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
+use own_git::{own_project_data, OwnGitData, UPLOAD_PACK_OF_PROJECT};
 use regex::Regex;
 use remote::Remote;
 use serde_json::Value;
 
 use super::config_dir::{run_state_dir_in, shell_quote};
 use super::process::{run_bounded_with_stderr, run_capped, run_to_file};
-use super::LauncherError;
+use super::{scope, LauncherError};
 use crate::config::DriverOptIn;
 use crate::driver::lock::ACQUIRE_RETRY_BUDGET;
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe};
@@ -87,6 +95,10 @@ pub const KEY_LAUNCH_BRANCH: &str = "launch_branch";
 /// The `state.json` key holding the commit the first launch started from. Not set when the
 /// project had none.
 pub const KEY_LAUNCH_START_SHA: &str = "launch_start_sha";
+
+/// The `state.json` key that is `true` when the first launch recorded neither of the two, because
+/// the project's git data was not its own then. The next launch records the branch.
+pub const KEY_LAUNCH_UNREAD: &str = "launch_git_data_unread";
 
 /// The mirror config key that pins the push URL.
 const PUSH_URL_KEY: &str = "gsdmm.pushUrl";
@@ -280,6 +292,11 @@ fn os(args: &[&str]) -> Vec<OsString> {
 
 // ---------------------------------------------------------------- git
 
+/// A multi-pack-index may name a pack by a path, so a read of a repository an agent wrote in
+/// does not use one. It is no part of [`GIT_HARDENING`]: maintenance in the user's project has
+/// to see that index.
+const NO_MULTI_PACK_INDEX: [&str; 2] = ["-c", "core.multiPackIndex=false"];
+
 /// What one `git` call came to.
 pub(crate) struct GitRun {
     pub(crate) success: bool,
@@ -290,7 +307,7 @@ pub(crate) struct GitRun {
 
 impl GitRun {
     /// The failed run of a call for which git was not run.
-    fn not_run(why: &str) -> GitRun {
+    pub(crate) fn not_run(why: &str) -> GitRun {
         GitRun {
             success: false,
             stdout: String::new(),
@@ -456,6 +473,10 @@ fn git_call<'a>(
     let (settings, settings_env) = match project.map(project_settings).transpose() {
         Ok(made) => made.map_or((None, Vec::new()), |(made, env)| (Some(made), env)),
         Err(error) => return Err(GitRun::not_run(&format!("{error:#}"))),
+    };
+    let args = match settings {
+        Some(_) => os(&NO_MULTI_PACK_INDEX).into_iter().chain(args).collect(),
+        None => args,
     };
     Ok(GitCall {
         args: hardened_git_args(args),
@@ -822,9 +843,10 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// Send the finished run's recorded branch tip to its reserved branch.
 ///
 /// The order is the decision; each step refuses before the next one can act:
-/// finished status, recorded branch, mirror and pinned URL, destination check, "nothing
+/// finished status, recorded branch, mirror and pinned URL, destination check, the project's
+/// own git data, "nothing
 /// new", the question what the remote has, "already sent", fetch of the tip into a private
-/// mirror ref, credential scan of the tip's whole tree and of every commit the remote lacks,
+/// mirror ref, once more the project's own git data, credential scan of the tip's whole tree and of every commit the remote lacks,
 /// then the push itself, then the record. What the planted-file check finds is listed after
 /// the destination check and refuses nothing.
 ///
@@ -912,6 +934,10 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         );
     }
 
+    let source = || project_as_source(ctx);
+    if let Err(not_served) = source() {
+        return refuse_source(store, not_served);
+    }
     let (planted, may_complete_itself) = planted_in(ctx);
     if !planted.is_empty() {
         show_findings("planted", &planted);
@@ -946,7 +972,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     let (tip, not_scanned) = match push_tip(&TipPush {
         mirror: &mirror,
         url: &url,
-        checkout: &ctx.project,
+        source: &source,
         may_complete_itself,
         branch: &branch,
         private_ref: &private_ref,
@@ -971,8 +997,10 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
             }
             return PushOutcome::AlreadyPushed;
         }
+        TipPushed::NotServed(not_served) => return refuse_source(store, not_served),
         TipPushed::FetchFailed { detail } => {
-            let is_told = may_complete_itself || branch_is_absent(&ctx.project, &branch);
+            let is_absent = || source().is_ok() && branch_is_absent(&ctx.project, &branch);
+            let is_told = may_complete_itself || is_absent();
             let hint = if is_told { "" } else { MISSING_OBJECTS };
             return PushOutcome::Failed {
                 detail: format!("{detail}{hint}"),
@@ -1035,6 +1063,72 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     PushOutcome::Pushed { dest, sha: tip }
 }
 
+/// The project's checkout as the source of a push, asked for anew each time: no process of
+/// this run or of another driver run may still write there, and the git data has to be the
+/// project's own.
+fn project_as_source(ctx: &PushContext) -> Result<OwnGitData, NotServed> {
+    let run_dir = ctx.project.join(DRIVERS_REL).join(&ctx.run_id);
+    scope::units_of_driver_run(&run_dir)
+        .and_then(|units| scope::gone(&units))
+        .map_err(|detail| NotServed {
+            reason: "run_scope_up",
+            detail,
+        })?;
+    let run_id = ctx.run_id.as_str();
+    let (root, project) = (&ctx.driver_root, &ctx.project);
+    if let Some(other) = planted::across_runs::live_beside(root, project, Some(run_id)) {
+        let again = format!("gsd-meta-manager driver push {} {run_id}", ctx.alias);
+        return Err(NotServed::beside(&other, &again));
+    }
+    own_project_data(&ctx.driver_root, &ctx.project).map_err(NotServed::git_data)
+}
+
+/// Refuse a push whose source may not be served. The run keeps its status: once the reason is
+/// gone the same push goes.
+fn refuse_source(store: &mut RunStore, not_served: NotServed) -> PushOutcome {
+    let NotServed { reason, detail } = not_served;
+    log_event(
+        store,
+        "push-refused",
+        vec![
+            ("reason", Some(reason.to_owned())),
+            ("detail", Some(detail.clone())),
+        ],
+    );
+    refused(reason, detail)
+}
+
+/// Why nothing is read from a checkout or clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotServed {
+    /// A stable identifier.
+    pub reason: &'static str,
+    /// The entry or the run in the way, and the way out.
+    pub detail: String,
+}
+
+impl NotServed {
+    /// The driver run `other` is or may be at work there. `again` is the command for this push.
+    pub fn beside(other: &str, again: &str) -> NotServed {
+        let other = crate::text::render_for_terminal(other);
+        NotServed {
+            reason: "driver_run_live",
+            detail: format!(
+                "the driver run {other} is or may be at work in the project, so nothing is sent \
+                 from there now; after it ends, run `{again}`"
+            ),
+        }
+    }
+
+    /// The git data there is not its own.
+    pub fn git_data(detail: String) -> NotServed {
+        NotServed {
+            reason: "git_data_not_own",
+            detail,
+        }
+    }
+}
+
 /// Follows git's own reason when the tip could not be read and the git in the checkout had no
 /// transport: that reason does not say that an object is missing.
 const MISSING_OBJECTS: &str = "; objects may be missing in the project if it is a partial \
@@ -1048,8 +1142,10 @@ pub(crate) struct TipPush<'a> {
     pub mirror: &'a Path,
     /// The push URL pinned in the mirror before any sandbox existed.
     pub url: &'a str,
-    /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
-    pub checkout: &'a Path,
+    /// The repository the tip is fetched from (the driven checkout, or a one-off clone), if it
+    /// may be read. [`push_tip`] asks right before it reads there, and again before it uses
+    /// what arrived.
+    pub source: &'a dyn Fn() -> Result<OwnGitData, NotServed>,
     /// Whether the git on that side may use a transport, for example to fetch an object it
     /// does not have, as its own config says. `false` where that config may be an agent's:
     /// both reads of it, the lookup of the branch and the fetch, then start nothing there
@@ -1087,6 +1183,8 @@ pub(crate) enum TipPushed {
     AlreadyPushed,
     /// A SAFE-03 scan found credentials; nothing was pushed.
     SecretFound(SecretFound),
+    /// The checkout may not be read; nothing was pushed.
+    NotServed(NotServed),
     /// The branch could not be read or fetched from the checkout (the full message).
     FetchFailed { detail: String },
     /// The tip or its commits could not be read for the scan (the full message).
@@ -1196,16 +1294,13 @@ impl SecretFound {
 /// ends in [`TipPushed::PushFailed`], with nothing scanned or sent. The destination check is
 /// the caller's and comes first.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
-    let tip = match checkout_tip(req) {
+    let source = match (req.source)() {
+        Ok(source) => source,
+        Err(not_served) => return TipPushed::NotServed(not_served),
+    };
+    let tip = match checkout_tip(req, &source) {
         Ok(tip) => tip,
-        Err(why) => {
-            return TipPushed::FetchFailed {
-                detail: format!(
-                    "could not fetch branch {} from the checkout: {why}",
-                    req.branch
-                ),
-            }
-        }
+        Err(result) => return result,
     };
     if req.start_sha == Some(tip.as_str()) {
         return TipPushed::NothingToPush;
@@ -1227,7 +1322,12 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     if sent_before && remote.id_of(req.dest) == Some(tip.as_str()) {
         return TipPushed::AlreadyPushed;
     }
-    if let Err(detail) = fetch_tip(req, &tip) {
+    let fetched = fetch_tip(req, &source, &tip);
+    if let Err(not_served) = (req.source)() {
+        forget_the_fetched_tip(req);
+        return TipPushed::NotServed(not_served);
+    }
+    if let Err(detail) = fetched {
         return TipPushed::FetchFailed { detail };
     }
 
@@ -1326,26 +1426,42 @@ const SHALLOW_REFUSED: &str = "the project was cloned without its whole history,
     (`git fetch --unshallow <url>`), push the project's branch to the remote, then push the run \
     again";
 
-/// `git --git-dir <mirror> <command...> <checkout> <what>`: a read of the checkout, which
-/// gets no transport unless it may complete itself.
-fn read_of_the_checkout(req: &TipPush<'_>, command: &[&str], what: String) -> Vec<OsString> {
+/// Delete the private ref that [`fetch_tip`] wrote, best effort: every fetch replaces it.
+fn forget_the_fetched_tip(req: &TipPush<'_>) {
+    let args = ["update-ref", "--no-deref", "-d", req.private_ref];
+    let _ = git_mirror(req.mirror, &args, GIT_QUICK);
+}
+
+/// `git --git-dir <mirror> <command...> <git directory> <what>`: a read of the checkout,
+/// which gets no transport unless it may complete itself.
+fn read_of_the_checkout(
+    req: &TipPush<'_>,
+    source: &OwnGitData,
+    command: &[&str],
+    what: String,
+) -> Vec<OsString> {
     let mut args = vec!["--git-dir".into(), req.mirror.as_os_str().to_owned()];
     args.extend(os(command));
-    if !req.may_complete_itself {
-        args.push(agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL.into());
-    }
-    args.push(req.checkout.as_os_str().to_owned());
+    let upload_pack = if req.may_complete_itself {
+        UPLOAD_PACK_OF_PROJECT
+    } else {
+        agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL
+    };
+    args.push(upload_pack.into());
+    args.push(source.git_dir.as_os_str().to_owned());
     args.push(what.into());
     args
 }
 
-/// The arguments of the lookup in [`checkout_tip`].
-fn lookup_args(req: &TipPush<'_>) -> Vec<OsString> {
-    read_of_the_checkout(req, &["ls-remote"], format!("refs/heads/{}", req.branch))
+/// The arguments of the lookup in [`checkout_tip`]. Only the second version of the protocol
+/// says where a symbolic ref other than HEAD ends.
+fn lookup_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
+    let command = ["-c", "protocol.version=2", "ls-remote", "--symref"];
+    read_of_the_checkout(req, source, &command, format!("refs/heads/{}", req.branch))
 }
 
 /// The arguments of the fetch in [`fetch_tip`].
-fn fetch_args(req: &TipPush<'_>) -> Vec<OsString> {
+fn fetch_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
     let command = [
         "fetch",
         "--quiet",
@@ -1354,22 +1470,44 @@ fn fetch_args(req: &TipPush<'_>) -> Vec<OsString> {
         "--update-shallow",
     ];
     let refspec = format!("+refs/heads/{}:{}", req.branch, req.private_ref);
-    read_of_the_checkout(req, &command, refspec)
+    read_of_the_checkout(req, source, &command, refspec)
 }
 
 /// The commit `branch` points to in the checkout, as git there names it.
-fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
+///
+/// A branch may be another name of a branch. One that ends anywhere else is not served: git
+/// also follows a name that is no ref, and in a reftable only git sees that.
+fn checkout_tip(req: &TipPush<'_>, source: &OwnGitData) -> Result<String, TipPushed> {
     let reference = format!("refs/heads/{}", req.branch);
-    let listed = git(lookup_args(req), GIT_FETCH);
+    let failed = |why: &str| TipPushed::FetchFailed {
+        detail: format!(
+            "could not fetch branch {} from the checkout: {why}",
+            req.branch
+        ),
+    };
+    let listed = git(lookup_args(req, source), GIT_FETCH);
     if !listed.success {
-        return Err(listed.last_error);
+        return Err(failed(&listed.last_error));
     }
     // git also lists refs whose name only ends in the one asked for.
-    let mut lines = listed.stdout.lines().filter_map(|l| l.split_once('\t'));
-    match lines.find(|(_, name)| *name == reference) {
+    let lines = listed.stdout.lines().filter_map(|l| l.split_once('\t'));
+    let mut lines = lines.filter(|(_, name)| *name == reference);
+    let mut line = lines.next();
+    if let Some(end) = line.and_then(|(says, _)| says.strip_prefix("ref: ")) {
+        if !end.starts_with("refs/heads/") {
+            return Err(TipPushed::NotServed(NotServed::git_data(format!(
+                "the branch {} is a symbolic ref to {}, which is no branch, so it is not read; \
+                 delete it, or set it to the commit it should have",
+                req.branch,
+                crate::text::render_for_terminal(end)
+            ))));
+        }
+        line = lines.next();
+    }
+    match line {
         Some((sha, _)) if is_hex_sha(sha) => Ok(sha.to_owned()),
-        Some(_) => Err("git named no commit for it".to_owned()),
-        None => Err("it does not exist there".to_owned()),
+        Some(_) => Err(failed("git named no commit for it")),
+        None => Err(failed("it does not exist there")),
     }
 }
 
@@ -1378,9 +1516,9 @@ fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
 /// Of a shallow clone the mirror takes over where the history was cut off. The scan and the
 /// push both work on the mirror, so the push sends nothing the scan did not list. Without
 /// `--update-shallow` git leaves the ref as it was and still exits 0.
-fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
+fn fetch_tip(req: &TipPush<'_>, source: &OwnGitData, tip: &str) -> Result<(), String> {
     let branch = req.branch;
-    let fetch = git(fetch_args(req), GIT_FETCH);
+    let fetch = git(fetch_args(req, source), GIT_FETCH);
     if !fetch.success {
         return Err(format!(
             "could not fetch branch {branch} from the checkout: {}",
@@ -1993,11 +2131,16 @@ mod tests {
             other
         }
 
+        fn source(&self) -> Result<OwnGitData, NotServed> {
+            own_project_data(&self.dir.path().join("driver"), &self.project())
+                .map_err(NotServed::git_data)
+        }
+
         fn push(&self, branch: &str, prior: Option<&str>) -> TipPushed {
             push_tip(&TipPush {
                 mirror: &self.mirror,
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
-                checkout: &self.project(),
+                source: &|| self.source(),
                 may_complete_itself: false,
                 branch,
                 private_ref: "refs/gsdmm/r",
@@ -2107,15 +2250,110 @@ mod tests {
         );
     }
 
+    /// `index`, a multi-pack-index of one pack, with `name` for that pack. git checks neither
+    /// the name nor the hash at the end when it loads the file.
+    fn with_pack_name(index: &[u8], name: &str) -> Vec<u8> {
+        const HEADER: usize = 12;
+        const ROW: usize = 12;
+        let chunks = usize::from(index[6]);
+        let row = |n: usize| &index[HEADER + n * ROW..][..ROW];
+        let start = |n: usize| {
+            let offset = row(n)[4..].try_into().expect("8 bytes");
+            usize::try_from(u64::from_be_bytes(offset)).expect("an offset")
+        };
+        let mut head = index[..HEADER].to_vec();
+        let mut body = Vec::new();
+        let first = HEADER + (chunks + 1) * ROW;
+        for n in 0..=chunks {
+            head.extend_from_slice(&row(n)[..4]);
+            head.extend_from_slice(&((first + body.len()) as u64).to_be_bytes());
+            if n == chunks {
+                body.extend_from_slice(&index[start(n)..]);
+            } else if &row(n)[..4] == b"PNAM" {
+                body.extend_from_slice(name.as_bytes());
+                body.resize(body.len() + 4 - name.len() % 4, 0);
+            } else {
+                body.extend_from_slice(&index[start(n)..start(n + 1)]);
+            }
+        }
+        [head, body].concat()
+    }
+
+    #[test]
+    fn a_pack_elsewhere_that_an_index_names_is_not_served() {
+        let setup = PushSetup::new();
+        let (project, other) = (setup.project(), setup.dir.path().join("elsewhere"));
+        git_ok(
+            setup.dir.path(),
+            &["init", "--quiet", "-b", "work", "elsewhere"],
+        );
+        PushSetup::identify(&other);
+        let foreign = PushSetup::commit(&other, "private.txt");
+        git_ok(&other, &["repack", "--quiet", "-a", "-d"]);
+        git_ok(&other, &["multi-pack-index", "write"]);
+        let packs = other.join(".git/objects/pack");
+        let pack = fs::read_dir(&packs)
+            .expect("packs")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.extension().is_some_and(|e| e == "idx"))
+            .expect("one pack");
+        let index = fs::read(packs.join("multi-pack-index")).expect("index");
+        let named = format!(
+            "../../../../elsewhere/.git/objects/pack/{}",
+            pack.file_name().expect("name").to_string_lossy()
+        );
+        let at = project.join(".git/objects/pack");
+        fs::write(at.join("multi-pack-index"), with_pack_name(&index, &named)).expect("write");
+        fs::write(project.join(".git/refs/heads/work"), format!("{foreign}\n")).expect("ref");
+
+        // The index is no entry that leads out of the git data. What reads it ignores it.
+        let git_dir = setup.source().expect("its own").git_dir;
+        let fetch = |upload_pack: &str, to: &str| {
+            let mut args = vec!["--git-dir".into(), setup.mirror.as_os_str().to_owned()];
+            args.extend(os(&["fetch", "--quiet", "--no-tags", upload_pack]));
+            args.extend([git_dir.as_os_str().to_owned(), to.into()]);
+            git(args, GIT_FETCH)
+        };
+        for (n, option) in [
+            UPLOAD_PACK_OF_PROJECT,
+            agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fetched = fetch(option, &format!("refs/heads/work:refs/x{n}"));
+            assert!(!fetched.success, "{option}");
+        }
+        // Last: after it the mirror has the commit.
+        let plain = fetch(
+            "--upload-pack=git upload-pack --strict",
+            "refs/heads/work:refs/control",
+        );
+        assert!(plain.success, "the control: {}", plain.last_error);
+
+        let show = ["cat-file", "-p", &foreign];
+        assert!(!git_in(&project, &show, GIT_QUICK).success);
+        assert!(!agent_clone::git_in_clone(&project, &show, GIT_QUICK).success);
+        let mut plain = vec!["--git-dir".into(), git_dir.into_os_string()];
+        plain.extend(os(&show));
+        let plain = git(plain, GIT_QUICK);
+        assert!(plain.success, "the control: {}", plain.last_error);
+    }
+
     #[test]
     fn both_reads_of_a_push_ask_no_other_repository() {
         let partial = agent_clone::PartialClone::new();
         let mirror = partial.receiver();
-        let run = |may_complete_itself: bool, args: fn(&TipPush<'_>) -> Vec<OsString>| {
+        let source = OwnGitData {
+            root: partial.clone.clone(),
+            git_dir: partial.clone.join(".git"),
+        };
+        type Args = fn(&TipPush<'_>, &OwnGitData) -> Vec<OsString>;
+        let run = |may_complete_itself: bool, args: Args| {
             let req = TipPush {
                 mirror: &mirror,
                 url: "file:///nowhere",
-                checkout: &partial.clone,
+                source: &|| Ok(source.clone()),
                 may_complete_itself,
                 branch: "main",
                 private_ref: "refs/gsdmm/r",
@@ -2125,7 +2363,11 @@ mod tests {
                 prior_pushed_sha: None,
                 scan_dir: &mirror.with_file_name("scan"),
             };
-            let run = git_with_env(args(&req), GIT_QUICK, &[("GIT_NO_LAZY_FETCH", "0")]);
+            let run = git_with_env(
+                args(&req, &source),
+                GIT_QUICK,
+                &[("GIT_NO_LAZY_FETCH", "0")],
+            );
             (run, partial.asked())
         };
         let (lookup, asked) = run(false, lookup_args);

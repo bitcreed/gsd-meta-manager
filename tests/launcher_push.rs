@@ -91,8 +91,13 @@ impl Remote {
 /// Make the fixture's project a git repository on branch `work` with one commit and
 /// `origin` pointing at `origin_url`.
 fn init_project(fx: &Fixture, origin_url: &str) {
+    init_project_as(fx, origin_url, &[]);
+}
+
+/// [`init_project`] with `format` for `git init`.
+fn init_project_as(fx: &Fixture, origin_url: &str, format: &[&str]) {
     let dir = fx.project();
-    git(dir, &["init", "--quiet", "-b", "work"]);
+    git(dir, &[&["init", "--quiet", "-b", "work"], format].concat());
     git(dir, &["config", "user.name", "Driver Test"]);
     git(dir, &["config", "user.email", "driver@example.invalid"]);
     git(dir, &["config", "commit.gpgsign", "false"]);
@@ -778,6 +783,12 @@ printf '%s\n' '{{"type":"result","subtype":"success"}}'
     )
 }
 
+/// An ordinary project gets no message about where its git data is.
+fn assert_silent_about_git_data(out: &std::process::Output) {
+    let said = [stdout(out), stderr(out)].concat();
+    assert!(!said.contains("git data"), "{said}");
+}
+
 /// `push`, a `driver push` or a launch with its push at the end, listed and logged the
 /// findings `named`, sent the tip and left the run as the driver ended it.
 fn assert_pushed_past(fx: &Fixture, origin: &Remote, push: &std::process::Output, named: &[&str]) {
@@ -788,6 +799,7 @@ fn assert_pushed_past(fx: &Fixture, origin: &Remote, push: &std::process::Output
         assert!(said.contains(&line), "{line:?} is not in {said}");
     }
     assert!(!said.contains("--ack-planted"), "{said}");
+    assert_silent_about_git_data(push);
     let log = fx.log();
     assert!(lines_of(&log, "push-refused").is_empty(), "{log}");
     let notices = lines_of(&log, "push-planted");
@@ -2285,6 +2297,7 @@ fn working_scenario(work: &str) -> String {
 fn assert_pushed_with_nothing_listed(fx: &Fixture, origin: &Remote) {
     let launched = fx.launch(&[]);
     assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_silent_about_git_data(&launched);
     let state = fx.state_json();
     assert_eq!(state["status"], "done", "{state}\n{}", stderr(&launched));
     let listed = state.get("planted").and_then(|list| list.as_array());
@@ -2302,7 +2315,7 @@ fn assert_pushed_with_nothing_listed(fx: &Fixture, origin: &Remote) {
 }
 
 #[test]
-fn a_link_where_a_submodule_s_git_directory_was_is_listed() {
+fn a_link_where_a_submodule_s_git_directory_was_is_listed_and_not_served() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");
     init_project(&fx, &origin.url());
@@ -2330,8 +2343,12 @@ fn a_link_where_a_submodule_s_git_directory_was_is_listed() {
         listed.contains("changed .git/modules/lib/config"),
         "{state}"
     );
-    let named = ["created .git/modules/lib"];
-    assert_pushed_past(&fx, &origin, &launched, &named);
+    assert_not_served(&fx, &origin, &launched, ".git/modules/lib");
+    let p = fx.project();
+    fs::remove_file(p.join(".git/modules/lib")).expect("remove the link");
+    fs::rename(p.join("kept/lib"), p.join(".git/modules/lib")).expect("put it back");
+    assert_pushed_after_the_way_out(&fx, &origin);
+    assert!(!marker(&fx).exists(), "a planted command ran on the host");
 }
 
 #[test]
@@ -2371,6 +2388,355 @@ fn a_project_with_its_own_hooks_and_config_is_pushed() {
     assert!(p.join("hook-ran").exists(), "the project's hook ran");
 }
 
+// ---------------------------------------------------------------- git data from elsewhere
+
+/// A repository that is not the project, with one commit on `work`.
+fn other_repository(fx: &Fixture, format: &[&str]) -> PathBuf {
+    let other = fx.scratch.path().join("other");
+    fs::create_dir(&other).expect("other");
+    git(
+        &other,
+        &[&["init", "--quiet", "-b", "work"], format].concat(),
+    );
+    set_identity(&other);
+    commit_file(&other, "private.txt", "not for the project's remote\n");
+    other
+}
+
+/// `push`, a `driver push` or a launch with its push at the end, sent nothing and named
+/// `entry` with a way out that is no flag.
+fn assert_not_served(fx: &Fixture, origin: &Remote, push: &std::process::Output, entry: &str) {
+    let said = stderr(push);
+    let refusal = said
+        .lines()
+        .find(|line| line.contains("its git data is not its own"));
+    let refusal = refusal.unwrap_or_else(|| panic!("nothing about git data in {said}"));
+    assert!(
+        refusal.contains(&format!("{entry} in the project is ")),
+        "{said}"
+    );
+    assert_nothing_sent(fx, origin, push);
+}
+
+/// `push` was refused because of the git data, without a word about a flag.
+fn assert_nothing_sent(fx: &Fixture, origin: &Remote, push: &std::process::Output) {
+    let said = stderr(push);
+    assert!(!said.contains("--ack-planted"), "{said}");
+    assert_eq!(origin.refs(), "", "{said}");
+    let state = fx.state_json();
+    assert_ne!(state["push"]["outcome"], "pushed", "{state}");
+    let log = fx.log();
+    let refused = lines_of(&log, "push-refused");
+    assert!(
+        refused
+            .iter()
+            .any(|line| line.contains("reason=git_data_not_own")),
+        "{log}"
+    );
+}
+
+/// Once the entry is gone the run is pushed.
+fn assert_pushed_after_the_way_out(fx: &Fixture, origin: &Remote) {
+    let again = run_push(fx);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_silent_about_git_data(&again);
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch("gsd-auto/p28/r28"), Some(tip));
+}
+
+/// A run that commits and then does `work`, in shell. `$other` is the git directory of
+/// [`other_repository`]. The tip of the project's branch before `work` is in the result.
+fn launch_leaving(fx: &Fixture, other: &Path, work: &str) -> (std::process::Output, String) {
+    let tip = fx.scratch.path().join("tip");
+    fx.write_scenario(&leaving(&format!(
+        "git rev-parse work > {}\nother={}\n{work}",
+        tip.display(),
+        other.join(".git").display()
+    )));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = fs::read_to_string(tip).expect("the tip");
+    (launched, tip)
+}
+
+const ADD_ALTERNATES: &str = "echo \"$other/objects\" > .git/objects/info/alternates";
+const ALTERNATES: &str = ".git/objects/info/alternates";
+
+#[test]
+fn a_common_directory_elsewhere_is_not_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let (launched, _) = launch_leaving(&fx, &other, "echo \"$other\" > .git/commondir");
+    assert_not_served(&fx, &origin, &launched, ".git/commondir");
+    fs::remove_file(fx.project().join(".git/commondir")).expect("remove");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_branch_that_is_a_link_elsewhere_is_not_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let work = format!("{ADD_ALTERNATES}\nln -sf \"$other/refs/heads/work\" .git/refs/heads/work");
+    let (launched, tip) = launch_leaving(&fx, &other, &work);
+    assert_not_served(&fx, &origin, &launched, ALTERNATES);
+    fs::remove_file(fx.project().join(ALTERNATES)).expect("remove");
+    let again = run_push(&fx);
+    assert_not_served(&fx, &origin, &again, ".git/refs/heads/work");
+    let branch = fx.project().join(".git/refs/heads/work");
+    fs::remove_file(&branch).expect("remove");
+    fs::write(&branch, tip).expect("the branch as it was");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_branch_that_ends_in_another_repository_is_not_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let work = format!(
+        "{ADD_ALTERNATES}\nmkdir -p .git/worktrees\nln -s \"$other\" .git/worktrees/x\n\
+         echo 'ref: worktrees/x/refs/heads/work' > .git/refs/heads/work"
+    );
+    let (launched, tip) = launch_leaving(&fx, &other, &work);
+    assert_not_served(&fx, &origin, &launched, ALTERNATES);
+    let p = fx.project();
+    for (entry, instead) in [
+        (ALTERNATES, None),
+        (".git/worktrees/x", None),
+        (".git/refs/heads/work", Some(&tip)),
+    ] {
+        let again = run_push(&fx);
+        assert_not_served(&fx, &origin, &again, entry);
+        fs::remove_file(p.join(entry)).expect("remove");
+        if let Some(text) = instead {
+            fs::write(p.join(entry), text).expect("the branch as it was");
+        }
+    }
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_branch_that_ends_outside_the_branches_is_not_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let work = "git commit --quiet --allow-empty -m more\ngit update-ref refs/foo HEAD\n\
+                echo 'ref: refs/foo' > .git/refs/heads/work";
+    let (launched, tip) = launch_leaving(&fx, &other, work);
+    let said = stderr(&launched);
+    let named = "the branch work is a symbolic ref to refs/foo, which is no branch";
+    assert!(said.contains(named), "{said}");
+    assert_nothing_sent(&fx, &origin, &launched);
+    fs::write(fx.project().join(".git/refs/heads/work"), tip).expect("the branch as it was");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_table_of_refs_elsewhere_is_not_served() {
+    let format = ["--ref-format=reftable"];
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project_as(&fx, &origin.url(), &format);
+    let other = other_repository(&fx, &format);
+    let work = "table=$(tail -n 1 \"$other/reftable/tables.list\")\n\
+                cp .git/reftable/tables.list ../tables.list\n\
+                echo \"$other/reftable/$table\" >> .git/reftable/tables.list";
+    let (launched, _) = launch_leaving(&fx, &other, work);
+    let list = ".git/reftable/tables.list";
+    assert_not_served(&fx, &origin, &launched, list);
+    let kept = fx.project().with_file_name("tables.list");
+    fs::copy(kept, fx.project().join(list)).expect("without the line");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_layout_in_the_project_folder_is_not_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let work = "cp -r \"$other/HEAD\" \"$other/objects\" \"$other/refs\" .\necho x > .git/HEAD";
+    let (launched, _) = launch_leaving(&fx, &other, work);
+    assert_not_served(&fx, &origin, &launched, ".git/HEAD");
+    fs::write(fx.project().join(".git/HEAD"), "ref: refs/heads/work\n").expect("HEAD");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_repository_in_the_git_directory_is_not_the_source() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let (launched, tip) = launch_leaving(&fx, &other, "cp -r \"$other\" .git/.git");
+    assert_silent_about_git_data(&launched);
+    let state = fx.state_json();
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}");
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.trim())
+    );
+}
+
+#[test]
+fn what_a_run_left_in_the_git_data_stays_refused_for_the_next_run() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    let (launched, _) = launch_leaving(&fx, &other, ADD_ALTERNATES);
+    assert_not_served(&fx, &origin, &launched, ALTERNATES);
+
+    let next = launch_next_run(&fx);
+    let said = stderr(&next);
+    assert!(
+        said.contains(&format!("{ALTERNATES} in the project is ")),
+        "{said}"
+    );
+    assert!(
+        said.contains("cannot be pushed until that is done and the run is launched again"),
+        "{said}"
+    );
+    assert!(!said.contains("--ack-planted"), "{said}");
+    let state = next_run_state(&fx);
+    assert_ne!(state["push"]["outcome"], "pushed", "{state}");
+    assert_eq!(origin.refs(), "");
+
+    fs::remove_file(fx.project().join(ALTERNATES)).expect("remove");
+    // Also what the first launch committed is sent: this one adds nothing.
+    let nothing = COMMIT_AND_END.replace("git commit", "true");
+    let again = next_run_command(&fx, &nothing).output();
+    let again = again.expect("spawn driver launch");
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_silent_about_git_data(&again);
+    let state = next_run_state(&fx);
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}");
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch("gsd-auto/p28/r29"), Some(tip));
+}
+
+#[test]
+fn git_data_the_owner_adds_between_two_runs_is_served() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    let objects = other_repository(&fx, &[]).join(".git/objects");
+    fs::write(
+        fx.project().join(ALTERNATES),
+        format!("{}\n", objects.display()),
+    )
+    .expect("alternates");
+    let next = launch_next_run(&fx);
+    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+}
+
+#[test]
+fn the_flag_does_not_accept_git_data_from_elsewhere() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]);
+    launch_leaving(&fx, &other, ADD_ALTERNATES);
+    for _ in 0..2 {
+        let acked = acknowledge(&fx, RUN_ID);
+        assert_eq!(acked.status.code(), Some(1), "{}", stdout(&acked));
+        assert_not_served(&fx, &origin, &acked, ALTERNATES);
+    }
+    fs::remove_file(fx.project().join(ALTERNATES)).expect("remove");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+/// Make the fixture's project a clone that takes its first commits from a store beside it.
+fn init_reference_clone(fx: &Fixture) -> Remote {
+    let origin = Remote::new(fx, "origin.git");
+    let root = fx.scratch.path();
+    let store = other_repository(fx, &[]);
+    git(&store, &["push", "--quiet", &origin.url(), "work"]);
+    let (store, clone) = (store.display().to_string(), root.join("clone"));
+    let to = clone.display().to_string();
+    let url = origin.url();
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            "-b",
+            "work",
+            "--reference",
+            &store,
+            &url,
+            &to,
+        ],
+    );
+    fs::rename(clone.join(".git"), fx.project().join(".git")).expect("move the clone");
+    git(fx.project(), &["reset", "--quiet", "--hard"]);
+    set_identity(fx.project());
+    assert!(fx.project().join(ALTERNATES).is_file());
+    origin
+}
+
+#[test]
+fn a_reference_clone_is_pushed_without_a_message() {
+    let fx = Fixture::new();
+    let origin = init_reference_clone(&fx);
+    fx.write_scenario(COMMIT_AND_END);
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    let next = launch_next_run(&fx);
+    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+}
+
+#[test]
+fn an_older_record_proves_what_was_there_before() {
+    let fx = Fixture::new();
+    let origin = init_reference_clone(&fx);
+    fx.write_scenario(COMMIT_AND_END);
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    let record = fx.state_dir().with_file_name("planted-known.json");
+    let text = fs::read_to_string(&record).expect("the project's record");
+    let mut known: serde_json::Value = serde_json::from_str(&text).expect("the record parses");
+    let own = known.as_object_mut().expect("a map").remove("own");
+    assert!(own.is_some_and(|own| own.to_string().contains(ALTERNATES)));
+    fs::write(&record, known.to_string()).expect("a record without it");
+    let again = run_push(&fx);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_silent_about_git_data(&again);
+    let next = launch_next_run(&fx);
+    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+
+    // Without a record and a baseline nobody can say who put it there.
+    let refs = origin.refs();
+    git(
+        fx.project(),
+        &["commit", "--quiet", "--allow-empty", "-m", "more"],
+    );
+    fs::remove_file(&record).expect("remove the record");
+    for run in [RUN_ID, NEXT_RUN] {
+        let state_dir = fx.state_dir().with_file_name(run);
+        fs::remove_file(state_dir.join(planted::BASELINE_FILE)).expect("remove the baseline");
+    }
+    let refused = run_push(&fx);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    let said = stderr(&refused);
+    assert!(
+        said.contains(&format!("{ALTERNATES} in the project is ")),
+        "{said}"
+    );
+    assert!(said.contains("run `git repack -a -d` first"), "{said}");
+    assert_eq!(origin.refs(), refs);
+
+    git(fx.project(), &["repack", "--quiet", "-a", "-d"]);
+    fs::remove_file(fx.project().join(ALTERNATES)).expect("remove");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
 // ---------------------------------------------------------------- across runs
 
 /// A driver that commits once and leaves a new hook in the project's git directory.
@@ -2408,6 +2774,7 @@ fn assert_next_run_pushed_with_nothing_listed(
     let said = stderr(launched);
     assert!(!said.contains("--ack-planted"), "{said}");
     assert!(!said.contains("planted: "), "{said}");
+    assert_silent_about_git_data(launched);
 }
 
 /// What the project's record has open.
@@ -2528,7 +2895,7 @@ fn two_runs_in_a_row_push_with_nothing_listed() {
 }
 
 #[test]
-fn two_runs_at_the_same_time_push_with_nothing_listed() {
+fn a_run_is_pushed_after_the_other_run_of_the_project_ends() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");
     init_project(&fx, &origin.url());
@@ -2551,17 +2918,123 @@ fn two_runs_at_the_same_time_push_with_nothing_listed() {
     let started =
         launcher_support::wait_until(std::time::Duration::from_secs(30), || fx.scenario_started());
     let next = started.then(|| launch_next_run(&fx));
+    let sent = origin.refs();
     fx.release();
     let ended = launcher.wait_with_output().expect("the launcher ends");
     let next = next.expect("the launcher never reached its driver");
-    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+
+    // The one that ended while the other was at work sent nothing.
+    let said = stderr(&next);
+    let named = "the driver run r28 is or may be at work in the project";
+    assert!(said.contains(named), "{said}");
+    let again = format!("`gsd-meta-manager driver push {ALIAS} {NEXT_RUN}`");
+    assert!(said.contains(&again), "{said}");
+    assert!(!said.contains("--ack-planted"), "{said}");
+    assert_silent_about_git_data(&next);
+    assert_eq!(sent, "", "{said}");
+    let state = next_run_state(&fx);
+    assert_eq!(state["status"], "done", "{state}");
 
     assert!(ended.status.success(), "{}", stderr(&ended));
+    assert_silent_about_git_data(&ended);
     let state = fx.state_json();
     assert_eq!(state["status"], "done", "{state}\n{}", stderr(&ended));
     let listed = state.get("planted").and_then(|list| list.as_array());
     assert!(listed.is_none_or(Vec::is_empty), "{state}");
     assert_eq!(state["push"]["outcome"], "pushed", "{state}");
+
+    let mut push = fx.hermetic_command();
+    let pushed = push.args(["driver", "push", ALIAS, NEXT_RUN]).output();
+    let pushed = pushed.expect("spawn driver push");
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    assert_next_run_pushed_with_nothing_listed(&fx, &origin, &pushed);
+}
+
+/// Replace the stand-in for `systemctl` with one that runs `answer` for `is-active`. Returns
+/// the one before it.
+fn answer_is_active(fx: &Fixture, answer: &str) -> String {
+    let before = fs::read_to_string(fx.shims().join("systemctl")).expect("the shim");
+    let shim = format!(
+        "#!/bin/sh\n[ \"$1\" = --user ] && shift\ncase \"$1\" in\n\
+         is-system-running) echo running;;\nis-active) {answer};;\nesac\n"
+    );
+    launcher_support::write_executable(&fx.shims(), "systemctl", &shim);
+    before
+}
+
+/// Launch a run that commits one file. `systemctl is-active` does what `answer` says, and a
+/// scope gets one second to go.
+fn launch_with_scope_answer(fx: &Fixture, answer: &str) -> (std::process::Output, String) {
+    fx.write_scenario(COMMIT_AND_END);
+    let before = answer_is_active(fx, answer);
+    let mut launch = fx.launch_command(RUN_ID, &[]);
+    launch.env("GSDMM_SCOPE_STOP_SECS", "1");
+    let launched = launch.output().expect("spawn driver launch");
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    (launched, before)
+}
+
+/// Nothing was sent because of the scope `said` about. It is once systemd says that it is gone.
+fn assert_pushed_once_the_scope_is_gone(answer: &str, said: &str) {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let (launched, shim) = launch_with_scope_answer(&fx, answer);
+    let state = fx.state_json();
+    let unit = state["connections"][0]["scope_unit"].as_str();
+    let unit = unit.unwrap_or_else(|| panic!("{state}"));
+    let by_hand = run_push(&fx);
+    assert_eq!(by_hand.status.code(), Some(1), "{}", stdout(&by_hand));
+    for push in [&launched, &by_hand] {
+        let text = stderr(push);
+        let refusal = text.lines().find(|line| line.contains("run_scope_up"));
+        let refusal = refusal.unwrap_or_else(|| panic!("no refusal in {text}"));
+        assert!(refusal.contains(&said.replace("UNIT", unit)), "{refusal}");
+        let way_out = format!("`systemctl --user stop {unit}`");
+        assert!(refusal.contains(&way_out), "{refusal}");
+        assert!(!text.contains("--ack-planted"), "{text}");
+    }
+    let state = fx.state_json();
+    assert_ne!(state["push"]["outcome"], "pushed", "{state}");
+    assert_eq!(origin.refs(), "");
+    let record = fx.state_dir().with_file_name("planted-known.json");
+    let record = fs::read_to_string(record).expect("the project's record");
+    let record: serde_json::Value = serde_json::from_str(&record).expect("the record parses");
+    assert_eq!(record["runs"], serde_json::json!([RUN_ID]), "not compared");
+
+    launcher_support::write_executable(&fx.shims(), "systemctl", &shim);
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
+fn a_checkout_whose_scope_stays_up_is_not_served() {
+    assert_pushed_once_the_scope_is_gone("echo active", "the scope UNIT is still up");
+}
+
+#[test]
+fn a_checkout_whose_scope_cannot_be_asked_is_not_served() {
+    let said = "systemd could not say whether the scope UNIT is still up";
+    assert_pushed_once_the_scope_is_gone("exit 1", said);
+}
+
+#[test]
+fn a_scope_that_ends_late_is_waited_for() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let asked = fx.scratch.path().join("asked");
+    let answer = format!(
+        "echo x >> {0}; if [ $(wc -l < {0}) -le 3 ]; then echo active; else echo inactive; fi",
+        asked.display()
+    );
+    let (launched, _) = launch_with_scope_answer(&fx, &answer);
+    let asked = fs::read_to_string(asked).expect("systemd was asked");
+    assert!(asked.lines().count() > 3, "{asked}");
+    let state = fx.state_json();
+    let said = stderr(&launched);
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}\n{said}");
+    assert!(origin.branch("gsd-auto/p28/r28").is_some());
+    assert!(!said.contains("systemctl"), "{said}");
 }
 
 #[test]

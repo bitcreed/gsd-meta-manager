@@ -36,11 +36,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use crate::launcher::push::agent_clone::own_clone_data;
 use crate::launcher::push::{self, planted};
 
+use super::hooks::own_project;
 use super::land::{
-    branches_in_use, is_in, is_run_branch, planted_findings, real_branch, ref_commit, ref_commits,
-    scan_base, tracked_ref, BranchUse, UseKind,
+    adopt, branches_in_use, is_in, is_run_branch, planted_findings, real_branch, ref_commit,
+    ref_commits, scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
 use super::occupants::{refuse_occupants, InUse, Run};
@@ -233,7 +235,11 @@ pub(crate) fn judge(
     authority: Authority<'_>,
 ) -> Result<Cleared, String> {
     let unrelated = match authority {
-        Authority::Proof => &[][..],
+        Authority::Proof => {
+            // A project that takes objects from elsewhere proves nothing.
+            own_project(project)?;
+            &[][..]
+        }
         Authority::Discard { unrelated } => unrelated,
     };
     let cleared = |what| Cleared {
@@ -771,8 +777,8 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 ///    no merge, rebase or the like is unfinished in any of them, and no other repository is
 ///    inside. Their git directories hold no file but git's own plain data.
 /// 2. The planted-file check finds nothing git-relevant against the baseline in
-///    `holder`, and saw the whole tree. Everything up to here reads files only: no git
-///    runs in the clone before it.
+///    `holder`, and saw the whole tree. Its git data is its own ([`own_clone_data`]).
+///    Everything up to here reads files only: no git runs in the clone before it.
 /// 3. No directory that git takes for a submodule holds a file: git lists none of them. The
 ///    project has every LFS object of the clone.
 /// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
@@ -830,6 +836,8 @@ fn prove_clone(
         ));
     }
     refuse_partial(&snapshot)?;
+    adopt(project, &clone.now)?;
+    own_clone_data(&clone.now)?;
 
     let (main, linked, gone) = trees_of(&clone.now, &worktrees)?;
     let trees = || std::iter::once(&main).chain(&linked);

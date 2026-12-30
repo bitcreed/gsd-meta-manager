@@ -23,7 +23,7 @@ use super::testing::{
     OF_ANOTHER_RUN, RUN, UNANSWERED,
 };
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
-use crate::launcher::push::agent_clone::own_git_data;
+use crate::launcher::push::agent_clone::own_clone_data;
 
 /// A symbolic ref to `main`.
 const ALIAS: &str = "refs/heads/alias";
@@ -361,7 +361,7 @@ impl Scene {
         let range = format!("{base}..refs/heads/{BRANCH_PREFIX}{RUN}");
         let is_open = record.status == RecordStatus::Finished
             && clone.join(".git").is_dir()
-            && own_git_data(&clone).is_ok();
+            && own_clone_data(&clone).is_ok();
         let made = is_open.then(|| try_git(&clone, &["rev-list", "--count", &range]))?;
         let known = record.head.is_some() && record.commits.is_some() && record.unsettled.is_none();
         (made.success && made.stdout != "0" && !known)

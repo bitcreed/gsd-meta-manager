@@ -81,6 +81,7 @@ use super::process::{
 };
 use super::prompt::{self, ResolvedPrompt};
 use super::push;
+use super::push::own_git::own_project_data;
 use super::push::planted::{
     self,
     across_runs::{self, Begun},
@@ -90,7 +91,7 @@ use super::sandbox::{
     render_prompt, scope_unit_name, systemd_run_argv, LaunchPaths, RunDirMode, SandboxSpec,
     BRIDGE_PORT, MAX_PROMPT_BYTES,
 };
-use super::{LauncherError, SpentCap};
+use super::{scope, LauncherError, SpentCap};
 use crate::driver::direction::{direction_lock_path, sweep_stale_temps};
 use crate::driver::kill::{signal_group, DRIVER_TEARDOWN_GRACE};
 use crate::driver::lock::{
@@ -845,7 +846,15 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         match run_one_launch(&mut session, &mut ctx) {
             Ok(AfterLaunch::Relaunch) => {}
             Ok(AfterLaunch::Finished) => {
-                if let Err(e) = across_runs::settle(&ctx.driver_root, &ctx.project, &ctx.run_id) {
+                // Without this proof the run stays on the list of those that were not compared,
+                // and the push refuses by itself.
+                let is_over =
+                    scope::units_of_driver_run(&ctx.run_dir).and_then(|units| scope::end(&units));
+                if let Err(why) = is_over {
+                    eprintln!("driver launch: warning: {why}");
+                } else if let Err(e) =
+                    across_runs::settle(&ctx.driver_root, &ctx.project, &ctx.run_id)
+                {
                     eprintln!(
                         "driver launch: could not record the state of the project after the run \
                          ({e}); the next launch does it"
@@ -926,20 +935,48 @@ fn push_at_run_end(session: &Session, ctx: &LaunchContext) {
 /// recorded by an attempt that ended before its launch stays. Failures are reported
 /// and leave the keys unset: the push step then refuses (`no_recorded_branch`,
 /// `no_push_remote`) rather than guessing. `[inferred — audit]`
+///
+/// git is asked only when the project's git data is its own. Otherwise neither is recorded and
+/// the launch goes on: the entry and what it means for the push are said right away. A later
+/// launch then records the branch. It records no start commit, because nobody knows it any
+/// more, so the push scans and sends everything the remote does not have.
 fn record_push_basis(session: &Session, project: &Path, root: &Path) {
+    let has_git_data = fs::symlink_metadata(project.join(".git")).is_ok();
+    if let Err(why) = own_project_data(root, project) {
+        if has_git_data {
+            let mut store = lock_store(&session.store);
+            if store.state().launches == 0 {
+                if let Err(e) = store.set_launcher_key(push::KEY_LAUNCH_UNREAD, Value::Bool(true)) {
+                    eprintln!("driver launch: could not record that git was not asked: {e}");
+                }
+            }
+            eprintln!(
+                "driver launch: warning: {why}. The run goes on, but it cannot be pushed until \
+                 that is done and the run is launched again"
+            );
+            return;
+        }
+    }
     if let Err(e) = push::prepare_mirror(root, project) {
         eprintln!("driver launch: the push mirror is unavailable ({e}); a push of this run will be refused");
     }
-    let recorded = {
+    let (recorded, is_late) = {
         let store = lock_store(&session.store);
         let state = store.state();
-        state.launches > 0 || state.extra.contains_key(push::KEY_LAUNCH_START_SHA)
+        let was_unread = state.extra.contains_key(push::KEY_LAUNCH_UNREAD);
+        let is_late = state.launches > 0;
+        let recorded = if is_late {
+            !was_unread || state.extra.contains_key(push::KEY_LAUNCH_BRANCH)
+        } else {
+            state.extra.contains_key(push::KEY_LAUNCH_START_SHA)
+        };
+        (recorded, is_late)
     };
     if recorded {
         return;
     }
     let (branch, sha) = match push::current_branch_and_sha(project) {
-        Some((branch, sha)) => (branch, Some(sha)),
+        Some((branch, sha)) => (branch, (!is_late).then_some(sha)),
         None => (push::unborn_branch(project), None),
     };
     let mut store = lock_store(&session.store);

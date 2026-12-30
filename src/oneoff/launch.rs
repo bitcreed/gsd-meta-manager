@@ -44,6 +44,7 @@ use crate::launcher::host_dirs::HostDirs;
 use crate::launcher::process::{
     respawn_detached, run_bounded, spawn_launch_child_piped, CAPTURE_FINISH_BUDGET,
 };
+use crate::launcher::push::agent_clone::clone_project;
 use crate::launcher::push::{self, planted};
 use crate::launcher::run::{
     log_tail, runtime_max_sec, Containment, EgressGuard, DETACH_BUDGET, DETACH_POLL,
@@ -52,6 +53,7 @@ use crate::launcher::sandbox::{
     bridged_command, bwrap_argv_masking, child_env, systemd_run_argv, LaunchPaths, RunDirMode,
     SandboxSpec, BRIDGE_PORT, MAX_PROMPT_BYTES,
 };
+use crate::launcher::scope;
 use crate::launcher::stop::signal_target;
 use crate::launcher::LauncherError;
 
@@ -60,13 +62,15 @@ use super::cancel::{
     pause_grace_from_env, read_request, request_now, signal_scope, stop_grace_from_env,
     write_request, Cancel, CancelStep, CutEnd, StopBy, StopKind, StopRecord, StopRequest,
 };
+use super::hooks::own_project;
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline, note_findings,
-    push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref, RUN_CLONE,
+    adopt, checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline,
+    note_findings, push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref,
+    RUN_CLONE,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
-use super::occupants::Run;
+use super::occupants::{refuse_scopes, Run};
 use super::removal::{judge, may_ask_git, Authority, Cleared, Subject};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
@@ -405,19 +409,9 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     record.base = Some(base.clone());
     record.resumed_from = old.as_ref().map(|o| o.record.run_id.clone());
     let work = run_dir.join(WORK_DIR);
-    let clone = push::git(
-        vec![
-            "clone".into(),
-            "--no-hardlinks".into(),
-            "--quiet".into(),
-            ctx.project.as_os_str().to_owned(),
-            work.as_os_str().to_owned(),
-        ],
-        CLONE_BUDGET,
-    );
-    if !clone.success {
-        return Err(step("clone the project")(clone.last_error));
-    }
+    let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
+    let cloned = root.and_then(|root| clone_project(&root, ctx.project, &work, CLONE_BUDGET));
+    cloned.map_err(step("clone the project"))?;
     let branch = format!("{BRANCH_PREFIX}{}", ctx.run_id);
     let switch = push::git_in_clone(
         &work,
@@ -619,6 +613,7 @@ fn pending_stop(ctx: &Ctx<'_>) -> Option<StopRequest> {
 /// The branch and the commit the checkout `project` is at. No branch means that git said so:
 /// a detached HEAD, or a branch whose name is not usable.
 pub(crate) fn branch_and_tip(project: &Path) -> Result<(Option<String>, String), String> {
+    own_project(project)?;
     let (branch, tip) = push::current_branch_and_sha(project)
         .ok_or_else(|| "the project has no commit to start from".to_owned())?;
     let branch = match branch {
@@ -839,6 +834,9 @@ pub(crate) struct SessionRun {
     pub spend_usd: f64,
     /// How the user stopped, killed or paused the session, completed (klf, C-07).
     pub stop: Option<StopRecord>,
+    /// Whether everything the session started is gone. As long as it is not, nothing is read
+    /// from its clone.
+    pub gone: Result<(), String>,
 }
 
 /// Run one agent session: config dir, snapshot, `$HOME` allowlist, seed, egress, the
@@ -1094,6 +1092,7 @@ pub(crate) fn run_sandboxed_session(
     if !matches!(end, HostEnd::WallClock | HostEnd::SoftCap) {
         containment.stop_leftovers();
     }
+    let gone = scope::end(unit.as_slice());
     let stop = stop_record.map(|mut record| {
         record.ended_at.get_or_insert_with(|| rfc3339(Utc::now()));
         record.escalated = cancel.escalated();
@@ -1120,6 +1119,7 @@ pub(crate) fn run_sandboxed_session(
         soft_cap_hit_at: end_of_session.soft_cap_hit_at,
         spend_usd,
         stop,
+        gone,
     })
 }
 
@@ -1298,7 +1298,8 @@ fn warn_instead(record: &mut RunRecord, run_id: &str, now: Vec<String>) {
 /// `track_branch` runs for a run with commits; neither starts what the clone names. A tracking
 /// failure is a `tracking_note`, never an error.
 ///
-/// The facts are written all or not at all. When git gives no answer to one of the reads,
+/// The facts are written all or not at all. When a scope that wrote in the clone is not proved
+/// gone, git does not run there; then, and when it gives no answer to one of the reads,
 /// `unsettled` says why, and the scan calls this again for the same record.
 ///
 /// Used by `finalize`, by crash recovery and by the scan (quick 261103-o2r, D-B); the caller
@@ -1312,7 +1313,10 @@ pub(crate) fn settle_work(
     record: &mut RunRecord,
 ) {
     note_findings(record, RUN_CLONE, &git_relevant_planted(run_dir, work));
-    let found = match read_work(work, &tracked_ref(run_id), record.base.as_deref()) {
+    let is_over = no_session_in(project, run_dir, run_id, record);
+    let is_over = is_over.and_then(|()| adopt(project, work));
+    let read = || read_work(work, &tracked_ref(run_id), record.base.as_deref());
+    let found = match is_over.and_then(|()| read()) {
         Ok(found) => found,
         Err(why) => {
             let why = clean_text(&push::redact_urls(&why), 300);
@@ -1370,6 +1374,24 @@ pub(crate) fn settle_work(
             Err(note) => Some(clean_text(&note, 400)),
         },
     };
+}
+
+/// `Err` with the reason unless every session that worked in the clone of the run is gone: its
+/// own one, and the resolver of a resume merge.
+fn no_session_in(
+    project: &Path,
+    run_dir: &Path,
+    run_id: &str,
+    record: &RunRecord,
+) -> Result<(), String> {
+    let attempts = record.resume_merge.iter().flat_map(|merge| &merge.attempts);
+    let holders: Vec<PathBuf> = attempts.map(|attempt| run_dir.join(attempt)).collect();
+    let holders: Vec<&Path> = holders.iter().map(PathBuf::as_path).collect();
+    let run = Run {
+        id: run_id,
+        record: Some(record),
+    };
+    refuse_scopes(project, run, &holders)
 }
 
 /// The argv the detached parent re-executes this binary with.

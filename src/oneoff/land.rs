@@ -52,15 +52,19 @@ use crate::driverctl::serve::stop_escalated;
 use crate::error::LockError;
 use crate::launch_target::shell_word;
 use crate::launcher::process::{run_undisturbed, Undisturbed};
-use crate::launcher::push::agent_clone::{own_git_data, UPLOAD_PACK_WITHOUT_PROTOCOL};
+use crate::launcher::push::agent_clone::{
+    adopt_clone, has_record, own_clone_data, UPLOAD_PACK_WITHOUT_PROTOCOL,
+};
+use crate::launcher::push::own_git::{own_project_data, UPLOAD_PACK_OF_PROJECT};
+use crate::launcher::push::planted::across_runs;
 use crate::launcher::push::{
-    self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, TipPush,
-    TipPushed,
+    self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, NotServed,
+    TipPush, TipPushed,
 };
 
 use super::cancel::StopKind;
-use super::hooks::{ForMerge, MERGE_ENV};
-use super::occupants::{InUse, Run};
+use super::hooks::{own_project, ForMerge, MERGE_ENV};
+use super::occupants::{probe_scope, refuse_scope, InUse, Run};
 use super::removal::{
     finish_run_removals, first_of, give_names_back, has_clone, is_garbled, is_there, judge,
     may_ask_git, nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names,
@@ -661,15 +665,26 @@ pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, Strin
     Err(no_answer("the checkout is on a branch", &last))
 }
 
-/// How a fetch names a run clone or land clone as its source: an option and the path, the last
-/// arguments before the refspec. Every fetch from such a clone takes them from here.
+/// How a fetch names a run clone or land clone as its source: an option and the git directory,
+/// the last arguments before the refspec. Every fetch from such a clone takes them from here.
 ///
 /// A fetch starts a git in its source, which reads the configuration there. With the option
 /// that git has no transport, so it starts nothing the clone names. It would follow a `.git`
 /// that leads to another repository, so the git data has to be the clone's own.
 pub(crate) fn from_agent_clone(clone: &Path) -> Result<[OsString; 2], String> {
-    let clone = own_git_data(clone).map_err(not_readable)?;
-    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), clone.into()])
+    let own = own_clone_data(clone).map_err(not_readable)?;
+    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), own.git_dir.into()])
+}
+
+/// Give the existing `clone` of a run a record of what leads out of its git data, unless it
+/// has one ([`adopt_clone`]). The project has to be asked for first: what it takes objects
+/// from may be in the clone too.
+pub(crate) fn adopt(project: &Path, clone: &Path) -> Result<(), String> {
+    if has_record(clone) {
+        return Ok(());
+    }
+    own_project(project)?;
+    adopt_clone(project, clone).map_err(not_readable)
 }
 
 fn not_readable(why: String) -> String {
@@ -1462,6 +1477,8 @@ pub(crate) fn fast_forward_checkout(
     new: &str,
     stop: &dyn Fn() -> Option<StopKind>,
 ) -> Result<Forwarded, String> {
+    let refused = |why| format!("{why}; nothing was merged");
+    own_project(project).map_err(refused)?;
     let reference = format!("refs/heads/{branch}");
     if checked_out_branch(project)?.as_deref() != Some(branch) {
         return Err("the checkout switched branches; nothing was merged".to_owned());
@@ -1496,6 +1513,8 @@ pub(crate) fn fast_forward_checkout(
     ];
     args.extend(merge.iter().map(OsString::from));
     step("fast-forward the checkout");
+    // Once more right before git writes.
+    own_project(project).map_err(refused)?;
     let began = Instant::now();
     let mut look_at = merge_budget();
     // Asked every MERGE_POLL while git runs.
@@ -1773,13 +1792,16 @@ pub(crate) enum RunSource {
 }
 
 impl RunSource {
-    /// How a fetch names this source: [`from_agent_clone`], or only the path of `project`.
+    /// How a fetch names this source: [`from_agent_clone`], or the git directory of `project`.
     /// That one is the user's own repository. It may be a partial clone, which has to be able
-    /// to complete itself, and its git data may be in another place, as that of a worktree is.
+    /// to complete itself, so the git there keeps its transports.
     pub(crate) fn fetch_args(&self, project: &Path) -> Result<Vec<OsString>, String> {
         match self {
             RunSource::Clone(clone) => from_agent_clone(clone).map(Vec::from),
-            RunSource::Tracked => Ok(vec![project.into()]),
+            RunSource::Tracked => {
+                let own = own_project(project)?;
+                Ok(vec![UPLOAD_PACK_OF_PROJECT.into(), own.git_dir.into()])
+            }
         }
     }
 }
@@ -1829,6 +1851,11 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
     let record = &view.record;
     let clone = view.run_dir.join(WORK_DIR);
     let clone_present = has_clone(&view.run_dir)?;
+    if clone_present {
+        let unit = record.scope_unit.as_deref().unwrap_or_default();
+        refuse_scope(unit, probe_scope(project, record))?;
+        adopt(project, &clone)?;
+    }
     let merged_into = record
         .landed
         .iter()
@@ -1899,6 +1926,7 @@ fn merge_locked(
     merge_decision(&facts).map_err(|why| with_headless_note(why, &view))?;
     let head = head.unwrap_or_default();
 
+    own_project(project)?;
     // D-C: where to land, looked up in the project.
     let checkout_branch = checked_out_branch(project)?.filter(|name| push::plausible_branch(name));
     let mut given = opts.into.clone();
@@ -2389,14 +2417,21 @@ fn push_locked(
     // o2r D-A: the run's clone, or, once it was removed, the project's tracked branch
     // (the same branch name).
     let head = record.head.clone().unwrap_or_default();
+    own_project_data(driver_root, project)?;
     let source = run_source(project, &view, &head)?;
     let findings = note_findings_in_source(&mut view, &source);
     let record = &view.record;
-    let work = match &source {
-        // `push_tip` gives the git in the clone no transport. Whether the git data is the
-        // clone's own it does not ask.
-        RunSource::Clone(clone) => own_git_data(clone).map_err(not_readable)?,
-        RunSource::Tracked => project.to_path_buf(),
+    let own_git = || match &source {
+        RunSource::Clone(clone) => own_clone_data(clone)
+            .map_err(not_readable)
+            .map_err(NotServed::git_data),
+        RunSource::Tracked => {
+            if let Some(other) = across_runs::live_beside(driver_root, project, None) {
+                let again = format!("gsd-meta-manager task land push {alias} {run_id}");
+                return Err(NotServed::beside(&other, &again));
+            }
+            own_project_data(driver_root, project).map_err(NotServed::git_data)
+        }
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
@@ -2407,7 +2442,7 @@ fn push_locked(
     let pushed = push_tip(&TipPush {
         mirror: &mirror,
         url: &url,
-        checkout: &work,
+        source: &own_git,
         may_complete_itself: false,
         branch: &branch,
         private_ref: &private_ref,
@@ -2448,7 +2483,8 @@ fn push_locked(
                 found.rendered.trim_end()
             ))
         }
-        TipPushed::FetchFailed { detail }
+        TipPushed::NotServed(NotServed { detail, .. })
+        | TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
         | TipPushed::PushFailed { detail } => return Err(detail),
     };

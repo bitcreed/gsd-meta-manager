@@ -28,12 +28,12 @@ use crate::launcher::push;
 
 use super::hooks::{RECORD_FILE as HOOKS_FILE, SCRIPTS_PREFIX};
 use super::land::{
-    clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
+    adopt, clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
     record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
     take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
-use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
+use super::occupants::{probe_scope, refuse_scope, refuse_scopes, Run};
 use super::removal::{
     finish_clone_removal, finish_run_removals, give_branches_back, has_clone,
     has_clone_by_any_name, is_real_dir, judge, nobody_works_in, remove_host_file, remove_litter,
@@ -52,6 +52,7 @@ use super::{
     LAND_DIR, LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE,
     STREAM_FILE, WORK_DIR,
 };
+use crate::launcher::scope::ScopeState;
 
 /// How much of `stream.jsonl` a slimmed run keeps (D-A).
 pub const STREAM_KEEP_BYTES: u64 = 256 * 1024;
@@ -1396,6 +1397,11 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
         Err(why) => return keep(&why),
     };
     if has_clone {
+        let run = Run { id, record: None };
+        let is_over = refuse_scopes(project, run, &[&dir]);
+        if let Err(why) = is_over.and_then(|()| adopt(project, &work)) {
+            return keep(&why);
+        }
         let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
         let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
             Ok(found) => found.into_iter().next().flatten(),
@@ -1489,7 +1495,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::occupants::{scope_state_from, stand_in};
+    use super::super::occupants::stand_in;
     use super::super::{Mode, BRANCH_PREFIX};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1690,23 +1696,6 @@ mod tests {
         assert!(!free(LiveState::Finished, true, ScopeState::NoScope));
         assert!(!free(LiveState::Running, true, ScopeState::NoScope));
         assert!(!free(LiveState::Preparing, true, ScopeState::NoScope));
-    }
-
-    #[test]
-    fn the_scope_probe_reads_systemctl_words_and_distrusts_anything_else() {
-        for active in ["active", "activating\n", "deactivating", "reloading"] {
-            assert_eq!(
-                scope_state_from(Some(active)),
-                ScopeState::Active,
-                "{active}"
-            );
-        }
-        for gone in ["inactive\n", "failed"] {
-            assert_eq!(scope_state_from(Some(gone)), ScopeState::Inactive, "{gone}");
-        }
-        assert_eq!(scope_state_from(Some("")), ScopeState::Unprobeable);
-        assert_eq!(scope_state_from(Some("what")), ScopeState::Unprobeable);
-        assert_eq!(scope_state_from(None), ScopeState::Unprobeable);
     }
 
     #[test]
