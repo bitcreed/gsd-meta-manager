@@ -5701,7 +5701,9 @@ fn a_landing_leaves_history_that_only_a_graft_holds() {
     git(project, &["commit", "-qm", "more"]);
     git(project, &["repack", "-q", "-d"]);
     git(project, &["prune-packed", "-q"]);
+    // Named, because newer versions of git have another default that packs less.
     for (key, value) in [
+        ("maintenance.strategy", "gc"),
         ("gc.autoPackLimit", "1"),
         ("gc.autoDetach", "false"),
         ("gc.pruneExpire", "now"),
