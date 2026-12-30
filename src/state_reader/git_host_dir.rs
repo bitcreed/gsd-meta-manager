@@ -174,8 +174,17 @@ impl HostGitDir {
     }
 
     /// Whether the repository may lack objects that its remote has.
-    pub(super) fn is_partial_clone(&self) -> bool {
+    pub(crate) fn is_partial_clone(&self) -> bool {
         self.settings.is_partial_clone
+    }
+
+    /// The remote that has the objects a partial clone lacks, if the settings name exactly
+    /// one.
+    pub(crate) fn promisor_remote(&self) -> Option<&str> {
+        match self.settings.promisors.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
     }
 }
 
@@ -224,6 +233,8 @@ pub(super) struct Settings {
     has_filter: bool,
     /// The repository may lack objects that its remote has.
     is_partial_clone: bool,
+    /// The remotes that are said to have them.
+    promisors: Vec<String>,
 }
 
 /// The bytes of the two configuration files of a repository. git's answer about its
@@ -324,10 +335,22 @@ fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings
         // written, and the rest in lower case.
         let (section, name) = key.split_once('.').unwrap_or((key, ""));
         settings.has_filter |= section.eq_ignore_ascii_case("filter");
-        settings.is_partial_clone |= key.eq_ignore_ascii_case("extensions.partialClone")
-            || (section.eq_ignore_ascii_case("remote")
-                && name.to_ascii_lowercase().ends_with(".promisor")
-                && is_true(*value));
+        let promisor = if key.eq_ignore_ascii_case("extensions.partialClone") {
+            Some(String::from_utf8_lossy(value.unwrap_or_default()).into_owned())
+        } else if section.eq_ignore_ascii_case("remote") && is_true(*value) {
+            let of_remote = name.rsplit_once('.');
+            of_remote
+                .filter(|(_, variable)| variable.eq_ignore_ascii_case("promisor"))
+                .map(|(remote, _)| remote.to_owned())
+        } else {
+            None
+        };
+        if let Some(remote) = promisor {
+            settings.is_partial_clone = true;
+            if !settings.promisors.contains(&remote) {
+                settings.promisors.push(remote);
+            }
+        }
 
         let Some(key) = listed(COPIED_KEYS, key) else {
             anyhow::ensure!(

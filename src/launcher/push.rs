@@ -999,9 +999,11 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         }
         TipPushed::NotServed(not_served) => return refuse_source(store, not_served),
         TipPushed::FetchFailed { detail } => {
-            let is_absent = || source().is_ok() && branch_is_absent(&ctx.project, &branch);
-            let is_told = may_complete_itself || is_absent();
-            let hint = if is_told { "" } else { MISSING_OBJECTS };
+            let is_absent = source().is_ok() && branch_is_absent(&ctx.project, &branch);
+            let hint = match is_absent {
+                true => String::new(),
+                false => missing_objects_hint(&ctx.project, may_complete_itself),
+            };
             return PushOutcome::Failed {
                 detail: format!("{detail}{hint}"),
             };
@@ -1129,12 +1131,39 @@ impl NotServed {
     }
 }
 
-/// Follows git's own reason when the tip could not be read and the git in the checkout had no
-/// transport: that reason does not say that an object is missing.
-const MISSING_OBJECTS: &str = "; objects may be missing in the project if it is a partial \
-    clone, and git may not fetch any there while the planted-file check has findings: look at \
-    them, run `git fetch --refetch --no-filter <remote>` in the project yourself, then push \
-    again";
+/// What follows git's own reason for a failed fetch when `project` is a partial clone, or git
+/// cannot say whether it is one: the way to complete it. git's reason does not say that an
+/// object is missing. Empty for every other project.
+///
+/// The owner runs the command, which uses the settings of the project. Unless `is_known` says
+/// that they are his ([`planted_in`]), he is told to look at them first.
+pub(crate) fn missing_objects_hint(project: &Path, is_known: bool) -> String {
+    let made = HostGitDir::for_project(project).ok();
+    let because = match &made {
+        Some(made) if !made.is_partial_clone() => return String::new(),
+        Some(_) => "because it is a partial clone",
+        None => "if it is a partial clone",
+    };
+    let first = match is_known {
+        true => "",
+        false => {
+            "look at what the planted-file check found there first, because that fetch uses the \
+             project's own settings, then "
+        }
+    };
+    // A name that a shell or git would take for something else is not put into a command.
+    let is_plain = |name: &&str| {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || "._/-".contains(c);
+        name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(is_word)
+    };
+    let remote = made.as_ref().and_then(HostGitDir::promisor_remote);
+    let remote = remote.filter(is_plain).unwrap_or("<remote>");
+    format!(
+        "; objects may be missing in the project, {because}, and git fetches none while it \
+         serves a push: {first}run `git fetch --refetch --no-filter {remote}` in the project, \
+         then push again"
+    )
+}
 
 /// What [`push_tip`] sends, and from where. A one-off run pushes through the same core.
 pub(crate) struct TipPush<'a> {
@@ -1146,10 +1175,12 @@ pub(crate) struct TipPush<'a> {
     /// may be read. [`push_tip`] asks right before it reads there, and again before it uses
     /// what arrived.
     pub source: &'a dyn Fn() -> Result<OwnGitData, NotServed>,
-    /// Whether the git on that side may use a transport, for example to fetch an object it
-    /// does not have, as its own config says. `false` where that config may be an agent's:
-    /// both reads of it, the lookup of the branch and the fetch, then start nothing there
-    /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
+    /// Whether the git on that side may use a transport, as its own config says. `false` where
+    /// that config may be an agent's: both reads of it, the lookup of the branch and the fetch,
+    /// then start nothing there ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]). Only a git
+    /// before 2.45 uses one to fetch an object it does not have. A later one fetches none while
+    /// it serves, so the push of a partial clone fails there either way
+    /// ([`missing_objects_hint`]).
     pub may_complete_itself: bool,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
@@ -2443,6 +2474,45 @@ mod tests {
             panic!("a branch that does not exist was pushed");
         };
         assert!(detail.contains("branch gone"), "{detail}");
+    }
+
+    #[test]
+    fn the_hint_about_missing_objects_is_for_a_partial_clone() {
+        let setup = PushSetup::new();
+        let project = setup.project();
+        assert_eq!(missing_objects_hint(&project, true), "");
+        assert_eq!(missing_objects_hint(&project, false), "");
+
+        let look_first = "look at what the planted-file check found";
+        git_ok(&project, &["config", "remote.away.promisor", "true"]);
+        let known = missing_objects_hint(&project, true);
+        assert!(known.contains("because it is a partial clone"), "{known}");
+        assert!(known.contains("--no-filter away`"), "{known}");
+        assert!(!known.contains(look_first), "{known}");
+        let found = missing_objects_hint(&project, false);
+        let order = found.find(look_first).zip(found.find("run `git fetch"));
+        assert!(order.is_some_and(|(look, run)| look < run), "{found}");
+
+        // No remote is named when it could be another one or is no plain word.
+        git_ok(&project, &["config", "remote.other.promisor", "true"]);
+        let two = missing_objects_hint(&project, true);
+        assert!(two.contains("--no-filter <remote>`"), "{two}");
+        for name in ["-x", "a b", "a`b", "x::y"] {
+            for key in ["remote.away", "remote.other"] {
+                let _ = git_in(&project, &["config", "--remove-section", key], GIT_QUICK);
+            }
+            let key = format!("remote.{name}.promisor");
+            git_ok(&project, &["config", &key, "true"]);
+            let said = missing_objects_hint(&project, true);
+            assert!(said.contains("--no-filter <remote>`"), "{name}: {said}");
+            let section = format!("remote.{name}");
+            git_ok(&project, &["config", "--remove-section", &section]);
+        }
+
+        fs::write(project.join(".git/config"), "[core").expect("config");
+        let unread = missing_objects_hint(&project, true);
+        assert!(unread.contains("if it is a partial clone"), "{unread}");
+        assert!(unread.contains("--no-filter <remote>`"), "{unread}");
     }
 
     #[test]

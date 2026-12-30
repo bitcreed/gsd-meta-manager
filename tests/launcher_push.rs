@@ -1169,6 +1169,101 @@ fn a_project_that_lacks_objects_starts_no_command_it_names() {
     assert_eq!(marks_left(&fx), ["ssh"]);
 }
 
+/// Make the fixture's project a clone of a new `origin.git` that left the file contents out.
+/// It lacks the first version of README.
+fn init_partial_project(fx: &Fixture) -> Remote {
+    let origin = Remote::new(fx, "origin.git");
+    for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        git(&origin.path, &["config", key, "true"]);
+    }
+    let source = long_repository(fx);
+    git(&source, &["push", "--quiet", &origin.url(), "work"]);
+    let cloned = fx.scratch.path().join("partial-clone");
+    let (from, to) = (origin.url(), cloned.display().to_string());
+    git(
+        fx.scratch.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            "-b",
+            "work",
+            &from,
+            &to,
+        ],
+    );
+    let dir = fx.project();
+    fs::rename(cloned.join(".git"), dir.join(".git")).expect("move the clone");
+    git(dir, &["reset", "--quiet", "--hard"]);
+    set_identity(dir);
+    let missing = ["rev-list", "--objects", "--missing=print", "work"];
+    assert_eq!(git(dir, &missing).matches("\n?").count(), 4);
+    origin
+}
+
+/// The command a push names to complete a partial clone.
+fn command_to_complete(said: &str) -> &str {
+    let mut quoted = said.split('`').skip(1).step_by(2);
+    let command = quoted.find(|text| text.starts_with("git fetch "));
+    command.unwrap_or_else(|| panic!("no command in {said}"))
+}
+
+#[test]
+fn a_push_from_a_partial_clone_names_the_way_to_complete_it() {
+    let fx = Fixture::new();
+    let origin = init_partial_project(&fx);
+    let run_branch = "gsd-auto/p28/r28";
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    for out in [&launched, &push] {
+        let said = stderr(out);
+        assert!(said.contains("objects may be missing"), "{said}");
+        assert!(said.contains("because it is a partial clone"), "{said}");
+        assert!(!said.contains("planted"), "nothing was found: {said}");
+        let command = "git fetch --refetch --no-filter origin";
+        assert_eq!(command_to_complete(&said), command);
+    }
+    assert_eq!(origin.branch(run_branch), None);
+
+    let typed = Command::new("sh")
+        .args(["-c", command_to_complete(&stderr(&push))])
+        .current_dir(fx.project())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("sh");
+    assert!(typed.status.success(), "{typed:?}");
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(0), "{}", stderr(&push));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch(run_branch), Some(tip));
+}
+
+#[test]
+fn a_complete_project_that_lacks_an_object_gets_no_hint_about_partial_clones() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(&leaving(
+        "blob=$(git rev-parse HEAD:feature.txt)\n\
+         rm -f .git/objects/$(echo $blob | cut -c1-2)/$(echo $blob | cut -c3-)",
+    ));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    for out in [&launched, &push] {
+        let said = stderr(out);
+        assert!(said.contains("could not fetch branch work"), "{said}");
+        for word in ["partial", "refetch", "objects may be missing"] {
+            assert!(!said.contains(word), "{said}");
+        }
+    }
+    assert_eq!(origin.refs(), "");
+}
+
 /// Make the run one that a push refusal over planted files parked.
 fn park_over_planted_files(fx: &Fixture, change: impl FnOnce(&mut serde_json::Value)) {
     let mut state = fx.state_json();

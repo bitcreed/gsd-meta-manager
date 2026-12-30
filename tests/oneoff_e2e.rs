@@ -5606,3 +5606,61 @@ fn changed_files_in_a_submodule_do_not_stop_a_landing() {
     let changed = fs::read_to_string(library.join("private.txt")).unwrap();
     assert_eq!(changed, "changed\n");
 }
+
+// ---------------------------------------------------------------- a partial clone as project
+
+/// Make the project a clone that left the file contents out and lacks an old version of a
+/// file. Returns its origin.
+fn as_partial_clone(fx: &Fixture) -> PathBuf {
+    let (root, project) = (fx.scratch.path(), fx.project());
+    fs::write(project.join("old.txt"), "the old version\n").unwrap();
+    git(project, &["add", "old.txt"]);
+    git(project, &["commit", "-qm", "old"]);
+    fs::write(project.join("old.txt"), "the new version\n").unwrap();
+    git(project, &["commit", "-qam", "new"]);
+    let from = project.display().to_string();
+    git(root, &["clone", "-q", "--bare", &from, "origin.git"]);
+    let origin = root.join("origin.git");
+    for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        git(&origin, &["config", key, "true"]);
+    }
+    let url = format!("file://{}", origin.display());
+    git(
+        root,
+        &["clone", "-q", "--filter=blob:none", &url, "partial-clone"],
+    );
+    fs::remove_dir_all(project.join(".git")).unwrap();
+    fs::rename(root.join("partial-clone/.git"), project.join(".git")).unwrap();
+    git(project, &["reset", "-q", "--hard"]);
+    origin
+}
+
+#[test]
+fn a_task_of_a_partial_clone_is_pushed_after_its_objects_are_fetched() {
+    let fx = fixture();
+    let origin = as_partial_clone(&fx);
+    let old = git_text(&origin, &["rev-parse", "main~1:old.txt"]);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+    let refs = git_text(&origin, &["for-each-ref"]);
+
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = texts(&out);
+    assert!(said.contains("objects may be missing"), "{said}");
+    let command = "git fetch --refetch --no-filter origin";
+    assert!(said.contains(&format!("`{command}`")), "{said}");
+    assert_eq!(git_text(&origin, &["for-each-ref"]), refs);
+
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    git(fx.project(), &words);
+    let clone = run_dir(&fx, &id).join("work");
+    let lacks_it = !plain_git(&clone, &["cat-file", "-e", &old])
+        .status
+        .success();
+    assert!(lacks_it, "the clone was made before");
+    let out = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let pushed = git_text(&origin, &["rev-parse", &dest]);
+    assert_eq!(record["head"], pushed.as_str());
+}

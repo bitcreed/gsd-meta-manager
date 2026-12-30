@@ -55,7 +55,7 @@ use crate::launcher::process::{run_undisturbed, Undisturbed};
 use crate::launcher::push::agent_clone::{
     adopt_clone, has_record, own_clone_data, UPLOAD_PACK_WITHOUT_PROTOCOL,
 };
-use crate::launcher::push::own_git::{own_project_data, UPLOAD_PACK_OF_PROJECT};
+use crate::launcher::push::own_git::{own_project_data, OwnGitData, UPLOAD_PACK_OF_PROJECT};
 use crate::launcher::push::planted::across_runs;
 use crate::launcher::push::{
     self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, NotServed,
@@ -1897,8 +1897,7 @@ pub(crate) enum RunSource {
 
 impl RunSource {
     /// How a fetch names this source: [`from_agent_clone`], or the git directory of `project`.
-    /// That one is the user's own repository. It may be a partial clone, which has to be able
-    /// to complete itself, so the git there keeps its transports.
+    /// That one is the user's own repository, so the git there keeps its transports.
     pub(crate) fn fetch_args(&self, project: &Path) -> Result<Vec<OsString>, String> {
         match self {
             RunSource::Clone(clone) => from_agent_clone(clone).map(Vec::from),
@@ -2525,17 +2524,18 @@ fn push_locked(
     let source = run_source(project, &view, &head)?;
     let findings = note_findings_in_source(&mut view, &source);
     let record = &view.record;
+    let project_as_source = || {
+        if let Some(other) = across_runs::live_beside(driver_root, project, None) {
+            let again = format!("gsd-meta-manager task land push {alias} {run_id}");
+            return Err(NotServed::beside(&other, &again));
+        }
+        own_project_data(driver_root, project).map_err(NotServed::git_data)
+    };
     let own_git = || match &source {
         RunSource::Clone(clone) => own_clone_data(clone)
             .map_err(not_readable)
             .map_err(NotServed::git_data),
-        RunSource::Tracked => {
-            if let Some(other) = across_runs::live_beside(driver_root, project, None) {
-                let again = format!("gsd-meta-manager task land push {alias} {run_id}");
-                return Err(NotServed::beside(&other, &again));
-            }
-            own_project_data(driver_root, project).map_err(NotServed::git_data)
-        }
+        RunSource::Tracked => project_as_source(),
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
@@ -2543,19 +2543,43 @@ fn push_locked(
         .parent()
         .unwrap_or(driver_root)
         .join(format!("scan-{run_id}"));
-    let pushed = push_tip(&TipPush {
-        mirror: &mirror,
-        url: &url,
-        source: &own_git,
-        may_complete_itself: false,
-        branch: &branch,
-        private_ref: &private_ref,
-        dest: &dest,
-        start_sha: record.base.as_deref(),
-        scan_base: scan_base(record),
-        prior_pushed_sha: prior.as_deref(),
-        scan_dir: &scan_dir,
-    });
+    let push_from = |own_git: &dyn Fn() -> Result<OwnGitData, NotServed>| {
+        push_tip(&TipPush {
+            mirror: &mirror,
+            url: &url,
+            source: own_git,
+            may_complete_itself: false,
+            branch: &branch,
+            private_ref: &private_ref,
+            dest: &dest,
+            start_sha: record.base.as_deref(),
+            scan_base: scan_base(record),
+            prior_pushed_sha: prior.as_deref(),
+            scan_dir: &scan_dir,
+        })
+    };
+    let mut pushed = push_from(&own_git);
+    if let TipPushed::FetchFailed { detail } = &mut pushed {
+        let is_known =
+            across_runs::open_in(driver_root, project, run_id).is_ok_and(|open| open.is_empty());
+        let hint = push::missing_objects_hint(project, is_known);
+        detail.push_str(&hint);
+        // The clone of a partial clone lacks the same objects, and the owner completes only
+        // the project. So once more from the run's branch there, if it is at the head.
+        if !hint.is_empty() && source != RunSource::Tracked {
+            let at_the_head = || {
+                let own = project_as_source()?;
+                match own_branch(project, run_id) {
+                    Ok(Some(at)) if at == head => Ok(own),
+                    _ => Err(NotServed::git_data(format!("{branch} is not at the head"))),
+                }
+            };
+            match push_from(&at_the_head) {
+                TipPushed::FetchFailed { .. } | TipPushed::NotServed(_) => {}
+                again => pushed = again,
+            }
+        }
+    }
     let (mut lines, dest) = match pushed {
         TipPushed::Pushed { sha, not_scanned } => {
             let unrecorded = record_landing(
@@ -4688,6 +4712,60 @@ mod tests {
             let said = land(&world);
             assert!(said.is_ok(), "diverged {diverged}: {said:?}");
             assert!(!asked.exists(), "diverged {diverged}: {said:?}");
+        }
+    }
+
+    /// The clone of the run lacks an object that the project has.
+    #[test]
+    fn a_push_goes_once_more_from_the_tracked_branch_of_a_partial_clone() {
+        use crate::driver::lock::run_lock_path;
+        use crate::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
+        const MISSING: &str = "objects may be missing";
+        let tracked = format!("refs/heads/{BRANCH_PREFIX}{RUN}");
+        for (case, is_pushed, has_a_hint) in [
+            ("a partial clone", true, true),
+            ("a branch elsewhere", false, true),
+            ("a live driver run", false, true),
+            ("a complete clone", false, false),
+        ] {
+            let world = World::new();
+            let (project, driver_root) = (&world.project, world.driver_root());
+            let origin = world.root.path().join("origin.git");
+            let url = origin.to_str().unwrap();
+            testing::git(world.root.path(), &["init", "-q", "--bare", "origin.git"]);
+            testing::git(project, &["remote", "add", "origin", url]);
+            push::prepare_mirror(&driver_root, project).unwrap();
+            let (work, head) = world.finished_run(RUN);
+            let blob = testing::git(&work, &["rev-parse", "HEAD:agent.txt"]);
+            let _hidden = world.hide_object(&work, &blob);
+            if has_a_hint {
+                testing::git(project, &["config", "remote.origin.promisor", "true"]);
+            }
+            let mut driver = None;
+            match case {
+                "a branch elsewhere" => {
+                    testing::git(project, &["update-ref", &tracked, "main"]);
+                }
+                "a live driver run" => {
+                    let folder = project.join(DRIVER_RUNS_REL).join("r1");
+                    fs::create_dir_all(&folder).unwrap();
+                    driver = Some(acquire_at(&run_lock_path(&folder), "r1", 1).unwrap());
+                }
+                _ => {}
+            }
+            let said = push(project, "p", RUN, &driver_root);
+            drop(driver);
+            let there = testing::git(&origin, &["for-each-ref", "--format=%(objectname)"]);
+            if is_pushed {
+                assert!(said.is_ok(), "{case}: {said:?}");
+                assert_eq!(there, head, "{case}");
+                continue;
+            }
+            let why = said.expect_err(case);
+            assert!(why.contains("could not fetch branch"), "{case}: {why}");
+            assert_eq!(why.contains(MISSING), has_a_hint, "{case}: {why}");
+            assert!(!why.contains("r1"), "{case}: {why}");
+            assert_eq!(there, "", "{case}");
         }
     }
 

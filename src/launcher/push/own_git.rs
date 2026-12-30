@@ -39,7 +39,8 @@ use crate::text::render_for_terminal;
 ///
 /// `--strict` serves exactly the git directory that is named: git does not look for another one
 /// in it or beside it. A multi-pack-index may name a pack by a path, so the git that serves
-/// does not use one.
+/// does not use one. git 2.45 and later fetches no object that a partial clone lacks while it
+/// serves.
 pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
     "--upload-pack=git -c core.multiPackIndex=false upload-pack --strict";
 
