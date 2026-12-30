@@ -46518,6 +46518,28 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
         );
     }
 
+    /// A held `v` repeats, and the menu entry is the same key: one session per row.
+    #[test]
+    fn owner_held_key_launches_the_row_once() {
+        owner_actions::take_run_launches();
+        let (mut screen, mut ctx) = parked_24();
+        let mut press = |code| key(&mut screen, &mut ctx, code);
+        press(KeyCode::Char('v'));
+        let repeated = press(KeyCode::Char('v'));
+        press(KeyCode::Enter);
+        let from_menu = press(KeyCode::Char('v'));
+        for later in [repeated, from_menu] {
+            assert!(matches!(
+                &later,
+                ScreenAction::SetStatusMessage(text)
+                    if text.starts_with("Already launched /gsd-verify-work 24 in ")
+            ));
+        }
+        let runs = owner_actions::take_run_launches();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].command.to_string(), "/gsd-verify-work 24");
+    }
+
     /// `x` through the menu opens the chooser and the popup's backdrop shows no
     /// menu.
     #[test]
