@@ -963,9 +963,18 @@ impl AgentView {
         u32::try_from(self.unmerged.len()).unwrap_or(u32::MAX)
     }
 
-    /// How many roadmap phases exist only in a linked worktree.
+    /// How many phases exist only in a linked worktree: the scope's own, and those of the
+    /// workstreams main does not have ([`Self::worktree_workstreams`]). A phase that a
+    /// workstream of main's lacks is not counted: that workstream has a dashboard line of
+    /// its own.
     pub fn pending_worktree_phases(&self) -> u32 {
-        u32::try_from(self.worktree_phases.len()).unwrap_or(u32::MAX)
+        let in_workstreams: usize = self
+            .worktree_workstreams
+            .iter()
+            .filter_map(|ws| self.workstreams.get(&ws.name))
+            .map(|view| view.worktree_phases.len())
+            .sum();
+        u32::try_from(self.worktree_phases.len() + in_workstreams).unwrap_or(u32::MAX)
     }
 
     /// The unmerged item for the plan `stem` names (`13-02-slug` finds
@@ -1054,7 +1063,8 @@ impl AgentView {
     /// `S stalled`; with only stalled rows `S stalled`; with neither, no forms, and
     /// the cell is left alone. The word `stalled` is in no form of a running view:
     /// the dashboard draws every form that contains it in yellow. Phases that only a
-    /// worktree has add a wider form in front, `forms[0] ∙ N wt phases`.
+    /// worktree has ([`Self::pending_worktree_phases`]) add a wider form in front,
+    /// `forms[0] ∙ N wt phases`.
     pub fn summary_forms(&self) -> Vec<String> {
         let mut forms = self.base_summary_forms();
         let w = self.pending_worktree_phases();

@@ -41257,6 +41257,44 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
         }
     }
 
+    /// The scan reports no such name, and the screen does not depend on that: the name is
+    /// an agent's directory, drawn on both tabs.
+    #[test]
+    fn hostile_worktree_only_workstream_name_reaches_no_cell_unescaped() {
+        let name = "tide\u{202E}x\u{1b}[31m";
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let agents = crate::agents::ProjectAgents {
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: name.to_string(),
+                worktree_only: true,
+                worktree_phases: vec![worktree_only_phase("71")],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let view = crate::agents::waves::derive(&agents, &ctx.project_states[TEST_ALIAS]);
+        assert_eq!(view.worktree_workstreams[0].name, name);
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        for tab in [DetailSubView::Pipeline, DetailSubView::RoadmapViz] {
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), tab.clone());
+            screen.focus = DetailFocus::Content;
+            press(&mut screen, &mut ctx, KeyCode::Char('G'));
+            for focus in [DetailFocus::Content, DetailFocus::Pane] {
+                screen.focus = focus;
+                for width in [60, 100, 160] {
+                    let text = render_detail_to_text_at(&screen, &ctx, width, 30);
+                    for bad in ['\u{1b}', '\u{202E}'] {
+                        assert!(!text.contains(bad), "{bad:?}, {tab:?}, {width}:\n{text:?}");
+                    }
+                    // What is escaped is still drawn, so the name did get here.
+                    assert!(width < 160 || text.contains("U+202E"), "{tab:?}:\n{text}");
+                }
+            }
+        }
+    }
+
     // ── quick 261014-0jv: the Roadmap counts and `@ref` badge ────────────
 
     /// Phase 15 with one of two worktree plans summarized (`Executing 1/2`).

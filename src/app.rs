@@ -3501,13 +3501,14 @@ impl App {
                     // Worktree-held plans are something to show too, in the
                     // Phases pane and on the Roadmap (quick 261014-0jv); the
                     // dashboard cell is unchanged because `summary_forms`
-                    // yields no form for them (ID-10). The same goes for a
-                    // workstream's own lists (quick 261023-05i): a scan entry
-                    // exists only when one of them is non-empty, and the
-                    // dashboard cell reads the project's view alone (I-5).
-                    // A phase only a worktree holds is something to show even
-                    // without plans or agents: on the Roadmap, on the Phases tab
-                    // and in the dashboard's Status cell.
+                    // yields no form for them (ID-10). The same goes for the
+                    // lists of a workstream main has: a scan entry exists only
+                    // when one of them is non-empty, and the Status cell does not
+                    // count them, because that workstream has a dashboard line of
+                    // its own. A phase only a worktree holds is something to show
+                    // even without plans or agents: on the Roadmap, on the Phases
+                    // tab and, for the project itself and for a workstream main
+                    // does not have, in the Status cell.
                     if agents.rows.is_empty()
                         && agents.worktreeless.is_empty()
                         && agents.unmerged.is_empty()
@@ -9393,6 +9394,72 @@ mod tests {
         assert_eq!(view.worktree_phases, vec![phase]);
         let screen = render_top_screen(&app);
         assert!(screen.contains("1 wt phase"), "{screen}");
+    }
+
+    /// Phase `id` that only a worktree holds, without plans.
+    fn context_phase(id: &str) -> crate::agents::worktree_phases::WorktreePhase {
+        use crate::text::Untrusted;
+        crate::agents::worktree_phases::WorktreePhase {
+            id: id.to_string(),
+            name: Untrusted::from_untrusted_source("new-work".into()),
+            stage: crate::agents::worktree_phases::WorktreeStage::Context,
+            plans_done: 0,
+            plans_total: 0,
+            worktree: PathBuf::from("/nonexistent/tide"),
+            short_ref: Untrusted::from_untrusted_source("tide".into()),
+            state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+        }
+    }
+
+    /// The dashboard before and after a scan that found `own` phases in the project and
+    /// phases 71 and 72 in the workstream `v3-tide-tables`, which main has or has not.
+    fn dashboard_with_tide_tables(
+        own: Vec<crate::agents::worktree_phases::WorktreePhase>,
+        worktree_only: bool,
+    ) -> (String, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let mut state = wave_state();
+        if !worktree_only {
+            state
+                .workstreams
+                .push(crate::state_reader::workstreams::WorkstreamState {
+                    name: "v3-tide-tables".to_string(),
+                    ..Default::default()
+                });
+        }
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+        app.ctx.recompute_filtered_aliases();
+        let before = render_top_screen(&app);
+        let agents = crate::agents::ProjectAgents {
+            worktree_phases: own,
+            workstreams: vec![crate::agents::WorkstreamAgents {
+                name: "v3-tide-tables".to_string(),
+                worktree_only,
+                worktree_phases: vec![context_phase("71"), context_phase("72")],
+                ..Default::default()
+            }],
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        app.ctx.recompute_filtered_aliases();
+        (before, render_top_screen(&app))
+    }
+
+    /// The phases of a workstream main does not have count in the Status cell, with those
+    /// of the project itself. A workstream main has draws a line of its own and leaves the
+    /// project's row as it was.
+    #[tokio::test]
+    async fn the_status_cell_counts_worktree_only_workstream_phases() {
+        let (_, screen) = dashboard_with_tide_tables(Vec::new(), true);
+        assert!(screen.contains("2 wt phases"), "{screen}");
+        let (_, screen) = dashboard_with_tide_tables(vec![context_phase("42")], true);
+        assert!(screen.contains("3 wt phases"), "{screen}");
+        let (before, screen) = dashboard_with_tide_tables(Vec::new(), false);
+        assert_eq!(screen, before);
     }
 
     /// A main folder whose roadmap stops at phase 41.
