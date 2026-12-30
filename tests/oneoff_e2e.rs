@@ -6260,6 +6260,11 @@ fn a_runs_branch_is_made_only_in_the_projects_own_git_directory() {
         let main = git_text(fx.project(), &["rev-parse", "main"]);
         assert_eq!(record["head"], main.as_str(), "{row}");
         assert_eq!(content_below(&other), content_below(&copy), "{row}");
+        // What starts the owner's filters and hooks may write where they do.
+        for (_, git) in confined(&fx) {
+            let words = ["status", "merge"];
+            assert!(!git.iter().any(|arg| words.contains(&&**arg)), "{git:?}");
+        }
     }
 }
 
@@ -6351,4 +6356,50 @@ fn git_does_not_write_when_an_entry_changes_while_the_config_is_read() {
     assert!(record["tracked_branch"].is_null(), "{record}");
     let note = record["tracking_note"].as_str().unwrap_or_default();
     assert_names_the_lead(note, "project", ".git/refs/heads/gsd-oneoff");
+}
+
+#[test]
+fn a_landing_moves_a_branch_only_in_the_projects_own_git_directory() {
+    let fx = driven_fixture();
+    if !git_runs_in_a_real_sandbox(&fx) {
+        return;
+    }
+    let (project, scratch) = (fx.project(), fx.scratch.path());
+    git(project, &["branch", "release/next"]);
+    let from = project.display().to_string();
+    git(scratch, &["clone", "-q", &from, "second"]);
+    let second = scratch.join("second");
+    git(&second, &["branch", "release/next", "main"]);
+    let second = second.join(".git");
+    let before = content(&second);
+    let _driver = driver_run_at_work(&fx);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+
+    let leads_away = format!(
+        "mv \"$project/.git/refs/heads/release\" \"$project/.git/release\"\n\
+         ln -s {}/refs/heads/release \"$project/.git/refs/heads/release\"",
+        second.display()
+    );
+    let when = "\"update-ref \"*\"refs/heads/release/next \"";
+    at_the_start_of_git(&fx, when, &leads_away);
+    let land = ["land", "merge", ALIAS, &id, "--into", "release/next"];
+    let out = run(&fx, &land);
+    no_shim_for_git(&fx);
+    let link = project.join(".git/refs/heads/release");
+    assert!(link.is_symlink(), "{out:?}");
+    assert_eq!(content(&second), before);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = texts(&out);
+    for part in ["Read-only file system", "nothing changed"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("moved"), "{said}");
+
+    fs::remove_file(&link).unwrap();
+    fs::rename(project.join(".git/release"), &link).unwrap();
+    let out = run(&fx, &land);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let next = git_text(project, &["rev-parse", "release/next"]);
+    assert_eq!(record["head"], next.as_str());
+    assert_eq!(content(&second), before);
 }

@@ -382,7 +382,10 @@ calls `launcher::run::launch`.
   and the owner has not accepted; the project's record of that is in
   `launcher/push/planted/across_runs.rs`. `git_for_run` is the hardened git for everything else that writes
   to the project; it runs only while the project's git data is its own, and it switches off the hooks of
-  the git config that are not proved. What cannot be proved does not start, is named, and never stops the landing.
+  the git config that are not proved. While a driver run is or may be at work in the project, or in a project
+  around it, `git_for_run` confines git to the project's git directories (`push::git_writing_only_in`, a
+  `bwrap` that shows everything else read-only). `git status` and the final fast-forward are not confined: they
+  start the owner's filters and hooks. What cannot be proved does not start, is named, and never stops the landing.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
   folder or a run's branch, and an authority: proof that nothing in it is lost, or the owner's
   discard. Proof needs a project and a clone whose git data is their own. It renames first (`.aside`),
@@ -532,7 +535,8 @@ nobody accepted. For the project (`own_project_data`) the record of its driver r
 command that serves something from a project or a clone, or writes there, asks: the pushes, the clone of a
 new run, resumes, landings, settling and tracking, and the removals by proof. A driver launch asks as well,
 and only warns. First the scope of the run has to be gone (`scope::end` when a session ends, `scope::gone`
-or `refuse_scope` later). The check runs before the first git, and again before a fetched tip is used or the checkout is written. The dashboard, the diff
+or `refuse_scope` later). The check runs directly before each git that writes in a project, before the first one that
+reads a clone, and again before a fetched tip is used. The dashboard, the diff
 views and `task status` only show, and do not ask. What a user sees of it is in
 [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data).
 

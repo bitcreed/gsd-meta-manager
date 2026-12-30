@@ -1416,6 +1416,10 @@ pub(crate) fn update_target(
             complaint: None,
             hooks_not_run: Vec::new(),
         }),
+        Ok(found) if !updated.success && found.as_deref() == Some(old) => Err(format!(
+            "git did not update the target branch {branch}: {}; nothing changed",
+            push::redact_urls(&updated.last_error)
+        )),
         Ok(_) => Err(moved()),
         Err(why) if updated.success => Ok(Forwarded::Unrecorded(format!(
             "the branch {branch} was updated and has the run's work; only reading it back \
@@ -1425,22 +1429,24 @@ pub(crate) fn update_target(
     }
 }
 
-/// `git status` in the checkout of `project`, for the run `run_id`: git writes the index anew
-/// when it finds it out of date. The answer is empty for a clean checkout
-/// ([`checkout_status`], [`without_ignored_submodules`]).
+/// `git status` in the checkout of `project`, for the run `run_id`. The answer is empty for a
+/// clean checkout ([`checkout_status`], [`without_ignored_submodules`]). It starts the owner's
+/// filters, so git is not kept from writing elsewhere ([`super::hooks::status_for_run`]).
 pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
     let args = checkout_status(&[]);
     let status = super::hooks::status_for_run(project, run_id, &args, push::GIT_QUICK);
     without_ignored_submodules(project, status)
 }
 
-/// The arguments of a `git status` in the user's checkout, `more` behind them.
+/// The arguments of a `git status` in the user's checkout, `more` behind them. git leaves the
+/// index as it is, also when that is out of date.
 ///
 /// Of a submodule or a nested repository git compares only the commit. To look at the files
 /// it would start another git in there, which uses the settings there, and a run can write
 /// those. Only an option has priority over the `ignore` of the submodule itself.
 fn checkout_status(more: &[&'static str]) -> Vec<&'static str> {
     let args = [
+        "--no-optional-locks",
         "status",
         "--porcelain=v2",
         "-z",
@@ -4313,6 +4319,42 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("revision walk"), "git's words: {why}");
+    }
+
+    #[test]
+    fn a_run_whose_history_did_not_arrive_is_not_tracked() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        testing::commit(&work, "one.txt", "one\n");
+        let head = testing::commit(&work, "two.txt", "two\n");
+        // The clone gives only the last commit, and a fetch of that ends well.
+        let record = push::agent_clone::SHALLOW_RECORD_FILE;
+        fs::write(work.with_file_name(record), format!("{head}\n")).unwrap();
+        let why = track_branch(&world.project, &work, RUN, &head).unwrap_err();
+        assert!(
+            why.contains("did not arrive with its whole history"),
+            "{why}"
+        );
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn the_status_of_the_checkout_writes_nothing() {
+        let world = World::new();
+        world.dead_run(RUN);
+        let file = fs::File::options()
+            .write(true)
+            .open(world.project.join("a.txt"));
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        file.unwrap().set_modified(old).unwrap();
+        let index = || fs::read(world.project.join(".git/index")).unwrap();
+        let before = index();
+        let status = status_in(&world.project, RUN);
+        assert!(status.success, "{}", status.last_error);
+        assert_eq!(status.stdout, "");
+        assert!(index() == before, "the index was written");
+        testing::git(&world.project, &["status"]);
+        assert!(index() != before, "the control");
     }
 
     #[test]

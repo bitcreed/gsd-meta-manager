@@ -369,8 +369,8 @@ git follows some entries out of a repository, for example a `.git` file, a list 
 What it then reads or writes belongs to another repository: a push would send that one's commits, and a
 landing would write there. So the launcher runs git for a push, a landing or a one-off run only in a
 repository whose git data is **its own**: every entry that leads out of it is known to be yours, and git
-takes its `.git` for a git directory. The check reads files only. It runs before git does, and again
-before a fetched result is used or your checkout is written.
+takes its `.git` for a git directory. The check reads files only. It runs directly before each git that
+writes in your project, before the first one that reads a clone, and again before a fetched result is used.
 
 New files, hooks, configs, branches, submodules, nested repositories and worktrees made with
 `git worktree add` are no such entries and pass without a message. So does a project that is a linked
@@ -485,10 +485,25 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   destination check apply to it as to any other push. Review the pushed branch before you merge it.
 - **A project with alternates shares that store with the clones of its one-off runs.** A run can name any
   object of the store in its commits, and a landing or a push then takes it along. Review the landed range.
-- **Something else may write between the check and git.** The check for own git data runs right before git
-  reads or writes, but nothing locks the project: a process of yours, a run without a sandbox or a driver
-  run that starts at that moment can change it in between. Landings and new one-off runs do not wait for a
-  driver run.
+- **Something else may write between the check and git.** The check for own git data runs directly before
+  git writes, but nothing locks the project, and landings and new one-off runs do not wait for a driver run.
+  While a driver run is or may be at work in the project, or in a project around it, git writes for them in
+  `bwrap`, where only the project's git directory (for a linked worktree also the common one) can be
+  written. An entry that leads elsewhere is then refused by the file system: the run is reported as not
+  tracked, or the landing as refused, and the work is still in the run's clone or on the run's branch. Hooks
+  of your git config that start for such a command can write only there too. What is left:
+  - The last step of a landing into the branch you have checked out is your own `git merge`, with your
+    filters and hooks. It is not confined.
+  - git is not confined in a project whose git directory has a link of your own that leads out of it.
+  - git is not confined on a machine where `bwrap` cannot start.
+  - The git directory can be replaced as a whole at that moment. Fetched objects can then end up in the
+    other repository, but no branch, unless that one already has the commit.
+  - A driver run whose folder below `.planning/meta-manager/drivers` is no longer in its place is not seen
+    as at work.
+  - A process of yours, a run without a sandbox, or a driver run that starts at that moment can write in
+    between.
+
+  To rule out what a driver run could do here, let the driver run end first.
 - **A run without a sandbox can write everywhere you can.** That includes the records the checks compare
   with, and it has no scope that says whether its processes are gone.
 - **An orphan has no record of its scope.** For a one-off run folder without a `run.json`, the launcher asks
