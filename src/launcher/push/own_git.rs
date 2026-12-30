@@ -8,8 +8,13 @@
 //! What was there before an agent worked there is accepted: for the user's checkout the
 //! project's record says what that is ([`super::planted::across_runs::accepted_in`]), for an
 //! agent's clone the record beside it ([`super::agent_clone::own_clone_data`]). So a linked
-//! worktree or a clone made with `--reference` is served. New files, hooks, configuration and
-//! repositories are no leads, and neither is what git writes for a submodule or a worktree.
+//! worktree or a clone made with `--reference` is served. An agent can write in a project from
+//! outside too, when it works in a project around it: one whose folder has this one in it, or
+//! its git directory, or a link on the way there ([`folders_leading_to`]). The record of such a
+//! project is asked as well, and its whole folder counts as a place an agent writes in.
+//!
+//! New files, hooks, configuration and repositories are no leads, and neither is what git writes
+//! for a submodule or a worktree.
 //!
 //! git searches when it does not take a `.git` for a git directory: in the folder itself, and
 //! above it. So the check also asks that git takes this one, and it returns the git directory
@@ -31,7 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::planted::{
-    across_runs, is_absence, lossy_key, open_regular, parse_config, path_key, MAX_CONFIG_BYTES,
+    across_runs, is_absence, key_path, lossy_key, open_regular, parse_config, path_key, way_to,
+    MAX_CONFIG_BYTES,
 };
 use crate::text::render_for_terminal;
 
@@ -116,14 +122,23 @@ pub(crate) struct OwnGitData {
 ///
 /// Both the git directory and the common directory are walked, wherever they are. Where a link
 /// or an alternate leads into one of them or into `root`, that place is walked too, because an
-/// agent can write there. Other places are not looked at: only the owner changes them.
+/// agent can write there. Other places are not looked at: only their owner changes them, or the
+/// runs of a project that is not around this one.
 pub(crate) fn leads_of(root: &Path, whose: Whose) -> Result<Leads, String> {
+    leads_with(root, whose, &[])
+}
+
+/// [`leads_of`] a repository with these projects `around` it, whose runs can write in their
+/// folders. Such a folder counts as `root` does, and each link in it that is on the way to a
+/// place a lead names is a lead too: a run can put it there without a change to the entry.
+pub(crate) fn leads_with(root: &Path, whose: Whose, around: &[PathBuf]) -> Result<Leads, String> {
     let root = canonical(root, whose)?;
     let mut walk = Walk::new(&root, whose);
     let Some((git_dir, common)) = walk.git_dirs()? else {
         return Ok(walk.leads);
     };
     walk.inside.extend([git_dir.clone(), common.clone()]);
+    walk.inside.extend_from_slice(around);
     let is_worktree = git_dir != common;
     walk.work_tree(&git_dir.join("config.worktree"), &git_dir)?;
     if !is_worktree {
@@ -134,21 +149,57 @@ pub(crate) fn leads_of(root: &Path, whose: Whose) -> Result<Leads, String> {
     while let Some((folder, role)) = walk.to_walk.pop() {
         walk.folder(&folder, role, &common)?;
     }
+    for link in std::mem::take(&mut walk.links) {
+        if around.iter().any(|folder| link.starts_with(folder)) {
+            let to = fs::read_link(&link).map_err(|e| walk.unreadable(&link, &e))?;
+            let folder = link.parent().unwrap_or(&link);
+            walk.add_place(LeadKind::Link, &link, &folder.join(to));
+        }
+    }
     Ok(walk.leads)
+}
+
+/// The folders that a run could work in and change where the git data of the project at `root`,
+/// a canonical path, is: all those above the project, its git directory and its common
+/// directory, and above every link on the way to these. Not `root` itself.
+///
+/// When the git data cannot be read these are the folders found up to there.
+pub(super) fn folders_leading_to(root: &Path) -> BTreeSet<PathBuf> {
+    let mut folders = BTreeSet::new();
+    for place in places_of(root) {
+        folders.extend(place.ancestors().map(Path::to_path_buf));
+    }
+    folders.remove(root);
+    folders
+}
+
+/// Where the project at `root`, a canonical path, is: this folder, its git directory and its
+/// common directory when they are elsewhere, and every link on the way to these.
+///
+/// When the git data cannot be read these are the places found up to there.
+pub(super) fn places_of(root: &Path) -> BTreeSet<PathBuf> {
+    let mut walk = Walk::new(root, Whose::Project);
+    // Without a lead both directories are in `root`.
+    let _ = walk.git_dirs();
+    let named = walk.leads.iter().map(|lead| key_path(root, &lead.to));
+    let places = named.chain(walk.links.iter().cloned());
+    places.chain([root.to_path_buf()]).collect()
 }
 
 /// The repository at `root`, when every lead in it is `accepted` and git takes its `.git` for a
 /// git directory. The error names the entry that is not, and the way out.
 ///
-/// With [`Accepted::Everything`] only the git directory is looked up.
+/// With [`Accepted::Everything`] only the git directory is looked up. `around` are the folders of
+/// the projects around it, see [`leads_with`].
 pub(crate) fn own_git_data(
     root: &Path,
     whose: Whose,
     accepted: &Accepted,
+    around: &[PathBuf],
 ) -> Result<OwnGitData, String> {
     let root = canonical(root, whose)?;
     if let Accepted::Only(accepted) = accepted {
-        let leads = leads_of(&root, whose)?;
+        let leads = leads_with(&root, whose, around)?;
         if let Some(lead) = leads.difference(accepted).next() {
             return Err(refusal(lead, whose));
         }
@@ -164,33 +215,43 @@ pub(crate) fn own_git_data(
     Ok(OwnGitData { root, git_dir })
 }
 
-/// [`own_git_data`] for the user's checkout, with what the project's record accepts.
+/// [`own_git_data`] for the user's checkout, with what its record accepts and those of the
+/// projects around it.
 pub(crate) fn own_project_data(driver_root: &Path, project: &Path) -> Result<OwnGitData, String> {
     let project = canonical(project, Whose::Project)?;
-    let accepted = across_runs::accepted_in(driver_root, &project);
-    own_git_data(&project, Whose::Project, &accepted)
+    let around = across_runs::around(driver_root, &project);
+    let accepted = across_runs::accepted_in(driver_root, &project, &around);
+    own_git_data(&project, Whose::Project, &accepted, &around)
 }
 
-/// Whether the `.git` file of `root` makes it a linked worktree of the repository in which its
-/// git directory lies: the `gitdir` there names this checkout, and the `commondir` there leads
-/// to the repository around it. Then these two leads are what `git worktree add` wrote.
+/// The leads by which the `.git` file of `root` names a git directory outside it that leads back
+/// to this folder: what `git worktree add` or `git submodule` wrote. Otherwise none.
+///
+/// That of a linked worktree lies in the `worktrees` folder of the repository to which its
+/// `commondir` leads, and its `gitdir` names this `.git` file. That of a submodule has no
+/// `commondir`, and the `core.worktree` in its `config` names this folder.
 ///
 /// Only for a git directory outside `root`, where nothing that works in `root` writes.
-pub(super) fn leads_of_a_linked_worktree(root: &Path) -> Leads {
+pub(super) fn leads_that_come_back(root: &Path) -> Leads {
     let mut walk = Walk::new(root, Whose::Project);
     let Ok(Some((git_dir, common))) = walk.git_dirs() else {
         return Leads::new();
     };
-    let around = git_dir.parent().filter(|dir| dir.ends_with("worktrees"));
-    let names_this_checkout = || {
-        let text = walk.whole(&git_dir.join("gitdir")).ok().flatten()?;
-        let file = git_dir.join(path_of(without_line_end(&text)));
-        Some(fs::canonicalize(file).ok()? == root.join(".git"))
+    let text_of = |name: &str| walk.whole(&git_dir.join(name)).ok().flatten();
+    let is_a_worktree = || {
+        let around = git_dir.parent().filter(|dir| dir.ends_with("worktrees"));
+        let file = text_of("gitdir").map(|text| git_dir.join(path_of(without_line_end(&text))));
+        around.and_then(Path::parent) == Some(&common)
+            && file.and_then(|file| fs::canonicalize(file).ok()) == Some(root.join(".git"))
     };
-    let is_one = !git_dir.starts_with(root)
-        && around.and_then(Path::parent) == Some(&common)
-        && names_this_checkout() == Some(true);
-    if is_one {
+    let is_a_submodule = || {
+        let config = parse_config(&String::from_utf8_lossy(&text_of("config")?));
+        let named = config.into_iter().rfind(|key| key.is_worktree())?;
+        Some(fs::canonicalize(git_dir.join(named.value)).ok()? == root)
+    };
+    let has_only_a_git_file = walk.leads.iter().all(|lead| lead.kind == LeadKind::GitFile);
+    let comes_back = is_a_worktree() || (has_only_a_git_file && is_a_submodule() == Some(true));
+    if comes_back && !git_dir.starts_with(root) {
         walk.leads
     } else {
         Leads::new()
@@ -271,9 +332,11 @@ pub(super) fn refusal(lead: &Lead, whose: Whose) -> String {
             format!("the name of another git directory ({to})"),
             "delete it",
         ),
-        LeadKind::Alternate if whose == Whose::Clone => {
-            (format!("a list of objects elsewhere ({to})"), "delete it")
-        }
+        LeadKind::Alternate if whose == Whose::Clone => (
+            format!("a list of objects elsewhere ({to})"),
+            "delete it; if it is a list your project used, run `git repack -a -d` in the clone \
+             first",
+        ),
         LeadKind::Alternate => (
             format!("a list of objects elsewhere ({to})"),
             "delete it; if it is your own, run `git repack -a -d` first",
@@ -387,6 +450,8 @@ struct Walk<'a> {
     /// The places an agent may write to.
     inside: Vec<PathBuf>,
     leads: Leads,
+    /// Every link on the way to a place that a lead names.
+    links: BTreeSet<PathBuf>,
     seen: BTreeSet<(PathBuf, Role)>,
     to_walk: Vec<(PathBuf, Role)>,
 }
@@ -398,6 +463,7 @@ impl<'a> Walk<'a> {
             whose,
             inside: vec![root.to_path_buf()],
             leads: Leads::new(),
+            links: BTreeSet::new(),
             seen: BTreeSet::new(),
             to_walk: Vec::new(),
         }
@@ -419,8 +485,12 @@ impl<'a> Walk<'a> {
         self.leads.insert(Lead { kind, entry, to });
     }
 
-    /// Add a lead to the path `to`, and return its canonical place when something is there.
+    /// Add a lead to the absolute path `to`, and return its canonical place when something is
+    /// there.
     fn add_place(&mut self, kind: LeadKind, entry: &Path, to: &Path) -> Option<PathBuf> {
+        let mut way = way_to(to);
+        way.pop();
+        self.links.extend(way);
         let place = fs::canonicalize(to).ok();
         let named = place.as_deref().unwrap_or(to);
         self.add(kind, entry, path_key(named));
@@ -874,7 +944,12 @@ mod tests {
         }
 
         fn check(&self, accepted: Leads) -> Result<OwnGitData, String> {
-            own_git_data(&self.project(), Whose::Project, &Accepted::Only(accepted))
+            own_git_data(
+                &self.project(),
+                Whose::Project,
+                &Accepted::Only(accepted),
+                &[],
+            )
         }
 
         /// The only lead of the project. It is refused, and served when it is accepted.
@@ -1104,7 +1179,7 @@ mod tests {
             mkfifo(&place);
             let project = w.project();
             let refused = within_5s(move || {
-                own_git_data(&project, Whose::Project, &Accepted::Only(Leads::new()))
+                own_git_data(&project, Whose::Project, &Accepted::Only(Leads::new()), &[])
             });
             let refused = refused.expect_err(entry);
             let named = format!("could not look at {entry} in the project: ");
@@ -1227,6 +1302,15 @@ mod tests {
                  it is your own, run `git repack -a -d` first",
             ),
             (
+                Whose::Clone,
+                LeadKind::Alternate,
+                ".git/objects/info/alternates",
+                "/x",
+                ".git/objects/info/alternates in the clone is a list of objects elsewhere \
+                 (/x), so its git data is not its own and git is not run there; delete it; if \
+                 it is a list your project used, run `git repack -a -d` in the clone first",
+            ),
+            (
                 Whose::Project,
                 LeadKind::Link,
                 "/y/refs",
@@ -1287,19 +1371,56 @@ mod tests {
             &format!("{side}/gitdir"),
             &format!("{}\n", dot_git.display()),
         );
-        let leads = leads_of_a_linked_worktree(&w.project());
+        let leads = leads_that_come_back(&w.project());
         assert_eq!(leads.len(), 2, "{leads:?}");
         assert_eq!(w.leads(), leads);
         assert!(w.check(leads).is_ok());
 
         w.write(&format!("{side}/gitdir"), "/elsewhere/.git\n");
-        assert_eq!(leads_of_a_linked_worktree(&w.project()), Leads::new());
+        assert_eq!(leads_that_come_back(&w.project()), Leads::new());
         w.write(
             &format!("{side}/gitdir"),
             &format!("{}\n", dot_git.display()),
         );
         w.lay_out("third/.git");
         w.write(&format!("{side}/commondir"), "../../../../third/.git\n");
-        assert_eq!(leads_of_a_linked_worktree(&w.project()), Leads::new());
+        assert_eq!(leads_that_come_back(&w.project()), Leads::new());
+    }
+
+    #[test]
+    fn only_a_submodule_s_git_directory_that_names_this_folder_comes_back() {
+        let w = World::new();
+        fs::remove_dir_all(w.project().join(".git")).expect("remove");
+        let of = |to: &str| format!("[core]\n\tbare = false\n\tworktree = {to}\n");
+        let (here, lib) = (of("../../../../p"), "other/.git/modules/lib");
+        let (config, commondir) = (format!("{lib}/config"), format!("{lib}/commondir"));
+        w.lay_out(lib);
+        w.write("p/.git", "gitdir: ../other/.git/modules/lib\n");
+        w.write(&config, &here);
+        let leads = leads_that_come_back(&w.project());
+        assert_eq!(leads.len(), 1, "{leads:?}");
+        assert_eq!(w.leads(), leads);
+        assert!(w.check(leads).is_ok());
+
+        let none = |what: &str| {
+            let leads = leads_that_come_back(&w.project());
+            assert_eq!(leads, Leads::new(), "{what}");
+        };
+        w.write(&config, &of("../../../../other"));
+        none("another folder");
+        w.write(&config, &format!("{here}\tworktree = ../../..\n"));
+        none("another folder last");
+        w.write(&config, "[core]\n\tbare = false\n");
+        none("no folder");
+        w.write(&config, &here);
+        w.write(&commondir, ".\n");
+        none("a common directory");
+        fs::remove_file(w.top().join(&commondir)).expect("remove");
+        assert_eq!(leads_that_come_back(&w.project()).len(), 1);
+
+        w.lay_out("p/store");
+        w.write("p/store/config", &of(".."));
+        w.write("p/.git", "gitdir: store\n");
+        none("a git directory in the project");
     }
 }

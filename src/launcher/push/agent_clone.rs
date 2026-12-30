@@ -468,7 +468,7 @@ fn record_leads(clone: &Path, leads: &Leads) -> Result<(), String> {
 pub(crate) fn own_clone_data(clone: &Path) -> Result<OwnGitData, String> {
     let clone = fs::canonicalize(clone).map_err(|e| format!("could not read the clone: {e}"))?;
     let accepted = Accepted::Only(recorded_leads(&clone)?);
-    own_git_data(&clone, Whose::Clone, &accepted)
+    own_git_data(&clone, Whose::Clone, &accepted, &[])
 }
 
 /// The record beside `clone`, a canonical path. It has no leads when there is no record.

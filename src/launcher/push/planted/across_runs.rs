@@ -14,7 +14,7 @@
 //!
 //! The open entries decide two things: which hooks of the project start when a one-off run is
 //! landed, and whether the git in the checkout gets a transport during a push. No launch and
-//! no push waits for them.
+//! no push waits for them. The owner accepts them with a run of the project that left them.
 //!
 //! What changes while no run is on that list is the owner's doing and normal. An open entry
 //! is settled when the owner accepts it ([`accept`]) or when it is as it was before.
@@ -29,7 +29,16 @@
 //! ([`super::super::own_git`]). A lead that appeared while a run was on the list stays refused
 //! as long as it is there, in later runs too, and no flag accepts it. One that appeared while
 //! none was is the owner's.
+//!
+//! A run writes everywhere in its project's folder, so also in the git data of a repository
+//! there that is a project of its own, or of a worktree whose repository is there. Such a
+//! project asks the records of the projects around it as well ([`around`]): whether one of
+//! their runs left what leads out of its git data ([`refused_by`]) or what is open there
+//! ([`open_in`]), and whether one of them is at work ([`live_beside`]). For the first a record also remembers what its runs left changed
+//! ([`Known::left`]). No flag accepts what is in there; it is forgotten once the entry is gone
+//! or another one.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -39,15 +48,22 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::own_git::{leads_of, leads_of_a_linked_worktree, Accepted, Lead, Leads, Whose};
-use super::{
-    config_digest, entry_of, folders_above, found, is_absence, key_path, load_baseline, lossy_key,
-    save_baseline_if_absent, snapshot, standing_configs, written_in, Checkout, Entry, Finding,
-    Found, Snapshot, BASELINE_FILE, SCAN, STANDING,
+use super::super::own_git::{
+    folders_leading_to, leads_of, leads_that_come_back, leads_with, places_of, Accepted, Lead,
+    Leads, Whose,
 };
-use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
+use super::{
+    config_digest, entry_of, folders_above, found, is_absence, is_recorded, key_path,
+    load_baseline, lossy_key, path_key, save_baseline_if_absent, snapshot, standing_configs,
+    way_to, written_in, Checkout, Entry, Finding, Found, RecordedNames, Snapshot, BASELINE_FILE,
+    SCAN, STANDING,
+};
+use crate::driver::lock::{
+    acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock, ACQUIRE_RETRY_BUDGET,
+};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
 use crate::driverctl::store::{RunState, STATE_FILE};
+use crate::error::LockError;
 use crate::launcher::config_dir::run_state_dir_in;
 use crate::launcher::scope;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
@@ -77,6 +93,11 @@ struct Known {
     /// What leads out of the git data. A record from before there was one has none.
     #[serde(default)]
     own: Option<OwnRecord>,
+    /// The files and links that a run left changed in a way git could act on, as they are, also
+    /// after the owner accepted them. What of it leads out of the git data of a project in this
+    /// one is refused there. A record from before there was one has none.
+    #[serde(default)]
+    left: BTreeMap<String, Entry>,
 }
 
 /// The entries that lead out of the project's git data and were there at the last look.
@@ -160,6 +181,7 @@ impl Known {
             open: BTreeSet::new(),
             runs: BTreeSet::new(),
             own: None,
+            left: BTreeMap::new(),
         }
     }
 
@@ -175,6 +197,14 @@ impl Known {
     /// what was open stays so, with what could not be seen because of it.
     fn advance(&mut self, look: &Snapshot, project: &Path, after_a_run: bool) {
         let changed = entries(&git_relevant(Some(&self.normal), look, project));
+        self.left
+            .retain(|key, entry| entry_of(&place_of(look, project, key)) == *entry);
+        if after_a_run {
+            let entry = |key: &String| Some((key.clone(), look.entry(key)?.clone()));
+            let is_file = |entry: &Entry| matches!(entry, Entry::File(_) | Entry::Symlink(_));
+            let new = changed.iter().filter_map(entry);
+            self.left.extend(new.filter(|(_, entry)| is_file(entry)));
+        }
         let mut open: BTreeSet<String> = changed
             .into_iter()
             .filter(|key| after_a_run || self.open.contains(key) || self.was_hidden(key))
@@ -246,6 +276,12 @@ impl Known {
     /// walk, or a folder above it.
     fn was_hidden(&self, key: &str) -> bool {
         self.open.contains(SCAN) || folders_above(key).any(|folder| self.open.contains(folder))
+    }
+
+    /// Whether nobody can say what `key` is to `look`, because a run made the project too large
+    /// for a walk.
+    fn cannot_see(&self, key: &str, look: &Snapshot) -> bool {
+        self.open.contains(SCAN) && look.truncated && look.entry(key).is_none()
     }
 
     /// Whether `look` says nothing about the open entry `key` although something is there: a
@@ -543,36 +579,154 @@ fn proved_by_baselines(driver_root: &Path, project: &Path, leads: &Leads) -> Lea
 
 /// The `leads` that are known to be the owner's without a record of them: those whose entry is
 /// the same in each of the `snapshots`, of which there is at least one, and not `open`, and
-/// those of a checkout that is a linked worktree of a repository outside it.
+/// those that name a git directory outside the project that leads back to it.
 fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet<String>) -> Leads {
-    let of_a_worktree = leads_of_a_linked_worktree(project);
-    // Behind a pointer file the entries are recorded as if they were in `.git`.
-    let own_git_dir = Checkout::new(project).own_git_dir();
-    let own_git_dir = own_git_dir.map(|dir| super::path_key(&dir) + "/");
-    let recorded_as = |lead: &Lead| {
-        let inside = own_git_dir
-            .as_deref()
-            .and_then(|dir| lead.entry.strip_prefix(dir));
-        inside.map_or_else(|| lead.entry.clone(), |inside| format!(".git/{inside}"))
-    };
+    let that_come_back = leads_that_come_back(project);
+    let names = RecordedNames::new(project);
     let was_there = |lead: &Lead| {
-        let key = recorded_as(lead);
+        let key = names.key_of(&lead.entry);
         let now = entry_of(&key_path(project, &lead.entry));
         matches!(now, Entry::File(_) | Entry::Symlink(_))
             && !open.contains(&key)
             && !snapshots.is_empty()
             && snapshots.iter().all(|snap| snap.entry(&key) == Some(&now))
     };
-    let is_proved = |lead: &&Lead| of_a_worktree.contains(lead) || was_there(lead);
+    let is_proved = |lead: &&Lead| that_come_back.contains(lead) || was_there(lead);
     leads.iter().filter(is_proved).cloned().collect()
+}
+
+/// The projects around `project`, a canonical path, by their folders: those that have a record
+/// and whose runs could write in its git data, because it lies in their folder or is reached
+/// through it ([`folders_leading_to`]). Reads only.
+///
+/// No list of projects is asked. In a folder without a record no run ever worked, or only runs
+/// of a version that kept none, and what is there counts as the owner's.
+pub(crate) fn around(driver_root: &Path, project: &Path) -> Vec<PathBuf> {
+    let has_a_record = |folder: &PathBuf| {
+        let of_folder = Record::folder(driver_root, folder);
+        match fs::symlink_metadata(of_folder.join(RECORD_FILE)) {
+            Err(e) if is_absence(&e) => match unlisted_in(&of_folder) {
+                Ok(unlisted) => !unlisted.is_empty(),
+                Err(e) => !is_absence(&e),
+            },
+            // One that cannot be looked at is there.
+            Ok(_) | Err(_) => true,
+        }
+    };
+    let folders = folders_leading_to(project).into_iter();
+    folders.filter(has_a_record).collect()
 }
 
 /// What may lead out of the git data of `project`, a canonical path, now. Reads only.
 ///
+/// That is what its own runs allow ([`accepted_beside_own_runs`]) without what the record of a
+/// project `around` it refuses ([`refused_by`]). With such a project the answer names each lead,
+/// also the links on the way, which only a run of that project could have put there.
+pub(crate) fn accepted_in(driver_root: &Path, project: &Path, around: &[PathBuf]) -> Accepted {
+    let of_own_runs = accepted_beside_own_runs(driver_root, project);
+    if around.is_empty() {
+        return of_own_runs;
+    }
+    let leads = || {
+        let mut leads = leads_with(project, Whose::Project, around)?;
+        if let Accepted::Only(accepted) = &of_own_runs {
+            let own = leads_of(project, Whose::Project)?;
+            leads.retain(|lead| accepted.contains(lead) || !own.contains(lead));
+        }
+        Ok::<Leads, String>(leads)
+    };
+    // The check meets the same error and says it.
+    let mut accepted = leads().unwrap_or_default();
+    for folder in around {
+        for refused in refused_by(driver_root, folder, project, &accepted) {
+            accepted.remove(&refused);
+        }
+    }
+    Accepted::Only(accepted)
+}
+
+/// Those of the `leads` of `project` that a run of the project in `folder`, which is around it,
+/// may have left. A lead whose entry is not in `folder` is none of them.
+///
+/// The record of `folder` says which: what its own git data has is judged as it is there. Any
+/// other entry was left by a run when the record remembers it ([`Known::left`]), or when it is
+/// not as it is in the normal state and nobody can say that the owner changed it: it is open, or
+/// it is a finding now while a run is on the list, below an open entry, or without a usable
+/// record. So the pointers git writes for a worktree or a submodule pass, whoever made these.
+/// What every run had in its baseline is the owner's all the same.
+///
+/// Where a look at `folder` records nothing, as for a link in an ordinary folder, nobody can say
+/// who put the entry there, and it is refused.
+fn refused_by(driver_root: &Path, folder: &Path, project: &Path, leads: &Leads) -> Leads {
+    let in_folder = |lead: &Lead| {
+        let entry = key_path(project, &lead.entry);
+        let entry = path_key(entry.strip_prefix(folder).ok()?);
+        let there = Lead {
+            entry,
+            ..lead.clone()
+        };
+        Some((there, lead.clone()))
+    };
+    let mut asked: BTreeMap<Lead, Lead> = leads.iter().filter_map(in_folder).collect();
+    if asked.is_empty() {
+        return Leads::new();
+    }
+    let (known, was_read) = match load_unlocked(driver_root, folder) {
+        Loaded::Missing => (Known::nothing(), WasRead::Missing),
+        Loaded::Unusable(_) => (Known::nothing(), WasRead::Unusable),
+        Loaded::Usable(known) => (*known, WasRead::Usable),
+    };
+    let own = known.own.clone().unwrap_or_else(|| {
+        let leads = leads_of(folder, Whose::Project).unwrap_or_default();
+        known.first_own(driver_root, folder, &leads, was_read)
+    });
+    let names = RecordedNames::new(folder);
+    let look = OnceCell::new();
+    let is_a_finding = |key: &str| {
+        let (look, findings) = look.get_or_init(|| {
+            let look = look_at(folder);
+            let findings = entries(&git_relevant(Some(&known.normal), &look, folder));
+            (look, findings)
+        });
+        findings.contains(key) || known.cannot_see(key, look)
+    };
+    let is_known_to_be_whole = known.runs.is_empty() && was_read == WasRead::Usable;
+    let is_suspect = |lead: &Lead| {
+        let key = names.key_of(&lead.entry);
+        let now = entry_of(&key_path(folder, &lead.entry));
+        known.left.get(&key) == Some(&now)
+            || (known.normal.entry(&key) != Some(&now)
+                && (known.open.contains(&key)
+                    || ((!is_known_to_be_whole || known.was_hidden(&key)) && is_a_finding(&key))))
+    };
+    let mut refused = Leads::new();
+    let mut suspects = Leads::new();
+    asked.retain(|there, lead| {
+        if own.accepted.contains(there) {
+            return false;
+        }
+        if own.is_left(folder, there) || !is_recorded(folder, &names.key_of(&there.entry)) {
+            refused.insert(lead.clone());
+        } else if is_suspect(there) {
+            suspects.insert(there.clone());
+            return true;
+        }
+        false
+    });
+    if !suspects.is_empty() {
+        let of_the_owner = proved_by_baselines(driver_root, folder, &suspects);
+        asked.retain(|there, _| !of_the_owner.contains(there));
+        refused.extend(asked.into_values());
+    }
+    refused
+}
+
+/// What the runs of `project` itself let lead out of its git data.
+///
 /// While a run is on the list, only what was accepted before it. Otherwise everything except
 /// what runs left. Where nothing is proved the answer says so by accepting less, and the check
 /// that asks then names the entry.
-pub(crate) fn accepted_in(driver_root: &Path, project: &Path) -> Accepted {
+fn accepted_beside_own_runs(driver_root: &Path, project: &Path) -> Accepted {
     let (known, was_read) = match load_unlocked(driver_root, project) {
         Loaded::Missing if !had_runs(driver_root, project) => return Accepted::Everything,
         Loaded::Missing => (Known::nothing(), WasRead::Missing),
@@ -597,40 +751,83 @@ pub(crate) fn accepted_in(driver_root: &Path, project: &Path) -> Accepted {
     Accepted::Only(accepted)
 }
 
+/// Take the lock that says that the launcher of the run `run_id` is at work, in the run's state
+/// folder. The kernel frees it when the launcher ends.
+///
+/// The run's own lock lies in the project, where a driver can move it away with the folder it is
+/// in. No sandboxed driver sees this one.
+pub(crate) fn hold_at_work(
+    driver_root: &Path,
+    project: &Path,
+    run_id: &str,
+) -> Result<RunLock, LockError> {
+    let state_dir = run_state_dir_in(driver_root, project, run_id);
+    fs::create_dir_all(&state_dir).map_err(|e| LockError::Unavailable {
+        detail: format!("could not create {}: {e}", state_dir.display()),
+    })?;
+    acquire_at_with_retry(
+        &run_lock_path(&state_dir),
+        run_id,
+        std::process::id(),
+        ACQUIRE_RETRY_BUDGET,
+    )
+}
+
+/// Whether the launcher of the run `id` is or may be at work: one of its two locks
+/// ([`hold_at_work`]) is held or cannot be probed.
+fn has_a_launcher(driver_root: &Path, project: &Path, id: &str) -> bool {
+    let run_dir = project.join(DRIVERS_REL).join(id);
+    let state_dir = run_state_dir_in(driver_root, project, id);
+    [run_dir, state_dir].iter().any(|folder| {
+        let lock = probe_at(&run_lock_path(folder));
+        matches!(lock, LockProbe::Held | LockProbe::Unknown(_))
+    })
+}
+
 /// Whether nothing of the run `id` works in the project any more: its launcher ended, and the
 /// scopes of its drivers are gone.
-fn is_over(project: &Path, id: &str) -> bool {
+fn is_over(driver_root: &Path, project: &Path, id: &str) -> bool {
     let run_dir = project.join(DRIVERS_REL).join(id);
-    let lock = probe_at(&run_lock_path(&run_dir));
-    matches!(lock, LockProbe::Free | LockProbe::Absent)
+    !has_a_launcher(driver_root, project, id)
         && scope::units_of_driver_run(&run_dir).is_ok_and(|units| scope::gone(&units).is_ok())
 }
 
-/// The id of a driver run, other than `except`, that is or may be working in `project`, a
-/// canonical path: its lock is held or cannot be probed, or it was not compared yet and is not
-/// proved to be over. Without a usable record that is asked about every run. Reads only.
+/// The driver run, other than `except`, that is or may be working in `project`, a canonical
+/// path, or in a project [`around`] it: its id, with the folder when it is one around. Reads
+/// only.
 pub(crate) fn live_beside(
     driver_root: &Path,
     project: &Path,
     except: Option<&str>,
 ) -> Option<String> {
-    let drivers = project.join(DRIVERS_REL);
-    let Ok(folders) = folders_in(&drivers) else {
-        return Some(format!("in {}, which cannot be read", drivers.display()));
+    let around = || {
+        let folders = around(driver_root, project).into_iter();
+        folders.filter_map(|folder| {
+            let id = live_in(driver_root, &folder, None)?;
+            Some(format!("{id} of {}", folder.display()))
+        })
     };
-    let id_of = |dir: &PathBuf| {
-        dir.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let ids: BTreeSet<String> = folders.iter().map(id_of).collect();
-    let is_locked = |id: &String| {
-        let lock = probe_at(&run_lock_path(&drivers.join(id)));
-        matches!(lock, LockProbe::Held | LockProbe::Unknown(_))
-    };
+    live_in(driver_root, project, except).or_else(|| around().next())
+}
+
+/// The id of a driver run of `project`, other than `except`, that is or may be at work: its
+/// launcher is, or it was not compared yet and is not proved to be over. Without a usable record
+/// that is asked about every run that has a folder in the project or under the driver root.
+fn live_in(driver_root: &Path, project: &Path, except: Option<&str>) -> Option<String> {
+    let mut ids = BTreeSet::new();
+    for folder in [
+        project.join(DRIVERS_REL),
+        Record::folder(driver_root, project),
+    ] {
+        let Ok(runs) = folders_in(&folder) else {
+            return Some(format!("in {}, which cannot be read", folder.display()));
+        };
+        let names = runs.iter().filter_map(|run| run.file_name());
+        ids.extend(names.map(|name| name.to_string_lossy().into_owned()));
+    }
     let is_other = |id: &&String| except != Some(id.as_str());
-    if let Some(id) = ids.iter().filter(is_other).find(|id| is_locked(id)) {
+    let has_a_launcher = |id: &&String| has_a_launcher(driver_root, project, id);
+    if let Some(id) = ids.iter().filter(is_other).find(has_a_launcher) {
         return Some(id.clone());
     }
     let to_ask = match load_unlocked(driver_root, project) {
@@ -638,7 +835,9 @@ pub(crate) fn live_beside(
         Loaded::Missing | Loaded::Unusable(_) => ids,
     };
     let mut others = to_ask.iter().filter(is_other);
-    others.find(|id| !is_over(project, id)).cloned()
+    others
+        .find(|id| !is_over(driver_root, project, id))
+        .cloned()
 }
 
 /// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
@@ -736,7 +935,7 @@ fn list_run(
     let over: Vec<String> = known
         .iter()
         .flat_map(|known| &known.runs)
-        .filter(|id| is_over(project, id))
+        .filter(|id| is_over(driver_root, project, id))
         .cloned()
         .collect();
     let look = look_at(project);
@@ -786,12 +985,16 @@ pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
 pub(crate) struct Open {
     look: Snapshot,
     project: PathBuf,
+    /// Those of a project around it are whole paths.
     entries: BTreeSet<String>,
+    /// The open configs of the projects around it that lie elsewhere there. Only the configs of
+    /// the project say whether it reads one.
+    configs_around: BTreeSet<PathBuf>,
 }
 
 impl Open {
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.configs_around.is_empty()
     }
 
     /// Whether `path` or a folder above it is an open entry.
@@ -802,12 +1005,18 @@ impl Open {
         })
     }
 
-    /// Whether an open entry may decide what the git config of the project says.
-    pub(crate) fn has_a_config(&self) -> bool {
+    /// Whether an open entry may decide what the git config of the project says, which git reads
+    /// from the files `configs`.
+    pub(crate) fn has_a_config(&self, configs: &[PathBuf]) -> bool {
+        let is_open = |config: &PathBuf| {
+            let mut way = way_to(config).into_iter();
+            way.any(|step| self.configs_around.contains(&step))
+        };
         let is_config =
             |key: &String| key == SCAN || key.starts_with(STANDING) || key.starts_with("include:");
         let names = [".git", "config", "config.worktree", "commondir", "gitdir"];
-        self.entries.iter().any(is_config)
+        configs.iter().any(is_open)
+            || self.entries.iter().any(is_config)
             || self.places().any(|place| {
                 self.project.starts_with(&place)
                     || place
@@ -823,15 +1032,46 @@ impl Open {
 }
 
 /// What the runs of the project left changed and the owner has not accepted, those that are
-/// not compared yet included. Changes nothing.
+/// not compared yet included, and what the runs of the projects [`around`] it left so in its
+/// folder, its git directory or its common directory. Changes nothing.
 ///
-/// An error when that is not known: the record cannot be used, a launch could not write it,
-/// or it could not be written now.
+/// An error when that is not known: one of these records cannot be used, a launch could not
+/// write it, or it could not be written now.
 pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
+    let mut open = open_of_own_runs(driver_root, project, run_id)?;
+    let places = places_of(project);
+    for folder in around(driver_root, project) {
+        let there = open_of_own_runs(driver_root, &folder, run_id)?;
+        for entry in &there.entries {
+            if entry == SCAN {
+                open.entries.insert(entry.clone());
+                continue;
+            }
+            let of_a_config = [STANDING, "include:"]
+                .into_iter()
+                .find(|prefix| entry.starts_with(prefix));
+            let place = match entry.strip_prefix(STANDING) {
+                Some(config) => there.look.path_of(&folder, config),
+                None => place_of(&there.look, &folder, entry),
+            };
+            if places.iter().any(|own| place.starts_with(own)) {
+                let entry = of_a_config.unwrap_or_default().to_owned() + &path_key(&place);
+                open.entries.insert(entry);
+            } else if of_a_config.is_some() {
+                open.configs_around.insert(place);
+            }
+        }
+    }
+    Ok(open)
+}
+
+/// [`open_in`] for the runs of the project itself. Without a record nothing is open.
+fn open_of_own_runs(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
     let nothing = Open {
         look: Snapshot::new(),
         project: project.to_path_buf(),
         entries: BTreeSet::new(),
+        configs_around: BTreeSet::new(),
     };
     match fs::symlink_metadata(Record::folder(driver_root, project)) {
         // No driver run of the project was ever launched.
@@ -898,7 +1138,7 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::lock::acquire_at;
+    use crate::driver::lock::{acquire_at, probe_after_release};
     use crate::launcher::push::planted::{findings, snapshot_with_limit};
 
     const CONFIG: &str = "[core]\n\tbare = false\n";
@@ -1000,7 +1240,7 @@ mod tests {
     /// The entries that lead out of the project's git data and are not the owner's.
     fn refused(w: &World) -> Vec<String> {
         let leads = leads_of(&w.project, Whose::Project).expect("readable");
-        match accepted_in(&w.root(), &w.project) {
+        match accepted_in(&w.root(), &w.project, &[]) {
             Accepted::Everything => Vec::new(),
             Accepted::Only(accepted) => {
                 let left = leads.difference(&accepted);
@@ -1019,11 +1259,343 @@ mod tests {
         );
     }
 
+    /// What leads out of the git data of the project in the folder `inner`, a path from the
+    /// folder of `w`'s project, and is refused.
+    fn refused_in(w: &World, inner: &str) -> Vec<String> {
+        let inner = fs::canonicalize(w.project.join(inner)).expect("the inner project");
+        let around = around(&w.root(), &inner);
+        assert_eq!(around, [w.project.as_path()], "the project of `w`");
+        let leads = leads_with(&inner, Whose::Project, &around).expect("readable");
+        let Accepted::Only(accepted) = accepted_in(&w.root(), &inner, &around) else {
+            panic!("everything is accepted");
+        };
+        let left = leads.difference(&accepted);
+        left.map(|lead| lead.entry.clone()).collect()
+    }
+
+    /// Lay the folder `at` out as a git directory.
+    fn lay_out(w: &World, at: &str) {
+        w.write(&format!("{at}/HEAD"), "ref: refs/heads/main\n");
+        w.write(&format!("{at}/config"), CONFIG);
+        for folder in ["objects/info", "refs/heads"] {
+            fs::create_dir_all(w.project.join(at).join(folder)).expect("folder");
+        }
+    }
+
+    /// What `git worktree add` writes for a worktree of the repository `git_dir` in `folder`,
+    /// both paths from the folder of `w`'s project.
+    fn add_worktree(w: &World, git_dir: &str, name: &str, folder: &str) {
+        let checkout = w.project.join(folder);
+        let of_worktree = format!("{git_dir}/worktrees/{name}");
+        fs::create_dir_all(&checkout).expect("folder");
+        let checkout = fs::canonicalize(checkout).expect("folder").join(".git");
+        w.write(&format!("{of_worktree}/HEAD"), "ref: refs/heads/x\n");
+        w.write(&format!("{of_worktree}/commondir"), "../..\n");
+        let names = format!("{}\n", checkout.display());
+        w.write(&format!("{of_worktree}/gitdir"), &names);
+        let git_dir = w.project.join(of_worktree);
+        fs::write(checkout, format!("gitdir: {}\n", git_dir.display())).expect("write");
+    }
+
+    fn link(w: &World, to: &str, at: &str) {
+        std::os::unix::fs::symlink(to, w.project.join(at)).expect("link");
+    }
+
+    /// What is open in the project in the folder `inner` of `w`'s project.
+    fn open_inside(w: &World, inner: &str) -> io::Result<Open> {
+        let inner = fs::canonicalize(w.project.join(inner)).expect("the inner project");
+        open_in(&w.root(), &inner, "x")
+    }
+
+    #[test]
+    fn what_a_run_left_open_in_a_project_inside_is_open_there() {
+        let w = with_an_inner_one();
+        add_worktree(&w, ".git", "x", "trees/x");
+        let hook = "nested/.git/hooks/post-merge";
+        w.run("r1", |w| {
+            w.write(hook, "x");
+            w.write(HOOK, "x");
+            w.write("elsewhere/.git/config", CONFIG);
+        });
+        let place = |rel: &str| w.project.join(rel);
+        let nested = open_inside(&w, "nested").expect("open");
+        assert_eq!(nested.entries, [path_key(&place(hook))].into());
+        assert!(nested.has(&place(hook)) && !nested.has(&place(HOOK)));
+        assert!(!nested.has_a_config(&[place("nested/.git/config")]));
+        let worktree = open_inside(&w, "trees/x").expect("open");
+        assert_eq!(worktree.entries, [path_key(&place(HOOK))].into());
+        assert!(worktree.has(&place(HOOK)));
+        let of_nested = Record::folder(&w.root(), &place("nested"));
+        assert!(!of_nested.exists(), "it changes nothing");
+
+        w.run("r2", |w| w.write("nested/.git/config", OTHER_CONFIG));
+        assert!(open_inside(&w, "nested").expect("open").has_a_config(&[]));
+        assert!(!open_inside(&w, "trees/x").expect("open").has_a_config(&[]));
+        w.accept("r2");
+        assert!(open_inside(&w, "nested").expect("open").is_empty());
+    }
+
+    #[test]
+    fn a_config_a_run_left_open_counts_inside_only_where_it_is_read() {
+        let w = with_an_inner_one();
+        w.write("shared.cfg", CONFIG);
+        w.write(
+            ".git/config",
+            &format!("{CONFIG}[include]\n\tpath = ../shared.cfg\n"),
+        );
+        w.run("r1", |w| w.write("shared.cfg", OTHER_CONFIG));
+        assert_eq!(w.open(), ["include:shared.cfg"]);
+        let open = open_inside(&w, "nested").expect("open");
+        assert!(!open.is_empty());
+        let own = w.project.join("nested/.git/config");
+        assert!(!open.has_a_config(std::slice::from_ref(&own)));
+        let read = w.project.join("nested/../shared.cfg");
+        assert!(open.has_a_config(&[own, read]));
+    }
+
+    #[test]
+    fn what_is_open_inside_is_not_known_without_the_record_around() {
+        let w = with_an_inner_one();
+        w.run("r1", |_| {});
+        assert!(open_inside(&w, "nested").expect("open").is_empty());
+        fs::write(w.record(), "{").expect("a record that cannot be used");
+        assert!(open_inside(&w, "nested").is_err());
+    }
+
+    const INNER_ALTERNATES: &str = "nested/.git/objects/info/alternates";
+
+    /// [`World`] with a repository in `nested`.
+    fn with_an_inner_one() -> World {
+        let w = World::new();
+        lay_out(&w, "nested/.git");
+        w
+    }
+
+    #[test]
+    fn a_lead_a_run_leaves_in_a_repository_inside_stays_refused_until_it_is_gone() {
+        let w = with_an_inner_one();
+        w.begin("r1");
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+        w.write(INNER_ALTERNATES, "/x\n");
+        assert_eq!(refused_in(&w, "nested"), [ALTERNATES], "while it is open");
+        w.settle("r1");
+        assert_eq!(refused_in(&w, "nested"), [ALTERNATES]);
+        assert!(!w.accept("r1").is_empty());
+        assert_eq!(w.open(), [""; 0]);
+        assert_eq!(refused_in(&w, "nested"), [ALTERNATES], "after the flag");
+        w.run("r2", |_| {});
+        w.accept("r2");
+        assert_eq!(refused_in(&w, "nested"), [ALTERNATES], "after another run");
+        w.remove(INNER_ALTERNATES);
+        w.run("r3", |_| {});
+        // Then it is the owner's.
+        w.write(INNER_ALTERNATES, "/x\n");
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+        w.run("r4", |_| {});
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+    }
+
+    #[test]
+    fn without_a_usable_record_the_baselines_say_what_a_repository_inside_had() {
+        let w = with_an_inner_one();
+        w.write(INNER_ALTERNATES, "/x\n");
+        let left = ".git/refs/heads/x";
+        w.run("r1", |w| link(w, "/x", &format!("nested/{left}")));
+        fs::write(w.record(), "{").expect("a record that cannot be used");
+        assert_eq!(refused_in(&w, "nested"), [left]);
+        assert!(w.begin("r2").unusable.is_some());
+        assert_eq!(refused_in(&w, "nested"), [left], "a new record");
+        w.settle("r2");
+        assert_eq!(refused_in(&w, "nested"), [left]);
+        w.accept("r2");
+        assert_eq!(refused_in(&w, "nested"), [left]);
+    }
+
+    #[test]
+    fn worktrees_made_while_a_run_is_open_are_ordinary() {
+        for is_usable in [true, false] {
+            let w = World::new();
+            w.begin("r1");
+            if !is_usable {
+                fs::write(w.record(), "{").expect("a record that cannot be used");
+            }
+            add_worktree(&w, ".git", "in", "trees/in");
+            add_worktree(&w, ".git", "beside", "../beside");
+            let is_silent = |when: &str| {
+                for worktree in ["trees/in", "../beside"] {
+                    assert_eq!(refused_in(&w, worktree), [""; 0], "{when}: {worktree}");
+                }
+            };
+            is_silent("while it is open");
+            w.settle("r1");
+            is_silent("after it");
+            // Below what a record made anew has open.
+            add_worktree(&w, ".git", "later", "trees/later");
+            assert_eq!(refused_in(&w, "trees/later"), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_worktree_of_a_repository_that_a_run_made_is_ordinary() {
+        let w = World::new();
+        w.run("r1", |w| lay_out(w, "new/.git"));
+        assert!(w.open().contains(&"new/.git".to_owned()));
+        add_worktree(&w, "new/.git", "x", "trees/x");
+        assert_eq!(refused_in(&w, "trees/x"), [""; 0]);
+        // Nobody can say whether what is new in it was there before.
+        w.write("new/.git/objects/info/alternates", "/x\n");
+        assert_eq!(refused_in(&w, "new"), [ALTERNATES]);
+        w.accept("r1");
+        assert_eq!(refused_in(&w, "new"), [""; 0]);
+    }
+
+    #[test]
+    fn what_a_walk_that_a_run_cut_short_does_not_show_is_not_known() {
+        let w = with_an_inner_one();
+        let mut known = Known::new(snapshot(&w.project));
+        for n in 0..50 {
+            w.write(&format!("a/f{n}"), "");
+        }
+        w.write(INNER_ALTERNATES, "/x\n");
+        let cut = snapshot_with_limit(&w.project, 20);
+        assert!(!known.cannot_see(INNER_ALTERNATES, &cut), "as at launch");
+        known.advance(&cut, &w.project, true);
+        assert!(known.cannot_see(INNER_ALTERNATES, &cut));
+        let whole = snapshot(&w.project);
+        assert!(!known.cannot_see(INNER_ALTERNATES, &whole));
+    }
+
+    #[test]
+    fn a_git_directory_moved_to_the_submodules_of_the_project_is_ordinary() {
+        let w = with_an_inner_one();
+        w.begin("r1");
+        fs::create_dir(w.project.join(".git/modules")).expect("folder");
+        let own = w.project.join(".git/modules/nested");
+        fs::rename(w.project.join("nested/.git"), own).expect("move");
+        w.write("nested/.git", "gitdir: ../.git/modules/nested\n");
+        let config = |to: &str| format!("{CONFIG}\tworktree = {to}\n");
+        w.write(".git/modules/nested/config", &config("../../../nested"));
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+        w.settle("r1");
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+
+        let w = with_an_inner_one();
+        w.run("r1", |w| {
+            lay_out(w, "store/x");
+            fs::remove_dir_all(w.project.join("nested/.git")).expect("remove");
+            w.write("nested/.git", "gitdir: ../store/x\n");
+        });
+        assert_eq!(refused_in(&w, "nested"), [".git"], "any other pointer");
+    }
+
+    #[test]
+    fn a_link_on_the_way_through_the_project_around_is_asked_about() {
+        let w = World::new();
+        lay_out(&w, "store/x");
+        w.write("nested/.git", "gitdir: ../store/x\n");
+        w.run("r1", |_| {});
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+        w.run("r2", |w| {
+            fs::rename(w.project.join("store"), w.project.join("../kept")).expect("move");
+            link(w, "../kept", "store");
+        });
+        let store = path_key(&w.project.join("store"));
+        assert_eq!(refused_in(&w, "nested"), [store]);
+    }
+
+    #[test]
+    fn a_repository_that_takes_objects_from_the_project_around_it_asks_about_these() {
+        let w = with_an_inner_one();
+        fs::create_dir_all(w.project.join(".git/objects/info")).expect("folder");
+        w.write(INNER_ALTERNATES, "../../../.git/objects\n");
+        w.run("r1", |_| {});
+        assert_eq!(refused_in(&w, "nested"), [""; 0]);
+        w.run("r2", |w| w.write(ALTERNATES, "/x\n"));
+        let theirs = path_key(&w.project.join(ALTERNATES));
+        assert_eq!(refused_in(&w, "nested"), [theirs]);
+        w.accept("r2");
+        assert_eq!(refused(&w), [ALTERNATES]);
+        assert_eq!(refused_in(&w, "nested").len(), 1);
+    }
+
+    #[test]
+    fn a_folder_without_a_record_is_no_project_around() {
+        let w = with_an_inner_one();
+        w.write(INNER_ALTERNATES, "/x\n");
+        let nested = w.project.join("nested");
+        assert_eq!(around(&w.root(), &nested), [""; 0].map(PathBuf::from));
+        let accepted = accepted_in(&w.root(), &nested, &[]);
+        assert_eq!(accepted, Accepted::Everything);
+        assert_eq!(live_beside(&w.root(), &nested, None), None);
+        assert!(!w.root().exists(), "a reader creates nothing");
+        // Runs of the inner project are none of the project around it.
+        begin(&w.root(), &nested, "n1");
+        assert_eq!(around(&w.root(), &nested), [""; 0].map(PathBuf::from));
+        // A launch that could not write the record left a note.
+        fs::create_dir_all(w.state_dir("r1")).expect("state folder");
+        assert_eq!(around(&w.root(), &nested), [""; 0].map(PathBuf::from));
+        fs::write(w.state_dir("r1").join(UNLISTED_FILE), "").expect("note");
+        assert_eq!(around(&w.root(), &nested), [w.project.as_path()]);
+    }
+
+    #[test]
+    fn a_run_of_the_project_around_counts_as_live() {
+        let w = with_an_inner_one();
+        let nested = w.project.join("nested");
+        w.begin("r1");
+        let lock = w.hold("r1");
+        let named = format!("r1 of {}", w.project.display());
+        // The id is another run's there.
+        for except in [None, Some("r1")] {
+            let live = live_beside(&w.root(), &nested, except);
+            assert_eq!(live.as_deref(), Some(named.as_str()));
+        }
+        drop(lock);
+        assert_eq!(live_beside(&w.root(), &nested, None), None);
+    }
+
+    #[test]
+    fn a_run_that_moved_its_folder_away_is_at_work_while_its_launcher_is() {
+        let w = with_an_inner_one();
+        let nested = w.project.join("nested");
+        let at_work = hold_at_work(&w.root(), &w.project, "r1").expect("lock");
+        w.begin("r1");
+        assert!(!w.project.join(DRIVERS_REL).exists());
+        let beside = |project: &Path, except| live_beside(&w.root(), project, except);
+        assert_eq!(beside(&w.project, None).as_deref(), Some("r1"));
+        let named = format!("r1 of {}", w.project.display());
+        assert_eq!(beside(&nested, None), Some(named));
+        assert_eq!(beside(&w.project, Some("r1")), None);
+
+        w.begin("r2");
+        assert!(w.known().runs.contains("r1"), "it was not compared");
+        // Without a record every run is asked about.
+        fs::remove_file(w.record()).expect("remove");
+        assert_eq!(beside(&w.project, Some("r2")).as_deref(), Some("r1"));
+
+        drop(at_work);
+        let lock = run_lock_path(&w.state_dir("r1"));
+        assert_eq!(probe_after_release(&lock), LockProbe::Free);
+        assert_eq!(
+            beside(&w.project, None),
+            None,
+            "the folder of a run may be gone"
+        );
+        assert_eq!(beside(&nested, None), None);
+
+        fs::remove_file(&lock).expect("remove");
+        fs::create_dir(&lock).expect("folder");
+        assert_eq!(beside(&w.project, None).as_deref(), Some("r1"), "not known");
+    }
+
     #[test]
     fn a_project_without_runs_may_have_everything() {
         let w = World::new();
         w.write(ALTERNATES, "/x\n");
-        assert_eq!(accepted_in(&w.root(), &w.project), Accepted::Everything);
+        assert_eq!(
+            accepted_in(&w.root(), &w.project, &[]),
+            Accepted::Everything
+        );
         assert!(!w.root().exists(), "a reader creates nothing");
         w.begin("r1");
         assert_eq!(refused(&w), [""; 0]);

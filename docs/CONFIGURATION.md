@@ -581,7 +581,7 @@ that folder, because a hook may use them. When the folder is named `_`, as husky
 above it is compared too. A hook does not run
 
 - when it is new or changed since then, or the planted-file check had an open finding for it at
-  that time, because a driver run left it so,
+  that time, because a driver run of the project or of one around it left it so,
 - when the landed commits add, change or remove it, a link it is reached by, or a file its folder
   has besides hooks,
 - when its text names another hook that does not run, or
@@ -595,7 +595,7 @@ each hook that a fast-forward starts and that did not run (`post-merge`, `post-i
 `reference-transaction`, `pre-auto-gc`), with the reason. Look at it, and run it yourself if you
 want what it does. A hook that a driver run left behind starts again after you accepted it with
 `gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any finished driver run of the
-project; that counts for one-off runs started afterwards (see
+project, or of the project around it when that one left it; that counts for one-off runs started afterwards (see
 [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#planted-file-guard)). The other hooks run: git then gets a
 folder in the run dir with one small script for each of them that starts the original by its own path. The folder is removed after the
 merge, or an hour later when a hook was left running.
@@ -643,7 +643,7 @@ push goes on. It refuses a live run, a run without a recorded head or commits, a
 read, git data of the project or the clone that is not its own (see
 [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), a project without a pinned push URL and a
 credential. When it takes the work from your project's own branch, it also refuses while a driver run is
-or may be at work there, and prints the command to repeat. The scan covers the files of the head and every commit the remote does not have yet, your own
+or may be at work there or in a project around it, and prints the command to repeat. The scan covers the files of the head and every commit the remote does not have yet, your own
 included, so a credential that a later commit removed still refuses the push, until the
 run's branch is rewritten. The remote is asked for its branches and tags first; when it
 does not answer, nothing is pushed. Objects over 1 MiB and what comes after 64 MiB are not

@@ -7,7 +7,8 @@
 //! Whatever cannot be proved does not start; the landing goes on and names it.
 //!
 //! What a driver run left changed is not the project's own until the owner accepts it
-//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is.
+//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is. That
+//! holds for a run of a project around this one, too.
 //!
 //! * [`ForMerge`] is for the fast-forward of the checkout, the user's own git. While every
 //!   hook is proved that merge runs as the user would run it, except that it stashes nothing
@@ -18,13 +19,13 @@
 //!   start no hook of the hooks folder, and of the git config's only those that are proved.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ use crate::launcher::config_dir::driver_root;
 use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::own_git::{own_project_data, OwnGitData};
 use crate::launcher::push::planted::across_runs::{open_in, Open};
-use crate::launcher::push::planted::{hex, open_regular, path_key};
+use crate::launcher::push::planted::{hex, open_regular, path_key, way_to};
 use crate::launcher::push::{self, GitRun};
 
 /// The hooks the project had when the run was started, in the run dir.
@@ -95,7 +96,6 @@ const HUSKY_FOLDER: &str = "_";
 const MAX_FILES: usize = 1000;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
-const MAX_LINKS: usize = 40;
 
 /// The longest name or reason in a message.
 const MAX_SHOWN: usize = 300;
@@ -186,7 +186,7 @@ pub fn record(project: &Path, run_dir: &Path, driver_root: &Path) -> io::Result<
     let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
     let mut now = Now::look(&project);
     match open_in(driver_root, &project, &id) {
-        Ok(open) if open.has_a_config() => now
+        Ok(open) if open.has_a_config(&now.configs) => now
             .hooks
             .forget("the planted-file check had an open finding for a git config of the project"),
         Ok(open) => now.leave_out(&open),
@@ -534,46 +534,6 @@ fn hooks_named_in(path: &Path) -> Vec<&'static str> {
     let mut named = HOOKS.to_vec();
     named.retain(|name| text.contains(name));
     named
-}
-
-/// Every link on the way to what `path`, which is absolute, leads to, and at last that place
-/// itself. No link is in the folders above any of them.
-fn way_to(path: &Path) -> Vec<PathBuf> {
-    let mut way = Vec::new();
-    let mut at = PathBuf::from("/");
-    let mut rest: VecDeque<OsString> = parts(path);
-    while let Some(part) = rest.pop_front() {
-        match part.as_bytes() {
-            b"/" => at = PathBuf::from("/"),
-            b"." => {}
-            b".." => {
-                at.pop();
-            }
-            _ => {
-                at.push(&part);
-                let Ok(target) = fs::read_link(&at) else {
-                    continue;
-                };
-                way.push(at.clone());
-                if way.len() > MAX_LINKS {
-                    return way;
-                }
-                at.pop();
-                let mut target = parts(&target);
-                target.append(&mut rest);
-                rest = target;
-            }
-        }
-    }
-    way.push(at);
-    way
-}
-
-fn parts(path: &Path) -> VecDeque<OsString> {
-    path.components()
-        .map(Component::as_os_str)
-        .map(OsStr::to_owned)
-        .collect()
 }
 
 /// Where `path` leads to, also when nothing is there.
@@ -1297,7 +1257,8 @@ const OF_THE_CHECK: &str = "the planted-file";
 /// How the owner accepts what the check has open.
 const HOW_TO_ACCEPT: &str = "a driver run may have left this behind; after you looked at it, \
     accept it with `gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any \
-    finished driver run of the project; it counts for one-off runs that are started afterwards";
+    finished driver run of the project, or of the project around it when that one left it; it \
+    counts for one-off runs that are started afterwards";
 
 /// The lines a landing's message has about the hooks that did not run.
 pub(super) fn message(not_run: &[String]) -> Vec<String> {
