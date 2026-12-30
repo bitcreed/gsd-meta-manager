@@ -999,6 +999,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         url: &url,
         source: &source,
         may_complete_itself,
+        upload_pack: None,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -1176,6 +1177,11 @@ pub(crate) struct TipPush<'a> {
     /// both reads of it, the lookup of the branch and the fetch, then start nothing there
     /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
     pub may_complete_itself: bool,
+    /// The option of both reads when the source is a clone the launcher made
+    /// ([`agent_clone::upload_pack_of_clone`]). A checkout has none: where its history is cut
+    /// is for its own `shallow` file to say. A cut there can only hide commits, and those are
+    /// not sent either.
+    pub upload_pack: Option<&'a OsStr>,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
     /// `refs/gsdmm/<run-id>`: the mirror ref the tip is fetched into.
@@ -1467,12 +1473,12 @@ fn read_of_the_checkout(
 ) -> Vec<OsString> {
     let mut args = vec!["--git-dir".into(), req.mirror.as_os_str().to_owned()];
     args.extend(os(command));
-    let upload_pack = if req.may_complete_itself {
-        UPLOAD_PACK_OF_PROJECT
-    } else {
-        agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL
+    let upload_pack = match req.upload_pack {
+        Some(option) => option,
+        None if req.may_complete_itself => OsStr::new(UPLOAD_PACK_OF_PROJECT),
+        None => OsStr::new(agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL),
     };
-    args.push(upload_pack.into());
+    args.push(upload_pack.to_owned());
     args.push(source.git_dir.as_os_str().to_owned());
     args.push(what.into());
     args
@@ -1487,13 +1493,18 @@ fn lookup_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
 
 /// The arguments of the fetch in [`fetch_tip`].
 fn fetch_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
-    let command = [
+    let mut command = vec![
         "fetch",
         "--quiet",
         "--no-tags",
         "--no-recurse-submodules",
         "--update-shallow",
     ];
+    // The mirror then has the cuts of the source, and none that is left from an earlier push.
+    // In a whole mirror this would be an error.
+    if req.mirror.join("shallow").exists() {
+        command.push("--unshallow");
+    }
     let refspec = format!("+refs/heads/{}:{}", req.branch, req.private_ref);
     read_of_the_checkout(req, source, &command, refspec)
 }
@@ -2172,6 +2183,7 @@ mod tests {
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
                 source: &|| self.source(),
                 may_complete_itself: false,
+                upload_pack: None,
                 branch,
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,
@@ -2385,6 +2397,7 @@ mod tests {
                 url: "file:///nowhere",
                 source: &|| Ok(source.clone()),
                 may_complete_itself,
+                upload_pack: None,
                 branch: "main",
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,

@@ -53,7 +53,7 @@ use crate::error::LockError;
 use crate::launch_target::shell_word;
 use crate::launcher::process::{run_undisturbed, Undisturbed};
 use crate::launcher::push::agent_clone::{
-    adopt_clone, has_record, own_clone_data, UPLOAD_PACK_WITHOUT_PROTOCOL,
+    adopt_clone, has_record, own_clone_data, upload_pack_of_clone,
 };
 use crate::launcher::push::own_git::{own_project_data, UPLOAD_PACK_OF_PROJECT};
 use crate::launcher::push::planted::across_runs;
@@ -669,11 +669,13 @@ pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, Strin
 /// the last arguments before the refspec. Every fetch from such a clone takes them from here.
 ///
 /// A fetch starts a git in its source, which reads the configuration there. With the option
-/// that git has no transport, so it starts nothing the clone names. It would follow a `.git`
-/// that leads to another repository, so the git data has to be the clone's own.
+/// that git has no transport, so it starts nothing the clone names, and it takes the cuts in
+/// the clone's history from the launcher's record. It would follow a `.git` that leads to
+/// another repository, so the git data has to be the clone's own.
 pub(crate) fn from_agent_clone(clone: &Path) -> Result<[OsString; 2], String> {
     let own = own_clone_data(clone).map_err(not_readable)?;
-    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), own.git_dir.into()])
+    let option = upload_pack_of_clone(&own.root).map_err(not_readable)?;
+    Ok([option, own.git_dir.into()])
 }
 
 /// Give the existing `clone` of a run a record of what leads out of its git data, unless it
@@ -2491,6 +2493,10 @@ fn push_locked(
             own_project_data(driver_root, project).map_err(NotServed::git_data)
         }
     };
+    let upload_pack = match &source {
+        RunSource::Clone(clone) => Some(upload_pack_of_clone(clone).map_err(not_readable)?),
+        RunSource::Tracked => None,
+    };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
     let scan_dir = mirror
@@ -2502,6 +2508,7 @@ fn push_locked(
         url: &url,
         source: &own_git,
         may_complete_itself: false,
+        upload_pack: upload_pack.as_deref(),
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,

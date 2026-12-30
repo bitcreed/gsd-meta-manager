@@ -1924,6 +1924,32 @@ fn a_shallow_clone_the_remote_does_not_take_is_named_with_the_way_out() {
 }
 
 #[test]
+fn a_cut_that_is_gone_does_not_stop_later_pushes() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let first = "echo first > first.txt\ngit add first.txt\ngit commit --quiet -m first";
+    let cut = "git commit --quiet -m \"driver work\"\ngit rev-parse HEAD > .git/shallow";
+    let scenario = working_scenario(first).replace("git commit --quiet -m \"driver work\"", cut);
+    fx.write_scenario(&scenario);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let shallow = fx.project().join(".git/shallow");
+    assert!(shallow.is_file(), "{}", stderr(&launched));
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    assert_eq!(origin.refs(), "", "the remote does not take it");
+
+    fs::remove_file(&shallow).expect("the cut");
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(0), "{}", stderr(&push));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch(RUN_BRANCH).as_deref(), Some(tip.as_str()));
+    let count = git(&origin.path, &["rev-list", "--count", RUN_BRANCH]);
+    assert_eq!(count, "3");
+}
+
+#[test]
 fn a_branch_deleted_on_the_remote_is_sent_again() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");

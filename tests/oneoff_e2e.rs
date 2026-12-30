@@ -5755,3 +5755,115 @@ fn a_run_is_not_tracked_through_a_symbolic_ref() {
     let branches = git_text(fx.project(), &["for-each-ref", "--format=%(refname)"]);
     assert_eq!(branches, "refs/heads/main");
 }
+
+#[test]
+fn a_cut_in_the_history_of_a_clone_hides_nothing() {
+    let shallow = "git rev-parse HEAD > .git/shallow\n";
+    let graft = "mkdir -p .git/info\ngit rev-parse HEAD > .git/info/grafts\n";
+    let commits = COMMITS_AND_REPORTS.replace(
+        "gsd-meta-manager",
+        "for n in 2 3; do echo $n > made-$n.txt; $G add .; $G commit -qm $n; done\n\
+         gsd-meta-manager",
+    );
+    for (row, leaves) in [
+        ("shallow", shallow),
+        ("a graft", graft),
+        ("a commit-graph", ""),
+    ] {
+        let fx = fixture();
+        let origin = with_origin(&fx);
+        let (id, record) = finished_run(&fx, &format!("{commits}{leaves}{ENDS}"));
+        let head = record["head"].as_str().unwrap();
+        let clone = run_dir(&fx, &id).join("work");
+        if leaves.is_empty() {
+            misstate_commit(&clone.join(".git"), head, &[], None);
+        }
+        let count = |dir: &Path, name: &str| git_text(dir, &["rev-list", "--count", name]);
+        assert_eq!(count(&clone, "HEAD"), "1", "the control, {row}");
+
+        assert_eq!(record["commits"], 3, "{row}: {record}");
+        let tracked = format!("refs/heads/gsd-oneoff/{id}");
+        assert_eq!(record["tracked_branch"], tracked, "{row}: {record}");
+        assert_eq!(count(fx.project(), &tracked), "4", "{row}");
+        let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+        assert_eq!(pushed.status.code(), Some(0), "{row}: {pushed:?}");
+        let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+        assert_eq!(count(&origin, &dest), "4", "{row}");
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+        assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+        assert_eq!(count(fx.project(), "main"), "4", "{row}");
+    }
+}
+
+/// Make the project a clone that has only the last of its commits, and return the repository
+/// that has them all.
+fn as_shallow_clone(fx: &Fixture) -> PathBuf {
+    let root = fx.scratch.path();
+    for name in ["one.txt", "two.txt"] {
+        fs::write(fx.project().join(name), name).unwrap();
+        git(fx.project(), &["add", name]);
+        git(fx.project(), &["commit", "-qm", name]);
+    }
+    let project = fx.project().display().to_string();
+    git(root, &["clone", "-q", "--bare", &project, "whole.git"]);
+    let whole = root.join("whole.git");
+    let from = format!("file://{}", whole.display());
+    git(root, &["clone", "-q", "--depth=1", &from, "shallow"]);
+    fs::remove_dir_all(fx.project().join(".git")).unwrap();
+    fs::rename(root.join("shallow/.git"), fx.project().join(".git")).unwrap();
+    git(fx.project(), &["reset", "-q", "--hard"]);
+    assert_eq!(
+        git_text(fx.project(), &["rev-list", "--count", "HEAD"]),
+        "1"
+    );
+    whole
+}
+
+#[test]
+fn a_one_off_in_a_shallow_project_is_landed() {
+    for has_records in [true, false] {
+        let fx = fixture();
+        let whole = as_shallow_clone(&fx);
+        let fx = with_identity(fx);
+        let project = fx.project();
+        let scenario = format!("{COMMITS_AND_REPORTS}{ENDS}");
+        for (row, how) in [("ff", "ff"), ("merge", "merge"), ("made whole", "ff")] {
+            let file = format!("{}.txt", row.replace(' ', "-"));
+            let (id, record) = finished_run(&fx, &scenario.replace("made.txt", &file));
+            assert_eq!(record["commits"], 1, "{row}: {record}");
+            assert!(record["tracked_branch"].is_string(), "{row}: {record}");
+            match row {
+                "merge" => {
+                    fs::write(project.join("owner.txt"), "owner\n").unwrap();
+                    git(project, &["add", "owner.txt"]);
+                    git(project, &["commit", "-qm", "owner"]);
+                }
+                "made whole" => {
+                    let from = whole.display().to_string();
+                    git(project, &["fetch", "-q", "--unshallow", &from, "main"]);
+                    assert!(!project.join(".git/shallow").exists());
+                }
+                _ => {}
+            }
+            // An older clone has none. What the project has says then where it was cut.
+            if !has_records && row != "made whole" {
+                for name in ["own-git.json", "own-shallow"] {
+                    fs::remove_file(run_dir(&fx, &id).join(name)).unwrap();
+                }
+            }
+            let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+            assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+            let said = texts(&merged).to_lowercase();
+            for word in ["shallow", "warning", "history"] {
+                assert!(!said.contains(word), "{row}: {word}: {said}");
+            }
+            let record = status_of_run(&fx, &id)["record"].clone();
+            assert_eq!(record["landed"][0]["how"], how, "{row}: {record}");
+            assert!(
+                !run_dir(&fx, &id).join("work").exists(),
+                "{row}: {merged:?}"
+            );
+        }
+    }
+}

@@ -209,6 +209,19 @@ pub(super) fn alternates_of(root: &Path) -> Result<BTreeSet<String>, String> {
     Ok(walk.leads.into_iter().map(|lead| lead.to).collect())
 }
 
+/// The commits at which the history of the repository at `root` is cut, as its `shallow` file
+/// says.
+pub(super) fn cuts_of(root: &Path, whose: Whose) -> Result<BTreeSet<String>, String> {
+    let root = canonical(root, whose)?;
+    let mut walk = Walk::new(&root, whose);
+    let Some((_, common)) = walk.git_dirs()? else {
+        return Ok(BTreeSet::new());
+    };
+    let text = walk.whole(&common.join("shallow"))?.unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
 fn canonical(root: &Path, whose: Whose) -> Result<PathBuf, String> {
     let what = whose.name();
     fs::canonicalize(root).map_err(|e| format!("could not read the {what}: {e}"))
