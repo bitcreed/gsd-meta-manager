@@ -10,8 +10,10 @@
 //! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is.
 //!
 //! * [`ForMerge`] is for the fast-forward of the checkout, the user's own git. While every
-//!   hook is proved that merge runs as the user would run it. Otherwise git takes its hooks
-//!   from a folder in the run dir, with one script for every hook that may start.
+//!   hook is proved that merge runs as the user would run it, except that it stashes nothing
+//!   and stays out of submodules: a git in there would use settings a run can write. Otherwise
+//!   git takes its hooks from a folder in the run dir, with one script for every hook that may
+//!   start.
 //! * [`git_for_run`] is for the launcher's own git commands that write to the project. They
 //!   start no hook of the hooks folder, and of the git config's only those that are proved.
 

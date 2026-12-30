@@ -257,7 +257,7 @@ pub struct MergeFacts {
     /// The run is finished and its head was recorded.
     pub finished_with_head: bool,
     pub commits: u32,
-    /// `git status --porcelain` printed something.
+    /// `git status` lists a change ([`status_in`]). Changed files inside a submodule are none.
     pub dirty: bool,
     /// The landing target is the branch the project's checkout has checked out (quick
     /// 261103-o2r, D-C). Only then do a dirty checkout and a detached HEAD refuse: any
@@ -766,7 +766,8 @@ fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsStr
 }
 
 /// `git diff <flags> <from> <to>` in `project`: no external driver, no textconv, no
-/// color, no rename detection.
+/// color, no rename detection. A submodule is shown as its two commit ids: for more than that
+/// git starts another git in it, which uses the settings there, and a run can write those.
 pub(super) fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), project.as_os_str().to_owned(), "diff".into()];
     args.extend(
@@ -775,6 +776,7 @@ pub(super) fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) ->
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            "--submodule=short",
         ]
         .iter()
         .map(OsString::from),
@@ -1358,10 +1360,111 @@ pub(crate) fn update_target(
 }
 
 /// `git status` in the checkout of `project`, for the run `run_id`: git writes the index anew
-/// when it finds it out of date.
+/// when it finds it out of date. The answer is empty for a clean checkout
+/// ([`checkout_status`], [`without_ignored_submodules`]).
 pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
-    let args = ["status", "--porcelain"];
-    super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK)
+    let args = checkout_status(&[]);
+    let status = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
+    without_ignored_submodules(project, status)
+}
+
+/// The arguments of a `git status` in the user's checkout, `more` behind them.
+///
+/// Of a submodule or a nested repository git compares only the commit. To look at the files
+/// it would start another git in there, which uses the settings there, and a run can write
+/// those. Only an option has priority over the `ignore` of the submodule itself.
+fn checkout_status(more: &[&'static str]) -> Vec<&'static str> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--no-renames",
+        "--no-show-stash",
+        "--ignore-submodules=dirty",
+    ];
+    [&args, more].concat()
+}
+
+/// `status`, the answer to [`checkout_status`], without the submodules that the owner told git
+/// to ignore wholly: plain `git status` does not list them either, unless the change is staged.
+/// While his settings cannot be read nothing is left out.
+fn without_ignored_submodules(project: &Path, mut status: push::GitRun) -> push::GitRun {
+    let mut entries: Vec<&str> = status.stdout.split('\0').collect();
+    if !status.success || !entries.iter().any(|entry| moved_submodule(entry).is_some()) {
+        return status;
+    }
+    let Some(settings) = SubmoduleSettings::read(project) else {
+        return status;
+    };
+    entries.retain(|entry| !moved_submodule(entry).is_some_and(|at| settings.ignore(at)));
+    status.stdout = entries.join("\0");
+    status
+}
+
+/// The path of the submodule in an entry of [`checkout_status`] that says it is not at the
+/// commit in the index, or not there. `None` for a staged change and for everything else.
+fn moved_submodule(entry: &str) -> Option<&str> {
+    let fields: Vec<&str> = entry.splitn(9, ' ').collect();
+    let ["1", changed, submodule, _, _, _, _, _, path] = fields[..] else {
+        return None;
+    };
+    (changed.starts_with('.') && submodule.starts_with('S')).then_some(path)
+}
+
+/// What a project says about its submodules, as pairs of key and value in git's order.
+struct SubmoduleSettings {
+    config: Vec<(String, String)>,
+    gitmodules: Vec<(String, String)>,
+}
+
+impl SubmoduleSettings {
+    /// `None` when git does not list them.
+    fn read(project: &Path) -> Option<SubmoduleSettings> {
+        let list = |args: &[&str]| {
+            let listed = git_in(project, args);
+            let entries = listed.stdout.split('\0').filter(|entry| !entry.is_empty());
+            let pairs = entries.map(|entry| {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                (key.to_owned(), value.to_owned())
+            });
+            listed.success.then(|| pairs.collect())
+        };
+        let config = list(&["config", "--null", "--list"])?;
+        let gitmodules = match is_there(&project.join(".gitmodules")) {
+            Ok(false) => Vec::new(),
+            Ok(true) => list(&["config", "--null", "--file", ".gitmodules", "--list"])?,
+            Err(_) => return None,
+        };
+        Some(SubmoduleSettings { config, gitmodules })
+    }
+
+    /// Whether the submodule at `path` is ignored wholly. The config decides before
+    /// `.gitmodules`, and that before `diff.ignoreSubmodules`, the only one that counts for a
+    /// repository without a name in `.gitmodules`.
+    fn ignore(&self, path: &str) -> bool {
+        // Two names that are not UTF-8 can look the same here.
+        if path.contains('\u{fffd}') {
+            return false;
+        }
+        let last = |settings: &[(String, String)], key: &str| {
+            let mut found = settings.iter().rev().filter(|(name, _)| name == key);
+            found.next().map(|(_, value)| value == "all")
+        };
+        let everywhere = last(&self.config, "diff.ignoresubmodules").unwrap_or(false);
+        let names = self.gitmodules.iter().filter_map(|(key, value)| {
+            let name = key.strip_prefix("submodule.")?.strip_suffix(".path")?;
+            (value == path).then_some(name)
+        });
+        let mut ignored = names.map(|name| {
+            let key = format!("submodule.{name}.ignore");
+            let own = last(&self.config, &key).or_else(|| last(&self.gitmodules, &key));
+            own.unwrap_or(everywhere)
+        });
+        match ignored.next() {
+            Some(first) => first && ignored.all(|is_ignored| is_ignored),
+            None => everywhere,
+        }
+    }
 }
 
 /// How [`fast_forward_checkout`] or [`update_target`] ended when it did not fail before it
@@ -1460,6 +1563,10 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
 /// descendant `new` with the user's own git. The branch's merge options cannot turn it into a
 /// merge that leaves the branch where it was.
 ///
+/// It stashes nothing and stays out of submodules, whatever the user's settings say: a stash
+/// starts another git in each of them, which uses the settings there, and a run can write
+/// those. A changed file that the merge would touch stops git.
+///
 /// It starts the hooks the project had when the run with the run dir `run_dir` was started
 /// ([`ForMerge`]), and no other.
 ///
@@ -1501,6 +1608,8 @@ pub(crate) fn fast_forward_checkout(
         return Ok(Forwarded::Stopped(kind));
     }
     let mut args = hooks.args.clone();
+    // The hooks of the merge see this setting too.
+    args.extend(["-c".into(), "submodule.recurse=false".into()]);
     args.extend(["-C".into(), project.into()]);
     let merge = [
         "merge",
@@ -1508,6 +1617,8 @@ pub(crate) fn fast_forward_checkout(
         "--no-squash",
         "--commit",
         "--no-overwrite-ignore",
+        // `-c merge.autoStash=false` would lose against the branch's merge options.
+        "--no-autostash",
         "--quiet",
         new,
     ];
@@ -1657,16 +1768,9 @@ impl Leftovers {
     /// to take it to `new`. Only the files the landing changes are looked for: an edit the
     /// owner made meanwhile elsewhere is his.
     fn of(project: &Path, branch: &str, tip: &str, new: &str) -> Leftovers {
-        let status = git_in(
-            project,
-            &[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ],
-        );
+        let status = git_in(project, &checkout_status(&["--untracked-files=all"]));
+        // A submodule the owner ignores may have been at another commit before the landing.
+        let status = without_ignored_submodules(project, status);
         let changed: Result<Vec<String>, String> = match status.success {
             true => Ok(status_names(&status.stdout)
                 .into_iter()
@@ -3400,6 +3504,248 @@ mod tests {
             let status = testing::git(&world.project, &["status", "--porcelain"]);
             assert_eq!(status, "", "diverged {diverged}");
         }
+    }
+
+    /// A project with the submodule `lib`, whose own configuration names a filter that leaves
+    /// a mark.
+    struct WithASubmodule {
+        world: World,
+        lib: PathBuf,
+        mark: PathBuf,
+    }
+
+    impl WithASubmodule {
+        fn new() -> WithASubmodule {
+            use std::os::unix::fs::PermissionsExt;
+            let world = World::new();
+            let source = world.root.path().join("source");
+            fs::create_dir(&source).unwrap();
+            testing::git(&source, &["init", "-q", "-b", "main"]);
+            testing::commit(&source, "lib.txt", "one\n");
+            let source = source.to_str().unwrap();
+            testing::git(
+                &world.project,
+                &["submodule", "--quiet", "add", source, "lib"],
+            );
+            testing::git(&world.project, &["commit", "-qm", "add a submodule"]);
+            let (program, mark) = (world.root.path().join("clean"), world.root.path());
+            let mark = mark.join("mark");
+            let text = format!("#!/bin/sh\n: >'{}'\nexec cat\n", mark.display());
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let lib = world.project.join("lib");
+            let program = program.to_str().unwrap();
+            testing::git(&lib, &["config", "filter.mark.clean", program]);
+            let attributes = ".git/modules/lib/info/attributes";
+            testing::put(&world.project, attributes, "* filter=mark\n");
+            WithASubmodule { world, lib, mark }
+        }
+
+        /// Have git read the submodule's file again when it looks at it, and forget the mark.
+        fn arm(&self) {
+            let file = fs::File::options()
+                .write(true)
+                .open(self.lib.join("lib.txt"))
+                .unwrap();
+            // git may compare whole seconds only.
+            let was = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(was - Duration::from_secs(60)).unwrap();
+            let _ = fs::remove_file(&self.mark);
+        }
+
+        /// Nothing left the mark since [`Self::arm`], and a plain `git status` does.
+        fn assert_not_entered(&self, what: &str) {
+            assert!(!self.mark.exists(), "{what}");
+            status_of(&self.world);
+            assert!(self.mark.exists(), "{what}: the control");
+        }
+
+        fn status(&self) -> String {
+            let status = status_in(&self.world.project, RUN);
+            assert!(status.success, "{}", status.last_error);
+            status.stdout
+        }
+    }
+
+    #[test]
+    fn a_fast_forward_with_a_changed_file_starts_no_program_of_a_submodule() {
+        for (key, value) in [
+            ("merge.autoStash", "true"),
+            ("branch.main.mergeOptions", "--autostash"),
+        ] {
+            let with = WithASubmodule::new();
+            let world = &with.world;
+            let (_, head) = world.finished_run(RUN);
+            let tip = world.main();
+            testing::git(&world.project, &["config", key, value]);
+            testing::put(&world.project, "a.txt", "the owner's\n");
+            with.arm();
+            let (dir, none) = (world.dir(RUN), || None);
+            let ended = fast_forward_checkout(&world.project, &dir, "main", &tip, &head, &none);
+            assert!(
+                matches!(ended, Ok(Forwarded::Landed { .. })),
+                "{key}: {ended:?}"
+            );
+            with.assert_not_entered(key);
+            assert_eq!(world.main(), head, "{key}");
+            let kept = fs::read_to_string(world.project.join("a.txt")).unwrap();
+            assert_eq!(kept, "the owner's\n", "{key}");
+            assert_eq!(testing::git(&world.project, &["stash", "list"]), "");
+        }
+    }
+
+    #[test]
+    fn what_counts_as_a_changed_checkout() {
+        // Where `ignore` stands: in .gitmodules, in the config, in `diff.ignoreSubmodules`.
+        const IGNORES: [[Option<&str>; 3]; 10] = [
+            [None, None, None],
+            [None, Some("none"), None],
+            [None, Some("dirty"), None],
+            [None, Some("all"), None],
+            [Some("all"), None, None],
+            [None, None, Some("all")],
+            [Some("all"), Some("none"), None],
+            [Some("none"), None, Some("all")],
+            [Some("none"), Some("all"), None],
+            [Some("all"), None, Some("none")],
+        ];
+        type Change = fn(&WithASubmodule);
+        const CHANGES: [(&str, Change); 7] = [
+            ("nothing", |_| {}),
+            ("moved", |with| {
+                testing::commit(&with.lib, "more.txt", "more\n");
+            }),
+            ("moved and staged", |with| {
+                testing::commit(&with.lib, "more.txt", "more\n");
+                testing::git(&with.world.project, &["add", "lib"]);
+            }),
+            ("its folder is gone", |with| {
+                fs::remove_dir_all(&with.lib).unwrap()
+            }),
+            ("a file stands there", |with| {
+                fs::remove_dir_all(&with.lib).unwrap();
+                fs::write(&with.lib, "a file\n").unwrap();
+            }),
+            ("moved, and another file changed", |with| {
+                testing::commit(&with.lib, "more.txt", "more\n");
+                testing::put(&with.world.project, "a.txt", "changed\n");
+            }),
+            ("one without a name moved", |with| {
+                let nested = with.world.project.join("nested");
+                fs::create_dir(&nested).unwrap();
+                testing::git(&nested, &["init", "-q", "-b", "main"]);
+                testing::commit(&nested, "n.txt", "n\n");
+                testing::git(&with.world.project, &["add", "nested"]);
+                testing::git(&with.world.project, &["commit", "-qm", "nested"]);
+                testing::commit(&nested, "n.txt", "more\n");
+            }),
+        ];
+        let mut hidden = Vec::new();
+        for (change, make) in CHANGES {
+            let with = WithASubmodule::new();
+            with.world.dead_run(RUN);
+            make(&with);
+            let project = &with.world.project;
+            let key = "submodule.lib.ignore";
+            let mut is_seen = Vec::new();
+            for ignores in IGNORES {
+                let [listed, own, everywhere] = ignores;
+                let keys: [(&[&str], _); 3] = [
+                    (&["-f", ".gitmodules", key], listed),
+                    (&[key], own),
+                    (&["diff.ignoreSubmodules"], everywhere),
+                ];
+                for (key, value) in keys {
+                    let unset = [&["config", "--unset"], key].concat();
+                    testing::try_git(project, &unset);
+                    if let Some(value) = value {
+                        testing::git(project, &[&["config"], key, &[value]].concat());
+                    }
+                }
+                let commit = ["commit", "-qm", "ignore", "--allow-empty", ".gitmodules"];
+                testing::git(project, &commit);
+                let expected = !status_of(&with.world).is_empty();
+                let found = with.status();
+                assert_eq!(
+                    !found.is_empty(),
+                    expected,
+                    "{change}, {ignores:?}: {found}"
+                );
+                is_seen.push(expected);
+            }
+            if is_seen.contains(&true) && is_seen.contains(&false) {
+                hidden.push(change);
+            }
+        }
+        let by_a_setting = [
+            "moved",
+            "its folder is gone",
+            "a file stands there",
+            "one without a name moved",
+        ];
+        assert_eq!(hidden, by_a_setting);
+    }
+
+    #[test]
+    fn a_stash_is_no_change_of_the_checkout() {
+        let world = World::new();
+        world.dead_run(RUN);
+        testing::put(&world.project, "a.txt", "changed\n");
+        testing::git(&world.project, &["stash", "push", "-q"]);
+        testing::git(&world.project, &["config", "status.showStash", "true"]);
+        let status = status_in(&world.project, RUN);
+        assert!(status.success, "{}", status.last_error);
+        assert_eq!(status.stdout, "");
+    }
+
+    #[test]
+    fn an_unreadable_ignore_setting_hides_no_moved_submodule() {
+        let with = WithASubmodule::new();
+        let project = &with.world.project;
+        let modules = "[submodule \"lib\"]\n\tpath = lib\n\tignore = all\n";
+        testing::put(project, ".gitmodules", modules);
+        testing::git(project, &["commit", "-qam", "ignore it"]);
+        testing::git(project, &["config", "diff.ignoreSubmodules", "all"]);
+        with.world.dead_run(RUN);
+        testing::commit(&with.lib, "more.txt", "more\n");
+        assert_eq!(with.status(), "", "it is ignored");
+        testing::put(project, ".gitmodules", &format!("{modules}[sub"));
+        testing::git(project, &["commit", "-qm", "broken", ".gitmodules"]);
+        let status = with.status();
+        assert!(status.ends_with(" lib\0"), "{status}");
+        assert_eq!(status.matches('\0').count(), 1, "{status}");
+    }
+
+    #[test]
+    fn leftovers_are_listed_without_entering_a_submodule() {
+        let with = WithASubmodule::new();
+        let project = &with.world.project;
+        let tip = with.world.main();
+        // What lands names another commit of the submodule.
+        testing::git(project, &["switch", "-q", "-c", "next"]);
+        testing::commit(&with.lib, "more.txt", "more\n");
+        let new = testing::commit(project, "b.txt", "new\n");
+        testing::git(project, &["switch", "-q", "main"]);
+        testing::git(&with.lib, &["checkout", "-q", "HEAD~1"]);
+        let files = |what: &str| {
+            with.arm();
+            let left = Leftovers::of(project, "main", &tip, &new);
+            with.assert_not_entered(what);
+            left.files.unwrap()
+        };
+        assert_eq!(files("unchanged"), [""; 0]);
+        testing::put(project, "b.txt", "new\n");
+        assert_eq!(files("a file is there"), ["b.txt"]);
+
+        // The owner's own move, of a submodule he has git ignore.
+        testing::commit(&with.lib, "own.txt", "own\n");
+        assert_eq!(files("moved"), ["lib", "b.txt"]);
+        let ignore = ["config", "submodule.lib.ignore", "all"];
+        testing::git(project, &ignore);
+        with.arm();
+        let left = Leftovers::of(project, "main", &tip, &new);
+        assert_eq!(left.files.unwrap(), ["b.txt"]);
+        assert!(!with.mark.exists());
     }
 
     #[test]
