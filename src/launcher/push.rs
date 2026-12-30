@@ -70,8 +70,11 @@ use remote::Remote;
 use serde_json::Value;
 
 use super::config_dir::{run_state_dir_in, shell_quote};
-use super::process::{run_bounded_with_stderr, run_capped, run_to_file};
+use super::process::{
+    run_bounded_with_stderr, run_bounded_with_stderr_env, run_capped, run_to_file,
+};
 use super::{scope, LauncherError};
+use crate::bounded_output::BoundedOutput;
 use crate::config::DriverOptIn;
 use crate::driver::lock::ACQUIRE_RETRY_BUDGET;
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe};
@@ -87,7 +90,7 @@ use crate::envelope::scan::{scan_with_external, ScanLimits, ScanReport, SkipCoun
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::RunStatus;
 use crate::state_reader::git_host_dir::HostGitDir;
-use crate::state_reader::git_ops::GIT_HARDENING;
+use crate::state_reader::git_ops::{GIT_HARDENING, GIT_REPO_ENV};
 
 /// The bare mirror's directory name under `<driver-root>/<hash8(project)>/`.
 pub const MIRROR_DIR: &str = "mirror.git";
@@ -441,7 +444,46 @@ fn git_with_env(args: Vec<OsString>, budget: Duration, more_env: &[(&str, &str)]
         Ok(call) => call,
         Err(run) => return run,
     };
-    match run_bounded_with_stderr("git", &call.args, None, &call.env(), budget) {
+    let ended = run_bounded_with_stderr("git", &call.args, None, &call.env(), budget);
+    git_run_of(ended, budget)
+}
+
+/// [`git`] in a sandbox where only the git directories of `own` can be written. A name in them
+/// that leads elsewhere when git writes is refused by the file system, with git's own text.
+/// `own` has to be [contained](OwnGitData::is_contained), and `bwrap` has to work here.
+pub(crate) fn git_writing_only_in(
+    own: &OwnGitData,
+    args: Vec<OsString>,
+    budget: Duration,
+) -> GitRun {
+    let call = match git_call(args, &[]) {
+        Ok(call) => call,
+        Err(run) => return run,
+    };
+    let mut args = writing_only_in(own);
+    args.extend(call.args.iter().cloned());
+    // These variables are taken only from a program named git, and here that is `bwrap`.
+    let ended =
+        run_bounded_with_stderr_env("bwrap", &args, None, GIT_REPO_ENV, &call.env(), budget);
+    git_run_of(ended, budget)
+}
+
+/// The arguments of `bwrap` before those of the git that [`git_writing_only_in`] runs. When its
+/// budget is over only `bwrap` is killed, and git ends with it.
+fn writing_only_in(own: &OwnGitData) -> Vec<OsString> {
+    let mut args = os(&["--ro-bind", "/", "/", "--dev", "/dev"]);
+    let is_inside = own.git_dir.starts_with(&own.common_dir);
+    let git_dir = (!is_inside).then_some(&own.git_dir);
+    for dir in [Some(&own.common_dir), git_dir].into_iter().flatten() {
+        args.extend(["--bind".into(), dir.into(), dir.into()]);
+    }
+    args.extend(os(&["--die-with-parent", "--", "git"]));
+    args
+}
+
+/// What a `git` that was given `budget` came to.
+fn git_run_of(ended: Option<(BoundedOutput, String)>, budget: Duration) -> GitRun {
+    match ended {
         Some((out, line)) => GitRun {
             success: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).trim().to_owned(),
@@ -2417,12 +2459,39 @@ mod tests {
     }
 
     #[test]
+    fn a_confined_git_may_write_in_two_directories_only() {
+        for (git_dir, bound) in [
+            ("/data/common", "--bind /data/common /data/common"),
+            (
+                "/data/common/worktrees/side",
+                "--bind /data/common /data/common",
+            ),
+            (
+                "/data/common-2",
+                "--bind /data/common /data/common --bind /data/common-2 /data/common-2",
+            ),
+        ] {
+            let own = OwnGitData {
+                root: "/project".into(),
+                git_dir: git_dir.into(),
+                common_dir: "/data/common".into(),
+                is_contained: true,
+            };
+            let expected = format!("--ro-bind / / --dev /dev {bound} --die-with-parent -- git");
+            let expected: Vec<&str> = expected.split(' ').collect();
+            assert_eq!(writing_only_in(&own), os(&expected), "{git_dir}");
+        }
+    }
+
+    #[test]
     fn both_reads_of_a_push_ask_no_other_repository() {
         let partial = agent_clone::PartialClone::new();
         let mirror = partial.receiver();
         let source = OwnGitData {
             root: partial.clone.clone(),
             git_dir: partial.clone.join(".git"),
+            common_dir: partial.clone.join(".git"),
+            is_contained: false,
         };
         type Args = fn(&TipPush<'_>, &OwnGitData) -> Vec<OsString>;
         let run = |may_complete_itself: bool, args: Args| {

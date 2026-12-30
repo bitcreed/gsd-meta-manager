@@ -761,7 +761,8 @@ pub(crate) fn track_branch(
     };
     if let Some(existing) = own_branch(project, run_id)? {
         return if existing == head {
-            Ok(reference)
+            // The name may have been read through a link.
+            own_project(project).map(|_| reference)
         } else {
             Err(taken(&existing))
         };
@@ -792,13 +793,16 @@ pub(crate) fn track_branch(
         "",
     ];
     let made = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
+    let not_made = || {
+        let why = push::redact_urls(&made.last_error);
+        format!("could not make the branch {BRANCH_PREFIX}{run_id}: {why}")
+    };
     match ref_commit(project, &reference)? {
-        Some(sha) if sha == head => Ok(reference),
+        // When git failed, the name may have been read through a link in another repository.
+        Some(sha) if sha == head && (made.success || own_project(project).is_ok()) => Ok(reference),
+        Some(sha) if sha == head => Err(not_made()),
         Some(sha) => Err(taken(&sha)),
-        None => Err(format!(
-            "could not make the branch {BRANCH_PREFIX}{run_id}: {}",
-            push::redact_urls(&made.last_error)
-        )),
+        None => Err(not_made()),
     }
 }
 
@@ -1194,23 +1198,33 @@ pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> 
             kind,
         });
     };
-    let worktrees = parse_worktrees(&listed.stdout);
+    let mut worktrees = parse_worktrees(&listed.stdout);
+    // Two questions, because a path may hold a line end.
+    let asked = |which: &str| {
+        let dir = git_in(project, &["rev-parse", which]);
+        if !dir.success || dir.stdout.is_empty() {
+            return Err(format!(
+                "could not find the project's git directory: {}",
+                dir.last_error
+            ));
+        }
+        let dir = project.join(&dir.stdout);
+        fs::canonicalize(&dir).map_err(|e| format!("could not read {}: {e}", dir.display()))
+    };
+    let common = asked("--git-common-dir")?;
+    // The main worktree is the first in the list. git finds its path from that of the git
+    // directory, and names the git directory itself when that is not in the checkout. The
+    // project is the main worktree when it has no git directory of its own beside the common one.
+    if let (true, Some(main)) = (asked("--git-dir")? == common, worktrees.first_mut()) {
+        main.path = own.clone();
+    }
     for worktree in &worktrees {
         if let Some(reference) = &worktree.branch {
             add(reference.clone(), &worktree.path, UseKind::CheckedOut);
         }
     }
 
-    let common = git_in(project, &["rev-parse", "--git-common-dir"]);
-    if !common.success || common.stdout.is_empty() {
-        return Err(format!(
-            "could not find the project's git directory: {}",
-            common.last_error
-        ));
-    }
-    // The main worktree is the first in the list.
     let main = worktrees.first().map_or(project, |w| w.path.as_path());
-    let common = project.join(&common.stdout);
     let mut git_dirs = vec![(common.clone(), main.to_path_buf())];
     let linked = common.join("worktrees");
     let unreadable = |e: std::io::Error| format!("could not read {}: {e}", linked.display());
@@ -1412,6 +1426,10 @@ pub(crate) fn update_target(
             complaint: None,
             hooks_not_run: Vec::new(),
         }),
+        Ok(found) if !updated.success && found.as_deref() == Some(old) => Err(format!(
+            "git did not update the target branch {branch}: {}; nothing changed",
+            push::redact_urls(&updated.last_error)
+        )),
         Ok(_) => Err(moved()),
         Err(why) if updated.success => Ok(Forwarded::Unrecorded(format!(
             "the branch {branch} was updated and has the run's work; only reading it back \
@@ -1421,22 +1439,24 @@ pub(crate) fn update_target(
     }
 }
 
-/// `git status` in the checkout of `project`, for the run `run_id`: git writes the index anew
-/// when it finds it out of date. The answer is empty for a clean checkout
-/// ([`checkout_status`], [`without_ignored_submodules`]).
+/// `git status` in the checkout of `project`, for the run `run_id`. The answer is empty for a
+/// clean checkout ([`checkout_status`], [`without_ignored_submodules`]). It starts the owner's
+/// filters, so git is not kept from writing elsewhere ([`super::hooks::status_for_run`]).
 pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
     let args = checkout_status(&[]);
-    let status = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
+    let status = super::hooks::status_for_run(project, run_id, &args, push::GIT_QUICK);
     without_ignored_submodules(project, status)
 }
 
-/// The arguments of a `git status` in the user's checkout, `more` behind them.
+/// The arguments of a `git status` in the user's checkout, `more` behind them. git leaves the
+/// index as it is, also when that is out of date.
 ///
 /// Of a submodule or a nested repository git compares only the commit. To look at the files
 /// it would start another git in there, which uses the settings there, and a run can write
 /// those. Only an option has priority over the `ignore` of the submodule itself.
 fn checkout_status(more: &[&'static str]) -> Vec<&'static str> {
     let args = [
+        "--no-optional-locks",
         "status",
         "--porcelain=v2",
         "-z",
@@ -3533,6 +3553,69 @@ mod tests {
         }
     }
 
+    /// Move the git directory of the project out of it, as each `layout` has it.
+    fn put_the_git_directory_elsewhere(world: &World, layout: &str) {
+        let around = fs::canonicalize(world.root.path()).unwrap();
+        let (dot_git, place) = (world.project.join(".git"), around.join("git-data"));
+        match layout {
+            "a link" => {
+                fs::rename(&dot_git, &place).unwrap();
+                std::os::unix::fs::symlink(&place, &dot_git).unwrap();
+            }
+            "a separate git directory" => {
+                let place = place.to_str().unwrap();
+                testing::git(&world.project, &["init", "-q", "--separate-git-dir", place]);
+            }
+            _ => {
+                testing::git(&around, &["init", "-q"]);
+                let add = ["submodule", "--quiet", "add", "./project", "project"];
+                testing::git(&around, &add);
+                let absorb = ["submodule", "--quiet", "absorbgitdirs", "project"];
+                testing::git(&around, &absorb);
+            }
+        }
+        let is_a_folder = fs::symlink_metadata(&dot_git).unwrap().is_dir();
+        assert!(!is_a_folder, "{layout}");
+    }
+
+    #[test]
+    fn another_worktree_with_the_branch_is_in_the_way_wherever_the_git_directory_is() {
+        for layout in ["a link", "a separate git directory", "a submodule"] {
+            let world = World::new();
+            testing::commit(&world.project, "b.txt", "two\n");
+            put_the_git_directory_elsewhere(&world, layout);
+            let project = &world.project;
+            let (_, head) = world.finished_run(RUN);
+            let main = world.main();
+
+            stop_in_a_rebase(project);
+            let why = land(&world).expect_err(layout);
+            let held = format!("is held by a rebase in the worktree {};", project.display());
+            assert!(why.contains(&held), "{layout}: {why}");
+            assert_eq!(world.main(), main, "{layout}");
+            testing::git(project, &["rebase", "--abort"]);
+
+            let second = fs::canonicalize(world.root.path()).unwrap().join("second");
+            let path = second.to_str().unwrap();
+            testing::git(project, &["worktree", "add", "-q", "--force", path, "main"]);
+            let why = land(&world).expect_err(layout);
+            let there = format!("is checked out in the worktree {path};");
+            assert!(why.contains(&there), "{layout}: {why}");
+            assert_eq!(world.main(), main, "{layout}");
+            for asked_from in [project, &second] {
+                let uses = branches_in_use(asked_from).unwrap();
+                let own: Vec<&PathBuf> = uses.iter().filter(|u| u.own).map(|u| &u.path).collect();
+                assert_eq!(own, [asked_from], "{layout}: {uses:?}");
+                let of_main = uses.iter().filter(|u| u.reference == "refs/heads/main");
+                assert_eq!(of_main.count(), 2, "{layout}: {uses:?}");
+            }
+
+            testing::git(project, &["worktree", "remove", "--force", path]);
+            land(&world).expect(layout);
+            assert_eq!(world.main(), head, "{layout}");
+        }
+    }
+
     #[test]
     fn a_branch_that_a_rebase_of_another_branch_updates_is_in_use() {
         let world = World::new();
@@ -4309,6 +4392,42 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("revision walk"), "git's words: {why}");
+    }
+
+    #[test]
+    fn a_run_whose_history_did_not_arrive_is_not_tracked() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        testing::commit(&work, "one.txt", "one\n");
+        let head = testing::commit(&work, "two.txt", "two\n");
+        // The clone gives only the last commit, and a fetch of that ends well.
+        let record = push::agent_clone::SHALLOW_RECORD_FILE;
+        fs::write(work.with_file_name(record), format!("{head}\n")).unwrap();
+        let why = track_branch(&world.project, &work, RUN, &head).unwrap_err();
+        assert!(
+            why.contains("did not arrive with its whole history"),
+            "{why}"
+        );
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn the_status_of_the_checkout_writes_nothing() {
+        let world = World::new();
+        world.dead_run(RUN);
+        let file = fs::File::options()
+            .write(true)
+            .open(world.project.join("a.txt"));
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        file.unwrap().set_modified(old).unwrap();
+        let index = || fs::read(world.project.join(".git/index")).unwrap();
+        let before = index();
+        let status = status_in(&world.project, RUN);
+        assert!(status.success, "{}", status.last_error);
+        assert_eq!(status.stdout, "");
+        assert!(index() == before, "the index was written");
+        testing::git(&world.project, &["status"]);
+        assert!(index() != before, "the control");
     }
 
     #[test]

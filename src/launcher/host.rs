@@ -223,9 +223,14 @@ fn probe_overlay() -> bool {
     run_probe("bwrap", &args).is_some_and(|(ok, _)| ok)
 }
 
+/// Whether `bwrap` can start a command in a sandbox here.
+pub(crate) fn bwrap_works() -> bool {
+    SANDBOX_SUPPORTED && run_probe("bwrap", &BWRAP_PROBE_ARGS).is_some_and(|(ok, _)| ok)
+}
+
 fn probe_sandbox_pieces() -> (Vec<String>, bool) {
     let mut missing = Vec::new();
-    let bwrap_runs = run_probe("bwrap", &BWRAP_PROBE_ARGS).is_some_and(|(ok, _)| ok);
+    let bwrap_runs = bwrap_works();
     if !bwrap_runs {
         missing.push(MISSING_BWRAP.to_owned());
     }

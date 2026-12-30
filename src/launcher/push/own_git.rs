@@ -116,6 +116,13 @@ pub(crate) struct OwnGitData {
     pub root: PathBuf,
     /// The git directory, canonical: what a read names as its source.
     pub git_dir: PathBuf,
+    /// The directory with the refs and objects, canonical. Only a linked worktree has another
+    /// one than [`git_dir`](Self::git_dir).
+    pub common_dir: PathBuf,
+    /// Whether git is known to write nowhere but in these two directories: every link in them
+    /// was looked at, and none leads out of both. A link of the owner that does is accepted, and
+    /// git has to write behind it.
+    pub is_contained: bool,
 }
 
 /// Every lead in the git data of the repository at `root`. Without a `.git` there are none.
@@ -198,21 +205,49 @@ pub(crate) fn own_git_data(
     around: &[PathBuf],
 ) -> Result<OwnGitData, String> {
     let root = canonical(root, whose)?;
-    if let Accepted::Only(accepted) = accepted {
-        let leads = leads_with(&root, whose, around)?;
-        if let Some(lead) = leads.difference(accepted).next() {
-            return Err(refusal(lead, whose));
+    let leads = match accepted {
+        Accepted::Everything => None,
+        Accepted::Only(accepted) => {
+            let leads = leads_with(&root, whose, around)?;
+            if let Some(lead) = leads.difference(accepted).next() {
+                return Err(refusal(lead, whose));
+            }
+            Some(leads)
         }
-    }
+    };
     let mut walk = Walk::new(&root, whose);
     let Some((git_dir, common)) = walk.git_dirs()? else {
         let gone = io::Error::from(ErrorKind::NotFound);
         return Err(walk.unreadable(&root.join(".git"), &gone));
     };
-    if matches!(accepted, Accepted::Only(_)) {
+    if leads.is_some() {
         walk.is_taken_by_git(&git_dir, &common)?;
     }
-    Ok(OwnGitData { root, git_dir })
+    let own = [path_key(&git_dir), path_key(&common)];
+    let is_in_own = |place: &str| own.iter().any(|dir| is_in_folder(place, dir));
+    // git writes behind a link of the project or of these directories. One elsewhere is only on
+    // the way to them, and they are bound where they are.
+    let is_contained = leads.is_some_and(|leads| {
+        let mut links = leads.iter().filter(|lead| {
+            lead.kind == LeadKind::Link
+                && (Path::new(&lead.entry).is_relative() || is_in_own(&lead.entry))
+        });
+        links.all(|link| is_in_own(&link.to))
+    });
+    Ok(OwnGitData {
+        root,
+        git_dir,
+        common_dir: common,
+        is_contained,
+    })
+}
+
+/// Whether the place `to` of a [`Lead`] is `folder`, a key of a canonical path, or below it. A
+/// place that is not there is only what the link says, so one with a `..` is nowhere known.
+fn is_in_folder(to: &str, folder: &str) -> bool {
+    let below = to.strip_prefix(folder);
+    below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        && to.split('/').all(|part| part != "..")
 }
 
 /// [`own_git_data`] for the user's checkout, with what its record accepts and those of the
@@ -859,7 +894,6 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     use super::*;
-    use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
 
     const ID: &str = "0123456789012345678901234567890123456789\n";
 
@@ -1152,14 +1186,85 @@ mod tests {
     }
 
     #[test]
+    fn git_data_is_contained_unless_an_accepted_link_leads_out_of_it() {
+        let is_contained = |w: &World| {
+            let own = w.check(w.leads()).expect("accepted");
+            assert_eq!(own.common_dir, own.git_dir);
+            own.is_contained
+        };
+        let w = World::new();
+        assert!(is_contained(&w), "no leads");
+        let everything = own_git_data(&w.project(), Whose::Project, &Accepted::Everything, &[]);
+        assert!(!everything.expect("its own").is_contained, "nobody looked");
+
+        w.write(
+            "p/.git/objects/info/alternates",
+            "../../../other/.git/objects\n",
+        );
+        assert!(is_contained(&w), "git does not write in an alternate");
+        w.link(".git/rr-cache", &w.project().join(".git/info/cache"));
+        assert_eq!(w.leads().len(), 2);
+        assert!(is_contained(&w), "a link to a place inside");
+        symlink("../info/../../x", w.project().join(".git/logs/x")).expect("link");
+        assert!(!is_contained(&w), "a link to nothing");
+
+        for is_link in [false, true] {
+            let w = World::new();
+            let dot_git = w.project().join(".git");
+            fs::rename(&dot_git, w.top().join("data")).expect("move");
+            if is_link {
+                symlink("../data", &dot_git).expect("link");
+            } else {
+                fs::write(&dot_git, "gitdir: ../data\n").expect("write");
+            }
+            assert_eq!(w.leads().len(), 1);
+            assert!(is_contained(&w), "a pointer, a link: {is_link}");
+        }
+
+        for to in ["elsewhere/objects", "p/objects", "p/.git-objects"] {
+            let w = World::new();
+            w.link(".git/objects", &w.top().join(to));
+            assert!(!is_contained(&w), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_link_on_the_way_in_a_folder_around_leaves_git_data_contained() {
+        let w = World::new();
+        let project = w.project();
+        let store = w.top().join("real/store.git");
+        fs::create_dir(w.top().join("real")).expect("folder");
+        fs::rename(project.join(".git"), &store).expect("move");
+        symlink("real", w.top().join("lnk")).expect("link");
+        fs::write(project.join(".git"), "gitdir: ../lnk/store.git\n").expect("write");
+        let around = [w.top()];
+        let is_contained = || {
+            let leads = leads_with(&project, Whose::Project, &around).expect("readable");
+            let on_the_way = |lead: &Lead| lead.entry.ends_with("/lnk");
+            assert!(leads.iter().any(on_the_way), "{leads:?}");
+            let own = own_git_data(&project, Whose::Project, &Accepted::Only(leads), &around);
+            own.expect("accepted").is_contained
+        };
+        assert!(is_contained(), "the link is only on the way");
+        symlink(w.top().join("other/.git/logs"), store.join("logs/x")).expect("link");
+        assert!(
+            !is_contained(),
+            "git writes behind a link of its git directory"
+        );
+    }
+
+    #[test]
     fn a_working_tree_elsewhere_is_no_lead_of_a_clone() {
         let w = World::new();
         w.write("p/.git/config", "[core]\n\tworktree = /\n");
         assert_eq!(leads_of(&w.project(), Whose::Clone), Ok(Leads::new()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pipe_where_git_reads_is_an_error() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+
         for entry in [
             ".git/HEAD",
             ".git/config",

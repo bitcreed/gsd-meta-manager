@@ -1102,8 +1102,7 @@ fn hold_a_driver_run(fx: &Fixture, id: &str) -> gsd_meta_manager::driver::lock::
     use gsd_meta_manager::driver::lock::{acquire_at, run_lock_path};
     let folder = fx.project().join(DRIVER_RUNS_REL).join(id);
     fs::create_dir_all(&folder).unwrap();
-    let exclude = fx.project().join(".git/info/exclude");
-    fs::write(exclude, format!("{DRIVER_RUNS_REL}\n")).unwrap();
+    leave_out_driver_runs(fx);
     acquire_at(&run_lock_path(&folder), id, 1).expect("the lock")
 }
 
@@ -5078,17 +5077,32 @@ fn drive(fx: &Fixture, work: &str) {
     assert_eq!(git_text(fx.project(), &["status", "--porcelain"]), "");
 }
 
-/// [`drive`] without a git of the test afterwards.
-fn drive_and_look_at_nothing(fx: &Fixture, work: &str) {
-    let shared = git_text(fx.project(), &["rev-parse", "--git-common-dir"]);
-    let exclude = fx.project().join(shared).join("info/exclude");
+/// Have git ignore the files of driver runs, in the project's own list.
+fn leave_out_driver_runs(fx: &Fixture) {
+    let exclude = common_dir(fx).join("info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     fs::write(exclude, format!("{DRIVER_RUNS_REL}\n")).unwrap();
+}
+
+/// The common git directory of the project, canonical.
+fn common_dir(fx: &Fixture) -> PathBuf {
+    let shared = git_text(fx.project(), &["rev-parse", "--git-common-dir"]);
+    fs::canonicalize(fx.project().join(shared)).unwrap()
+}
+
+/// [`drive`] without a git of the test afterwards.
+fn drive_and_look_at_nothing(fx: &Fixture, work: &str) {
+    drive_with(fx, &[], work);
+}
+
+/// [`drive_and_look_at_nothing`] with options of the launch.
+fn drive_with(fx: &Fixture, options: &[&str], work: &str) {
+    leave_out_driver_runs(fx);
     fx.write_scenario(&format!(
         "set -e\ndriverctl log start --mode headless --loop-mode loop\n{work}\n\
          touch \"$FAKE_CLAUDE_DIR/driven\"\ndriverctl log end --reason all-done\n{ENDS}"
     ));
-    let launched = fx.launch(&[]);
+    let launched = fx.launch(options);
     assert!(launched.status.success(), "{launched:?}");
     assert!(fx.rec_dir().join("driven").exists(), "{launched:?}");
 }
@@ -5361,9 +5375,15 @@ fn a_task_in_a_reference_clone_is_landed_and_pushed() {
     assert_pushed_and_landed(&fx, &origin, &id);
 }
 
-#[test]
-fn a_task_in_a_linked_worktree_is_landed_and_pushed() {
-    let fx = fixture();
+/// Put the git directory of the project in the scratch folder, where a `.git` file names it.
+fn with_a_separate_git_dir(fx: &Fixture) {
+    let place = fx.scratch.path().join("git-data").display().to_string();
+    git(fx.project(), &["init", "-q", "--separate-git-dir", &place]);
+    assert!(fx.project().join(".git").is_file());
+}
+
+/// Make the project a worktree of a repository in the scratch folder.
+fn as_linked_worktree(fx: &Fixture) {
     let main = fx.scratch.path().join("main");
     fs::create_dir(&main).unwrap();
     for entry in fs::read_dir(fx.project()).unwrap() {
@@ -5373,9 +5393,43 @@ fn a_task_in_a_linked_worktree_is_landed_and_pushed() {
     let project = fx.project().display().to_string();
     git(&main, &["worktree", "add", "-q", "-b", "feature", &project]);
     assert!(fx.project().join(".git").is_file());
+}
+
+#[test]
+fn a_task_in_a_linked_worktree_is_landed_and_pushed() {
+    let fx = fixture();
+    as_linked_worktree(&fx);
     let origin = with_origin(&fx);
     let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
     assert_pushed_and_landed(&fx, &origin, &id);
+}
+
+#[test]
+fn a_task_in_a_project_whose_git_directory_is_elsewhere_is_landed_and_pushed() {
+    for layout in ["a link", "a separate git directory", "a submodule"] {
+        let fx = fixture();
+        let dot_git = fx.project().join(".git");
+        match layout {
+            "a link" => {
+                let place = fx.scratch.path().join("git-data");
+                fs::rename(&dot_git, &place).unwrap();
+                std::os::unix::fs::symlink(&place, &dot_git).unwrap();
+            }
+            "a separate git directory" => with_a_separate_git_dir(&fx),
+            _ => {
+                let modules = fx.scratch.path().join("super/.git/modules");
+                fs::create_dir_all(&modules).unwrap();
+                let place = modules.join("project");
+                let root = fx.project().display().to_string();
+                git(fx.project(), &["config", "core.worktree", &root]);
+                fs::rename(&dot_git, &place).unwrap();
+                fs::write(&dot_git, format!("gitdir: {}\n", place.display())).unwrap();
+            }
+        }
+        let origin = with_origin(&fx);
+        let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+        assert_pushed_and_landed(&fx, &origin, &id);
+    }
 }
 
 #[test]
@@ -6090,4 +6144,290 @@ fn a_task_of_a_partial_clone_is_pushed_after_its_objects_are_fetched() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let pushed = git_text(&origin, &["rev-parse", &dest]);
     assert_eq!(record["head"], pushed.as_str());
+}
+
+// ---------------------------------------------------------------- git beside a driver run
+
+/// The sandbox program of this machine, when it can start here. In the fixture's `PATH` a
+/// stand-in is in front of it.
+fn real_bwrap() -> Option<&'static str> {
+    // As the launcher asks whether it works.
+    let probe = "--unshare-pid --unshare-net --unshare-ipc --unshare-uts --ro-bind / / --dev /dev \
+                 -- true";
+    ["/usr/bin/bwrap", "/bin/bwrap"].into_iter().find(|bwrap| {
+        let out = Command::new(bwrap).args(probe.split(' ')).output();
+        out.is_ok_and(|out| out.status.success())
+    })
+}
+
+/// Behind the arguments of one call in the list of [`git_runs_in_a_real_sandbox`].
+const CALL_ENDS: &str = "=call-ends=\n";
+
+/// Have the real sandbox run every git that the program starts in one, and write down its
+/// arguments ([`confined`]). `false` on a machine where it cannot start.
+fn git_runs_in_a_real_sandbox(fx: &Fixture) -> bool {
+    let Some(bwrap) = real_bwrap() else {
+        eprintln!("skipped: no bwrap that can start here");
+        return false;
+    };
+    let stand_in = fs::read_to_string(fx.shims().join("bwrap")).unwrap();
+    let git_goes_on = format!(
+        "#!/bin/sh\nis_next= program=\nfor a in \"$@\"; do\n  \
+         [ -n \"$is_next\" ] && program=$a && break\n  [ \"$a\" = -- ] && is_next=1\ndone\n\
+         if [ \"$program\" = git ]; then\n  \
+         printf '%s\\n' \"$@\" {} >> \"$FAKE_CLAUDE_DIR/confined\"\n  \
+         exec {bwrap} \"$@\"\nfi\n",
+        CALL_ENDS.trim_end()
+    );
+    let body = stand_in.replacen("#!/bin/sh\n", &git_goes_on, 1);
+    assert_ne!(body, stand_in);
+    write_executable(&fx.shims(), "bwrap", &body);
+    true
+}
+
+/// The arguments of the sandbox for each git that ran in it, and those of git.
+fn confined(fx: &Fixture) -> Vec<(Vec<String>, Vec<String>)> {
+    let split = |call: &str| {
+        let words: Vec<String> = call.lines().map(str::to_owned).collect();
+        let at = words.iter().position(|word| word == "--").unwrap();
+        (words[..at].to_vec(), words[at + 2..].to_vec())
+    };
+    let calls = fx.recorded("confined");
+    let calls = calls.split_terminator(CALL_ENDS);
+    calls.map(|call| split(call.trim_start())).collect()
+}
+
+/// Run the shell lines `then` in place of the git that the program starts in the project with
+/// arguments that match the shell pattern `when`. They have its arguments, and `$project`. In
+/// the sandbox they can write only where git can.
+fn at_the_start_of_git(fx: &Fixture, when: &str, then: &str) {
+    let project = fx.project().display();
+    let body = format!(
+        "#!/bin/sh\nproject={project}\ncase \"$* \" in *\"$project \"*{when}*)\n{then}\n;; esac\n\
+         exec /usr/bin/git \"$@\"\n"
+    );
+    write_executable(&fx.shims(), "git", &body);
+}
+
+fn no_shim_for_git(fx: &Fixture) {
+    fs::remove_file(fx.shims().join("git")).unwrap();
+}
+
+/// Every file below `dir` with its content, by its path below it.
+fn content_below(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let below = |(path, bytes): (PathBuf, Vec<u8>)| {
+        let path = path.strip_prefix(dir).unwrap().to_owned();
+        (path, bytes)
+    };
+    content(dir).into_iter().map(below).collect()
+}
+
+/// Put the driver run `id` into the project's record as one that was launched and not compared
+/// yet. What leads out of the git data from now on is not the owner's.
+fn list_a_driver_run(fx: &Fixture, id: &str) {
+    let state_dir = fx.state_dir();
+    let record = state_dir.parent().unwrap().join("planted-known.json");
+    let mut known: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(known["runs"], serde_json::json!([]));
+    known["runs"] = serde_json::json!([id]);
+    fs::write(record, known.to_string()).unwrap();
+}
+
+/// A driver run at work, as its launcher leaves the project's record and the run's lock.
+fn driver_run_at_work(fx: &Fixture) -> gsd_meta_manager::driver::lock::RunLock {
+    list_a_driver_run(fx, "r1");
+    hold_a_driver_run(fx, "r1")
+}
+
+/// A fixture in which a driver run ended, so that the project has a record.
+fn driven_fixture() -> Fixture {
+    let fx = fixture_to_drive();
+    drive(&fx, "");
+    fx
+}
+
+#[test]
+fn a_runs_branch_is_made_only_in_the_projects_own_git_directory() {
+    let goes_again = "/usr/bin/git \"$@\"\nended=$?\nrm \"$link\"\nexit $ended";
+    let has_the_name = "git rev-parse HEAD > \"$other/refs/heads/${branch##*/}\"\n";
+    for (row, afterwards, before) in [
+        ("the link stays", "", ""),
+        ("the link is gone again", goes_again, ""),
+        ("the name is taken there", "", has_the_name),
+    ] {
+        let fx = driven_fixture();
+        if !git_runs_in_a_real_sandbox(&fx) {
+            return;
+        }
+        let other = other_repository(&fx).join(".git");
+        let link = fx.project().join(".git/refs/heads/gsd-oneoff");
+        let copy = fx.rec_dir().join("before");
+        let _driver = driver_run_at_work(&fx);
+        let leads_away = format!(
+            "link=$project/.git/refs/heads/gsd-oneoff\nln -s {}/refs/heads \"$link\"\n{afterwards}",
+            other.display()
+        );
+        at_the_start_of_git(&fx, "\"update-ref \"*\": track \"", &leads_away);
+        let leaves = format!(
+            "other={}\nbranch=$(git symbolic-ref HEAD)\n{before}cp -a \"$other\" {}\n",
+            other.display(),
+            copy.display()
+        );
+        let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{leaves}{ENDS}"));
+        no_shim_for_git(&fx);
+
+        assert_eq!(content_below(&other), content_below(&copy), "{row}");
+        assert!(record["tracked_branch"].is_null(), "{row}: {record}");
+        let note = record["tracking_note"].as_str().unwrap_or_default();
+        assert!(note.contains("could not make the branch"), "{row}: {note}");
+        assert!(note.contains("Read-only file system"), "{row}: {note}");
+        assert_eq!(link.is_symlink(), afterwards.is_empty(), "{row}");
+        let _ = fs::remove_file(&link);
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+        let main = git_text(fx.project(), &["rev-parse", "main"]);
+        assert_eq!(record["head"], main.as_str(), "{row}");
+        assert_eq!(content_below(&other), content_below(&copy), "{row}");
+        // What starts the owner's filters and hooks may write where they do.
+        for (_, git) in confined(&fx) {
+            let words = ["status", "merge"];
+            assert!(!git.iter().any(|arg| words.contains(&&**arg)), "{git:?}");
+        }
+    }
+}
+
+#[test]
+fn a_run_is_tracked_while_a_driver_run_is_at_work() {
+    for row in ["plain", "a linked worktree", "a separate git directory"] {
+        let fx = fixture_to_drive();
+        match row {
+            "a linked worktree" => {
+                as_linked_worktree(&fx);
+                // git does not know the files of the driver run.
+                let runs = Path::new(DRIVER_RUNS_REL);
+                let folder = fx.project().join(runs.parent().unwrap());
+                fs::create_dir_all(&folder).unwrap();
+                let moved = fx.scratch.path().join("main").join(runs);
+                fs::rename(moved, fx.project().join(runs)).unwrap();
+            }
+            "a separate git directory" => with_a_separate_git_dir(&fx),
+            _ => {}
+        }
+        // A sandboxed one is refused where the git directory is not in the project.
+        let options: &[&str] = if row == "plain" {
+            &[]
+        } else {
+            &["--unsandboxed"]
+        };
+        drive_with(&fx, options, "");
+        if !git_runs_in_a_real_sandbox(&fx) {
+            return;
+        }
+        let other = other_repository(&fx).join(".git");
+        let before = content(&other);
+        let _driver = driver_run_at_work(&fx);
+        let scenario = format!("unset GIT_DIR\n{COMMITS_AND_REPORTS}{ENDS}");
+        fx.write_scenario(&scenario);
+        let mut command = task(&fx, &["run", ALIAS, "--text", "make it", "--foreground"]);
+        if row == "plain" {
+            command.env("GIT_DIR", &other);
+        }
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{row}: {out:?}");
+        assert_silent_about_git_data(&out);
+        let record = status(&fx)["record"].clone();
+        let id = record["run_id"].as_str().unwrap();
+        assert!(record["tracking_note"].is_null(), "{row}: {record}");
+        let head = branch_head(fx.project(), id);
+        assert!(head.is_some(), "{row}: {record}");
+        assert_eq!(record["head"].as_str(), head.as_deref(), "{row}");
+        assert_eq!(content(&other), before, "{row}");
+
+        let calls = confined(&fx);
+        let common = common_dir(&fx).display().to_string();
+        for (sandbox, git) in &calls {
+            let bound: Vec<&[String]> = sandbox
+                .windows(3)
+                .filter(|words| words[0] == "--bind")
+                .map(|words| &words[1..])
+                .collect();
+            assert_eq!(bound, [[common.clone(), common.clone()]], "{row}: {git:?}");
+        }
+        for word in ["fetch", "update-ref"] {
+            let has_it = |(_, git): &(_, Vec<String>)| git.iter().any(|arg| arg == word);
+            assert!(calls.iter().any(has_it), "{row}: {word}: {calls:?}");
+        }
+    }
+}
+
+#[test]
+fn git_does_not_write_when_an_entry_changes_while_the_config_is_read() {
+    let fx = driven_fixture();
+    // It is over, and nobody compared what it left.
+    list_a_driver_run(&fx, "r1");
+    let other = other_repository(&fx).join(".git");
+    let before = content(&other);
+    let leads_away = format!(
+        "seen=$FAKE_CLAUDE_DIR/fetched\ncase \"$*\" in\n*\" fetch \"*) touch \"$seen\" ;;\n\
+         *\" config --list \"*) if [ -e \"$seen\" ]; then\n\
+         rm \"$seen\"\nln -s {}/refs/heads \"$project/.git/refs/heads/gsd-oneoff\"\nfi ;;\nesac",
+        other.display()
+    );
+    at_the_start_of_git(&fx, "", &leads_away);
+    fx.write_scenario(&format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let out = run(&fx, &["run", ALIAS, "--text", "make it", "--foreground"]);
+    no_shim_for_git(&fx);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    assert_eq!(content(&other), before);
+    let record = status(&fx)["record"].clone();
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    let note = record["tracking_note"].as_str().unwrap_or_default();
+    assert_names_the_lead(note, "project", ".git/refs/heads/gsd-oneoff");
+}
+
+#[test]
+fn a_landing_moves_a_branch_only_in_the_projects_own_git_directory() {
+    let fx = driven_fixture();
+    if !git_runs_in_a_real_sandbox(&fx) {
+        return;
+    }
+    let (project, scratch) = (fx.project(), fx.scratch.path());
+    git(project, &["branch", "release/next"]);
+    let from = project.display().to_string();
+    git(scratch, &["clone", "-q", &from, "second"]);
+    let second = scratch.join("second");
+    git(&second, &["branch", "release/next", "main"]);
+    let second = second.join(".git");
+    let before = content(&second);
+    let _driver = driver_run_at_work(&fx);
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+
+    let leads_away = format!(
+        "mv \"$project/.git/refs/heads/release\" \"$project/.git/release\"\n\
+         ln -s {}/refs/heads/release \"$project/.git/refs/heads/release\"",
+        second.display()
+    );
+    let when = "\"update-ref \"*\"refs/heads/release/next \"";
+    at_the_start_of_git(&fx, when, &leads_away);
+    let land = ["land", "merge", ALIAS, &id, "--into", "release/next"];
+    let out = run(&fx, &land);
+    no_shim_for_git(&fx);
+    let link = project.join(".git/refs/heads/release");
+    assert!(link.is_symlink(), "{out:?}");
+    assert_eq!(content(&second), before);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = texts(&out);
+    for part in ["Read-only file system", "nothing changed"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("moved"), "{said}");
+
+    fs::remove_file(&link).unwrap();
+    fs::rename(project.join(".git/release"), &link).unwrap();
+    let out = run(&fx, &land);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let next = git_text(project, &["rev-parse", "release/next"]);
+    assert_eq!(record["head"], next.as_str());
+    assert_eq!(content(&second), before);
 }
