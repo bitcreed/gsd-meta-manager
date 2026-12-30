@@ -1563,6 +1563,12 @@ pub struct AppContext {
     /// * Written by `owner_settle::launch_and_track` (Yes) and by the App's refresh
     ///   (`ProjectStateLoaded`) and tick; read by the inbox and the Owner block.
     pub settle_pending: settle_pending::PendingSettles,
+    /// The rows whose command `v` launched in the last seconds, so that a held key
+    /// launches each one once.
+    ///
+    /// In memory only. It is not in `inbox_view`, because `i` resets that. An entry means
+    /// nothing once its time is over, so nothing has to prune it.
+    pub recent_launches: owner_actions::RecentLaunches,
     /// Per-alias running-agents view, from the agents scan (AGENT-05, D-C01).
     ///
     /// * A map of its own, because it must not live on `ProjectState`. That type derives
@@ -2448,6 +2454,7 @@ impl AppContext {
         self.last_refresh.remove(alias);
         self.change_tracker.forget(alias);
         self.settle_pending.forget(alias);
+        self.recent_launches.forget(alias);
         // The tabs load most of what they show only when they have nothing yet.
         self.view_cache.remove(alias);
         self.archive_cache.retain_aliases(|other| other != alias);
@@ -3120,6 +3127,7 @@ mod tests {
             owner_copy_busy: false,
             inbox_view: inbox::InboxViewState::default(),
             settle_pending: Default::default(),
+            recent_launches: Default::default(),
             agent_views: HashMap::new(),
             agents_scans: Default::default(),
             sort_mode: SortMode::default(),
@@ -4287,7 +4295,13 @@ mod tests {
     #[test]
     fn adopting_a_changed_path_forgets_the_old_project() {
         let mut ctx = ctx_with_aliases(&["keep", "moved"]);
+        let launched_at = std::time::Instant::now();
+        let launched_row = |alias: &str| inbox::InboxKey {
+            alias: alias.to_string(),
+            key: owner_block::GroupKey::of(&owner_block::sample_owner_digest().groups[0]),
+        };
         for alias in ["keep", "moved"] {
+            ctx.recent_launches.record(launched_row(alias), launched_at);
             let cache = ctx.view_cache.entry(alias.to_string()).or_default();
             cache.git_entries = vec![log_entry("a")];
             let archive = crate::archive::MilestoneArchive {
@@ -4327,6 +4341,8 @@ mod tests {
                 "archive of {alias}"
             );
             assert_eq!(settles(alias), usize::from(kept), "settle of {alias}");
+            let held = ctx.recent_launches.holds(&launched_row(alias), launched_at);
+            assert_eq!(held, kept, "launched row of {alias}");
             let change = ctx.change_tracker.latest_change(alias);
             assert_eq!(change.is_some(), kept, "change of {alias}");
             assert_eq!(ctx.project_states.contains_key(alias), kept);

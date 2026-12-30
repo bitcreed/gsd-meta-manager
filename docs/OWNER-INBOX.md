@@ -79,19 +79,21 @@ the oldest; Decide and Fix list the oldest first. The header totals match
 (`/gsd-verify-work N`, `/gsd-plan-phase N --gaps`, `/gsd-debug`, `/gsd-resume-work`,
 `--ws NAME` for workstream groups, `--role ROLE` for a per-session role handoff) and
 runs it in the project through your multiplexer, or switches to the project's live
-session and shows the command to type. A live Claude session is preferred to a Codex
-one; with only a Codex session, the command is shown as Codex spells it
-(`$gsd-verify-work N`). A session or claimed handoff has no command, and
-its row and `v` say why: `only the pausing session resumes it` (gsd-core 1.24.0 reads
-`HANDOFF.<session_id>.json` only in the session that wrote it) or `claimed by another
-session` (it never reads another session's claim). A role handoff
-(`HANDOFF.latest.<role_id>.json`) lists the role's `.continue-here.latest.<role_id>.md`
-file or files first when expanded, and Enter on one opens it. While a role has a fresh
-autopause record (`.planning/autopause/pending.<pid>.json`, created at most 30 minutes
-ago, gsd-core 1.25.0), its role handoff has no command: the row and `v` say `autopause
-resume in flight` and the record's path is the group's first item. A stale, claimed or
-resumed record changes nothing. A phase token, workstream name or role that is not
-plain is refused.
+session and shows the command to type. For 8 seconds after a launch another `v` on the
+same row is ignored, so a held key starts one session; a launch that failed can be tried
+again at once. A live Claude session is preferred to a Codex one; with only a Codex
+session, the command is shown as Codex spells it (`$gsd-verify-work N`). A session or
+claimed handoff has no command, and its row and `v` say why: `only the pausing session
+resumes it` (gsd-core 1.24.0 reads `HANDOFF.<session_id>.json` only in the session that
+wrote it) or `claimed by another session` (it never reads another session's claim). A
+role handoff (`HANDOFF.latest.<role_id>.json`) lists the role's
+`.continue-here.latest.<role_id>.md` file or files first when expanded, and Enter on one
+opens it. While a role has a fresh autopause record
+(`.planning/autopause/pending.<pid>.json`, created at most 30 minutes ago, gsd-core
+1.25.0), its role handoff has no command: the row and `v` say `autopause resume in
+flight` and the record's path is the group's first item. A stale, claimed or resumed
+record changes nothing. A phase token, workstream name or role that is not plain is
+refused.
 
 **`A` or `x`?** `A` hides a file for now: nothing is recorded, its phase stays open,
 and its items come back when the file changes. `x` records checks you cannot or will

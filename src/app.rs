@@ -1144,6 +1144,7 @@ impl App {
             owner_copy_busy: false,
             inbox_view: crate::ui::screens::inbox::InboxViewState::default(),
             settle_pending: Default::default(),
+            recent_launches: Default::default(),
             agent_views: HashMap::new(),
             agents_scans: Default::default(),
             sort_mode: crate::ui::screens::SortMode::default(),
@@ -8310,6 +8311,9 @@ mod tests {
             owner_copy_busy: _,
             // Alias-keyed (quick 261118-v6l): pruned with the registry, asserted below.
             settle_pending,
+            // Alias-keyed, but an entry counts for seconds only and the next launch
+            // drops the ones that are over; `forget_project` drops a removed alias.
+            recent_launches: _,
             // Holds alias-keyed marks (quick 261222-ih3): pruned, asserted below.
             loads,
         } = &app.ctx;

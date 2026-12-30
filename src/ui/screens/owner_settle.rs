@@ -1054,7 +1054,7 @@ fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::Pe
 /// the launched line or reports a GUI terminal. The multiplexer's failures
 /// (`Failed to launch: ...`, `... no terminal emulator found ...`) are neither.
 pub(crate) fn launch_started(plan: &SettlePlan, status: &str) -> bool {
-    status == launched_status(plan) || status.contains("opened in")
+    super::session_open::launch_started(status, &launched_status(plan))
 }
 
 /// Yes: check that the row is still what the popup showed ([`settle_recheck`]), launch

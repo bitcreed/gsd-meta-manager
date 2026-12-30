@@ -34,7 +34,9 @@ use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 use crate::state_reader::queue_md::GsdToolsCmd;
 use crate::state_reader::ProjectState;
 use crate::ui::screens::{AppContext, ScreenAction};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::ack_confirm::{AckConfirmScreen, AckHost};
 use super::detail::shown;
@@ -42,10 +44,45 @@ use super::inbox::InboxKey;
 use super::owner_block::GroupKey;
 use super::owner_file_view::OwnerFileViewScreen;
 
+/// How long `v` leaves a row alone after its command was launched. The session list is
+/// refreshed every 5 s and a scan may take 2 s; until then the app does not know the new
+/// session and would launch another one instead of switching to it.
+const RELAUNCH_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// When `v` last launched the command of each row.
+#[derive(Default)]
+pub struct RecentLaunches(HashMap<InboxKey, Instant>);
+
+impl RecentLaunches {
+    /// The command of `row` was launched at `now`. Drops the rows whose time is over.
+    pub(crate) fn record(&mut self, row: InboxKey, now: Instant) {
+        self.0.retain(|_, launched| is_held(*launched, now));
+        self.0.insert(row, now);
+    }
+
+    /// Whether `row` was launched so recently that `v` must not launch it again.
+    pub(crate) fn holds(&self, row: &InboxKey, now: Instant) -> bool {
+        self.0
+            .get(row)
+            .is_some_and(|launched| is_held(*launched, now))
+    }
+
+    /// Drop the rows of project `alias`.
+    pub(crate) fn forget(&mut self, alias: &str) {
+        self.0.retain(|row, _| row.alias != alias);
+    }
+}
+
+fn is_held(launched: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(launched) < RELAUNCH_HOLD
+}
+
 /// What `v` is about to do, fully resolved and validated.
 #[derive(Debug, Clone)]
 pub(crate) struct RunPlan {
     pub alias: String,
+    /// The group the command belongs to.
+    pub key: GroupKey,
     /// The project path: the child's cwd, never part of the argv.
     pub cwd: PathBuf,
     pub command: RunCommand,
@@ -54,6 +91,15 @@ pub(crate) struct RunPlan {
 }
 
 impl RunPlan {
+    /// The row `v` was pressed on. The command does not identify it: two debug rows of a
+    /// project have the same one.
+    pub(crate) fn row(&self) -> InboxKey {
+        InboxKey {
+            alias: self.alias.clone(),
+            key: self.key.clone(),
+        }
+    }
+
     /// The command as the owner types it into the session to focus: Codex spells a GSD
     /// command with `$` where Claude has `/`.
     pub(crate) fn typed_command(&self) -> String {
@@ -136,6 +182,7 @@ pub(crate) fn run_plan(
         .cloned();
     Ok(RunPlan {
         alias: alias.to_owned(),
+        key: GroupKey::of(group),
         cwd: project.path.clone(),
         command,
         live_session,
@@ -153,6 +200,11 @@ pub(crate) fn focus_status(focus_message: String, typed: &str) -> String {
     }
 }
 
+/// The status line after the command of `plan` was launched in a new session.
+fn launched_status(plan: &RunPlan) -> String {
+    format!("Launched {} in {}", plan.command, plan.alias)
+}
+
 /// The real action behind `v` (D-12): focus the live session or launch a new one.
 /// **Called only from [`run_in_background`]**; tests drive [`run_group`] with a recording
 /// closure instead, so none of them touches a multiplexer or a terminal.
@@ -162,12 +214,15 @@ fn launch_real(plan: &RunPlan) -> String {
     #[cfg(test)]
     {
         RUN_LAUNCHES.with(|launches| launches.borrow_mut().push(plan.clone()));
+        if let Some(answer) = NEXT_LAUNCH_ANSWER.with(|next| next.borrow_mut().take()) {
+            return answer;
+        }
         match &plan.live_session {
             Some(_) => focus_status(
                 format!("{} {}", crate::multiplexer::FOCUS_OK_PREFIX, plan.alias),
                 &plan.typed_command(),
             ),
-            None => format!("Launched {} in {}", plan.command, plan.alias),
+            None => launched_status(plan),
         }
     }
     #[cfg(not(test))]
@@ -178,6 +233,10 @@ fn launch_real(plan: &RunPlan) -> String {
 
 /// `v` in a key arm. `press` finds the plan and hands it to its second argument, or says
 /// why there is none; the plan is then launched off the UI thread.
+///
+/// A held key repeats, and `v` on a row whose command was just launched does nothing for
+/// [`RELAUNCH_HOLD`]. Until the app sees the new session, only this keeps the row from
+/// being launched again.
 pub(crate) fn run_in_background(
     ctx: &mut AppContext,
     press: impl FnOnce(&mut AppContext, &mut dyn FnMut(&RunPlan) -> String) -> ScreenAction,
@@ -187,10 +246,22 @@ pub(crate) fn run_in_background(
         chosen = Some(plan.clone());
         format!("Starting {} in {}", plan.command, plan.alias)
     });
-    match chosen {
-        Some(plan) => super::session_open::open_session(ctx, move || launch_real(&plan)),
-        None => action,
+    let Some(plan) = chosen else {
+        return action;
+    };
+    let row = plan.row();
+    if ctx.recent_launches.holds(&row, Instant::now()) {
+        return ScreenAction::SetStatusMessage(format!(
+            "Already launched {} in {}",
+            plan.command, plan.alias
+        ));
     }
+    super::session_open::launch_row(ctx, row, move || {
+        let status = launch_real(&plan);
+        let started = plan.live_session.is_none()
+            && super::session_open::launch_started(&status, &launched_status(&plan));
+        (status, started)
+    })
 }
 
 /// The real launch or focus behind [`launch_real`].
@@ -207,7 +278,7 @@ fn launch_run_real(plan: &RunPlan) -> String {
         &plan.cwd,
         owner_mux_argv(&plan.command),
         &|term| owner_terminal_argv(term, &plan.command),
-        &format!("Launched {} in {}", plan.command, plan.alias),
+        &launched_status(plan),
     )
 }
 
@@ -215,6 +286,14 @@ fn launch_run_real(plan: &RunPlan) -> String {
 thread_local! {
     static RUN_LAUNCHES: std::cell::RefCell<Vec<RunPlan>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_LAUNCH_ANSWER: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Make the next [`launch_real`] on this thread answer `status`.
+#[cfg(test)]
+fn answer_next_launch(status: &str) {
+    NEXT_LAUNCH_ANSWER.with(|next| *next.borrow_mut() = Some(status.to_owned()));
 }
 
 /// Every plan [`launch_real`] recorded on this thread, drained.
@@ -3062,5 +3141,183 @@ mod tests {
             merged_ack_refusal(2),
             "2 files behind this row: press g to pick a file in the Owner block, then A"
         );
+    }
+
+    /// Key repeat: the terminal sends a held `v` as one press after the other.
+    mod held_key {
+        use super::*;
+        use crate::ui::screens::inbox::{stop_rows, InboxScreen, InboxStop};
+        use crate::ui::screens::owner_row_actions::fixture::{digest, ALIAS};
+        use crate::ui::screens::tests::owe;
+        use crate::ui::screens::Screen;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        const ALREADY_24: &str = "Already launched /gsd-verify-work 24 in dune-app";
+
+        fn inbox() -> AppContext {
+            take_run_launches();
+            let mut ctx = ctx_with_aliases(&[ALIAS]);
+            owe(&mut ctx, ALIAS, digest());
+            ctx
+        }
+
+        /// Put the cursor on the TEST row of `phase`.
+        fn park(ctx: &mut AppContext, phase: &str) -> InboxKey {
+            let rows = stop_rows(ctx);
+            let at = rows
+                .iter()
+                .position(|row| row.src.key.phase == phase && row.fold.is_none())
+                .expect("a TEST row");
+            let key = rows[at].key();
+            ctx.inbox_view.cursor = Some(InboxStop::Row(key.clone()));
+            ctx.inbox_view.cursor_index = at;
+            key
+        }
+
+        fn press_v(ctx: &mut AppContext) -> ScreenAction {
+            InboxScreen::new().handle_key(KeyCode::Char('v'), KeyModifiers::NONE, ctx)
+        }
+
+        fn launched() -> Vec<String> {
+            let plans = take_run_launches();
+            plans.iter().map(|plan| plan.command.to_string()).collect()
+        }
+
+        fn says(action: &ScreenAction) -> Option<&str> {
+            match action {
+                ScreenAction::SetStatusMessage(text) => Some(text),
+                _ => None,
+            }
+        }
+
+        fn live_session(ctx: &AppContext) -> ClaudeSession {
+            session_in(&ctx.config.projects[ALIAS].path.to_string_lossy())
+        }
+
+        #[test]
+        fn a_repeated_v_on_the_same_row_launches_once() {
+            let mut ctx = inbox();
+            park(&mut ctx, "24");
+            let presses = [(); 3].map(|()| press_v(&mut ctx));
+            assert_eq!(launched(), ["/gsd-verify-work 24"]);
+            assert!(matches!(presses[0], ScreenAction::None));
+            for press in &presses[1..] {
+                assert_eq!(says(press), Some(ALREADY_24));
+            }
+            // The app sees the new session: the row is still held back.
+            ctx.active_sessions = vec![live_session(&ctx)];
+            assert_eq!(says(&press_v(&mut ctx)), Some(ALREADY_24));
+            assert!(launched().is_empty());
+        }
+
+        #[test]
+        fn v_on_another_row_launches() {
+            let mut ctx = inbox();
+            for phase in ["24", "25", "24"] {
+                park(&mut ctx, phase);
+                press_v(&mut ctx);
+            }
+            assert_eq!(launched(), ["/gsd-verify-work 24", "/gsd-verify-work 25"]);
+        }
+
+        #[test]
+        fn two_rows_with_the_same_command_are_two_rows() {
+            let mut ctx = inbox();
+            let debug = RunCommand {
+                verb: RunVerb::Debug,
+                phase: None,
+                workstream: None,
+                role: None,
+            };
+            for file in ["one", "two"] {
+                let mut row = group(Lane::Fix, Some(debug.clone()));
+                row.kind = Kind::Debug;
+                row.file = format!(".planning/debug/{file}.md");
+                run_in_background(&mut ctx, |ctx, launch| {
+                    ScreenAction::SetStatusMessage(run_group(ctx, ALIAS, &row, launch))
+                });
+            }
+            assert_eq!(launched(), ["/gsd-debug", "/gsd-debug"]);
+        }
+
+        #[test]
+        fn a_failed_launch_can_be_retried_at_once() {
+            for failure in [
+                "Failed to launch: no such file",
+                "No terminal emulator found (set $TERMINAL)",
+            ] {
+                let mut ctx = inbox();
+                park(&mut ctx, "24");
+                answer_next_launch(failure);
+                press_v(&mut ctx);
+                let status = ctx.status_message.as_ref().map(|(text, _)| text.as_str());
+                assert_eq!(status, Some(failure));
+                press_v(&mut ctx);
+                assert_eq!(launched().len(), 2, "{failure}");
+            }
+        }
+
+        #[test]
+        fn a_session_in_another_terminal_counts_as_launched() {
+            let mut ctx = inbox();
+            park(&mut ctx, "24");
+            answer_next_launch("tmux: could not open a session \u{2014} opened in kitty");
+            press_v(&mut ctx);
+            assert_eq!(says(&press_v(&mut ctx)), Some(ALREADY_24));
+            assert_eq!(launched().len(), 1);
+        }
+
+        #[test]
+        fn the_row_launches_again_when_the_time_is_over() {
+            let mut ctx = inbox();
+            let row = park(&mut ctx, "24");
+            let now = Instant::now();
+            let mut launches = RecentLaunches::default();
+            launches.record(row.clone(), now);
+            let last = RELAUNCH_HOLD - std::time::Duration::from_millis(1);
+            assert!(launches.holds(&row, now));
+            assert!(launches.holds(&row, now + last));
+            assert!(!launches.holds(&row, now + RELAUNCH_HOLD));
+
+            // An ignored press does not move the end.
+            let start = now - RELAUNCH_HOLD / 2;
+            ctx.recent_launches.record(row.clone(), start);
+            assert_eq!(says(&press_v(&mut ctx)), Some(ALREADY_24));
+            assert!(!ctx.recent_launches.holds(&row, start + RELAUNCH_HOLD));
+            assert!(launched().is_empty());
+
+            ctx.recent_launches.record(row, now - RELAUNCH_HOLD);
+            press_v(&mut ctx);
+            assert_eq!(launched(), ["/gsd-verify-work 24"]);
+        }
+
+        #[test]
+        fn switching_to_a_live_session_holds_nothing_back() {
+            let mut ctx = inbox();
+            park(&mut ctx, "24");
+            ctx.active_sessions = vec![live_session(&ctx)];
+            press_v(&mut ctx);
+            press_v(&mut ctx);
+            let plans = take_run_launches();
+            assert_eq!(plans.len(), 2);
+            assert!(plans.iter().all(|plan| plan.live_session.is_some()));
+        }
+
+        #[tokio::test]
+        async fn the_hold_begins_with_the_answer() {
+            use crate::background::testing::{connect, next_done};
+            let mut ctx = inbox();
+            park(&mut ctx, "24");
+            let mut rx = connect(&mut ctx);
+            assert!(matches!(press_v(&mut ctx), ScreenAction::None));
+            let waiting = press_v(&mut ctx);
+            assert!(
+                says(&waiting).is_some_and(|text| text.starts_with("Still opening a session")),
+                "{:?}",
+                says(&waiting)
+            );
+            next_done(&mut rx).await.apply(&mut ctx);
+            assert_eq!(says(&press_v(&mut ctx)), Some(ALREADY_24));
+        }
     }
 }

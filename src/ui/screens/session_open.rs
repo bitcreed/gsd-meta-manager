@@ -3,6 +3,7 @@
 //! Both ask tmux or herdr, which are child processes, and opening one first looks for a
 //! terminal program, which is several more. The answer is the status line.
 
+use super::inbox::InboxKey;
 use super::{normal, AppContext, ScreenAction};
 use crate::background::Job;
 use crate::session_detector::ClaudeSession;
@@ -24,7 +25,7 @@ pub(super) fn focus_session(
     };
     let alias = alias.to_string();
     report(ctx, SWITCH, move || {
-        crate::multiplexer::focus_message(&session, &alias)
+        (crate::multiplexer::focus_message(&session, &alias), None)
     })
 }
 
@@ -35,17 +36,41 @@ pub(super) fn open_session(
     ctx: &mut AppContext,
     open: impl FnOnce() -> String + Send + 'static,
 ) -> ScreenAction {
-    report(ctx, OPEN, open)
+    report(ctx, OPEN, || (open(), None))
 }
 
+/// [`open_session`] for the command of `row`. `launch` returns the status line and whether
+/// a new session started; if one did, `ctx.recent_launches` holds the row back from the
+/// answer on.
+pub(super) fn launch_row(
+    ctx: &mut AppContext,
+    row: InboxKey,
+    launch: impl FnOnce() -> (String, bool) + Send + 'static,
+) -> ScreenAction {
+    report(ctx, OPEN, move || {
+        let (message, started) = launch();
+        (message, started.then_some(row))
+    })
+}
+
+/// Whether `status`, the answer of `multiplexer::launch`, says that a session started: it
+/// is the `success` line or names the GUI terminal that was opened instead.
+pub(super) fn launch_started(status: &str, success: &str) -> bool {
+    status == success || status.contains("opened in")
+}
+
+/// Run `work` as `job`. It returns the status line and the row whose command it launched.
 fn report(
     ctx: &mut AppContext,
     job: Job,
-    work: impl FnOnce() -> String + Send + 'static,
+    work: impl FnOnce() -> (String, Option<InboxKey>) + Send + 'static,
 ) -> ScreenAction {
     ctx.run_in_background(job, move || {
-        let message = work();
+        let (message, launched) = work();
         Box::new(move |ctx| {
+            if let Some(row) = launched {
+                ctx.recent_launches.record(row, Instant::now());
+            }
             say(ctx, message);
             ScreenAction::None
         })
