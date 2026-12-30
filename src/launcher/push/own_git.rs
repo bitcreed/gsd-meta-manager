@@ -39,9 +39,14 @@ use crate::text::render_for_terminal;
 ///
 /// `--strict` serves exactly the git directory that is named: git does not look for another one
 /// in it or beside it. A multi-pack-index may name a pack by a path, so the git that serves
-/// does not use one.
+/// does not use one. It reads no grafts
+/// ([`COMMITS_AS_THEY_ARE`](super::COMMITS_AS_THEY_ARE)) and no commit-graph
+/// ([`NO_COMMIT_GRAPH`](super::NO_COMMIT_GRAPH)); this is in the option because git takes such
+/// variables and settings out of the environment of the git it starts there.
+/// Replace refs never count in `upload-pack`.
 pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
-    "--upload-pack=git -c core.multiPackIndex=false upload-pack --strict";
+    "--upload-pack=GIT_GRAFT_FILE= git -c core.multiPackIndex=false -c core.commitGraph=false \
+     upload-pack --strict";
 
 /// How much of a file is read to see whether it is a symbolic ref.
 const REF_BYTES: u64 = 8 * 1024;
@@ -202,6 +207,19 @@ pub(super) fn alternates_of(root: &Path) -> Result<BTreeSet<String>, String> {
     walk.inside = vec![PathBuf::from("/")];
     walk.alternates(&common.join("objects"))?;
     Ok(walk.leads.into_iter().map(|lead| lead.to).collect())
+}
+
+/// The commits at which the history of the repository at `root` is cut, as its `shallow` file
+/// says.
+pub(super) fn cuts_of(root: &Path, whose: Whose) -> Result<BTreeSet<String>, String> {
+    let root = canonical(root, whose)?;
+    let mut walk = Walk::new(&root, whose);
+    let Some((_, common)) = walk.git_dirs()? else {
+        return Ok(BTreeSet::new());
+    };
+    let text = walk.whole(&common.join("shallow"))?.unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 fn canonical(root: &Path, whose: Whose) -> Result<PathBuf, String> {

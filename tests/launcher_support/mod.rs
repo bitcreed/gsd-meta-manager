@@ -609,3 +609,48 @@ printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"Agent","session_id":"s
 driverctl log end --reason stop
 printf '%s\n' '{"type":"result","subtype":"success"}'
 "#;
+
+/// Have the commit-graph of the repository at `git_dir` say that `commit` has `parents`, at most
+/// two, and the tree `tree` when one is given. git does not check the hash of that file when it
+/// reads it.
+pub fn misstate_commit(git_dir: &Path, commit: &str, parents: &[&str], tree: Option<&str>) {
+    let git_dir_arg = format!("--git-dir={}", git_dir.display());
+    let written = Command::new("git")
+        .args([&git_dir_arg, "commit-graph", "write", "--reachable"])
+        .status();
+    assert!(written.expect("git runs").success());
+    let file = git_dir.join("objects/info/commit-graph");
+    let mut graph = fs::read(&file).expect("the commit-graph");
+
+    let id = |hex: &str| -> Vec<u8> {
+        let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).expect("an id");
+        (0..hex.len()).step_by(2).map(byte).collect()
+    };
+    const ID: usize = 20;
+    const ROW: usize = ID + 16;
+    // The table of the chunks: a name and the offset, for each.
+    let chunk = |name: &[u8]| -> usize {
+        let entry = graph[8..].chunks(12).find(|entry| &entry[..4] == name);
+        let offset = entry.expect("the chunk")[4..].try_into().expect("8 bytes");
+        usize::try_from(u64::from_be_bytes(offset)).expect("an offset")
+    };
+    let (ids, rows) = (chunk(b"OIDL"), chunk(b"CDAT"));
+    let count = (rows - ids) / ID;
+    let place = |hex: &str| -> usize {
+        let at = |n: &usize| graph[ids + n * ID..][..ID] == id(hex);
+        (0..count).find(at).expect("the commit is in the graph")
+    };
+    const NO_PARENT: u32 = 0x7000_0000;
+    let mut row = Vec::new();
+    for n in 0..2 {
+        let parent = parents.get(n).map(|parent| place(parent) as u32);
+        row.extend(parent.unwrap_or(NO_PARENT).to_be_bytes());
+    }
+    let start = rows + place(commit) * ROW;
+    graph[start + ID..][..row.len()].copy_from_slice(&row);
+    if let Some(tree) = tree {
+        graph[start..][..ID].copy_from_slice(&id(tree));
+    }
+    fs::remove_file(&file).expect("git makes it read-only");
+    fs::write(&file, graph).expect("the commit-graph");
+}

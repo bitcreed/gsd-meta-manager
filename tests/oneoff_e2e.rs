@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gsd_meta_manager::driverctl::serve::hash8;
 use gsd_meta_manager::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
-use launcher_support::{wait_until, write_executable, Fixture, ALIAS};
+use launcher_support::{misstate_commit, wait_until, write_executable, Fixture, ALIAS};
 use serde_json::Value;
 
 const TODO: &str = "2026-11-03-demo.md";
@@ -5439,4 +5439,431 @@ fn a_clone_without_a_record_is_read_with_the_projects_alternates() {
 
     fs::write(&list, before).unwrap();
     assert_pushed_and_landed(&fx, &origin, &second);
+}
+
+// ---------------------------------------------------------------- history as it is
+
+/// The shell lines of a resolver that resolves the conflict and commits with the first head as
+/// the only parent. `$made` is the commit, `$first` and `$second` are the two heads.
+const COMMITS_WITH_ONE_PARENT: &str = r#"
+  printf 'merged\n' > shared.txt
+  $G add shared.txt
+  first=$(git rev-parse HEAD)
+  second=$(git rev-parse MERGE_HEAD)
+  git merge --quit
+  $G commit -qm resolved
+  made=$(git rev-parse HEAD)
+"#;
+
+/// A graft that gives `$made` both heads as its parents.
+const GRAFTS_BOTH_PARENTS: &str = r#"
+  mkdir -p .git/info
+  echo "$made $first $second" > .git/info/grafts
+"#;
+
+const RESOLVER_REPORTS: &str = r#"
+  gsd-meta-manager taskctl report --status done --headline resolved --verified "true: ok"
+  printf '%s\n' '{"type":"result","subtype":"success"}'
+"#;
+
+#[test]
+fn a_merge_lands_only_with_the_parents_it_really_has() {
+    let replaced = "git replace --graft \"$made\" \"$first\" \"$second\"\n";
+    let third = r#"
+  tree=$(git rev-parse HEAD^{tree})
+  other=$($G commit-tree -m other "$tree")
+  made=$($G commit-tree -p "$first" -p "$second" -p "$other" -m three "$tree")
+  git reset -q --soft "$made"
+  git replace "$made" "$($G commit-tree -p "$first" -p "$second" -m two "$tree")"
+"#;
+    for (row, says) in [
+        ("a graft", GRAFTS_BOTH_PARENTS),
+        ("a replace ref", replaced),
+        ("a third parent", third),
+    ] {
+        let fx = conflict_fixture();
+        let resolver = format!("{COMMITS_WITH_ONE_PARENT}{says}{RESOLVER_REPORTS}");
+        let (id, status, tip) = conflicting_run(&fx, &merge_scenario(&resolver));
+        let head = status["record"]["head"].as_str().unwrap().to_owned();
+        let out = run(&fx, &["land", "merge", ALIAS, &id]);
+        let shown = head_parents(&run_dir(&fx, &id).join("land/1/work"));
+        assert_eq!(shown[1..], [tip.clone(), head], "the control, {row}");
+        let said = texts(&out);
+        assert!(
+            said.contains("did not commit a merge of the two heads"),
+            "{row}: {said}"
+        );
+        assert_nothing_landed(&fx, &id, &tip, &out);
+        assert!(run_dir(&fx, &id).join("work").is_dir(), "{row}");
+    }
+}
+
+#[test]
+fn a_resume_starts_only_from_a_real_merge() {
+    let fx = conflict_fixture();
+    let old = paused_conflicting_run(&fx);
+    let resolver = format!("{COMMITS_WITH_ONE_PARENT}{GRAFTS_BOTH_PARENTS}{RESOLVER_REPORTS}");
+    fx.write_scenario(&resumed_scenario(&resolver));
+    fs::write(fx.rec_dir().join("release"), "").unwrap();
+    let args = ["resume", ALIAS, "--run-id", &old, "--from", "master"];
+    let out = run(&fx, &[&args[..], &["--detach"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let new = resumed_id(&out);
+    let record = wait_run_finished(&fx, &new)["record"].clone();
+    assert_eq!(record["outcome"]["kind"], "failed", "{record}");
+    let shown = head_parents(&run_dir(&fx, &new).join("work"));
+    assert_eq!(shown.len(), 3, "the control");
+    let why = record["resume_merge"]["failure"].as_str().unwrap();
+    assert!(
+        why.contains("did not commit a merge of the two heads"),
+        "{why}"
+    );
+    assert!(!fx.rec_dir().join("agent-session").exists(), "{record}");
+}
+
+#[test]
+fn nothing_is_written_into_a_clone_to_land_from_it() {
+    let folder = "git update-ref refs/gsdmm/land/x HEAD\n";
+    let symbolic = r#"
+  keep=$($G commit-tree -p HEAD -m keep HEAD^{tree})
+  git branch keep "$keep"
+  echo "$keep" > "$FAKE_CLAUDE_DIR/keep"
+  git symbolic-ref refs/gsdmm/land refs/heads/keep
+"#;
+    for (row, leaves) in [("a folder", folder), ("a symbolic ref", symbolic)] {
+        let fx = conflict_fixture();
+        let (id, status, tip) = conflicting_run(&fx, &leaving_scenario("", leaves));
+        let head = status["record"]["head"].as_str().unwrap().to_owned();
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+        assert_eq!(head_parents(fx.project())[1..], [tip, head], "{row}");
+        if leaves == symbolic {
+            // The project lacks the commit, so the clone with it stays.
+            let clone = run_dir(&fx, &id).join("land/1/work");
+            let keep = git_text(&clone, &["rev-parse", "keep"]);
+            assert_eq!(keep, fx.recorded("keep").trim());
+        }
+    }
+}
+
+/// Commit `name` to the project, `later` seconds from now.
+fn commit_later(fx: &Fixture, name: &str, later: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let date = format!("@{} +0000", now.as_secs() + later);
+    fs::write(fx.project().join(name), name).unwrap();
+    git(fx.project(), &["add", name]);
+    let committed = Command::new("git")
+        .current_dir(fx.project())
+        .envs([("GIT_COMMITTER_DATE", &date), ("GIT_AUTHOR_DATE", &date)])
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["commit", "-qm", name])
+        .status();
+    assert!(committed.unwrap().success());
+}
+
+/// Whether plain git in `dir` takes `old` for an ancestor of `new`.
+fn plain_is_ancestor(dir: &Path, old: &str, new: &str) -> bool {
+    let asked = Command::new("git")
+        .current_dir(dir)
+        .args(["merge-base", "--is-ancestor", old, new])
+        .output();
+    asked.unwrap().status.success()
+}
+
+#[test]
+fn a_history_the_project_is_told_wrong_is_no_landing() {
+    type Tells = fn(&Path, &str, &str, &str);
+    let graft: Tells = |project, commit, parent, head| {
+        fs::create_dir_all(project.join(".git/info")).unwrap();
+        let line = format!("{commit} {parent} {head}\n");
+        fs::write(project.join(".git/info/grafts"), line).unwrap();
+    };
+    let replace: Tells = |project, commit, parent, head| {
+        git(project, &["replace", "--graft", commit, parent, head]);
+    };
+    let graph: Tells = |project, commit, parent, head| {
+        misstate_commit(&project.join(".git"), commit, &[parent, head], None);
+    };
+    for (row, tells) in [
+        ("a graft", graft),
+        ("a replace ref", replace),
+        ("a commit-graph", graph),
+    ] {
+        let fx = with_identity(fixture());
+        let (id, status) = quick_run(&fx);
+        let head = status["record"]["head"].as_str().unwrap().to_owned();
+        for n in 1..=4 {
+            commit_later(&fx, &format!("later-{n}"), n);
+        }
+        let of = |name: &str| git_text(fx.project(), &["rev-parse", name]);
+        let tip = of("main");
+        tells(fx.project(), &of("main~1"), &of("main~2"), &head);
+        assert!(
+            plain_is_ancestor(fx.project(), &head, "main"),
+            "the control, {row}"
+        );
+
+        let list = run(&fx, &["list", ALIAS]);
+        assert_eq!(list.status.code(), Some(0), "{row}: {list:?}");
+        let record = status_of_run(&fx, &id)["record"].clone();
+        assert_eq!(record["landed"], serde_json::json!([]), "{row}: {record}");
+
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+        assert_eq!(head_parents(fx.project())[1..], [tip, head], "{row}");
+    }
+}
+
+/// How many packs the repository at `git_dir` has.
+fn packs(git_dir: &Path) -> usize {
+    let files = fs::read_dir(git_dir.join("objects/pack")).unwrap();
+    let is_pack = |path: &Path| path.extension().is_some_and(|e| e == "pack");
+    files
+        .filter(|f| is_pack(&f.as_ref().unwrap().path()))
+        .count()
+}
+
+#[test]
+fn a_landing_leaves_history_that_only_a_graft_holds() {
+    let fx = with_identity(fixture());
+    let project = fx.project();
+    let tree = git_text(project, &["rev-parse", "HEAD^{tree}"]);
+    let made = |message: &str| git_text(project, &["commit-tree", "-m", message, &tree]);
+    let (old, other) = (made("old"), made("other"));
+    let root = git_text(project, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(project.join(".git/info")).unwrap();
+    fs::write(project.join(".git/info/grafts"), format!("{root} {old}\n")).unwrap();
+    git(project, &["repack", "-q", "-a", "-d"]);
+    git(project, &["replace", &root, &other]);
+    fs::write(project.join("more.txt"), "more\n").unwrap();
+    git(project, &["add", "more.txt"]);
+    git(project, &["commit", "-qm", "more"]);
+    git(project, &["repack", "-q", "-d"]);
+    git(project, &["prune-packed", "-q"]);
+    for (key, value) in [
+        ("gc.autoPackLimit", "1"),
+        ("gc.autoDetach", "false"),
+        ("gc.pruneExpire", "now"),
+    ] {
+        git(project, &["config", key, value]);
+    }
+    let git_dir = project.join(".git");
+    assert_eq!(packs(&git_dir), 2);
+    let copy = fx.scratch.path().join("copy.git");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .args([&git_dir, &copy])
+        .status();
+    assert!(copied.unwrap().success());
+
+    let is_silent = |out: &Output| {
+        let said = texts(out).to_lowercase();
+        for word in ["graft", "replace", "hint:", "packing"] {
+            assert!(!said.contains(word), "{word}: {said}");
+        }
+    };
+    let scenario = format!("{COMMITS_AND_REPORTS}{ENDS}");
+    for (how, file) in [("ff", "made.txt"), ("merge", "second.txt")] {
+        let (id, _) = finished_run(&fx, &scenario.replace("made.txt", file));
+        if how == "merge" {
+            fs::write(project.join("owner.txt"), "owner\n").unwrap();
+            git(project, &["add", "owner.txt"]);
+            let quiet = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+            git(project, &[&quiet[..], &["commit", "-qm", "owner"]].concat());
+        }
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+        is_silent(&merged);
+        let record = status_of_run(&fx, &id)["record"].clone();
+        assert_eq!(record["landed"][0]["how"], how, "{record}");
+        git(project, &["cat-file", "-e", &old]);
+        assert_eq!(packs(&git_dir), 2, "{how}");
+    }
+
+    let from = git_dir.display().to_string();
+    git(&copy, &["fetch", "-q", &from, "main"]);
+    assert_eq!(packs(&copy), 1, "the control");
+}
+
+#[test]
+fn a_commit_only_the_clone_has_keeps_it_whatever_its_commit_graph_says() {
+    let fx = fixture();
+    let side = r#"
+base=$(git rev-parse HEAD~1)
+side=$(GIT_COMMITTER_DATE="@1000000000 +0000" $G commit-tree -p "$base" -m side "$base^{tree}")
+git update-ref --create-reflog refs/heads/side "$side"
+"#;
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{side}{ENDS}"));
+    let clone = run_dir(&fx, &id).join("work");
+    let of = |name: &str| git_text(&clone, &["rev-parse", name]);
+    let (head, side) = (record["head"].as_str().unwrap(), of("side"));
+    misstate_commit(&clone.join(".git"), head, &[&of("HEAD~1"), &side], None);
+    let shown = git_text(&clone, &["rev-list", "--parents", "-n", "1", head]);
+    assert!(shown.ends_with(&side), "the control: {shown}");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+    assert!(clone.is_dir(), "{merged:?}");
+    let kept = status_of_run(&fx, &id)["record"]["kept"].clone();
+    let reason = kept[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(&side[..12]), "{kept}");
+}
+
+#[test]
+fn a_staged_change_is_seen_whatever_the_commit_graph_says() {
+    let fx = fixture();
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let project = fx.project();
+    fs::write(project.join("staged.txt"), "the owner's\n").unwrap();
+    git(project, &["add", "staged.txt"]);
+    let (tip, tree) = (
+        git_text(project, &["rev-parse", "main"]),
+        git_text(project, &["write-tree"]),
+    );
+    misstate_commit(&project.join(".git"), &tip, &[], Some(&tree));
+    let plain = git_text(project, &["status", "--porcelain"]);
+    assert_eq!(plain, "", "the control");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let said = texts(&merged);
+    assert!(said.contains("uncommitted or untracked changes"), "{said}");
+    assert_eq!(git_text(project, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_run_is_not_tracked_through_a_symbolic_ref() {
+    let fx = fixture();
+    let made = format!(
+        "git -C '{}' symbolic-ref \"$(git symbolic-ref HEAD)\" refs/heads/elsewhere\n",
+        fx.project().display()
+    );
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{made}{ENDS}"));
+    let head = record["head"].as_str().unwrap();
+    let branches = git_text(fx.project(), &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(branches, "refs/heads/main");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    let note = record["tracking_note"].as_str().unwrap();
+    assert!(note.contains("dangling symref"), "{note}");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+    let branches = git_text(fx.project(), &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(branches, "refs/heads/main");
+}
+
+#[test]
+fn a_cut_in_the_history_of_a_clone_hides_nothing() {
+    let shallow = "git rev-parse HEAD > .git/shallow\n";
+    let graft = "mkdir -p .git/info\ngit rev-parse HEAD > .git/info/grafts\n";
+    let commits = COMMITS_AND_REPORTS.replace(
+        "gsd-meta-manager",
+        "for n in 2 3; do echo $n > made-$n.txt; $G add .; $G commit -qm $n; done\n\
+         gsd-meta-manager",
+    );
+    for (row, leaves) in [
+        ("shallow", shallow),
+        ("a graft", graft),
+        ("a commit-graph", ""),
+    ] {
+        let fx = fixture();
+        let origin = with_origin(&fx);
+        let (id, record) = finished_run(&fx, &format!("{commits}{leaves}{ENDS}"));
+        let head = record["head"].as_str().unwrap();
+        let clone = run_dir(&fx, &id).join("work");
+        if leaves.is_empty() {
+            misstate_commit(&clone.join(".git"), head, &[], None);
+        }
+        let count = |dir: &Path, name: &str| git_text(dir, &["rev-list", "--count", name]);
+        assert_eq!(count(&clone, "HEAD"), "1", "the control, {row}");
+
+        assert_eq!(record["commits"], 3, "{row}: {record}");
+        let tracked = format!("refs/heads/gsd-oneoff/{id}");
+        assert_eq!(record["tracked_branch"], tracked, "{row}: {record}");
+        assert_eq!(count(fx.project(), &tracked), "4", "{row}");
+        let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+        assert_eq!(pushed.status.code(), Some(0), "{row}: {pushed:?}");
+        let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+        assert_eq!(count(&origin, &dest), "4", "{row}");
+        let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+        assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+        assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+        assert_eq!(count(fx.project(), "main"), "4", "{row}");
+    }
+}
+
+/// Make the project a clone that has only the last of its commits, and return the repository
+/// that has them all.
+fn as_shallow_clone(fx: &Fixture) -> PathBuf {
+    let root = fx.scratch.path();
+    for name in ["one.txt", "two.txt"] {
+        fs::write(fx.project().join(name), name).unwrap();
+        git(fx.project(), &["add", name]);
+        git(fx.project(), &["commit", "-qm", name]);
+    }
+    let project = fx.project().display().to_string();
+    git(root, &["clone", "-q", "--bare", &project, "whole.git"]);
+    let whole = root.join("whole.git");
+    let from = format!("file://{}", whole.display());
+    git(root, &["clone", "-q", "--depth=1", &from, "shallow"]);
+    fs::remove_dir_all(fx.project().join(".git")).unwrap();
+    fs::rename(root.join("shallow/.git"), fx.project().join(".git")).unwrap();
+    git(fx.project(), &["reset", "-q", "--hard"]);
+    assert_eq!(
+        git_text(fx.project(), &["rev-list", "--count", "HEAD"]),
+        "1"
+    );
+    whole
+}
+
+#[test]
+fn a_one_off_in_a_shallow_project_is_landed() {
+    for has_records in [true, false] {
+        let fx = fixture();
+        let whole = as_shallow_clone(&fx);
+        let fx = with_identity(fx);
+        let project = fx.project();
+        let scenario = format!("{COMMITS_AND_REPORTS}{ENDS}");
+        for (row, how) in [("ff", "ff"), ("merge", "merge"), ("made whole", "ff")] {
+            let file = format!("{}.txt", row.replace(' ', "-"));
+            let (id, record) = finished_run(&fx, &scenario.replace("made.txt", &file));
+            assert_eq!(record["commits"], 1, "{row}: {record}");
+            assert!(record["tracked_branch"].is_string(), "{row}: {record}");
+            match row {
+                "merge" => {
+                    fs::write(project.join("owner.txt"), "owner\n").unwrap();
+                    git(project, &["add", "owner.txt"]);
+                    git(project, &["commit", "-qm", "owner"]);
+                }
+                "made whole" => {
+                    let from = whole.display().to_string();
+                    git(project, &["fetch", "-q", "--unshallow", &from, "main"]);
+                    assert!(!project.join(".git/shallow").exists());
+                }
+                _ => {}
+            }
+            // An older clone has none. What the project has says then where it was cut.
+            if !has_records && row != "made whole" {
+                for name in ["own-git.json", "own-shallow"] {
+                    fs::remove_file(run_dir(&fx, &id).join(name)).unwrap();
+                }
+            }
+            let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+            assert_eq!(merged.status.code(), Some(0), "{row}: {merged:?}");
+            let said = texts(&merged).to_lowercase();
+            for word in ["shallow", "warning", "history"] {
+                assert!(!said.contains(word), "{row}: {word}: {said}");
+            }
+            let record = status_of_run(&fx, &id)["record"].clone();
+            assert_eq!(record["landed"][0]["how"], how, "{row}: {record}");
+            assert!(
+                !run_dir(&fx, &id).join("work").exists(),
+                "{row}: {merged:?}"
+            );
+        }
+    }
 }

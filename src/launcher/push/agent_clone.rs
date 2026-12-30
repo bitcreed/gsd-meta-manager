@@ -18,7 +18,10 @@
 //!
 //! [`clone_project`] makes these clones and records what may lead out of their git data.
 //!
-//! A lookup or a fetch from such a clone passes [`UPLOAD_PACK_WITHOUT_PROTOCOL`].
+//! It records as well where the history of the clone is cut ([`SHALLOW_RECORD_FILE`]). The
+//! clone's own `shallow` file does not count: a line in it can hide commits.
+//!
+//! A lookup or a fetch from such a clone passes the option of [`upload_pack_of_clone`].
 //!
 //! The proof that a clone may be deleted has a call of its own
 //! ([`git_for_the_removal_proof`]).
@@ -26,16 +29,20 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
 use super::own_git::{
-    alternates_of, leads_of, own_git_data, own_project_data, refusal, Accepted, Lead, LeadKind,
-    Leads, OwnGitData, Whose, UPLOAD_PACK_OF_PROJECT,
+    alternates_of, cuts_of, leads_of, own_git_data, own_project_data, refusal, Accepted, Lead,
+    LeadKind, Leads, OwnGitData, Whose, UPLOAD_PACK_OF_PROJECT,
 };
 use super::planted::written_in;
-use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK};
+use super::{
+    git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK, NO_COMMIT_GRAPH,
+    NO_MAINTENANCE,
+};
+use crate::launcher::config_dir::shell_quote;
 use crate::state_reader::git_host_dir::HostGitDir;
 
 /// The environment of git in a clone an agent wrote: that of a mirror-only call
@@ -50,7 +57,9 @@ pub(super) const AGENT_CLONE_ENV: &[(&str, &str)] = &[
     ("GIT_ALLOW_PROTOCOL", ""),
 ];
 
-/// The settings of every command in a clone, before its own arguments.
+/// The settings of every command in a clone, before its own arguments. With
+/// [`NO_MAINTENANCE`]: that would run on after the command, when the folder with its settings
+/// is gone.
 const CLONE_SETTINGS: &[&str] = &[
     // No command goes on into a submodule.
     "-c",
@@ -60,17 +69,13 @@ const CLONE_SETTINGS: &[&str] = &[
     // `ignore` of a `.gitmodules` counts more; see `CloneCall::pass_over_submodules`.
     "-c",
     "diff.ignoreSubmodules=dirty",
-    // Maintenance runs on after the command, when the folder with its settings is gone.
-    "-c",
-    "maintenance.auto=false",
-    "-c",
-    "gc.auto=0",
     // It may name a pack by a path.
     "-c",
     "core.multiPackIndex=false",
 ];
 
-/// The option of every `ls-remote` and `fetch` whose source is a repository an agent wrote.
+/// The option of every `ls-remote` and `fetch` whose source is a repository an agent wrote. For
+/// a clone the launcher made it is that of [`upload_pack_of_clone`].
 ///
 /// The git on that side reads the repository's own configuration. Without a transport it
 /// reaches no other repository, for example for an object it lacks, and starts none of the
@@ -81,11 +86,34 @@ const CLONE_SETTINGS: &[&str] = &[
 /// take the directory from [`own_clone_data`], or from
 /// [`own_project_data`](super::own_git::own_project_data).
 pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
-    "--upload-pack=GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false upload-pack --strict";
+    "--upload-pack=GIT_GRAFT_FILE= GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false \
+     -c core.commitGraph=false upload-pack --strict";
+
+/// Where the history of a clone was cut when the launcher made it, in the form of git's own
+/// `shallow`, beside the clone. No file: the history is whole.
+pub(crate) const SHALLOW_RECORD_FILE: &str = "own-shallow";
 
 /// What the launcher put into a clone that leads out of its git data, beside the clone in its
 /// holder folder, which the sandbox does not let the agent write.
 pub(crate) const CLONE_RECORD_FILE: &str = "own-git.json";
+
+/// The option of a lookup or fetch from the clone at `clone`: [`UPLOAD_PACK_WITHOUT_PROTOCOL`],
+/// with the history cut where the launcher recorded it. git leaves this variable out of the
+/// environment of the git it starts there, too.
+pub(crate) fn upload_pack_of_clone(clone: &Path) -> Result<OsString, String> {
+    let clone = fs::canonicalize(clone).map_err(|e| format!("could not read the clone: {e}"))?;
+    let record = clone.with_file_name(SHALLOW_RECORD_FILE);
+    if record.to_str().is_none() {
+        return Err(NOT_UTF8.to_owned());
+    }
+    let (option, command) = UPLOAD_PACK_WITHOUT_PROTOCOL
+        .split_once('=')
+        .unwrap_or_default();
+    let record = shell_quote(record.as_os_str());
+    Ok(format!("{option}=GIT_SHALLOW_FILE={record} {command}").into())
+}
+
+const NOT_UTF8: &str = "the path of the clone is not valid UTF-8";
 
 /// The subcommands that read only git data. They do not look at the files of a submodule, so
 /// they need no list of the submodules.
@@ -153,15 +181,14 @@ impl CloneCall {
     fn prepare(dir: &Path, more_env: &[(&str, &str)]) -> Result<CloneCall, String> {
         let own = own_clone_data(dir)?;
         let (settings, mut env) = project_settings(&own.root).map_err(|e| format!("{e:#}"))?;
-        let clone = own
-            .root
-            .to_str()
-            .ok_or("the path of the clone is not valid UTF-8")?
-            .to_owned();
+        let text = |path: &Path| path.to_str().map(str::to_owned).ok_or(NOT_UTF8);
+        let clone = text(&own.root)?;
+        let cuts = text(&own.root.with_file_name(SHALLOW_RECORD_FILE))?;
         // Without these git looks for a repository above the clone when it does not accept
         // the one in it.
         env.push(("GIT_DIR", format!("{clone}/.git")));
         env.push(("GIT_WORK_TREE", clone.clone()));
+        env.push(("GIT_SHALLOW_FILE", cuts));
         let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
         Ok(CloneCall {
             clone,
@@ -174,6 +201,8 @@ impl CloneCall {
     fn run(&self, args: &[&str], budget: Duration) -> GitRun {
         let mut full = os(&["-C", &self.clone]);
         full.extend(os(CLONE_SETTINGS));
+        full.extend(os(NO_COMMIT_GRAPH));
+        full.extend(os(NO_MAINTENANCE));
         let mut args = args.to_vec();
         if let Some(at) = subcommand_at(&args) {
             if LISTS_CHANGES_AT_THE_END.contains(&args[at]) {
@@ -303,8 +332,9 @@ fn unreadable_list(why: &str) -> String {
 }
 
 /// Clone the user's `project` for an agent to `into`, a new folder in its holder folder, and
-/// record beside it what leads out of it ([`CLONE_RECORD_FILE`]). The one way the program
-/// clones a project. Nothing is there after an error.
+/// record beside it where its history is cut ([`SHALLOW_RECORD_FILE`]) and what leads out of it
+/// ([`CLONE_RECORD_FILE`], written last, so a clone that has this record has both). The one way
+/// the program clones a project. Nothing is there after an error.
 ///
 /// The project's git data is checked before git reads it and again before the clone is used.
 /// A clone of a project with alternates takes its objects from there too, so a store that is
@@ -331,14 +361,22 @@ pub(crate) fn clone_project(
     ]);
     args.extend([own.root.into_os_string(), into.as_os_str().to_owned()]);
     let cloned = super::git(args, budget);
+    let mut has_cuts = false;
     let checked = if cloned.success {
         own_project_data(driver_root, project)
             .and_then(|_| leads_of(into, Whose::Clone))
-            .and_then(|leads| record_leads(into, &own_leads(project, leads)?))
+            .and_then(|leads| {
+                let leads = own_leads(project, leads)?;
+                has_cuts = record_cuts_of_a_new_clone(into)?;
+                record_leads(into, &leads)
+            })
     } else {
         Err(cloned.last_error)
     };
     if checked.is_err() {
+        if has_cuts {
+            let _ = fs::remove_file(into.with_file_name(SHALLOW_RECORD_FILE));
+        }
         match fs::remove_dir_all(into) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -364,13 +402,21 @@ fn own_leads(project: &Path, leads: Leads) -> Result<Leads, String> {
     }
 }
 
-/// Give a clone without a record one: its alternates that `project` has too. Nothing else in
-/// it is known to be from before an agent worked there. Reads files only.
+/// Give a clone without a record one: its alternates that `project` has too, and the cuts in
+/// its history that `project` has too. Nothing else in it is known to be from before an agent
+/// worked there. Reads files only.
 ///
 /// The caller asked whether the git data of `project` is its own.
 pub(crate) fn adopt_clone(project: &Path, clone: &Path) -> Result<(), String> {
     let of_project = alternates_of(project)?;
     let leads = leads_of(clone, Whose::Clone)?.into_iter();
+    let in_both = &cuts_of(clone, Whose::Clone)? & &cuts_of(project, Whose::Project)?;
+    // One that is there is the launcher's, which was cut short before it wrote the other record.
+    let is_there = fs::symlink_metadata(clone.with_file_name(SHALLOW_RECORD_FILE)).is_ok();
+    if !in_both.is_empty() && !is_there {
+        let text: String = in_both.iter().map(|cut| format!("{cut}\n")).collect();
+        record_cuts(clone, text.as_bytes())?;
+    }
     let is_own = |lead: &Lead| lead.kind == LeadKind::Alternate && of_project.contains(&lead.to);
     record_leads(clone, &leads.filter(is_own).collect())
 }
@@ -378,6 +424,30 @@ pub(crate) fn adopt_clone(project: &Path, clone: &Path) -> Result<(), String> {
 /// Whether the clone at `clone` has a record beside it.
 pub(crate) fn has_record(clone: &Path) -> bool {
     fs::symlink_metadata(clone.with_file_name(CLONE_RECORD_FILE)).is_ok()
+}
+
+/// Record the cuts in the history of `clone`, in which no agent has worked yet. Returns whether
+/// there are any.
+fn record_cuts_of_a_new_clone(clone: &Path) -> Result<bool, String> {
+    match fs::read(clone.join(".git/shallow")) {
+        Ok(text) => record_cuts(clone, &text).map(|()| true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not read .git/shallow in the clone: {e}")),
+    }
+}
+
+/// Write `shallow`, the text of such a file, beside `clone`. A record that is there is not
+/// replaced.
+fn record_cuts(clone: &Path, shallow: &[u8]) -> Result<(), String> {
+    let record = clone.with_file_name(SHALLOW_RECORD_FILE);
+    let write = || -> io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(record.parent().unwrap_or(Path::new("/")))?;
+        temp.write_all(shallow)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&record).map_err(|e| e.error)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("could not write {}: {e}", record.display()))
 }
 
 /// Write `leads` beside `clone`. A record that is there is not replaced.
@@ -412,15 +482,19 @@ fn recorded_leads(clone: &Path) -> Result<Leads, String> {
     }
 }
 
-/// `git -C <dir> <args...>` with the clone's own configuration, without the host's and
-/// without a transport.
+/// `git -C <dir> <args...>` with the clone's own configuration, without the host's, without a
+/// transport and without the clone's commit-graph.
 ///
 /// Only for the proof that a clone may be deleted (`src/oneoff/removal.rs`): it names the
 /// git directory itself, it also works in renamed clones and in linked worktrees, and it
 /// runs git only after its own planted-file check found nothing. Everything else uses
 /// [`git_in_clone`].
+///
+/// The clone's own `shallow` file counts here. It can only hide the parents of a commit, and
+/// then the proof asks the project for more commits, not for fewer.
 pub(crate) fn git_for_the_removal_proof(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
+    full.extend(os(NO_COMMIT_GRAPH));
     full.extend(os(args));
     git_with_env(full, budget, AGENT_CLONE_ENV)
 }
@@ -439,7 +513,6 @@ mod tests {
 
     use super::super::{git_in, GIT_QUICK, MIRROR_ONLY_ENV};
     use super::*;
-    use crate::launcher::config_dir::shell_quote;
     use crate::launcher::process::run_bounded_with_stderr;
 
     const IDENTITY: &[&str] = &["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
@@ -1116,6 +1189,116 @@ mod tests {
         let why = clone_to(&second).expect_err("the record is there");
         assert!(why.contains(CLONE_RECORD_FILE), "{why}");
         assert!(!second.exists());
+    }
+
+    /// `project` with three commits, and `work` in a holder folder, a clone of it that has the
+    /// last two.
+    fn cut_clone(top: &Path) -> (PathBuf, PathBuf) {
+        plain_ok(top, &["init", "--quiet", "-b", "main", "project"]);
+        let project = top.join("project");
+        for message in ["1", "2", "3"] {
+            plain_ok(&project, &["commit", "-q", "--allow-empty", "-m", message]);
+        }
+        let from = format!("file://{}", project.display());
+        let clone = top.join("a holder's folder/work");
+        fs::create_dir(clone.parent().expect("holder")).expect("holder");
+        let to = clone.to_str().expect("path");
+        plain_ok(top, &["clone", "--quiet", "--depth=2", &from, to]);
+        (project, clone)
+    }
+
+    #[test]
+    fn an_older_clone_is_cut_where_the_project_is() {
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("path");
+        let (project, clone) = cut_clone(&top);
+        let cut = fs::read_to_string(clone.join(".git/shallow")).expect("cut");
+        let own = plain_ok(&clone, &["rev-parse", "HEAD"]);
+        append(&clone.join(".git/shallow"), &format!("{own}\n"));
+        let (records, shallow) = (
+            [CLONE_RECORD_FILE, SHALLOW_RECORD_FILE].map(|name| clone.with_file_name(name)),
+            clone.with_file_name(SHALLOW_RECORD_FILE),
+        );
+        let forget = || {
+            for record in &records {
+                let _ = fs::remove_file(record);
+            }
+        };
+        // A project that is whole says nothing.
+        adopt_clone(&project, &clone).expect("a record");
+        assert!(has_record(&clone) && !shallow.exists());
+
+        forget();
+        write(
+            &project,
+            ".git/shallow",
+            &format!("{}\n{cut}", "1".repeat(40)),
+        );
+        adopt_clone(&project, &clone).expect("a record");
+        assert_eq!(fs::read_to_string(&shallow).expect("the record"), cut);
+
+        // Not a regular file: an error, and nobody waits for a writer.
+        forget();
+        let place = clone.join(".git/shallow");
+        fs::remove_file(&place).expect("remove");
+        let args = os(&[place.to_str().expect("path")]);
+        let made = run_bounded_with_stderr("mkfifo", &args, None, &[], GIT_QUICK);
+        assert!(made.expect("mkfifo runs").0.status.success());
+        let why = adopt_clone(&project, &clone).expect_err("a pipe");
+        assert!(why.contains(".git/shallow"), "{why}");
+        assert!(!has_record(&clone) && !shallow.exists());
+    }
+
+    #[test]
+    fn a_clone_is_served_with_the_history_the_launcher_gave_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("path");
+        let (_, clone) = cut_clone(&top);
+        let own_cut = clone.join(".git/shallow");
+        fs::rename(&own_cut, clone.with_file_name(SHALLOW_RECORD_FILE)).expect("the record");
+        let head = plain_ok(&clone, &["rev-parse", "HEAD"]);
+        fs::write(&own_cut, format!("{head}\n")).expect("another cut");
+        let count = ["rev-list", "--count", "HEAD"];
+        assert_eq!(plain_ok(&clone, &count), "1", "the control");
+        let run = in_clone(&clone, &count);
+        assert_eq!(run.stdout, "2", "{}", run.last_error);
+
+        plain_ok(&top, &["init", "--quiet", "--bare", "receiver.git"]);
+        let receiver = top.join("receiver.git");
+        let mut args = os(&["-C", receiver.to_str().expect("path"), "fetch"]);
+        args.push("--update-shallow".into());
+        args.push(upload_pack_of_clone(&clone).expect("the option"));
+        args.push(clone.join(".git").into());
+        args.push("main:main".into());
+        let run = super::super::git(args, GIT_QUICK);
+        assert!(run.success, "{}", run.last_error);
+        assert_eq!(plain_ok(&receiver, &["rev-list", "--count", "main"]), "2");
+    }
+
+    #[test]
+    fn a_new_clone_of_a_shallow_project_has_a_record_of_the_cut() {
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("path");
+        let (_, project) = cut_clone(&top);
+        let root = top.join("driver");
+        let clone = top.join("first/work");
+        fs::create_dir(top.join("first")).expect("holder");
+        clone_project(&root, &project, &clone, GIT_QUICK).expect("a clone");
+        let record = clone.with_file_name(SHALLOW_RECORD_FILE);
+        let text = |path: &Path| fs::read(path).expect("a cut");
+        assert_eq!(text(&record), text(&project.join(".git/shallow")));
+
+        // Without a record of its own there is no clone, and the other stays as it was.
+        fs::write(&record, "before\n").expect("write");
+        let second = top.join("first/second");
+        let why = clone_project(&root, &project, &second, GIT_QUICK).expect_err("it is there");
+        assert!(why.contains(SHALLOW_RECORD_FILE), "{why}");
+        assert!(!second.exists());
+        assert_eq!(text(&record), b"before\n");
+        fs::remove_file(&record).expect("remove");
+        let why = clone_project(&root, &project, &second, GIT_QUICK).expect_err("the other");
+        assert!(why.contains(CLONE_RECORD_FILE), "{why}");
+        assert!(!second.exists() && !record.exists());
     }
 
     #[test]

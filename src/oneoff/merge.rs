@@ -64,13 +64,14 @@ pub fn has_conflict_markers(text: &str) -> bool {
     })
 }
 
-/// Whether `parents_line` (`git rev-list --parents -n 1 HEAD`: the commit, then its
-/// parents) names exactly `[first, second]` in that order (C-15).
-pub fn merge_parents_ok(parents_line: &str, first: &str, second: &str) -> bool {
-    let mut fields = parents_line.split_whitespace();
-    let _commit = fields.next();
-    let parents: Vec<&str> = fields.collect();
-    parents == [first, second]
+/// Whether `commit`, the text of `git cat-file commit`, names exactly `[first, second]` as its
+/// parents, in that order. The parents are the `parent` lines directly behind the `tree` line;
+/// whatever comes later is not one.
+pub fn merge_parents_ok(commit: &str, first: &str, second: &str) -> bool {
+    let mut lines = commit.split('\n');
+    let has_tree = lines.next().is_some_and(|line| line.starts_with("tree "));
+    let parents = lines.map_while(|line| line.strip_prefix("parent "));
+    has_tree && parents.eq([first, second])
 }
 
 /// `workflow.test_command` of a `.planning/config.json` text, only when it is a string
@@ -349,8 +350,29 @@ mod tests {
 
     #[test]
     fn a_resolved_merge_has_exactly_the_target_then_the_run_head() {
-        assert!(merge_parents_ok("m t h", "t", "h"));
-        for bad in ["m h t", "m t", "m t h x", "m", "", "m t t"] {
+        let merge = "tree a\nparent t\nparent h\nauthor x\ncommitter x\n\nmerged";
+        assert!(merge_parents_ok(merge, "t", "h"));
+        // What stands in other places is no parent, and takes none away.
+        for more in [
+            "tree a\nparent t\nparent h\nauthor x\n\nparent x",
+            "tree a\nparent t\nparent h\nauthor x\ngpgsig -\n parent x\n\nm",
+        ] {
+            assert!(merge_parents_ok(more, "t", "h"), "{more:?}");
+        }
+        for bad in [
+            "tree a\nparent t\nauthor x\n\nm",
+            "tree a\nauthor x\n\nm",
+            "tree a\nparent t\nparent h\nparent x\nauthor x\n\nm",
+            "tree a\nparent h\nparent t\nauthor x\n\nm",
+            "tree a\nparent t\nparent t\nauthor x\n\nm",
+            "tree a\nparent t\nauthor x\n\nparent h",
+            "tree a\nparent t\nauthor x\ngpgsig -\n parent h\n\nm",
+            "tree a\nparent t\nauthor x\nparent h\n\nm",
+            "tree a\nauthor x\nparent t\nparent h\n\nm",
+            "parent t\nparent h\nauthor x\n\nm",
+            "tree a\nparent t\r\nparent h\r\nauthor x\n\nm",
+            "",
+        ] {
             assert!(!merge_parents_ok(bad, "t", "h"), "{bad:?}");
         }
     }

@@ -297,6 +297,24 @@ fn os(args: &[&str]) -> Vec<OsString> {
 /// to see that index.
 const NO_MULTI_PACK_INDEX: [&str; 2] = ["-c", "core.multiPackIndex=false"];
 
+/// Each commit has the parents and the content it was made with, whatever replace refs and
+/// grafts the repository has. An empty name means no file of grafts; with one that is there and
+/// empty, such as `/dev/null`, git prints a hint on stderr.
+///
+/// Without the grafts git takes what only a graft holds for garbage, so a command with these
+/// that writes in the user's project also has [`NO_MAINTENANCE`].
+pub(crate) const COMMITS_AS_THEY_ARE: &[(&str, &str)] =
+    &[("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "")];
+
+/// A commit-graph states the parents, the tree and the date of a commit a second time, and git
+/// takes them from there when it has one. So a question whose answer decides something is asked
+/// without it, where an agent may have written. It is no part of [`GIT_HARDENING`]: the
+/// dashboard only shows, and only the program's own git writes in the mirror.
+pub(crate) const NO_COMMIT_GRAPH: &[&str] = &["-c", "core.commitGraph=false"];
+
+/// A command starts no maintenance when it ends.
+pub(crate) const NO_MAINTENANCE: &[&str] = &["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
 /// What one `git` call came to.
 pub(crate) struct GitRun {
     pub(crate) success: bool,
@@ -453,9 +471,10 @@ impl GitCall<'_> {
 }
 
 /// The argument vector and environment every launcher `git` carries (the hardening
-/// prefix, `GIT_TERMINAL_PROMPT=0`, the protocol allowlist, plus `more_env`), and for a
-/// read of a project ([`read_project`]) the folder with its settings: one builder, so
-/// [`git_with_env`], [`git_capped`] and the file-bound calls cannot drift apart.
+/// prefix, `GIT_TERMINAL_PROMPT=0`, the protocol allowlist, [`COMMITS_AS_THEY_ARE`], plus
+/// `more_env`), and for a read of a project ([`read_project`]) the folder with its settings:
+/// one builder, so [`git_with_env`], [`git_capped`] and the file-bound calls cannot drift
+/// apart.
 ///
 /// The error is the failed run of a read whose folder could not be made: git is not run.
 /// A call with `more_env` is for the mirror or for a clone an agent wrote, not for a
@@ -468,6 +487,7 @@ fn git_call<'a>(
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS),
     ];
+    env.extend_from_slice(COMMITS_AS_THEY_ARE);
     env.extend_from_slice(more_env);
     let project = read_project(&args).filter(|_| more_env.is_empty());
     let (settings, settings_env) = match project.map(project_settings).transpose() {
@@ -475,7 +495,12 @@ fn git_call<'a>(
         Err(error) => return Err(GitRun::not_run(&format!("{error:#}"))),
     };
     let args = match settings {
-        Some(_) => os(&NO_MULTI_PACK_INDEX).into_iter().chain(args).collect(),
+        Some(_) => {
+            let mut full = os(&NO_MULTI_PACK_INDEX);
+            full.extend(os(NO_COMMIT_GRAPH));
+            full.extend(args);
+            full
+        }
         None => args,
     };
     Ok(GitCall {
@@ -974,6 +999,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         url: &url,
         source: &source,
         may_complete_itself,
+        upload_pack: None,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -1151,6 +1177,11 @@ pub(crate) struct TipPush<'a> {
     /// both reads of it, the lookup of the branch and the fetch, then start nothing there
     /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
     pub may_complete_itself: bool,
+    /// The option of both reads when the source is a clone the launcher made
+    /// ([`agent_clone::upload_pack_of_clone`]). A checkout has none: where its history is cut
+    /// is for its own `shallow` file to say. A cut there can only hide commits, and those are
+    /// not sent either.
+    pub upload_pack: Option<&'a OsStr>,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
     /// `refs/gsdmm/<run-id>`: the mirror ref the tip is fetched into.
@@ -1442,12 +1473,12 @@ fn read_of_the_checkout(
 ) -> Vec<OsString> {
     let mut args = vec!["--git-dir".into(), req.mirror.as_os_str().to_owned()];
     args.extend(os(command));
-    let upload_pack = if req.may_complete_itself {
-        UPLOAD_PACK_OF_PROJECT
-    } else {
-        agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL
+    let upload_pack = match req.upload_pack {
+        Some(option) => option,
+        None if req.may_complete_itself => OsStr::new(UPLOAD_PACK_OF_PROJECT),
+        None => OsStr::new(agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL),
     };
-    args.push(upload_pack.into());
+    args.push(upload_pack.to_owned());
     args.push(source.git_dir.as_os_str().to_owned());
     args.push(what.into());
     args
@@ -1462,13 +1493,18 @@ fn lookup_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
 
 /// The arguments of the fetch in [`fetch_tip`].
 fn fetch_args(req: &TipPush<'_>, source: &OwnGitData) -> Vec<OsString> {
-    let command = [
+    let mut command = vec![
         "fetch",
         "--quiet",
         "--no-tags",
         "--no-recurse-submodules",
         "--update-shallow",
     ];
+    // The mirror then has the cuts of the source, and none that is left from an earlier push.
+    // In a whole mirror this would be an error.
+    if req.mirror.join("shallow").exists() {
+        command.push("--unshallow");
+    }
     let refspec = format!("+refs/heads/{}:{}", req.branch, req.private_ref);
     read_of_the_checkout(req, source, &command, refspec)
 }
@@ -2038,7 +2074,12 @@ mod tests {
                 .map(|(name, _)| (*name).to_owned())
                 .collect()
         };
-        let common = ["GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL"];
+        let common = [
+            "GIT_TERMINAL_PROMPT",
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_GRAFT_FILE",
+        ];
         let with_folder = [&common[..], &["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]].concat();
         for read in [
             &["rev-parse", "HEAD"][..],
@@ -2142,6 +2183,7 @@ mod tests {
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
                 source: &|| self.source(),
                 may_complete_itself: false,
+                upload_pack: None,
                 branch,
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,
@@ -2355,6 +2397,7 @@ mod tests {
                 url: "file:///nowhere",
                 source: &|| Ok(source.clone()),
                 may_complete_itself,
+                upload_pack: None,
                 branch: "main",
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,
@@ -2486,6 +2529,49 @@ mod tests {
             1,
             "git() is the single caller path"
         );
+    }
+
+    #[test]
+    fn every_launcher_git_reads_the_commits_as_they_are() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path().join("repo");
+        git_ok(dir.path(), &["init", "--quiet", "repo"]);
+        PushSetup::identify(&repo);
+        let [first, second, third, fourth] =
+            ["1", "2", "3", "4"].map(|name| PushSetup::commit(&repo, name));
+        git_ok(&repo, &["replace", "--graft", &fourth, &first]);
+        let info = repo.join(".git/info");
+        fs::create_dir_all(&info).expect("folder");
+        fs::write(info.join("grafts"), format!("{third} {first}\n")).expect("graft");
+
+        let git_dir = repo.join(".git");
+        type Reads<'a> = &'a dyn Fn(&[&str]) -> GitRun;
+        let readers: [(&str, Reads); 4] = [
+            ("the project", &|args| git_in(&repo, args, GIT_QUICK)),
+            ("the mirror", &|args| git_mirror(&git_dir, args, GIT_QUICK)),
+            ("a clone", &|args| git_in_clone(&repo, args, GIT_QUICK)),
+            ("the proof", &|args| {
+                agent_clone::git_for_the_removal_proof(&repo, args, GIT_QUICK)
+            }),
+        ];
+        for (commit, parent) in [(&third, &second), (&fourth, &third)] {
+            let ask = ["rev-list", "--parents", "-n", "1", commit];
+            let line = |parent: &str| format!("{commit} {parent}");
+            for (name, reads) in readers {
+                let run = reads(&ask);
+                assert_eq!(run.stdout, line(parent), "{name}: {}", run.last_error);
+                assert_eq!(run.last_error, "", "{name}");
+            }
+            let mut plain = os(&["-C", repo.to_str().expect("path")]);
+            plain.extend(os(&ask));
+            let ran = run_bounded_with_stderr("git", &plain, None, &[], GIT_QUICK);
+            let said = ran.expect("git runs").0.stdout;
+            assert_eq!(
+                String::from_utf8_lossy(&said).trim(),
+                line(&first),
+                "control"
+            );
+        }
     }
 
     #[test]
