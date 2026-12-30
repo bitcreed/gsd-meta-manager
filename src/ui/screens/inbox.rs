@@ -631,6 +631,11 @@ const PHRASE_MIN_W: usize = 12;
 const PHRASE_MAX_W: usize = 32;
 /// The cells a phrase keeps beside its extras before an extra gives way.
 const PHRASE_KEEP_W: usize = 8;
+/// The name column's cap where it does not grow.
+const NAME_MAX_W: usize = 32;
+/// The widest terminal at which [`NAME_MAX_W`] holds: on a wider one the names also
+/// take the unused columns and those only a few long phrases need.
+const NAME_CAPPED_TO_W: usize = 100;
 
 /// One row's cells, escaped, for layout.
 struct Cells {
@@ -727,22 +732,25 @@ impl Grid {
 /// (38-UI-REVIEW fix 3: `2 files` and label counts stay whole), the alias toward
 /// 8, the name toward 8 and the phase cell toward its floor, the phrase toward 12,
 /// the phase cell toward 5; whatever is still too wide is cut by `fit_spans` per
-/// row.
+/// row. Above [`NAME_CAPPED_TO_W`] a cut name then takes the unused columns, and
+/// after them those of the phrase column that most rows leave blank, never at the
+/// cost of the command, a label or another column.
 fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
     let widest = |f: &dyn Fn(&Cells) -> usize| all.iter().map(f).max().unwrap_or(0);
     let phrase_nat = widest(&|c| phrase_cell_w(c));
+    // Without the BLOCKED rows, whose tally spills over the columns to its right.
+    let name_nat = all
+        .iter()
+        .filter(|c| c.section != Section::Blocked)
+        .map(|c| cells(&c.cells.name))
+        .max()
+        .unwrap_or(0);
     let digits =
         crate::inbox::count_digits(all.iter().filter_map(|c| c.checks_n).max().unwrap_or(0));
     let mut grid = Grid {
         alias_w: widest(&|c| cells(&c.alias)).clamp(8, 18),
         phase_w: widest(&|c| c.cells.phase_cell_width()).clamp(5, 18),
-        name_w: all
-            .iter()
-            .filter(|c| c.section != Section::Blocked)
-            .map(|c| cells(&c.cells.name))
-            .max()
-            .unwrap_or(0)
-            .clamp(8, 32),
+        name_w: name_nat.clamp(8, NAME_MAX_W),
         checks_w: CHECKS_W.max(digits + CHECKS_UNIT_W),
         phrase_w: if phrase_nat == 0 {
             0
@@ -785,7 +793,8 @@ fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
     let steps: [(usize, usize, usize); 4] = [(10, 16, 12), (8, 12, 8), (8, 8, 4), (8, 8, 2)];
     // The extras (`2 files`, label counts) keep their room until the other
     // columns have given way; only then does the phrase drop to its floor.
-    let extras_floor = widest(&|c| extras_floor_w(c)).clamp(PHRASE_MIN_W, PHRASE_MAX_W);
+    let extras_nat = widest(&|c| extras_floor_w(c));
+    let extras_floor = extras_nat.clamp(PHRASE_MIN_W, PHRASE_MAX_W);
     while grid.total() > width && grid.phrase_w > extras_floor {
         grid.phrase_w -= 1;
     }
@@ -807,6 +816,20 @@ fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
     while grid.total() > width && grid.phase_w > 5 {
         grid.phase_w -= 1;
     }
+    // Last, so that the command column and the narrowing are decided with the capped
+    // name: a long name never hides the command.
+    if width > NAME_CAPPED_TO_W {
+        let unused = width.saturating_sub(grid.total());
+        grid.name_w += unused.min(name_nat.saturating_sub(grid.name_w));
+        // The labels' whole need, also beyond `PHRASE_MAX_W`: no label gives way here.
+        let phrase_floor = extras_nat.max(PHRASE_MIN_W).max(majority_phrase_w(all));
+        let given = grid
+            .phrase_w
+            .saturating_sub(phrase_floor)
+            .min(name_nat.saturating_sub(grid.name_w));
+        grid.phrase_w -= given;
+        grid.name_w += given;
+    }
     grid
 }
 
@@ -826,6 +849,18 @@ fn phrase_cell_w(c: &Cells) -> usize {
     } else {
         phrase + 2 + extras
     }
+}
+
+/// The narrowest phrase column that shows the phrase cells of more than half of the
+/// rows whole. The BLOCKED rows draw no such cell and do not count.
+fn majority_phrase_w(all: &[Cells]) -> usize {
+    let mut widths: Vec<usize> = all
+        .iter()
+        .filter(|c| c.section != Section::Blocked)
+        .map(phrase_cell_w)
+        .collect();
+    widths.sort_unstable();
+    widths.get(widths.len() / 2).copied().unwrap_or(0)
 }
 
 /// The phrase column a row needs to keep all its extras whole beside the first
@@ -3557,6 +3592,249 @@ mod tests {
         no_fix.owner_digests.remove("elm-shop");
         no_fix.owner_digests.remove("cedar-web");
         assert_eq!(grid_for_inbox(&every_cells(&no_fix), 200).command_w, 0);
+    }
+
+    /// Two projects with one TEST row each, no phrase and no command: the grid is 77
+    /// wide with the name at its cap.
+    fn long_name_ctx() -> AppContext {
+        let mut ctx = ctx_with_aliases(&["north-app", "south-app"]);
+        owe(
+            &mut ctx,
+            "north-app",
+            digest(vec![test_group("24", NAME_OF_54, 6, true, 2, false)]),
+        );
+        owe(
+            &mut ctx,
+            "south-app",
+            digest(vec![test_group("25", "charging", 5, true, 2, false)]),
+        );
+        ctx
+    }
+
+    const NAME_OF_54: &str = "a-phase-name-wider-than-the-column-of-thirty-two-cells";
+
+    const NAME_OF_45: &str = "a-phase-name-of-forty-five-cells-for-the-grid";
+
+    /// A FIX row whose phrase and label need 38 cells makes the phrase column wide,
+    /// while the TEST rows leave it blank and one of their names is 45 cells long.
+    fn one_long_phrase_ctx() -> AppContext {
+        let mut ctx = ctx_with_aliases(&["north-app", "south-app", "west-app"]);
+        owe(
+            &mut ctx,
+            "north-app",
+            digest(vec![test_group("24", NAME_OF_45, 6, true, 2, false)]),
+        );
+        owe(
+            &mut ctx,
+            "south-app",
+            digest(vec![test_group("25", "charging", 5, true, 2, false)]),
+        );
+        let mut fix = group(G {
+            lane: Lane::Fix,
+            kind: Kind::Verification,
+            phase: "26",
+            name: "ledger-export",
+            checks: 2,
+            closes: false,
+            age: Some(6),
+            stale: false,
+        });
+        fix.counts.failed = 10;
+        fix.counts.gaps = 14;
+        fix.items[0].name = "approve the layout".to_owned();
+        owe(&mut ctx, "west-app", digest(vec![fix]));
+        ctx
+    }
+
+    /// The fixture fleet, phrases and commands included, with one name of 45 cells.
+    fn long_name_fleet_ctx() -> AppContext {
+        let mut ctx = inbox_fleet_ctx();
+        rename_group(&mut ctx, "dune-app", NAME_OF_45);
+        ctx
+    }
+
+    /// Gives the first group of `alias` the name `name`.
+    fn rename_group(ctx: &mut AppContext, alias: &str, name: &str) {
+        let digest = ctx.owner_digests.get_mut(alias).expect("a digest");
+        digest.groups[0].phase_name = name.to_owned();
+    }
+
+    #[test]
+    fn names_stay_capped_up_to_100_columns() {
+        let ctx = long_name_ctx();
+        let every = every_cells(&ctx);
+        for (w, h) in [(80u16, 24u16), (100, 30)] {
+            assert_eq!(
+                grid_for_inbox(&every, usize::from(w)),
+                Grid {
+                    alias_w: 9,
+                    phase_w: 5,
+                    name_w: 32,
+                    checks_w: 9,
+                    phrase_w: 0,
+                    age_w: 11,
+                    command_w: 0,
+                },
+                "W {w}"
+            );
+            let text = render_inbox_text(&ctx, w, h);
+            line_of(&text, "a-phase-name-wider-than-the-col\u{2026}   6 checks");
+        }
+        let every = every_cells(&long_name_fleet_ctx());
+        let long_phrase = every_cells(&one_long_phrase_ctx());
+        for (w, alias_w, name_w) in [(80, 8, 13), (100, 9, 32)] {
+            assert_eq!(
+                grid_for_inbox(&long_phrase, w),
+                Grid {
+                    alias_w,
+                    phase_w: 5,
+                    name_w,
+                    checks_w: 9,
+                    phrase_w: 21,
+                    age_w: 11,
+                    command_w: 0,
+                },
+                "W {w}"
+            );
+        }
+        for (w, name_w, phrase_w) in [(80, 19, 12), (100, 32, 19)] {
+            assert_eq!(
+                grid_for_inbox(&every, w),
+                Grid {
+                    alias_w: 9,
+                    phase_w: 7,
+                    name_w,
+                    checks_w: 9,
+                    phrase_w,
+                    age_w: 11,
+                    command_w: 0,
+                },
+                "W {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_take_the_free_columns_of_a_wide_terminal() {
+        let ctx = long_name_ctx();
+        let text = render_inbox_text(&ctx, 140, 40);
+        let (long, _) = line_of(&text, &format!("{NAME_OF_54}   6 checks"));
+        let (short, _) = line_of(&text, "south-app");
+        assert_eq!(
+            x_of(&text, long, "6 checks"),
+            x_of(&text, short, "5 checks")
+        );
+        let (title, _) = line_of(&text, "TEST \u{2014} closes a phase");
+        let grid = grid_for_inbox(&every_cells(&ctx), 140);
+        assert_eq!(x_of(&text, title, "checks"), grid.checks_x() + 3);
+    }
+
+    #[test]
+    fn a_long_phrase_gives_its_columns_to_a_cut_name_on_a_wide_terminal() {
+        let ctx = one_long_phrase_ctx();
+        let every = every_cells(&ctx);
+        assert_eq!(
+            grid_for_inbox(&every, 140),
+            Grid {
+                alias_w: 9,
+                phase_w: 5,
+                name_w: 45,
+                checks_w: 9,
+                phrase_w: 21,
+                age_w: 11,
+                command_w: 25,
+            }
+        );
+        let text = render_inbox_text(&ctx, 140, 40);
+        let (long, row) = line_of(&text, &format!("{NAME_OF_45}   6 checks"));
+        // Only the text of the long phrase is cut; its label and the command are whole.
+        let (fix, fix_row) = line_of(&text, "10 fail\u{2026}  1 decision?");
+        assert!(
+            fix_row.contains("/gsd-plan-phase 26 --gaps"),
+            "{fix_row:?} in {row:?}"
+        );
+        assert_eq!(x_of(&text, long, "2 d"), x_of(&text, fix, "6 d"));
+        assert_eq!(x_of(&text, long, "6 checks"), x_of(&text, fix, "2 checks"));
+        // With room for everything nothing is cut.
+        let text = render_inbox_text(&ctx, 160, 40);
+        line_of(&text, NAME_OF_45);
+        line_of(&text, "10 failed checks, 14 gaps  1 decision?");
+    }
+
+    #[test]
+    fn a_wider_name_never_costs_the_command_or_a_label() {
+        let fleet = long_name_fleet_ctx();
+        let every = every_cells(&fleet);
+        // Phrase cells of 0, 0, 0, 7, 22, 23, 26, 31 and 32: most rows need 22.
+        for (w, name_w, phrase_w, command_w) in [
+            (101, 32, 20, 0),
+            (106, 35, 22, 0),
+            (113, 42, 22, 0),
+            (126, 45, 32, 0),
+            (139, 45, 32, 0),
+            (140, 42, 22, 25),
+            (141, 43, 22, 25),
+            (153, 45, 32, 25),
+            (200, 45, 32, 25),
+        ] {
+            let g = grid_for_inbox(&every, w);
+            assert_eq!(
+                (g.name_w, g.phrase_w, g.command_w),
+                (name_w, phrase_w, command_w),
+                "W {w}"
+            );
+        }
+
+        let mut extras = narrow_extras_ctx();
+        rename_group(&mut extras, "fix-labels", NAME_OF_54);
+        for (ctx, widest) in [
+            (fleet, 45),
+            (one_long_phrase_ctx(), 45),
+            (extras, 54),
+            (realistic_fleet_ctx(), 39),
+        ] {
+            let every = every_cells(&ctx);
+            let drawn = || every.iter().filter(|c| c.section != Section::Blocked);
+            assert_eq!(drawn().map(|c| cells(&c.cells.name)).max(), Some(widest));
+            // The same cells with names that cannot grow.
+            let mut cut = every_cells(&ctx);
+            for c in &mut cut {
+                c.cells.name = c.cells.name.chars().take(NAME_MAX_W).collect();
+            }
+            for w in 0..=220usize {
+                let (g, capped) = (grid_for_inbox(&every, w), grid_for_inbox(&cut, w));
+                if w <= 100 {
+                    assert_eq!(g, capped, "W {w}");
+                    continue;
+                }
+                assert_eq!(
+                    Grid {
+                        name_w: capped.name_w,
+                        phrase_w: capped.phrase_w,
+                        ..g
+                    },
+                    capped,
+                    "W {w}: only the name and the phrase may differ"
+                );
+                assert!(g.total() <= w, "W {w}: {g:?}");
+                assert!(g.name_w >= capped.name_w && g.name_w <= widest.max(capped.name_w));
+                if g.name_w < widest {
+                    assert_eq!(g.total(), w, "a name is cut beside unused columns: {g:?}");
+                }
+                if g.phrase_w < capped.phrase_w {
+                    assert_eq!(g.total(), w, "a phrase gave more than needed: {g:?}");
+                    let whole = drawn().filter(|c| phrase_cell_w(c) <= g.phrase_w).count();
+                    assert!(whole * 2 > drawn().count(), "W {w}: most phrases are cut");
+                }
+                for c in drawn() {
+                    assert_eq!(
+                        phrase_and_extras(c, g.phrase_w).1,
+                        phrase_and_extras(c, capped.phrase_w).1,
+                        "W {w}: a label gave way to a name"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
