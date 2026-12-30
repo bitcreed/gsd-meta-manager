@@ -2614,6 +2614,22 @@ mod tests {
     }
 
     #[test]
+    fn the_header_counts_fix_phases_not_failed_checks() {
+        let mut digest = sample_owner_digest();
+        digest.closes_after.fix = 16;
+        digest.closes_after.lane_phases.fix = vec!["9".to_owned(), "10".to_owned()];
+        let header = |width| text(&header_line("sample", "v2.2", &digest.closes_after, width));
+        let wide = header(200);
+        assert!(wide.contains("fix 2 (ph 9 10)"), "{wide}");
+        let narrow = header(110);
+        assert!(narrow.contains("fix 2"), "{narrow}");
+        assert!(!narrow.contains("(ph"), "{narrow}");
+        for shown in [wide, narrow] {
+            assert!(!shown.contains("fix 16"), "{shown}");
+        }
+    }
+
+    #[test]
     fn a_capped_phase_list_is_the_second_rung() {
         let mut digest = sample_owner_digest();
         digest.closes_after.lane_phases.test = (1..=9).map(|n| format!("{n}")).collect();

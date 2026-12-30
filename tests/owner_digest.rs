@@ -11,7 +11,7 @@ use gsd_meta_manager::inbox::{
     build_document, render_digest, render_lanes, render_project, render_text, Filters, ProjectEntry,
 };
 use gsd_meta_manager::state_reader::owner_items::{
-    labels_of, read_owner_digest, triage_entries, Label, Lane, OwnerDigest,
+    labels_of, outside_gate, read_owner_digest, triage_entries, Kind, Label, Lane, OwnerDigest,
 };
 use gsd_meta_manager::state_reader::parse_project_state;
 use serde_json::Value;
@@ -46,13 +46,13 @@ fn copy_fixture(name: &str) -> (TempDir, PathBuf) {
     (dir, root)
 }
 
-fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
-    let (guard, root) = copy_fixture(name);
+/// The project copied to `root`, read as the entry `alias`.
+fn read_entry(root: &Path, alias: &str) -> ProjectEntry {
     let planning = root.join(".planning");
     let state = parse_project_state(&planning);
     let digest = read_owner_digest(&planning, &state, now(), 30);
     let progress = state.phase_progress();
-    let entry = ProjectEntry {
+    ProjectEntry {
         target: None,
         alias: Some(alias.to_string()),
         path: Some(PathBuf::from(format!("/fixture/{alias}"))),
@@ -62,7 +62,12 @@ fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
         phases_total: progress.total,
         digest,
         todos: Vec::new(),
-    };
+    }
+}
+
+fn entry_of(name: &str, alias: &str) -> (TempDir, ProjectEntry) {
+    let (guard, root) = copy_fixture(name);
+    let entry = read_entry(&root, alias);
     (guard, entry)
 }
 
@@ -136,6 +141,59 @@ fn the_closes_after_line_follows_the_header() {
     assert!(lines[2].contains(" · unblock 5 (ph "), "{}", lines[2]);
     assert!(lines[2].contains(" · fix 1 (ph 25)"), "{}", lines[2]);
     assert!(lines[2].ends_with(" · not built ph 26"), "{}", lines[2]);
+}
+
+/// The totals line and the project line count fix work in the same unit, phases. The
+/// JSON gate keeps the number of failed checks.
+#[test]
+fn a_phase_with_ten_failed_checks_is_one_fix_phase_in_the_line() {
+    let (_guard, root) = copy_fixture("uat-gaps-merge");
+    // The gate counts built phases only, and a plan file makes the phase a built one.
+    std::fs::write(
+        root.join(".planning/phases/01-alpha/01-01-PLAN.md"),
+        "Plan body\n",
+    )
+    .unwrap();
+    let entry = read_entry(&root, "x");
+    for text in [
+        render_text(std::slice::from_ref(&entry), &Filters::default()),
+        render_digest(std::slice::from_ref(&entry), FOLD_DAYS),
+        render_project(&entry, &Filters::default(), FOLD_DAYS),
+    ] {
+        let first = text.lines().next().unwrap();
+        assert!(first.contains(" · fix 1 phase · "), "{text}");
+        assert!(text.contains(" closes after: fix 1 (ph 01)\n"), "{text}");
+        assert!(!text.contains("fix 10"), "{text}");
+    }
+    let doc = build_document(&[entry], &Filters::default(), FOLD_DAYS);
+    assert_eq!(doc["projects"][0]["milestone"]["closes_after"]["fix"], 10);
+}
+
+/// The `closes after` clauses and the `elsewhere` clause of a project split its share
+/// of the totals line: in every lane the two numbers add up to it.
+#[test]
+fn the_line_and_elsewhere_add_up_to_the_totals() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owner");
+    let (mut fix_outside, mut handoffs) = (0, 0);
+    for dir in std::fs::read_dir(fixtures).unwrap() {
+        let name = dir.unwrap().file_name().into_string().unwrap();
+        let (_guard, d) = digest_of(&name);
+        let (gate, outside) = (&d.closes_after, outside_gate(&d));
+        assert_eq!(
+            (
+                gate.test + outside.test,
+                gate.decide + outside.decide,
+                gate.lane_phases.fix.len() + outside.fix,
+                gate.blocked + outside.blocked,
+            ),
+            (d.test, d.decide, d.fix_phases + d.fix_debug, d.blocked),
+            "{name}: (test, decide, fix, blocked)"
+        );
+        fix_outside += outside.fix;
+        handoffs += d.groups.iter().filter(|g| g.kind == Kind::Handoff).count();
+    }
+    assert!(fix_outside > 0, "no fixture has fix work outside the gate");
+    assert!(handoffs > 0, "no fixture has a handoff");
 }
 
 #[test]

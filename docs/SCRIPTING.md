@@ -201,6 +201,10 @@ Every text view names a bracket phase (`phase_id_convention: "bracket"`) by its 
 as the TUI does (`ph [GSD.02] 05`, `closes after: not built ph [GSD.02] 03`), while its command
 keeps the spelling gsd-core accepts (`/gsd-verify-work 05`); a script that needs the qualified
 key (`GSD.02-05`) reads `groups[].phase` of `--json`.
+In the text views, `fix N` in the totals and in a `closes after` line counts phases, and
+`elsewhere` adds the open debug sessions to its `fix` number. `test`, `decide`, `unblock` and
+`blocked` count checks and decisions. `closes_after.fix` of `--json` counts the failed checks
+themselves.
 
 A UAT and a VERIFICATION file of one phase are one entry (`2 files`): nothing is dropped, the
 checklist names each file. Work whose file is older than `preferences.owner.fold_days`

@@ -295,7 +295,8 @@ pub fn next_actions<'a>(
     candidates
 }
 
-/// Owner work per lane, in items.
+/// Owner work per lane, in the units of the totals line: fix is phases plus debug
+/// sessions, the other lanes are checks and decisions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaneCounts {
     pub test: usize,
@@ -312,10 +313,12 @@ impl LaneCounts {
 }
 
 /// The owner work the project's gate (`closes after`) does not count: rows of a
-/// workstream, debug sessions, handoffs and phases outside `phases_open`. Counted
-/// with the gate's own per-group rule.
+/// workstream, debug sessions, handoffs and phases outside `phases_open`. Counted in
+/// the units of the totals line, so these numbers and those of the `closes after`
+/// clauses add up to it.
 pub fn outside_gate(digest: &OwnerDigest) -> LaneCounts {
     let mut counts = LaneCounts::default();
+    let mut fix_phases: HashSet<(Option<&str>, String)> = HashSet::new();
     for group in digest.groups.iter().filter(|g| is_owner_row(g)) {
         let counted = group.workstream.is_none()
             && !matches!(group.kind, Kind::Debug | Kind::Handoff)
@@ -330,12 +333,18 @@ pub fn outside_gate(digest: &OwnerDigest) -> LaneCounts {
         let items = gate::lane_items(group);
         match group.lane {
             Lane::Test => counts.test += items,
+            // A handoff is one decision whatever it lists.
+            Lane::Decide if group.kind == Kind::Handoff => counts.decide += 1,
             Lane::Decide => counts.decide += items,
-            Lane::Fix => counts.fix += items,
+            Lane::Fix if group.kind == Kind::Debug => counts.fix += 1,
+            Lane::Fix => {
+                fix_phases.insert((group.workstream.as_deref(), phase_key(&group.phase)));
+            }
             Lane::Blocked => counts.blocked += items,
             Lane::Deferred => {}
         }
     }
+    counts.fix += fix_phases.len();
     counts
 }
 
@@ -694,5 +703,27 @@ mod tests {
         assert!(!counts.is_empty());
         d.groups.clear();
         assert!(outside_gate(&d).is_empty());
+    }
+
+    #[test]
+    fn outside_gate_counts_fix_phases_and_handoffs_once() {
+        let mut d = digest(vec![
+            group(Lane::Fix, Kind::Uat, Some("market"), "7", 4),
+            group(Lane::Fix, Kind::Verification, Some("market"), "07", 1),
+            group(Lane::Fix, Kind::Uat, None, "2", 3),
+            group(Lane::Fix, Kind::Debug, None, "", 1),
+            group(Lane::Decide, Kind::Handoff, None, "", 3),
+            group(Lane::Decide, Kind::Handoff, None, "", 0),
+        ]);
+        d.closes_after.phases_open = vec!["1".to_owned()];
+        assert_eq!(
+            outside_gate(&d),
+            LaneCounts {
+                test: 0,
+                decide: 2,
+                fix: 3,
+                blocked: 0
+            }
+        );
     }
 }
