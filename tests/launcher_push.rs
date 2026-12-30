@@ -2743,6 +2743,31 @@ fn what_a_run_left_in_the_git_data_stays_refused_for_the_next_run() {
 }
 
 #[test]
+fn a_later_launch_needs_no_other_one_once_the_entry_is_gone() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let other = other_repository(&fx, &[]).join(".git");
+    let work = format!("other={}\n{ADD_ALTERNATES}", other.display());
+    fx.write_scenario(&paused(&leaving(&work)));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+
+    fx.write_scenario(ONLY_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let said = stderr(&launched);
+    assert!(
+        said.contains("cannot be pushed until that is done"),
+        "{said}"
+    );
+    assert!(!said.contains("launched again"), "{said}");
+
+    fs::remove_file(fx.project().join(ALTERNATES)).expect("remove");
+    assert_pushed_after_the_way_out(&fx, &origin);
+}
+
+#[test]
 fn git_data_the_owner_adds_between_two_runs_is_served() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");

@@ -950,9 +950,16 @@ fn record_push_basis(session: &Session, project: &Path, root: &Path) {
                     eprintln!("driver launch: could not record that git was not asked: {e}");
                 }
             }
+            // With no branch recorded, only a launch that can ask git records one.
+            let is_recorded = store.state().extra.contains_key(push::KEY_LAUNCH_BRANCH);
+            let relaunch = if is_recorded {
+                ""
+            } else {
+                " and the run is launched again"
+            };
             eprintln!(
                 "driver launch: warning: {why}. The run goes on, but it cannot be pushed until \
-                 that is done and the run is launched again"
+                 that is done{relaunch}"
             );
             return;
         }
