@@ -224,9 +224,15 @@ pub(crate) fn own_git_data(
         walk.is_taken_by_git(&git_dir, &common)?;
     }
     let own = [path_key(&git_dir), path_key(&common)];
+    let is_in_own = |place: &str| own.iter().any(|dir| is_in_folder(place, dir));
+    // git writes behind a link of the project or of these directories. One elsewhere is only on
+    // the way to them, and they are bound where they are.
     let is_contained = leads.is_some_and(|leads| {
-        let mut links = leads.iter().filter(|lead| lead.kind == LeadKind::Link);
-        links.all(|link| own.iter().any(|dir| is_in_folder(&link.to, dir)))
+        let mut links = leads.iter().filter(|lead| {
+            lead.kind == LeadKind::Link
+                && (Path::new(&lead.entry).is_relative() || is_in_own(&lead.entry))
+        });
+        links.all(|link| is_in_own(&link.to))
     });
     Ok(OwnGitData {
         root,
@@ -1220,6 +1226,31 @@ mod tests {
             w.link(".git/objects", &w.top().join(to));
             assert!(!is_contained(&w), "{to}");
         }
+    }
+
+    #[test]
+    fn a_link_on_the_way_in_a_folder_around_leaves_git_data_contained() {
+        let w = World::new();
+        let project = w.project();
+        let store = w.top().join("real/store.git");
+        fs::create_dir(w.top().join("real")).expect("folder");
+        fs::rename(project.join(".git"), &store).expect("move");
+        symlink("real", w.top().join("lnk")).expect("link");
+        fs::write(project.join(".git"), "gitdir: ../lnk/store.git\n").expect("write");
+        let around = [w.top()];
+        let is_contained = || {
+            let leads = leads_with(&project, Whose::Project, &around).expect("readable");
+            let on_the_way = |lead: &Lead| lead.entry.ends_with("/lnk");
+            assert!(leads.iter().any(on_the_way), "{leads:?}");
+            let own = own_git_data(&project, Whose::Project, &Accepted::Only(leads), &around);
+            own.expect("accepted").is_contained
+        };
+        assert!(is_contained(), "the link is only on the way");
+        symlink(w.top().join("other/.git/logs"), store.join("logs/x")).expect("link");
+        assert!(
+            !is_contained(),
+            "git writes behind a link of its git directory"
+        );
     }
 
     #[test]

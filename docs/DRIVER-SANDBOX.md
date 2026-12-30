@@ -523,10 +523,12 @@ keep the driver usable on arbitrary projects. Each is its own entry.
     filters and hooks. It is not confined.
   - git is not confined in a project whose git directory has a link of your own that leads out of it.
   - git is not confined on a machine where `bwrap` cannot start.
-  - The git directory can be replaced as a whole at that moment. Fetched objects can then end up in the
-    other repository, but no branch, unless that one already has the commit.
-  - A driver run whose folder below `.planning/meta-manager/drivers` is no longer in its place is not seen
-    as at work.
+  - A git directory can be replaced as a whole at that moment: a `.git` that is a file or a link, or that
+    of a repository inside the project the driver run works in. The `.git` folder of that project itself
+    cannot be replaced from the sandbox. Fetched objects can then end up in the other repository, but no
+    branch, unless that one already has the commit.
+  - A driver run whose launcher was killed is not seen as at work once its folder below
+    `.planning/meta-manager/drivers` is no longer in its place. Its sandbox normally ends with the launcher.
   - A process of yours, a run without a sandbox, or a driver run that starts at that moment can write in
     between.
 
