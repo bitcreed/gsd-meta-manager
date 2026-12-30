@@ -7,7 +7,8 @@
 //! Whatever cannot be proved does not start; the landing goes on and names it.
 //!
 //! What a driver run left changed is not the project's own until the owner accepts it
-//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is.
+//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is. That
+//! holds for a run of a project around this one, too.
 //!
 //! * [`ForMerge`] is for the fast-forward of the checkout, the user's own git. While every
 //!   hook is proved that merge runs as the user would run it, except that it stashes nothing
@@ -185,7 +186,7 @@ pub fn record(project: &Path, run_dir: &Path, driver_root: &Path) -> io::Result<
     let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
     let mut now = Now::look(&project);
     match open_in(driver_root, &project, &id) {
-        Ok(open) if open.has_a_config() => now
+        Ok(open) if open.has_a_config(&now.configs) => now
             .hooks
             .forget("the planted-file check had an open finding for a git config of the project"),
         Ok(open) => now.leave_out(&open),
@@ -1256,7 +1257,8 @@ const OF_THE_CHECK: &str = "the planted-file";
 /// How the owner accepts what the check has open.
 const HOW_TO_ACCEPT: &str = "a driver run may have left this behind; after you looked at it, \
     accept it with `gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any \
-    finished driver run of the project; it counts for one-off runs that are started afterwards";
+    finished driver run of the project, or of the project around it when that one left it; it \
+    counts for one-off runs that are started afterwards";
 
 /// The lines a landing's message has about the hooks that did not run.
 pub(super) fn message(not_run: &[String]) -> Vec<String> {

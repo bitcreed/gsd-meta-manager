@@ -14,7 +14,7 @@
 //!
 //! The open entries decide two things: which hooks of the project start when a one-off run is
 //! landed, and whether the git in the checkout gets a transport during a push. No launch and
-//! no push waits for them.
+//! no push waits for them. The owner accepts them with a run of the project that left them.
 //!
 //! What changes while no run is on that list is the owner's doing and normal. An open entry
 //! is settled when the owner accepts it ([`accept`]) or when it is as it was before.
@@ -33,8 +33,8 @@
 //! A run writes everywhere in its project's folder, so also in the git data of a repository
 //! there that is a project of its own, or of a worktree whose repository is there. Such a
 //! project asks the records of the projects around it as well ([`around`]): whether one of
-//! their runs left what leads out of its git data ([`refused_by`]), and whether one of them is
-//! at work ([`live_beside`]). For that a record also remembers what its runs left changed
+//! their runs left what leads out of its git data ([`refused_by`]) or what is open there
+//! ([`open_in`]), and whether one of them is at work ([`live_beside`]). For the first a record also remembers what its runs left changed
 //! ([`Known::left`]). No flag accepts what is in there; it is forgotten once the entry is gone
 //! or another one.
 
@@ -49,14 +49,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::super::own_git::{
-    folders_leading_to, leads_of, leads_of_a_linked_worktree, leads_with, Accepted, Lead, Leads,
-    Whose,
+    folders_leading_to, leads_of, leads_of_a_linked_worktree, leads_with, places_of, Accepted,
+    Lead, Leads, Whose,
 };
 use super::{
     config_digest, entry_of, folders_above, found, is_absence, is_recorded, key_path,
     load_baseline, lossy_key, path_key, save_baseline_if_absent, snapshot, standing_configs,
-    written_in, Checkout, Entry, Finding, Found, RecordedNames, Snapshot, BASELINE_FILE, SCAN,
-    STANDING,
+    way_to, written_in, Checkout, Entry, Finding, Found, RecordedNames, Snapshot, BASELINE_FILE,
+    SCAN, STANDING,
 };
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
@@ -951,12 +951,16 @@ pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
 pub(crate) struct Open {
     look: Snapshot,
     project: PathBuf,
+    /// Those of a project around it are whole paths.
     entries: BTreeSet<String>,
+    /// The open configs of the projects around it that lie elsewhere there. Only the configs of
+    /// the project say whether it reads one.
+    configs_around: BTreeSet<PathBuf>,
 }
 
 impl Open {
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.configs_around.is_empty()
     }
 
     /// Whether `path` or a folder above it is an open entry.
@@ -967,12 +971,18 @@ impl Open {
         })
     }
 
-    /// Whether an open entry may decide what the git config of the project says.
-    pub(crate) fn has_a_config(&self) -> bool {
+    /// Whether an open entry may decide what the git config of the project says, which git reads
+    /// from the files `configs`.
+    pub(crate) fn has_a_config(&self, configs: &[PathBuf]) -> bool {
+        let is_open = |config: &PathBuf| {
+            let mut way = way_to(config).into_iter();
+            way.any(|step| self.configs_around.contains(&step))
+        };
         let is_config =
             |key: &String| key == SCAN || key.starts_with(STANDING) || key.starts_with("include:");
         let names = [".git", "config", "config.worktree", "commondir", "gitdir"];
-        self.entries.iter().any(is_config)
+        configs.iter().any(is_open)
+            || self.entries.iter().any(is_config)
             || self.places().any(|place| {
                 self.project.starts_with(&place)
                     || place
@@ -988,15 +998,46 @@ impl Open {
 }
 
 /// What the runs of the project left changed and the owner has not accepted, those that are
-/// not compared yet included. Changes nothing.
+/// not compared yet included, and what the runs of the projects [`around`] it left so in its
+/// folder, its git directory or its common directory. Changes nothing.
 ///
-/// An error when that is not known: the record cannot be used, a launch could not write it,
-/// or it could not be written now.
+/// An error when that is not known: one of these records cannot be used, a launch could not
+/// write it, or it could not be written now.
 pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
+    let mut open = open_of_own_runs(driver_root, project, run_id)?;
+    let places = places_of(project);
+    for folder in around(driver_root, project) {
+        let there = open_of_own_runs(driver_root, &folder, run_id)?;
+        for entry in &there.entries {
+            if entry == SCAN {
+                open.entries.insert(entry.clone());
+                continue;
+            }
+            let of_a_config = [STANDING, "include:"]
+                .into_iter()
+                .find(|prefix| entry.starts_with(prefix));
+            let place = match entry.strip_prefix(STANDING) {
+                Some(config) => there.look.path_of(&folder, config),
+                None => place_of(&there.look, &folder, entry),
+            };
+            if places.iter().any(|own| place.starts_with(own)) {
+                let entry = of_a_config.unwrap_or_default().to_owned() + &path_key(&place);
+                open.entries.insert(entry);
+            } else if of_a_config.is_some() {
+                open.configs_around.insert(place);
+            }
+        }
+    }
+    Ok(open)
+}
+
+/// [`open_in`] for the runs of the project itself. Without a record nothing is open.
+fn open_of_own_runs(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
     let nothing = Open {
         look: Snapshot::new(),
         project: project.to_path_buf(),
         entries: BTreeSet::new(),
+        configs_around: BTreeSet::new(),
     };
     match fs::symlink_metadata(Record::folder(driver_root, project)) {
         // No driver run of the project was ever launched.
@@ -1224,6 +1265,67 @@ mod tests {
 
     fn link(w: &World, to: &str, at: &str) {
         std::os::unix::fs::symlink(to, w.project.join(at)).expect("link");
+    }
+
+    /// What is open in the project in the folder `inner` of `w`'s project.
+    fn open_inside(w: &World, inner: &str) -> io::Result<Open> {
+        let inner = fs::canonicalize(w.project.join(inner)).expect("the inner project");
+        open_in(&w.root(), &inner, "x")
+    }
+
+    #[test]
+    fn what_a_run_left_open_in_a_project_inside_is_open_there() {
+        let w = with_an_inner_one();
+        add_worktree(&w, ".git", "x", "trees/x");
+        let hook = "nested/.git/hooks/post-merge";
+        w.run("r1", |w| {
+            w.write(hook, "x");
+            w.write(HOOK, "x");
+            w.write("elsewhere/.git/config", CONFIG);
+        });
+        let place = |rel: &str| w.project.join(rel);
+        let nested = open_inside(&w, "nested").expect("open");
+        assert_eq!(nested.entries, [path_key(&place(hook))].into());
+        assert!(nested.has(&place(hook)) && !nested.has(&place(HOOK)));
+        assert!(!nested.has_a_config(&[place("nested/.git/config")]));
+        let worktree = open_inside(&w, "trees/x").expect("open");
+        assert_eq!(worktree.entries, [path_key(&place(HOOK))].into());
+        assert!(worktree.has(&place(HOOK)));
+        let of_nested = Record::folder(&w.root(), &place("nested"));
+        assert!(!of_nested.exists(), "it changes nothing");
+
+        w.run("r2", |w| w.write("nested/.git/config", OTHER_CONFIG));
+        assert!(open_inside(&w, "nested").expect("open").has_a_config(&[]));
+        assert!(!open_inside(&w, "trees/x").expect("open").has_a_config(&[]));
+        w.accept("r2");
+        assert!(open_inside(&w, "nested").expect("open").is_empty());
+    }
+
+    #[test]
+    fn a_config_a_run_left_open_counts_inside_only_where_it_is_read() {
+        let w = with_an_inner_one();
+        w.write("shared.cfg", CONFIG);
+        w.write(
+            ".git/config",
+            &format!("{CONFIG}[include]\n\tpath = ../shared.cfg\n"),
+        );
+        w.run("r1", |w| w.write("shared.cfg", OTHER_CONFIG));
+        assert_eq!(w.open(), ["include:shared.cfg"]);
+        let open = open_inside(&w, "nested").expect("open");
+        assert!(!open.is_empty());
+        let own = w.project.join("nested/.git/config");
+        assert!(!open.has_a_config(std::slice::from_ref(&own)));
+        let read = w.project.join("nested/../shared.cfg");
+        assert!(open.has_a_config(&[own, read]));
+    }
+
+    #[test]
+    fn what_is_open_inside_is_not_known_without_the_record_around() {
+        let w = with_an_inner_one();
+        w.run("r1", |_| {});
+        assert!(open_inside(&w, "nested").expect("open").is_empty());
+        fs::write(w.record(), "{").expect("a record that cannot be used");
+        assert!(open_inside(&w, "nested").is_err());
     }
 
     const INNER_ALTERNATES: &str = "nested/.git/objects/info/alternates";

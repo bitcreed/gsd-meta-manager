@@ -36,7 +36,7 @@
 //! fetched, the project's git data is asked for; the refusal names the entry and the way out.
 //! Each time two questions come first, because whatever still writes there could change the answer:
 //! whether the scopes of the run are gone ([`scope`]), and whether another driver run is or may
-//! be at work in the project ([`planted::across_runs::live_beside`]).
+//! be at work in the project or in one around it ([`planted::across_runs::live_beside`]).
 //!
 //! Of the checkout a push reads the recorded branch and its commits, with `for-each-ref`,
 //! `ls-remote` and `fetch`. The first takes its settings from a folder of this program, and
@@ -1095,8 +1095,8 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
 }
 
 /// The project's checkout as the source of a push, asked for anew each time: no process of
-/// this run or of another driver run may still write there, and the git data has to be the
-/// project's own.
+/// this run, of another driver run or of a run in a project around it may still write there,
+/// and the git data has to be the project's own.
 fn project_as_source(ctx: &PushContext) -> Result<OwnGitData, NotServed> {
     let run_dir = ctx.project.join(DRIVERS_REL).join(&ctx.run_id);
     scope::units_of_driver_run(&run_dir)

@@ -4266,3 +4266,114 @@ fn a_push_of_an_inner_project_waits_for_the_run_around_it() {
     let tip = git(&n, &["rev-parse", "work"]);
     assert_eq!(remote.branch("gsd-auto/n/n1"), Some(tip), "{said}");
 }
+
+#[test]
+fn a_hook_left_in_an_inner_project_does_not_start_at_its_landing_until_it_is_accepted() {
+    let (fx, _remote, p, _) = with_an_inner_project();
+    let hook = marking_program(&fx, "post-merge", "");
+    let work = format!(
+        "mkdir -p nested/.git/hooks\ncp {} nested/.git/hooks/post-merge",
+        hook.display()
+    );
+    drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+    let id = served_one_off(&fx, "n", "x.txt");
+    let (is_landed, said) = command(&fx, &["task", "land", "merge", "n", &id]);
+    assert!(is_landed, "{said}");
+    assert!(said.contains("did not run: post-merge"), "{said}");
+    let how = "driver push <alias> <run-id> --ack-planted";
+    assert!(said.contains(how), "{said}");
+    assert_eq!(marks_left(&fx), [""; 0]);
+
+    let acked = acknowledge(&fx, "a1");
+    assert!(acked.status.success(), "{}", stderr(&acked));
+    let id = served_one_off(&fx, "n", "y.txt");
+    let (is_landed, said) = command(&fx, &["task", "land", "merge", "n", &id]);
+    assert!(is_landed, "{said}");
+    assert!(!said.contains("did not run"), "{said}");
+    assert_eq!(marks_left(&fx), ["post-merge"]);
+}
+
+/// The project `alias` starts a one-off run that is pushed and one that is merged, without a
+/// word about git data.
+fn assert_inner_project_is_served(fx: &Fixture, alias: &str) {
+    for how in ["push", "merge"] {
+        let id = served_one_off(fx, alias, &format!("{how}.txt"));
+        let (is_done, said) = command(fx, &["task", "land", how, alias, &id]);
+        assert!(is_done, "{alias} {how}: {said}");
+        assert!(!said.contains("git data"), "{alias} {how}: {said}");
+        assert!(!said.contains("did not run"), "{alias} {how}: {said}");
+    }
+}
+
+/// [`with_an_inner_project`] whose repository in `nested` takes its first commits from a store
+/// outside.
+fn with_an_inner_reference_clone() -> (Fixture, Remote, PathBuf, PathBuf) {
+    let (fx, p) = project_around("/nested/");
+    let store = other_repository(&fx, &[]);
+    let remote = Remote::new(&fx, "n.git");
+    git(&store, &["push", "--quiet", &remote.url(), "work"]);
+    let store = store.display().to_string();
+    let clone = ["clone", "--quiet", "-b", "work", "--reference", &store];
+    git(&p, &[&clone[..], &[&remote.url(), "nested"]].concat());
+    let n = p.join("nested");
+    assert!(n.join(ALTERNATES).is_file());
+    let remote = make_inner_project(&fx, "n", &n);
+    (fx, remote, p, n)
+}
+
+/// Add the worktree `at` of the project at `p` and register it as `w`.
+fn with_an_inner_worktree(fx: &Fixture, p: &Path, at: &str) {
+    git(p, &["worktree", "add", "--quiet", "-b", "wb", at]);
+    register(fx, "w", &p.join(at));
+}
+
+#[test]
+fn ordinary_inner_projects_are_served_after_a_run_around_them() {
+    let (fx, _remote, p, _) = with_an_inner_reference_clone();
+    with_an_inner_worktree(&fx, &p, ".claude/worktrees/w");
+    let work = working_scenario(
+        "git push --quiet origin work\ngit fetch --quiet origin\ngit branch topic\n\
+         git gc --quiet\necho more >> nested/more.txt\ngit -C nested add more.txt\n\
+         git -C nested commit --quiet -m more\ngit -C nested gc --quiet",
+    );
+    let said = drive_in(&fx, ALIAS, &p, "a1", &work);
+    assert!(!said.contains("git data"), "{said}");
+    for alias in ["n", "w"] {
+        assert_inner_project_is_served(&fx, alias);
+    }
+}
+
+#[test]
+fn an_inner_project_is_served_while_a_run_around_it_works() {
+    let (fx, _remote, p, _) = with_an_inner_reference_clone();
+    while_a_run_works(&fx, &p, || {
+        let id = served_one_off(&fx, "n", "x.txt");
+        let (is_landed, said) = command(&fx, &["task", "land", "merge", "n", &id]);
+        assert!(is_landed, "{said}");
+        assert!(!said.contains("git data"), "{said}");
+    });
+}
+
+#[test]
+fn an_inner_project_that_a_run_made_is_served_and_so_is_what_the_owner_adds() {
+    let (fx, _remote, p, n) = with_an_inner_project();
+    let library = Remote::new(&fx, "library.git");
+    git(&n, &["push", "--quiet", &library.url(), "work"]);
+    fs::write(p.join(".git/info/exclude"), "/trees/\n/made/\n").expect("exclude");
+    let work = format!(
+        "git worktree add --quiet -b wb trees/w\ngit clone --quiet -b work {} made",
+        library.url()
+    );
+    let said = drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+    assert!(!said.contains("git data"), "{said}");
+    register(&fx, "w", &p.join("trees/w"));
+    make_inner_project(&fx, "m", &p.join("made"));
+    for alias in ["w", "m"] {
+        assert_inner_project_is_served(&fx, alias);
+    }
+
+    let objects = other_repository(&fx, &[]).join(".git/objects");
+    let alternates = format!("{}\n", objects.display());
+    fs::write(n.join(ALTERNATES), alternates).expect("alternates");
+    assert_inner_project_is_served(&fx, "n");
+}

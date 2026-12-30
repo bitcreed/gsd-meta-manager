@@ -165,17 +165,25 @@ pub(crate) fn leads_with(root: &Path, whose: Whose, around: &[PathBuf]) -> Resul
 ///
 /// When the git data cannot be read these are the folders found up to there.
 pub(super) fn folders_leading_to(root: &Path) -> BTreeSet<PathBuf> {
+    let mut folders = BTreeSet::new();
+    for place in places_of(root) {
+        folders.extend(place.ancestors().map(Path::to_path_buf));
+    }
+    folders.remove(root);
+    folders
+}
+
+/// Where the project at `root`, a canonical path, is: this folder, its git directory and its
+/// common directory when they are elsewhere, and every link on the way to these.
+///
+/// When the git data cannot be read these are the places found up to there.
+pub(super) fn places_of(root: &Path) -> BTreeSet<PathBuf> {
     let mut walk = Walk::new(root, Whose::Project);
     // Without a lead both directories are in `root`.
     let _ = walk.git_dirs();
     let named = walk.leads.iter().map(|lead| key_path(root, &lead.to));
-    let mut folders: BTreeSet<PathBuf> = named
-        .chain(walk.links.iter().cloned())
-        .chain([root.to_path_buf()])
-        .flat_map(|place| place.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
-        .collect();
-    folders.remove(root);
-    folders
+    let places = named.chain(walk.links.iter().cloned());
+    places.chain([root.to_path_buf()]).collect()
 }
 
 /// The repository at `root`, when every lead in it is `accepted` and git takes its `.git` for a
