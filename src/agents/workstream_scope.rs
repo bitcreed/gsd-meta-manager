@@ -9,15 +9,16 @@
 //! `<project>/.planning/workstreams/`. The agents scan used to key everything
 //! by bare phase number, so the project's Phase 16 and a workstream's Phase 16
 //! were indistinguishable. This module supplies the scope vocabulary the scan
-//! joins on: [`names`] (which workstreams exist), [`scope_planning`] (a
-//! scope's planning directory under any base) and, for agent rows,
-//! [`resolve`] (which scope a plan belongs to).
+//! joins on: [`names`] (which workstreams the project has),
+//! [`worktree_only_names`] (which only its linked worktrees have),
+//! [`scope_planning`] (a scope's planning directory under any base) and, for
+//! agent rows, [`resolve`] (which scope a plan belongs to).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::unmerged;
 use super::waves::{plan_ref_of_stem, PlanRef};
+use super::{unmerged, worktrees};
 use crate::state_reader::disk_status;
 use crate::state_reader::phase_identity::IdentityContext;
 
@@ -26,7 +27,7 @@ use crate::state_reader::phase_identity::IdentityContext;
 ///
 /// Matches `load_workstreams`, which takes every sub-directory, so these names
 /// equal `WorkstreamState.name`. A name is a single path component read from
-/// `read_dir`, never text an agent wrote.
+/// `read_dir`; in a linked worktree an agent can have chosen it.
 pub fn names(planning: &Path) -> Vec<String> {
     let mut out: Vec<String> = unmerged::subdirs(&planning.join("workstreams"))
         .into_iter()
@@ -34,6 +35,38 @@ pub fn names(planning: &Path) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// The workstreams that only a linked worktree holds: the sub-directory names of
+/// `.planning/workstreams` in each live worktree that neither `known` (the
+/// project's own list, [`names`]) nor main has, sorted, each once.
+///
+/// Main is asked besides `known`, because a project can be registered at a linked
+/// worktree, and then `known` is not main's list. Nothing is read without a live
+/// linked worktree.
+pub fn worktree_only_names(
+    core: &worktrees::CoreScan,
+    project_root: &Path,
+    known: &[String],
+) -> Vec<String> {
+    let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
+    let live: Vec<&Path> = core
+        .worktrees
+        .iter()
+        .filter(|wt| !wt.prunable && wt.path != main_root)
+        .map(|wt| wt.path.as_path())
+        .collect();
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let planning = Path::new(".planning");
+    let in_main = names(&core.in_checkout(main_root, planning));
+    let found: BTreeSet<String> = live
+        .into_iter()
+        .flat_map(|path| names(&core.in_checkout(path, planning)))
+        .filter(|name| !known.contains(name) && !in_main.contains(name))
+        .collect();
+    found.into_iter().collect()
 }
 
 /// A scope's planning directory under `base` (a `.planning` directory, main's
@@ -123,7 +156,8 @@ pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Optio
 /// The scope an agent row's plan belongs to: `Some(workstream)` or `None` for
 /// the project (quick 261023-05i, I-2).
 ///
-/// Candidates are the project plus every workstream in `names` that holds a
+/// Candidates are the project plus every workstream in `names` (main's, and those
+/// only a linked worktree has: [`worktree_only_names`]) that holds a
 /// directory for the plan's phase number, in main (`main_planning`) or in the
 /// row's worktree copy (`wt_planning`). In order:
 ///
@@ -138,8 +172,8 @@ pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Optio
 /// 4. Otherwise the project, today's attribution: a workstream gains a row
 ///    only on positive evidence or uniqueness.
 ///
-/// Entry names only; no file is opened, and the names come from `read_dir`,
-/// never from agent text. With no workstreams nothing is read at all.
+/// Entry names only; no file is opened, and the names come from `read_dir` of
+/// main and of the linked worktrees, never from `texts`. With no workstreams nothing is read at all.
 #[cfg(test)]
 pub fn resolve(
     plan: &PlanRef,

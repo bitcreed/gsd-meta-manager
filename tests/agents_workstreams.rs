@@ -386,3 +386,81 @@ fn an_agent_description_naming_a_workstream_picks_it_among_candidates() {
     let scan = scan_project_with(&root, &adapters, SystemTime::now());
     assert_eq!(row_of(&scan, "agent-a1b2c3d4e5f60718").workstream, None);
 }
+
+/// A workstream no other fixture has: main never holds it unless a test says so.
+const TIDE: &str = "v3-tide-tables";
+
+/// Put `v3-tide-tables` under `root`: phase 71 with two finished plans, phase 72 with
+/// one open plan.
+fn put_tide_tables(root: &Path) {
+    let phases = format!(".planning/workstreams/{TIDE}/phases");
+    for n in [1, 2] {
+        let at = format!("{phases}/71-harbor-map/71-0{n}");
+        put(root, &format!("{at}-PLAN.md"), "---\nwave: 1\n---\n");
+        put(root, &format!("{at}-SUMMARY.md"), "# summary\n");
+    }
+    put(
+        root,
+        &format!("{phases}/72-surge-alerts/72-01-PLAN.md"),
+        "---\nwave: 1\n---\n",
+    );
+}
+
+fn phase_ids(entry: &gsd_meta_manager::agents::WorkstreamAgents) -> Vec<&str> {
+    let phases = entry.worktree_phases.iter();
+    phases.map(|p| p.id.as_str()).collect()
+}
+
+/// A workstream that only a linked worktree holds is scanned with its phases and plans.
+#[test]
+fn a_worktree_only_workstream_is_scanned_with_its_phases() {
+    let Some((_tmp, root)) = workstream_repo() else {
+        return;
+    };
+    let tide = add_worktree(&root, "gsd/tide-tables", ".claude/worktrees/tide");
+    put_tide_tables(&tide);
+
+    let scan = scan(&root);
+    let ws = entry(&scan, TIDE).expect("the worktree's workstream has an entry");
+    assert!(ws.worktree_only);
+    assert_eq!(phase_ids(ws), ["71", "72"]);
+    let keys: Vec<&str> = ws.worktree_plans.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, ["71", "72"]);
+    assert!(scan.worktree_phases.is_empty());
+    assert!(scan.worktree_plans.is_empty());
+    assert!(scan.unmerged.is_empty());
+
+    let state = parse_project_state(&root.join(".planning"));
+    let before = state.clone();
+    let view = waves::derive(&scan, &state);
+    let scopes: Vec<&str> = view
+        .worktree_workstreams
+        .iter()
+        .map(|ws| ws.name.as_str())
+        .collect();
+    assert_eq!(scopes, [TIDE]);
+    let ids: Vec<&str> = view.workstreams[TIDE]
+        .worktree_phases
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(ids, ["71", "72"]);
+    assert_eq!(state, before);
+
+    // Before the state is loaded main's own workstreams are not in it, and still are not
+    // taken for worktree-only ones.
+    put(
+        &tide,
+        &format!(".planning/workstreams/{WS14}/phases/29-wake-word/29-CONTEXT.md"),
+        "ctx\n",
+    );
+    let scan = scan_project_with(&root, &[], SystemTime::now());
+    assert!(
+        !entry(&scan, WS14)
+            .expect("v0.14 has a new phase")
+            .worktree_only
+    );
+    let view = waves::derive(&scan, &Default::default());
+    assert_eq!(view.worktree_workstreams.len(), 1);
+    assert_eq!(view.worktree_workstreams[0].name, TIDE);
+}

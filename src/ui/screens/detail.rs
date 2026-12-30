@@ -3922,8 +3922,9 @@ fn disk_badge(
 ///   would double count the SUMMARYs `k` already counts.
 ///
 /// * **Parallel workstreams** (debug session `workstreams-not-surfaced`): after
-///   the project's own bands, ONE band per workstream under
-///   `state.workstreams` — `ws v0.14 — Voice Mechanic` — holding that
+///   the project's own bands, ONE band per workstream of
+///   [`listed_workstreams`] — `ws v0.14 — Voice Mechanic`, or the directory name of
+///   a workstream only a linked worktree has — holding that
 ///   workstream's own roadmap entries, each node scoped to it
 ///   ([`roadmap_graph::Scope`]) so a workstream's `Phase 16` is not the
 ///   project's and its dependencies resolve inside it. A workstream's current
@@ -3961,6 +3962,8 @@ pub(crate) fn roadmap_model_at(
     use crate::state_reader::phase_num::phase_key;
     use crate::state_reader::roadmap_md;
 
+    // Every list below that goes over the workstreams is parallel to this one.
+    let workstreams = listed_workstreams(state, view);
     let shipped = roadmap_md::shipped_milestones(&state.milestones, &state.milestone);
     let mut bands: Vec<roadmap_graph::BandInput> = state
         .milestones
@@ -4064,10 +4067,8 @@ pub(crate) fn roadmap_model_at(
     };
     let ghosts = ghost_facts(state, view);
     let ghost_count = ghosts.len();
-    // The same for each workstream, from its own nested view. Parallel to
-    // `state.workstreams`.
-    let ws_ghosts: Vec<Vec<GhostNode>> = state
-        .workstreams
+    // The same for each workstream, from its own nested view.
+    let ws_ghosts: Vec<Vec<GhostNode>> = workstreams
         .iter()
         .map(|ws| ghost_facts(&ws.state, scope_view(view, Some(ws))))
         .collect();
@@ -4123,8 +4124,7 @@ pub(crate) fn roadmap_model_at(
     // Parallel workstreams: one scoped band each, then its phases. Appended
     // last, so every index the passes below compute for the project's own
     // nodes (`shipped_count`, the ghosts) is unchanged.
-    let scopes: Vec<roadmap_graph::Scope> = state
-        .workstreams
+    let scopes: Vec<roadmap_graph::Scope> = workstreams
         .iter()
         .map(|ws| roadmap_graph::Scope {
             id: ws.name.clone(),
@@ -4134,7 +4134,7 @@ pub(crate) fn roadmap_model_at(
         })
         .collect();
     let mut nodes: Vec<roadmap_graph::ListNode<'_>> = nodes;
-    for ((ws, scope), ws_ghost) in state.workstreams.iter().zip(&scopes).zip(&ws_ghosts) {
+    for ((ws, scope), ws_ghost) in workstreams.iter().zip(&scopes).zip(&ws_ghosts) {
         let owner = &ws.state;
         let ws_view = view.and_then(|v| v.workstreams.get(&ws.name));
         let band = bands.len();
@@ -4274,7 +4274,7 @@ pub(crate) fn roadmap_model_at(
             }
         }
         // A workstream's ghosts the same way, matched by their scoped key.
-        for (ws, ws_ghost) in state.workstreams.iter().zip(&ws_ghosts) {
+        for (ws, ws_ghost) in workstreams.iter().zip(&ws_ghosts) {
             for (id, ..) in ws_ghost {
                 let key = state_reader::workstreams::scoped_phase_key(Some(&ws.name), id);
                 if let Some(u) = model.phases.iter().position(|f| f.key == key) {
@@ -4299,8 +4299,7 @@ pub(crate) fn roadmap_model_at(
     // `numbered` says whether prose may draw the id behind `P` (quick 261201-nhc).
     for facts in &mut model.phases {
         let identity = match (&facts.scope, facts.key.split_once('/')) {
-            (Some(_), Some((dir, _))) => state
-                .workstreams
+            (Some(_), Some((dir, _))) => workstreams
                 .iter()
                 .find(|ws| ws.name == dir)
                 .map(|ws| &ws.state.identity),
@@ -4380,6 +4379,22 @@ fn scope_view<'a>(
         None => view,
         Some(ws) => view?.workstreams.get(&ws.name),
     }
+}
+
+/// The workstreams the Roadmap and the Phases tab list, in list order: main's, then those
+/// only a linked worktree holds ([`AgentView::worktree_workstreams`]). Main stays
+/// authoritative: a name `state` has is never taken from the view, whose scan can be older
+/// than the state.
+fn listed_workstreams<'a>(
+    state: &'a state_reader::ProjectState,
+    view: Option<&'a AgentView>,
+) -> Vec<&'a state_reader::workstreams::WorkstreamState> {
+    let in_main = |name: &str| state.workstreams.iter().any(|ws| ws.name == name);
+    let held = view
+        .into_iter()
+        .flat_map(|view| &view.worktree_workstreams)
+        .filter(|ws| !in_main(&ws.name));
+    state.workstreams.iter().chain(held).collect()
 }
 
 /// The phases of one scope that only a linked worktree holds: those of the scope's own
@@ -4511,15 +4526,18 @@ impl<'a> PhaseRow<'a> {
     }
 }
 
-/// Every phase the Phases tab lists, in list order: the project's own, then each
-/// workstream's, and in each scope behind the roadmap's phases those that only a linked
+/// Every phase the Phases tab lists, in list order: the project's own, then those of each
+/// workstream of [`listed_workstreams`], and in each scope behind the roadmap's phases those that only a linked
 /// worktree holds.
 fn phase_rows<'a>(
     state: &'a state_reader::ProjectState,
     view: Option<&'a AgentView>,
 ) -> Vec<PhaseRow<'a>> {
     let mut rows = Vec::new();
-    for (workstream, owner) in state.scopes() {
+    let workstreams = listed_workstreams(state, view);
+    let scopes = std::iter::once((None, state))
+        .chain(workstreams.into_iter().map(|ws| (Some(ws), &ws.state)));
+    for (workstream, owner) in scopes {
         let view = scope_view(view, workstream);
         let listed = owner.phases.iter().map(PhaseSource::Listed);
         let held = worktree_only_phases(owner, view);

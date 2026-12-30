@@ -283,7 +283,8 @@ pub struct AgentRow {
     pub summary_in_worktree: bool,
     /// The workstream directory the row's plan belongs to, resolved at scan
     /// time by [`workstream_scope::resolve`]; `None` for the project or an
-    /// unattributed row. Identity only, never drawn.
+    /// unattributed row. Identity only: no row draws it. A workstream only a linked
+    /// worktree has is named here too.
     pub workstream: Option<String>,
 }
 
@@ -315,8 +316,9 @@ pub struct ProjectAgents {
     /// Display-only: never merged into `ProjectState`.
     pub worktree_plans: Vec<worktree_plans::WorktreePlans>,
     /// Each workstream's own unmerged work, worktree-only phases and
-    /// worktree-held plans (quick 261023-05i), sorted by name. An entry exists
-    /// only when at least one of its lists is non-empty. The project's own
+    /// worktree-held plans, sorted by name: the project's workstreams and those
+    /// only a linked worktree has ([`WorkstreamAgents::worktree_only`]). An entry
+    /// exists only when at least one of its lists is non-empty. The project's own
     /// lists above never hold workstream data, and the reverse.
     pub workstreams: Vec<WorkstreamAgents>,
 }
@@ -325,8 +327,11 @@ pub struct ProjectAgents {
 /// project, detected inside `.planning/workstreams/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkstreamAgents {
-    /// The workstream directory name. Identity only, never drawn.
+    /// The workstream directory name. It is drawn when `worktree_only` is set, and
+    /// is third-party text there: the renderer escapes it.
     pub name: String,
+    /// No copy in main: its phases come from linked worktrees alone.
+    pub worktree_only: bool,
     /// See [`ProjectAgents::unmerged`].
     pub unmerged: Vec<unmerged::UnmergedItem>,
     /// See [`ProjectAgents::worktree_phases`].
@@ -452,7 +457,13 @@ pub fn scan_project_with_probe(
 
     let base_sha = core.base_sha.as_deref();
     let planning = project_root.join(".planning");
-    let workstream_names = workstream_scope::names(&planning);
+    let mut workstream_names = workstream_scope::names(&planning);
+    // Workstreams of an unmerged branch are scopes like the project's own, so an
+    // agent on one of their plans is not attributed to the project.
+    let worktree_only =
+        workstream_scope::worktree_only_names(&core, project_root, &workstream_names);
+    workstream_names.extend(worktree_only.iter().cloned());
+    workstream_names.sort();
     // The phase identity of the project and of each workstream, read once per
     // scan (T-40-11): custom and bracket ids are attributed and looked up
     // through it (D-15, D-16).
@@ -588,6 +599,7 @@ pub fn scan_project_with_probe(
             let rel = Path::new(".planning").join("workstreams").join(name);
             let entry = WorkstreamAgents {
                 name: name.clone(),
+                worktree_only: worktree_only.contains(name),
                 unmerged: unmerged::detect_in(&core, &rows, project_root, &rel),
                 worktree_phases: worktree_phases::detect_in(&core, &rows, project_root, &rel),
                 worktree_plans: worktree_plans::detect_in(&core, project_root, &rel),
