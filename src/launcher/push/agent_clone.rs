@@ -16,6 +16,8 @@
 //! * for `merge` alone, changed files together with a repository at the place of a recorded
 //!   submodule commit ([`CloneCall::refuse_a_merge_that_looks_into_repositories`]).
 //!
+//! [`clone_project`] makes these clones and records what may lead out of their git data.
+//!
 //! A lookup or a fetch from such a clone passes [`UPLOAD_PACK_WITHOUT_PROTOCOL`].
 //!
 //! The proof that a clone may be deleted has a call of its own
@@ -24,10 +26,15 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use super::own_git::{own_git_data, Accepted, Leads, OwnGitData, Whose};
+use super::own_git::{
+    alternates_of, leads_of, own_git_data, own_project_data, refusal, Accepted, Lead, LeadKind,
+    Leads, OwnGitData, Whose, UPLOAD_PACK_OF_PROJECT,
+};
+use super::planted::written_in;
 use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK};
 use crate::state_reader::git_host_dir::HostGitDir;
 
@@ -203,7 +210,7 @@ impl CloneCall {
         match fs::metadata(&file) {
             Ok(meta) if meta.is_file() => names.extend(self.names_in("--file", &file)?),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(unreadable_list(&e.to_string())),
         }
         for place in [":.gitmodules", "HEAD:.gitmodules"] {
@@ -295,6 +302,94 @@ fn unreadable_list(why: &str) -> String {
     format!("could not read the clone's list of submodules (.gitmodules): {why}")
 }
 
+/// Clone the user's `project` for an agent to `into`, a new folder in its holder folder, and
+/// record beside it what leads out of it ([`CLONE_RECORD_FILE`]). The one way the program
+/// clones a project. Nothing is there after an error.
+///
+/// The project's git data is checked before git reads it and again before the clone is used.
+/// A clone of a project with alternates takes its objects from there too, so a store that is
+/// shared is not copied. It may have no others.
+pub(crate) fn clone_project(
+    driver_root: &Path,
+    project: &Path,
+    into: &Path,
+    budget: Duration,
+) -> Result<(), String> {
+    let own = own_project_data(driver_root, project)?;
+    let is_new = fs::symlink_metadata(into).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    if !is_new {
+        return Err(format!("{} is there already", into.display()));
+    }
+    // The setting is for this command: it is not written to the clone's configuration.
+    let mut args = os(&[
+        "-c",
+        "core.multiPackIndex=false",
+        "clone",
+        "--no-hardlinks",
+        "--quiet",
+        UPLOAD_PACK_OF_PROJECT,
+    ]);
+    args.extend([own.root.into_os_string(), into.as_os_str().to_owned()]);
+    let cloned = super::git(args, budget);
+    let checked = if cloned.success {
+        own_project_data(driver_root, project)
+            .and_then(|_| leads_of(into, Whose::Clone))
+            .and_then(|leads| record_leads(into, &own_leads(project, leads)?))
+    } else {
+        Err(cloned.last_error)
+    };
+    if checked.is_err() {
+        match fs::remove_dir_all(into) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => eprintln!("could not remove {}: {e}", into.display()),
+        }
+    }
+    checked
+}
+
+/// `leads` of a clone no agent has worked in yet, or the one that is not from `project`. git
+/// made the clone, so a link in it that is not among its objects is from the folder of
+/// templates the user has for new repositories.
+fn own_leads(project: &Path, leads: Leads) -> Result<Leads, String> {
+    let of_project = alternates_of(project)?;
+    let is_own = |lead: &Lead| match lead.kind {
+        LeadKind::Alternate => of_project.contains(&lead.to),
+        LeadKind::Link => !lead.entry.starts_with(".git/objects"),
+        _ => false,
+    };
+    match leads.iter().find(|lead| !is_own(lead)) {
+        Some(other) => Err(refusal(other, Whose::Clone)),
+        None => Ok(leads),
+    }
+}
+
+/// Give a clone without a record one: its alternates that `project` has too. Nothing else in
+/// it is known to be from before an agent worked there. Reads files only.
+///
+/// The caller asked whether the git data of `project` is its own.
+pub(crate) fn adopt_clone(project: &Path, clone: &Path) -> Result<(), String> {
+    let of_project = alternates_of(project)?;
+    let leads = leads_of(clone, Whose::Clone)?.into_iter();
+    let is_own = |lead: &Lead| lead.kind == LeadKind::Alternate && of_project.contains(&lead.to);
+    record_leads(clone, &leads.filter(is_own).collect())
+}
+
+/// Whether the clone at `clone` has a record beside it.
+pub(crate) fn has_record(clone: &Path) -> bool {
+    fs::symlink_metadata(clone.with_file_name(CLONE_RECORD_FILE)).is_ok()
+}
+
+/// Write `leads` beside `clone`. A record that is there is not replaced.
+fn record_leads(clone: &Path, leads: &Leads) -> Result<(), String> {
+    let record = clone.with_file_name(CLONE_RECORD_FILE);
+    let holder = record.parent().unwrap_or(Path::new("/"));
+    let written = written_in(holder, leads)
+        .and_then(|temp| temp.persist_noclobber(&record).map_err(|e| e.error));
+    let written = written.map(|_| ());
+    written.map_err(|e| format!("could not write {}: {e}", record.display()))
+}
+
 /// The clone at `clone`, when its git data is its own: a command in it then reads and writes no
 /// git data in another place. The error names the entry that leads there, and the way out.
 ///
@@ -312,7 +407,7 @@ fn recorded_leads(clone: &Path) -> Result<Leads, String> {
     let unusable = |why: String| format!("could not read {}: {why}", record.display());
     match fs::read(&record) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| unusable(e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Leads::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Leads::new()),
         Err(e) => Err(unusable(e.to_string())),
     }
 }
@@ -922,6 +1017,16 @@ mod tests {
             ("link", &format!(".git/objects/{two}")),
             ("link", ".git/MERGE_MSG"),
             ("link", ".git/MERGE_MODE"),
+            ("alternates", ".git/objects/info/alternates"),
+            ("link", ".git/objects/pack"),
+            ("link", ".git/objects/info"),
+            ("link", ".git/info"),
+            ("link", ".git/rr-cache"),
+            ("link", ".git/worktrees/x"),
+            ("link", ".git/modules/x"),
+            ("symbolic", ".git/ORIG_HEAD"),
+            ("symbolic", ".git/HEAD"),
+            ("symbolic", ".git/worktrees/x/HEAD"),
         ];
         for (at, (how, entry)) in rows.into_iter().enumerate() {
             let clone = planted.copy(&format!("clone-{at}"));
@@ -938,10 +1043,16 @@ mod tests {
                 }
                 Err(_) => fs::write(&target, "# pack-refs with: sorted\n").expect("file"),
             }
+            fs::create_dir_all(place.parent().expect("a folder")).expect("folder");
             let leads_to = target.display();
             match how {
                 "pointer" => fs::write(&place, format!("gitdir: {leads_to}\n")).expect("file"),
-                "commondir" => fs::write(&place, format!("{leads_to}\n")).expect("file"),
+                "commondir" | "alternates" => {
+                    fs::write(&place, format!("{leads_to}\n")).expect("file");
+                }
+                "symbolic" => {
+                    fs::write(&place, "ref: worktrees/y/refs/heads/work\n").expect("file")
+                }
                 _ => symlink(&target, &place).expect("link"),
             }
 
@@ -969,6 +1080,45 @@ mod tests {
     }
 
     #[test]
+    fn a_new_clone_shares_only_the_stores_of_its_project_and_has_a_record() {
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("path");
+        for name in ["store", "project", "other"] {
+            plain_ok(&top, &["init", "--quiet", "-b", "main", name]);
+            let message = ["commit", "--quiet", "--allow-empty", "-m", name];
+            plain_ok(&top.join(name), &message);
+        }
+        let (project, root) = (top.join("project"), top.join("driver"));
+        let objects = |name: &str| format!("{}\n", top.join(name).join(".git/objects").display());
+        write(&project, ".git/objects/info/alternates", &objects("store"));
+        let clone_to = |into: &Path| {
+            fs::create_dir_all(into.parent().expect("holder")).expect("holder");
+            clone_project(&root, &project, into, GIT_QUICK)
+        };
+
+        let clone = top.join("first/work");
+        clone_to(&clone).expect("a clone");
+        let list = clone.join(".git/objects/info/alternates");
+        let shared = fs::read_to_string(&list).expect("alternates");
+        assert_eq!(shared, objects("store"));
+        assert!(has_record(&clone));
+        own_clone_data(&clone).expect("its own");
+        append(&list, &objects("other"));
+        let why = own_clone_data(&clone).expect_err("a store of nobody");
+        assert!(why.contains("/other/.git/objects"), "{why}");
+        let leads = leads_of(&clone, Whose::Clone).expect("leads");
+        assert_eq!(own_leads(&project, leads), Err(why));
+
+        // What is there already stays, and a clone without a record of its own is not used.
+        clone_to(&clone).expect_err("it is there");
+        assert!(clone.is_dir());
+        let second = top.join("first/second");
+        let why = clone_to(&second).expect_err("the record is there");
+        assert!(why.contains(CLONE_RECORD_FILE), "{why}");
+        assert!(!second.exists());
+    }
+
+    #[test]
     fn hooks_and_new_files_do_not_keep_git_out_of_a_clone() {
         let planted = PlantedClone::new();
         let clone = planted.clone_dir();
@@ -976,6 +1126,30 @@ mod tests {
         write(&clone, "a folder/new.txt", "new\n");
         plain_ok(&clone, &["init", "--quiet", "nested"]);
         write(&clone, "nested/file", "new\n");
+        let library = planted.top.join("library");
+        plain_ok(&planted.top, &["init", "--quiet", "-b", "main", "library"]);
+        plain_ok(&library, &["commit", "--quiet", "--allow-empty", "-m", "x"]);
+        let library = library.to_str().expect("path");
+        // The hooks and the filters of this clone would run in these.
+        let quiet = &["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="];
+        for args in [
+            &["remote", "add", "origin", library][..],
+            &["fetch", "--quiet", "origin"],
+            &["remote", "set-head", "origin", "main"],
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/side"],
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                "--no-checkout",
+                "beside",
+                "side",
+            ],
+        ] {
+            plain_ok(&clone, &[quiet, args].concat());
+        }
+        planted.programs.ran();
         assert!(
             fs::symlink_metadata(clone.join(".git/hooks/post-merge")).is_ok_and(|m| m.is_symlink())
         );
@@ -1001,6 +1175,14 @@ mod tests {
             &["-c", "filter.process.process=", "checkout", "side"],
         );
         assert!(planted.programs.ran().contains("post-checkout"));
+
+        let allowed = &["-c", "protocol.file.allow=always"];
+        let add = &["submodule", "--quiet", "add", library, "library"];
+        plain_ok(&clone, &[&quiet[..], allowed, add].concat());
+        assert!(clone.join(".git/modules/library").is_dir());
+        let run = in_clone(&clone, &["status", "--porcelain"]);
+        assert!(run.success, "{}", run.last_error);
+        assert!(run.stdout.contains("A  library"), "{}", run.stdout);
     }
 
     #[test]

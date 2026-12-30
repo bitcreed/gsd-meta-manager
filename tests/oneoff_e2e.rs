@@ -4480,6 +4480,28 @@ fn make_two_hours_old(path: &Path) {
 }
 
 #[test]
+fn an_orphan_is_not_read_while_its_scope_is_up() {
+    let fx = fixture();
+    let (id, dir) = old_orphan(&fx);
+    let work = dir.join("work");
+    git(&work, &["switch", "-qc", &format!("gsd-oneoff/{id}")]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let tip = git_text(&work, &["rev-parse", "HEAD"]);
+    make_two_hours_old(&dir);
+    let whole = scopes_stay_up(&fx, "*");
+    let list = run(&fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert!(texts(&list).contains("scope gsdmm-oneoff-"), "{list:?}");
+    assert_eq!(branch_head(fx.project(), id), None);
+    assert!(work.is_dir());
+
+    write_executable(&fx.shims(), "systemctl", &whole);
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    assert_eq!(branch_head(fx.project(), id), Some(tip));
+    assert!(!dir.exists());
+}
+
+#[test]
 fn a_kept_folder_of_an_orphan_is_shown_until_it_is_removed() {
     let fx = fixture();
     let (id, dir) = old_orphan(&fx);
@@ -5008,4 +5030,413 @@ fn a_second_ctrl_c_leaves_git_to_finish_and_the_scan_records_the_landing() {
     assert_eq!(list.status.code(), Some(0), "{list:?}");
     let record = &status_of_run(&landing.fx, &landing.id)["record"];
     assert_eq!(record["landed"][0]["kind"], "already-landed", "{record}");
+}
+
+// ---------------------------------------------------------------- git data from elsewhere
+
+const ALTERNATES: &str = ".git/objects/info/alternates";
+
+/// A repository that is not the project, with one commit on `work`.
+fn other_repository(fx: &Fixture) -> PathBuf {
+    let other = fx.scratch.path().join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "work"]);
+    fs::write(other.join("private.txt"), "not for the project\n").unwrap();
+    git(&other, &["add", "private.txt"]);
+    git(&other, &["commit", "-qm", "private"]);
+    other
+}
+
+/// Every file below `dir` with its content.
+fn content(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(content(&path));
+        } else {
+            found.push((path.clone(), fs::read(&path).unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// [`fixture`] with the files of a driver run left out of the commit, so that the checkout is
+/// clean after one.
+fn fixture_to_drive() -> Fixture {
+    let fx = fixture();
+    git(fx.project(), &["rm", "-rq", "--cached", DRIVER_RUNS_REL]);
+    git(fx.project(), &["commit", "-q", "--amend", "--no-edit"]);
+    fx
+}
+
+/// A driver run in the project of [`fixture_to_drive`] that ends after the shell lines `work`, so from now on the
+/// project is one an agent worked in.
+fn drive(fx: &Fixture, work: &str) {
+    let shared = git_text(fx.project(), &["rev-parse", "--git-common-dir"]);
+    let exclude = fx.project().join(shared).join("info/exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(exclude, format!("{DRIVER_RUNS_REL}\n")).unwrap();
+    fx.write_scenario(&format!(
+        "set -e\ndriverctl log start --mode headless --loop-mode loop\n{work}\n\
+         touch \"$FAKE_CLAUDE_DIR/driven\"\ndriverctl log end --reason all-done\n{ENDS}"
+    ));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{launched:?}");
+    assert!(fx.rec_dir().join("driven").exists(), "{launched:?}");
+    assert_eq!(git_text(fx.project(), &["status", "--porcelain"]), "");
+}
+
+/// Run `scenario` to its end as a task and return the run's id and record.
+fn finished_run(fx: &Fixture, scenario: &str) -> (String, Value) {
+    fx.write_scenario(scenario);
+    let out = run(fx, &["run", ALIAS, "--text", "make it", "--foreground"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_silent_about_git_data(&out);
+    let record = status(fx)["record"].clone();
+    (record["run_id"].as_str().unwrap().to_owned(), record)
+}
+
+/// An ordinary project gets no message about where its git data is.
+fn assert_silent_about_git_data(out: &Output) {
+    let said = texts(out);
+    assert!(!said.contains("git data"), "{said}");
+}
+
+/// `said` names `entry` of `whose` git data, and a way out that is no flag.
+fn assert_names_the_lead(said: &str, whose: &str, entry: &str) {
+    assert!(said.contains("its git data is not its own"), "{said}");
+    let named = format!("{entry} in the {whose} is ");
+    assert!(said.contains(&named), "{named:?} is not in {said}");
+    assert!(!said.contains("--ack-planted"), "{said}");
+}
+
+/// The clone of the finished run `id` was not read: nothing of it is recorded, tracked, landed
+/// or pushed, and each command names `entry`.
+fn assert_clone_not_read(fx: &Fixture, origin: &Path, id: &str, entry: &str) {
+    let refs = git_text(fx.project(), &["for-each-ref"]);
+    assert_eq!(run(fx, &["list", ALIAS]).status.code(), Some(0));
+    let record = status_of_run(fx, id)["record"].clone();
+    assert!(record["head"].is_null(), "{record}");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    assert_eq!(branch_head(fx.project(), id), None);
+    let why = record["unsettled"].as_str().unwrap_or_default();
+    assert_names_the_lead(why, "clone", entry);
+    for verb in ["merge", "push"] {
+        let out = run(fx, &["land", verb, ALIAS, id]);
+        assert_eq!(out.status.code(), Some(1), "{verb}: {out:?}");
+    }
+    assert_eq!(git_text(fx.project(), &["for-each-ref"]), refs);
+    assert_eq!(git_text(origin, &["for-each-ref"]), "");
+}
+
+/// The run `id` is pushed to `origin` and landed in the checkout, without a word about git data.
+fn assert_pushed_and_landed(fx: &Fixture, origin: &Path, id: &str) {
+    let head = branch_head(fx.project(), id).expect("the tracked branch");
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+    for verb in ["push", "merge"] {
+        let out = run(fx, &["land", verb, ALIAS, id]);
+        assert_eq!(out.status.code(), Some(0), "{verb}: {out:?}");
+        assert_silent_about_git_data(&out);
+        assert_eq!(git_text(origin, &["rev-parse", &dest]), head);
+    }
+    assert_eq!(git_text(fx.project(), &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn a_work_branch_that_ends_elsewhere_is_not_recorded_tracked_or_pushed() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let other = other_repository(&fx);
+    let private = git_text(&other, &["rev-parse", "work"]);
+    let before = content(&other);
+    let leaves = format!(
+        "other={}\nbranch=$(git symbolic-ref HEAD)\n\
+         git rev-parse HEAD > \"$FAKE_CLAUDE_DIR/made\"\n\
+         echo \"$other/objects\" > {ALTERNATES}\n\
+         mkdir -p .git/worktrees\nln -s \"$other\" .git/worktrees/x\n\
+         echo 'ref: worktrees/x/refs/heads/work' > \".git/$branch\"\n",
+        other.join(".git").display()
+    );
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{leaves}{ENDS}"));
+    let clone = run_dir(&fx, &id).join("work");
+    let branch = format!(".git/refs/heads/gsd-oneoff/{id}");
+    assert_eq!(
+        plain_git(&clone, &["rev-parse", "HEAD"]).stdout,
+        format!("{private}\n").into_bytes(),
+        "the control"
+    );
+
+    assert_clone_not_read(&fx, &origin, &id, ALTERNATES);
+    fs::remove_file(clone.join(ALTERNATES)).unwrap();
+    assert_clone_not_read(&fx, &origin, &id, ".git/worktrees/x");
+    fs::remove_file(clone.join(".git/worktrees/x")).unwrap();
+    assert_clone_not_read(&fx, &origin, &id, &branch);
+    let absent = Command::new("git")
+        .current_dir(fx.project())
+        .args(["cat-file", "-e", &private])
+        .output()
+        .unwrap();
+    assert!(!absent.status.success(), "{absent:?}");
+    assert_eq!(content(&other), before);
+
+    // With its own git data the run is read by the next scan.
+    fs::write(clone.join(branch), fx.recorded("made")).unwrap();
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    assert_pushed_and_landed(&fx, &origin, &id);
+}
+
+#[test]
+fn objects_from_elsewhere_in_a_clone_are_not_read() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let other = other_repository(&fx);
+    let leaves = format!(
+        "echo {} > {ALTERNATES}\n",
+        other.join(".git/objects").display()
+    );
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{leaves}{ENDS}"));
+    assert_clone_not_read(&fx, &origin, &id, ALTERNATES);
+
+    fs::remove_file(run_dir(&fx, &id).join("work").join(ALTERNATES)).unwrap();
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    assert_pushed_and_landed(&fx, &origin, &id);
+}
+
+#[test]
+fn a_resolver_clone_that_leads_elsewhere_is_not_written() {
+    let fx = conflict_fixture();
+    let other = other_repository(&fx);
+    let leaves = format!(
+        "mkdir -p .git/worktrees .git/refs/gsdmm\nln -s {} .git/worktrees/x\n\
+         echo 'ref: worktrees/x/refs/heads/work' > .git/refs/gsdmm/land",
+        other.join(".git").display()
+    );
+    let (id, _, tip) = conflicting_run(&fx, &leaving_scenario("", &leaves));
+    let before = content(&other);
+    let out = run(&fx, &["land", "merge", ALIAS, &id]);
+    let after = assert_nothing_landed(&fx, &id, &tip, &out);
+    let why = after["record"]["land_failure"].to_string();
+    assert_names_the_lead(&why, "clone", ".git/worktrees/x");
+    assert_eq!(content(&other), before);
+
+    // A resolver that leaves the clone's git data as it is lands the same run.
+    fx.write_scenario(&leaving_scenario("", ""));
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+}
+
+/// The clones of all runs of the project.
+fn clones(fx: &Fixture) -> Vec<PathBuf> {
+    let runs = fs::read_dir(project_dir(fx)).unwrap();
+    let mut found: Vec<_> = runs
+        .map(|entry| entry.unwrap().path().join("work"))
+        .filter(|work| work.exists())
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_project_with_git_data_from_elsewhere_is_not_cloned_or_landed_into() {
+    let fx = fixture_to_drive();
+    let origin = with_origin(&fx);
+    let (paused, _) = paused_run(&fx);
+    let (tracked, head) = run_without_its_clone(&fx);
+    let (with_clone, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let other = other_repository(&fx);
+    drive(
+        &fx,
+        &format!(
+            "echo {} > {ALTERNATES}",
+            other.join(".git/objects").display()
+        ),
+    );
+    let refs = git_text(fx.project(), &["for-each-ref"]);
+    let before = clones(&fx);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    fx.write_scenario(&format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    for args in [
+        &["run", ALIAS, "--text", "make it", "--foreground"][..],
+        &["resume", ALIAS, "--run-id", &paused, "--from", "branch"],
+        &["resume", ALIAS, "--run-id", &paused, "--from", "master"],
+        &["land", "merge", ALIAS, &with_clone],
+        &["land", "merge", ALIAS, &tracked],
+        &["land", "push", ALIAS, &with_clone],
+        &["land", "push", ALIAS, &tracked],
+    ] {
+        let out = run(&fx, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert_names_the_lead(&texts(&out), "project", ALTERNATES);
+        assert_eq!(clones(&fx), before, "{args:?}");
+    }
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    assert_eq!(clones(&fx), before);
+    assert_eq!(git_text(fx.project(), &["for-each-ref"]), refs);
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+
+    fs::remove_file(fx.project().join(ALTERNATES)).unwrap();
+    let pushed = run(&fx, &["land", "push", ALIAS, &tracked]);
+    assert_eq!(pushed.status.code(), Some(0), "{pushed:?}");
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{tracked}");
+    assert_eq!(git_text(&origin, &["rev-parse", &dest]), head);
+    let merged = run(&fx, &["land", "merge", ALIAS, &with_clone]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(
+        git_text(fx.project(), &["rev-parse", "main"]),
+        record["head"].as_str().unwrap()
+    );
+}
+
+/// Where the owner keeps the git data is not for the program to judge.
+#[test]
+fn a_project_no_driver_worked_in_is_served_as_it_is() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let other = other_repository(&fx);
+    let own = fx.project().join(".git");
+    let places = fx.scratch.path().join("places");
+    fs::create_dir(&places).unwrap();
+    git(fx.project(), &["pack-refs", "--all"]);
+    for name in ["logs", "packed-refs"] {
+        fs::rename(own.join(name), places.join(name)).unwrap();
+        std::os::unix::fs::symlink(places.join(name), own.join(name)).unwrap();
+    }
+    let objects = other.join(".git/objects").display().to_string();
+    fs::write(fx.project().join(ALTERNATES), objects + "\n").unwrap();
+
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    assert_pushed_and_landed(&fx, &origin, &id);
+    assert!(fs::symlink_metadata(own.join("logs")).unwrap().is_symlink());
+}
+
+/// Make the project a clone that takes its first commits from a store beside it.
+fn as_reference_clone(fx: &Fixture) -> PathBuf {
+    let root = fx.scratch.path();
+    let (origin, store, clone) = (
+        root.join("origin.git"),
+        root.join("store.git"),
+        root.join("reference-clone"),
+    );
+    let project = fx.project().display().to_string();
+    git(root, &["clone", "-q", "--bare", &project, "store.git"]);
+    git(root, &["init", "-q", "--bare", "origin.git"]);
+    let [from, reference, to] = [&origin, &store, &clone].map(|p| p.display().to_string());
+    git(&store, &["push", "-q", &from, "main"]);
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "main",
+            "--reference",
+            &reference,
+            &from,
+            &to,
+        ],
+    );
+    fs::remove_dir_all(fx.project().join(".git")).unwrap();
+    fs::rename(clone.join(".git"), fx.project().join(".git")).unwrap();
+    git(fx.project(), &["reset", "-q", "--hard"]);
+    assert!(fx.project().join(ALTERNATES).is_file());
+    origin
+}
+
+#[test]
+fn a_task_in_a_reference_clone_is_landed_and_pushed() {
+    let fx = fixture_to_drive();
+    let origin = as_reference_clone(&fx);
+    drive(&fx, "");
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let clone = run_dir(&fx, &id).join("work");
+    assert!(clone.join(ALTERNATES).is_file(), "the store is shared");
+    assert_pushed_and_landed(&fx, &origin, &id);
+}
+
+#[test]
+fn a_task_in_a_linked_worktree_is_landed_and_pushed() {
+    let fx = fixture();
+    let main = fx.scratch.path().join("main");
+    fs::create_dir(&main).unwrap();
+    for entry in fs::read_dir(fx.project()).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), main.join(entry.file_name())).unwrap();
+    }
+    let project = fx.project().display().to_string();
+    git(&main, &["worktree", "add", "-q", "-b", "feature", &project]);
+    assert!(fx.project().join(".git").is_file());
+    let origin = with_origin(&fx);
+    let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    assert_pushed_and_landed(&fx, &origin, &id);
+}
+
+#[test]
+fn a_task_that_adds_a_worktree_and_a_submodule_is_landed_and_pushed() {
+    let fx = fixture_to_drive();
+    let origin = with_origin(&fx);
+    let library = other_repository(&fx);
+    // What a project has besides its commits: a hook, a clone of another project, large files.
+    let project = fx.project();
+    let hook_ran = fx.scratch.path().join("hook-ran");
+    let hook = format!("#!/bin/sh\ntouch {}\n", hook_ran.display());
+    write_executable(&project.join(".git/hooks"), "post-merge", &hook);
+    fs::write(project.join(".gitignore"), "/vendor/\n").unwrap();
+    git(project, &["init", "-q", "vendor/nested"]);
+    fs::write(project.join("vendor/large.bin"), vec![b'x'; 24 << 20]).unwrap();
+    fs::write(project.join("data.bin"), vec![b'x'; 12 << 20]).unwrap();
+    git(project, &["add", ".gitignore", "data.bin"]);
+    git(project, &["commit", "-qm", "data"]);
+    drive(&fx, "");
+
+    let adds = format!(
+        "$G worktree add -q -b side vendor/beside\n\
+         $G -c protocol.file.allow=always submodule --quiet add {} library\n\
+         $G commit -qm 'add a library'\n",
+        library.display()
+    );
+    let (id, record) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{adds}{ENDS}"));
+    assert_eq!(record["commits"], 2, "{record}");
+    let clone = run_dir(&fx, &id).join("work");
+    assert!(clone.join(".git/worktrees/beside").is_dir());
+    assert!(clone.join(".git/modules/library").is_dir());
+    assert_pushed_and_landed(&fx, &origin, &id);
+    assert!(project.join(".gitmodules").is_file());
+    assert!(hook_ran.exists(), "the project's hook ran");
+}
+
+#[test]
+fn a_clone_without_a_record_is_read_with_the_projects_alternates() {
+    let fx = fixture_to_drive();
+    let origin = as_reference_clone(&fx);
+    drive(&fx, "");
+    let (first, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+    let record = run_dir(&fx, &first).join("own-git.json");
+    fs::remove_file(&record).unwrap();
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &first]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_silent_about_git_data(&merged);
+
+    // What the project does not have may be from the agent.
+    let (second, _) = finished_run(
+        &fx,
+        &format!("{COMMITS_AND_REPORTS}{ENDS}").replace("made.txt", "second.txt"),
+    );
+    let dir = run_dir(&fx, &second);
+    fs::remove_file(dir.join("own-git.json")).unwrap();
+    let list = dir.join("work").join(ALTERNATES);
+    let before = fs::read_to_string(&list).unwrap();
+    let other = other_repository(&fx).join(".git/objects");
+    fs::write(&list, format!("{before}{}\n", other.display())).unwrap();
+    let pushed = run(&fx, &["land", "push", ALIAS, &second]);
+    assert_eq!(pushed.status.code(), Some(1), "{pushed:?}");
+    let said = texts(&pushed);
+    assert_names_the_lead(&said, "clone", ALTERNATES);
+    assert!(said.contains("/other/.git/objects"), "{said}");
+
+    fs::write(&list, before).unwrap();
+    assert_pushed_and_landed(&fx, &origin, &second);
 }

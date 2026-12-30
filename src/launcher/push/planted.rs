@@ -2894,7 +2894,10 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
 
 /// `value` as JSON in a synced file in the folder `dir`, readable by the owner alone. The
 /// caller renames it, so an interrupted write leaves what was there before.
-fn written_in(dir: &Path, value: &impl Serialize) -> io::Result<tempfile::NamedTempFile> {
+pub(super) fn written_in(
+    dir: &Path,
+    value: &impl Serialize,
+) -> io::Result<tempfile::NamedTempFile> {
     use std::os::unix::fs::PermissionsExt;
 
     let json = serde_json::to_vec(value).map_err(io::Error::other)?;

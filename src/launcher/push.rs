@@ -307,7 +307,7 @@ pub(crate) struct GitRun {
 
 impl GitRun {
     /// The failed run of a call for which git was not run.
-    fn not_run(why: &str) -> GitRun {
+    pub(crate) fn not_run(why: &str) -> GitRun {
         GitRun {
             success: false,
             stdout: String::new(),

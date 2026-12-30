@@ -180,6 +180,7 @@ pub use self::io::*;
 mod io {
     use std::path::Path;
 
+    use super::super::hooks::own_project;
     use super::super::land::{self, take_land_lock, LandOptions};
     use super::super::launch::{
         branch_and_tip, claim_new_run, run_detached, run_foreground, OneoffOptions,
@@ -259,6 +260,7 @@ mod io {
                     resume_refusal(&old)?;
                     let unit = old.record.scope_unit.as_deref().unwrap_or_default();
                     refuse_scope(unit, probe_scope(&project, &old.record))?;
+                    own_project(&project)?;
                     if from == ResumeFrom::Master && branch_and_tip(&project)?.0.is_none() {
                         return Err(
                             "the checkout's HEAD is detached; check out a branch to merge first"

@@ -30,7 +30,9 @@ use sha2::{Digest, Sha256};
 
 use super::merge::clean_text;
 use super::store::project_dir_for;
+use crate::launcher::config_dir::driver_root;
 use crate::launcher::process::run_bounded_with_stderr;
+use crate::launcher::push::own_git::{own_project_data, OwnGitData};
 use crate::launcher::push::planted::across_runs::{open_in, Open};
 use crate::launcher::push::planted::{hex, open_regular, path_key};
 use crate::launcher::push::{self, GitRun};
@@ -1059,24 +1061,31 @@ fn switched_off<'a>(names: impl Iterator<Item = &'a Vec<u8>>) -> Vec<OsString> {
     args
 }
 
+/// The user's checkout `project`, when its git data is its own ([`own_project_data`]). Every
+/// one-off command asks before its first git that writes there or serves something from there.
+pub(super) fn own_project(project: &Path) -> Result<OwnGitData, String> {
+    let root = driver_root().ok_or("the data directory is unknown")?;
+    own_project_data(&root, project)
+}
+
 /// Hardened git in `project` for the run `run_id`: [`push::git`], which starts no hook of the
-/// hooks folder. Of the hooks in the git config those start that are proved to be the ones the
-/// project had when the run was started.
+/// hooks folder. It does not run unless the project's git data is its own. Of the hooks in the
+/// git config those start that are proved to be the ones the project had when the run was
+/// started.
 pub(super) fn git_for_run<S: AsRef<OsStr>>(
     project: &Path,
     run_id: &str,
     args: &[S],
     budget: Duration,
 ) -> GitRun {
-    let real = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let real = match own_project(project) {
+        Ok(own) => own.root,
+        Err(why) => return GitRun::not_run(&why),
+    };
     let mut now = Now::empty(&real);
     now.hooks.configured = now.look_at_config();
     if let Err(why) = &now.hooks.configured {
-        return GitRun {
-            success: false,
-            stdout: String::new(),
-            last_error: format!("the project's hooks could not be read: {why}"),
-        };
+        return GitRun::not_run(&format!("the project's hooks could not be read: {why}"));
     }
     let recorded = match project_dir_for(project) {
         Some(runs) => recorded(&runs.join(run_id)),

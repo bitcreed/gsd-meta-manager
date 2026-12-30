@@ -36,7 +36,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 
+use crate::launcher::config_dir::driver_root;
 use crate::launcher::host::{detect, Posture};
+use crate::launcher::push::agent_clone::{clone_project, own_clone_data};
 use crate::launcher::push::{self, planted};
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
@@ -581,18 +583,9 @@ fn attempt(
     );
 
     // C-11: a fresh clone of the target tip.
-    let clone = push::git(
-        vec![
-            "clone".into(),
-            "--no-hardlinks".into(),
-            "--quiet".into(),
-            project.as_os_str().to_owned(),
-            work.as_os_str().to_owned(),
-        ],
-        CLONE_BUDGET,
-    );
-    if !clone.success {
-        return fail(format!("could not clone the project: {}", clone.last_error));
+    let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
+    if let Err(why) = root.and_then(|root| clone_project(&root, project, &work, CLONE_BUDGET)) {
+        return fail(format!("could not clone the project: {why}"));
     }
     let switch = push::git_in_clone(
         &work,
@@ -1119,6 +1112,7 @@ fn resolve_conflicts(
     if report.verified.is_empty() {
         return Err("the resolver's report has no --verified item".to_owned());
     }
+    own_clone_data(work).map_err(|why| format!("the resolver's clone cannot be read: {why}"))?;
     let parents = push::git_in_clone(
         work,
         &["rev-list", "--parents", "-n", "1", "HEAD"],

@@ -191,6 +191,19 @@ pub(super) fn leads_of_a_linked_worktree(root: &Path) -> Leads {
     }
 }
 
+/// Where the project at `root` itself takes objects from, also when a link leads to its list.
+pub(super) fn alternates_of(root: &Path) -> Result<BTreeSet<String>, String> {
+    let root = canonical(root, Whose::Project)?;
+    let mut walk = Walk::new(&root, Whose::Project);
+    let Some((_, common)) = walk.git_dirs()? else {
+        return Ok(BTreeSet::new());
+    };
+    walk.leads.clear();
+    walk.inside = vec![PathBuf::from("/")];
+    walk.alternates(&common.join("objects"))?;
+    Ok(walk.leads.into_iter().map(|lead| lead.to).collect())
+}
+
 fn canonical(root: &Path, whose: Whose) -> Result<PathBuf, String> {
     let what = whose.name();
     fs::canonicalize(root).map_err(|e| format!("could not read the {what}: {e}"))

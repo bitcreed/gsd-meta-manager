@@ -44,6 +44,7 @@ use crate::launcher::host_dirs::HostDirs;
 use crate::launcher::process::{
     respawn_detached, run_bounded, spawn_launch_child_piped, CAPTURE_FINISH_BUDGET,
 };
+use crate::launcher::push::agent_clone::clone_project;
 use crate::launcher::push::{self, planted};
 use crate::launcher::run::{
     log_tail, runtime_max_sec, Containment, EgressGuard, DETACH_BUDGET, DETACH_POLL,
@@ -61,10 +62,12 @@ use super::cancel::{
     pause_grace_from_env, read_request, request_now, signal_scope, stop_grace_from_env,
     write_request, Cancel, CancelStep, CutEnd, StopBy, StopKind, StopRecord, StopRequest,
 };
+use super::hooks::own_project;
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline, note_findings,
-    push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref, RUN_CLONE,
+    adopt, checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline,
+    note_findings, push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref,
+    RUN_CLONE,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::{refuse_scopes, Run};
@@ -406,19 +409,9 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     record.base = Some(base.clone());
     record.resumed_from = old.as_ref().map(|o| o.record.run_id.clone());
     let work = run_dir.join(WORK_DIR);
-    let clone = push::git(
-        vec![
-            "clone".into(),
-            "--no-hardlinks".into(),
-            "--quiet".into(),
-            ctx.project.as_os_str().to_owned(),
-            work.as_os_str().to_owned(),
-        ],
-        CLONE_BUDGET,
-    );
-    if !clone.success {
-        return Err(step("clone the project")(clone.last_error));
-    }
+    let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
+    let cloned = root.and_then(|root| clone_project(&root, ctx.project, &work, CLONE_BUDGET));
+    cloned.map_err(step("clone the project"))?;
     let branch = format!("{BRANCH_PREFIX}{}", ctx.run_id);
     let switch = push::git_in_clone(
         &work,
@@ -620,6 +613,7 @@ fn pending_stop(ctx: &Ctx<'_>) -> Option<StopRequest> {
 /// The branch and the commit the checkout `project` is at. No branch means that git said so:
 /// a detached HEAD, or a branch whose name is not usable.
 pub(crate) fn branch_and_tip(project: &Path) -> Result<(Option<String>, String), String> {
+    own_project(project)?;
     let (branch, tip) = push::current_branch_and_sha(project)
         .ok_or_else(|| "the project has no commit to start from".to_owned())?;
     let branch = match branch {
@@ -1320,6 +1314,7 @@ pub(crate) fn settle_work(
 ) {
     note_findings(record, RUN_CLONE, &git_relevant_planted(run_dir, work));
     let is_over = no_session_in(project, run_dir, run_id, record);
+    let is_over = is_over.and_then(|()| adopt(project, work));
     let read = || read_work(work, &tracked_ref(run_id), record.base.as_deref());
     let found = match is_over.and_then(|()| read()) {
         Ok(found) => found,

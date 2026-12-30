@@ -28,12 +28,12 @@ use crate::launcher::push;
 
 use super::hooks::{RECORD_FILE as HOOKS_FILE, SCRIPTS_PREFIX};
 use super::land::{
-    clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
+    adopt, clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
     record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
     take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
-use super::occupants::{probe_scope, refuse_scope, Run};
+use super::occupants::{probe_scope, refuse_scope, refuse_scopes, Run};
 use super::removal::{
     finish_clone_removal, finish_run_removals, give_branches_back, has_clone,
     has_clone_by_any_name, is_real_dir, judge, nobody_works_in, remove_host_file, remove_litter,
@@ -1397,6 +1397,11 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
         Err(why) => return keep(&why),
     };
     if has_clone {
+        let run = Run { id, record: None };
+        let is_over = refuse_scopes(project, run, &[&dir]);
+        if let Err(why) = is_over.and_then(|()| adopt(project, &work)) {
+            return keep(&why);
+        }
         let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
         let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
             Ok(found) => found.into_iter().next().flatten(),
