@@ -5,7 +5,8 @@
 //! budget) whose clone begins at the old run's head (`--from branch`) or at a host-made
 //! merge of the checkout's tip into that head (`--from master`, a sandboxed resolver on
 //! conflict). The new session is a FRESH one primed with the old task, report and commit
-//! log (C-10); the old record gets `resumed_by`, the new one `resumed_from`. The pure
+//! log (C-10); the old record gets `resumed_by`, the new one `resumed_from`. It refuses
+//! while the scope of the old run is up or cannot be asked about. The pure
 //! half (refusals, mode, budget) is here ungated; the serialized start is linux/macos.
 //! Nothing here names the agent.
 

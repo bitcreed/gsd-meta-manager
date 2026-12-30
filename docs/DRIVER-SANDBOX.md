@@ -227,10 +227,10 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 The comparison reads files only and never runs git. **Findings are a notice:** they are recorded on the
 run as `planted`, logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. No launch,
 push or landing waits for them. Only an entry that leads git out of the repository stops a push or a
-landing, see [Own git data](#own-git-data). Some findings **git could act on**: what is new or changed in a git
-directory and not plain data, a new repository or pointer, a config key that runs a program, the `.gitattributes` at the
-top of the project, a folder that can no longer be listed, and a checkout that became too large to look
-at in full. Only these decide anything: a push names them and gives the git in the project no transport
+landing, see [Own git data](#own-git-data). Some findings **git could act on**: what is new or changed in
+a git directory and not plain data, a new repository or pointer, a config key that runs a program, the
+`.gitattributes` at the top of the project, a folder that can no longer be listed, and a checkout that
+became too large to look at in full. Only these decide anything: a push names them and gives the git in the project no transport
 (see below), and a hook among them does not start when a one-off run is landed. The other findings, among
 them everything that is only gone, are for you to read.
 
@@ -277,9 +277,10 @@ has no state from its launch to compare with, or the record cannot be used.
 **A partial clone** may lack objects of the run, and git 2.45 and later fetches none while it serves a
 push, with or without findings. The push then fails, says that `objects may be missing in the project,
 because it is a partial clone`, and names the command that completes it, to run in the project:
-`git fetch --refetch --no-filter <remote>`. That fetch uses the project's own settings, so look at the findings first when
-there are any; the message says so when something is found or open. Then push again. The project still
-counts as a partial clone afterwards, so a later fetch that fails for another reason has the same hint.
+`git fetch --refetch --no-filter <remote>`. That fetch uses the project's own settings, so look at the
+findings first when there are any; the message says so when something is found or open. Then push again.
+The project still counts as a partial clone afterwards, so a later fetch that fails for another reason has
+the same hint.
 
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`, and reads
 the commits as they are, without replace refs and grafts.

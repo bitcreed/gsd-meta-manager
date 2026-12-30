@@ -57,7 +57,8 @@
 //!     pinned before any sandbox existed, sends one refspec into
 //!     `refs/heads/gsd-auto/<alias>/<run-id>` after the SAFE-03 scans of the tip's
 //!     tree and of every commit the push adds, and opens a pull request only when the
-//!     user enabled `driver.open_pr`.
+//!     user enabled `driver.open_pr`. It reads the checkout only when no process of a
+//!     driver run may still write there ([`scope`]) and its git data is its own.
 //!
 //! 13. **The only network path out of the sandbox is a policy the driver cannot
 //!     touch (28.1-01, D-04..D-06).** [`egress`] serves one unix socket per run

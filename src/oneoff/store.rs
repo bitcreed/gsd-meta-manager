@@ -3,7 +3,9 @@
 //! Layout: `<data_local_dir>/gsd-meta-manager/oneoff/<hash8(canonical project)>/`
 //! holds one directory per run, `<run-id>/`, which holds `run.lock` (the per-run lock,
 //! [`super::RUN_LOCK_FILE`]), `run.json` (this module's [`RunRecord`]), `stream.jsonl`,
-//! `launch.log`, the clone `work/`, the agent's `report/` and the per-run config dir.
+//! `launch.log`, the clone `work/`, the agent's `report/` and the per-run config dir. Beside
+//! `work/`, here and in each `land/<n>/`, the launcher writes `own-git.json` (what may lead out
+//! of the clone's git data) and, when its history is cut, `own-shallow` (where).
 //! Any number of runs may be live at once (quick 261103-hx7). A run dir made before
 //! per-run locks has no `run.lock`; it is judged by the legacy per-project lock
 //! ([`super::LOCK_FILE`], probed only) exactly as before ([`live_seen`]).
