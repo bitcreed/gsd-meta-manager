@@ -32,11 +32,11 @@
 //! [`MAX_WALK_ENTRIES`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,9 @@ pub const MAX_CONFIG_BYTES: u64 = 1_048_576;
 
 /// The most findings [`render_bounded`] lists.
 pub const MAX_RECORDED: usize = 20;
+
+/// The most links git follows to one place.
+const MAX_LINKS: usize = 40;
 
 /// How many includes deep the guard follows a config.
 const MAX_INCLUDE_DEPTH: usize = 4;
@@ -631,7 +634,7 @@ pub(crate) fn path_key(path: &Path) -> String {
 }
 
 /// The path a key of [`path_key`] names: below `project`, or itself when it is absolute.
-fn key_path(project: &Path, key: &str) -> PathBuf {
+pub(super) fn key_path(project: &Path, key: &str) -> PathBuf {
     let part = |part: &str| match part.split_once('\0') {
         None => part.as_bytes().to_vec(),
         Some((_, hex)) => (0..hex.len())
@@ -656,6 +659,46 @@ fn lossy_keys(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, Entry> {
     entries
         .iter()
         .map(|(key, entry)| (lossy_key(key), entry.clone()))
+        .collect()
+}
+
+/// Every link on the way to what `path`, which is absolute, leads to, and at last that place
+/// itself. No link is in the folders above any of them.
+pub(crate) fn way_to(path: &Path) -> Vec<PathBuf> {
+    let mut way = Vec::new();
+    let mut at = PathBuf::from("/");
+    let mut rest: VecDeque<OsString> = parts(path);
+    while let Some(part) = rest.pop_front() {
+        match part.as_bytes() {
+            b"/" => at = PathBuf::from("/"),
+            b"." => {}
+            b".." => {
+                at.pop();
+            }
+            _ => {
+                at.push(&part);
+                let Ok(target) = fs::read_link(&at) else {
+                    continue;
+                };
+                way.push(at.clone());
+                if way.len() > MAX_LINKS {
+                    return way;
+                }
+                at.pop();
+                let mut target = parts(&target);
+                target.append(&mut rest);
+                rest = target;
+            }
+        }
+    }
+    way.push(at);
+    way
+}
+
+fn parts(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .map(Component::as_os_str)
+        .map(OsStr::to_owned)
         .collect()
 }
 
@@ -1398,6 +1441,44 @@ fn without_comment(value: &str) -> &str {
 fn is_below_own_git_dir(key: &str) -> bool {
     key.strip_prefix(".git")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The names a look at a project gives to entries in its own git directory. Behind a `.git` that
+/// is a pointer file or a link they are recorded as if they were in `.git`.
+struct RecordedNames {
+    /// The key of that git directory with a slash at the end, when it lies in the project.
+    own_git_dir: Option<String>,
+}
+
+impl RecordedNames {
+    fn new(project: &Path) -> RecordedNames {
+        let own_git_dir = Checkout::new(project).own_git_dir();
+        RecordedNames {
+            own_git_dir: own_git_dir.map(|dir| path_key(&dir) + "/"),
+        }
+    }
+
+    /// The key of the entry at `place`, itself a key.
+    fn key_of(&self, place: &str) -> String {
+        let own = self.own_git_dir.as_deref();
+        match own.and_then(|dir| place.strip_prefix(dir)) {
+            Some(inside) => format!(".git/{inside}"),
+            None => place.to_owned(),
+        }
+    }
+}
+
+/// Whether a look at `project` records the file or link `key`, unless that is plain data: it is
+/// a `.git`, or it lies in a git directory. What cannot be asked is none.
+fn is_recorded(project: &Path, key: &str) -> bool {
+    let is_repository = |folder: &Path| is_git_directory(folder).unwrap_or(false);
+    let is_git_dir =
+        |folder: &str| base_name(folder) == ".git" || is_repository(&key_path(project, folder));
+    let first = key.split('/').next().unwrap_or(key);
+    is_below_own_git_dir(key)
+        || base_name(key) == ".git"
+        || folders_above(key).any(is_git_dir)
+        || (has_a_place(first) && is_repository(project))
 }
 
 /// Whether `inside` is a config file of a git directory.

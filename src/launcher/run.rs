@@ -757,6 +757,15 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         .mode(0o700)
         .create(&state_dir)
         .map_err(|e| io_error(&format!("create {}", state_dir.display()), e))?;
+    // Held until this function returns, the push at the end included.
+    let _at_work = across_runs::hold_at_work(&root, &project, &run_id)
+        .inspect_err(|e| {
+            eprintln!(
+                "driver launch: warning: the lock that says this run is at work is not held \
+                 outside the project ({e}); the lock in the run's folder says it alone"
+            );
+        })
+        .ok();
 
     let sock = socket_path(&run_id, &run_dir)?;
     let session = Session::start(&run_dir, &project, lock, &sock)?;
