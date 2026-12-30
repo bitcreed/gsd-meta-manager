@@ -11,7 +11,7 @@ use gsd_meta_manager::inbox::{
     build_document, render_digest, render_lanes, render_project, render_text, Filters, ProjectEntry,
 };
 use gsd_meta_manager::state_reader::owner_items::{
-    labels_of, read_owner_digest, triage_entries, Label, Lane, OwnerDigest,
+    labels_of, outside_gate, read_owner_digest, triage_entries, Kind, Label, Lane, OwnerDigest,
 };
 use gsd_meta_manager::state_reader::parse_project_state;
 use serde_json::Value;
@@ -167,6 +167,33 @@ fn a_phase_with_ten_failed_checks_is_one_fix_phase_in_the_line() {
     }
     let doc = build_document(&[entry], &Filters::default(), FOLD_DAYS);
     assert_eq!(doc["projects"][0]["milestone"]["closes_after"]["fix"], 10);
+}
+
+/// The `closes after` clauses and the `elsewhere` clause of a project split its share
+/// of the totals line: in every lane the two numbers add up to it.
+#[test]
+fn the_line_and_elsewhere_add_up_to_the_totals() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owner");
+    let (mut fix_outside, mut handoffs) = (0, 0);
+    for dir in std::fs::read_dir(fixtures).unwrap() {
+        let name = dir.unwrap().file_name().into_string().unwrap();
+        let (_guard, d) = digest_of(&name);
+        let (gate, outside) = (&d.closes_after, outside_gate(&d));
+        assert_eq!(
+            (
+                gate.test + outside.test,
+                gate.decide + outside.decide,
+                gate.lane_phases.fix.len() + outside.fix,
+                gate.blocked + outside.blocked,
+            ),
+            (d.test, d.decide, d.fix_phases + d.fix_debug, d.blocked),
+            "{name}: (test, decide, fix, blocked)"
+        );
+        fix_outside += outside.fix;
+        handoffs += d.groups.iter().filter(|g| g.kind == Kind::Handoff).count();
+    }
+    assert!(fix_outside > 0, "no fixture has fix work outside the gate");
+    assert!(handoffs > 0, "no fixture has a handoff");
 }
 
 #[test]

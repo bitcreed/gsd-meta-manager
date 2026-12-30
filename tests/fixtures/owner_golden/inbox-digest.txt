@@ -2,7 +2,7 @@ Owner inbox: 10 projects · test 80 · decide 1 · fix 3 phases · blocked 5
 
   six closes after: test 12 (ph 20 21 …) · unblock 5 (ph 20 23) · fix 1 (ph 25)
   merge test 3
-  gaps closes after: not built ph 01 · elsewhere: fix 10
+  gaps closes after: not built ph 01 · elsewhere: fix 1
   labels closes after: test 8 · fix 1 · not built 1 · elsewhere: decide 1
   old closes after: no owner work (ph 24)
   +3 more projects (inbox --all)

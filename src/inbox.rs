@@ -1613,7 +1613,8 @@ const DIGEST_MAX_PROJECT_LINES: usize = 10;
 const DIGEST_HINT: &str =
     "inbox <alias> \u{b7} inbox --lane test|decide|fix|blocked \u{b7} inbox --all";
 
-/// ` · elsewhere: test 2, decide 1`: the owner work the gate does not count.
+/// `test 2, decide 1`: the owner work the gate does not count, in the units of the
+/// totals line (fix is phases plus debug sessions).
 fn lane_count_text(counts: &LaneCounts) -> String {
     [
         ("test", counts.test),
