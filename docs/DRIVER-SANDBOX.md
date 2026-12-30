@@ -413,8 +413,9 @@ the flag accepts what that run left open in the inner project as well, such as a
 | `not there`, or `neither the name of a branch nor a commit` (`HEAD`) | Write `ref: refs/heads/<branch>` into it. |
 | `no folder` (`objects`, `refs`) | Put it back. |
 
-In a clone the ways out are the same, except that its `.git` has to be a directory and a list of objects
-elsewhere is simply deleted. A pipe, a device or an oversized file where git reads is an error that names
+In a clone the ways out are the same, except that its `.git` has to be a directory. A list of objects
+elsewhere is deleted there too. If it is a list your project used, run `git repack -a -d` in the clone
+first. A pipe, a device or an oversized file where git reads is an error that names
 the file.
 
 **The run has to be over.** git reads nothing from a checkout or clone until the systemd scope of its run
@@ -433,7 +434,8 @@ over:
 
 | Case | Way out |
 |------|---------|
-| The project folder was moved or renamed, or the launcher's data directory was deleted, after driver runs, and the project has alternates or a link in its git data. The record is kept by path. A linked worktree is recognized without it. | As in the table above. |
+| The project folder was moved or renamed, or the launcher's data directory was deleted, after driver runs, and the project has alternates or a link in its git data. The record is kept by path. A linked worktree and a submodule are recognized without it. | As in the table above. |
+| Driver runs worked in the project with version 2.7.1, which did not record alternates, and the project has some. | Run `git repack -a -d` in the project, then delete the list. The clones of one-off runs that finished before the upgrade need the same, each in the clone. |
 | You added such an entry yourself while a driver run was open in the project or in a project around it. A worktree or submodule of a repository there, made with git, is no such entry. | As in the table above. Or remove it, and put it back after the next driver run there was launched and has ended. |
 | A driver run cloned a repository in its project with `--reference` to a place outside that repository, and you register the clone as a project afterwards. | As in the table above. |
 | A driver run made a repository in its project, and you gave that one alternates or a link in its git data afterwards. | As in the table above, or `--ack-planted` with the run that made it. |
