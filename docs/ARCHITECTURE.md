@@ -327,7 +327,7 @@ builds those command lines as pure functions; `launcher::egress` is the per-run 
 sends a finished run's branch tip to `refs/heads/gsd-auto/<alias>/<run-id>`, and lists and logs what
 the planted-file check (`push/planted.rs`) finds in the checkout without stopping. Before it reads the
 checkout, the scope of the run has to be gone (`launcher/scope.rs`), no other driver run may be at work
-there, and the git data has to be the project's own (`push/own_git.rs`); `launcher::stop`
+there or in a project around it, and the git data has to be the project's own (`push/own_git.rs`); `launcher::stop`
 implements `driver stop`. Inside the sandbox the driver reaches the store only through the
 `driverctl` shim. `src/driver/` keeps the pure pieces: `direction` / `steer` (DIRECTION.md
 parsing and atomic edits), `router` (picks the next GSD command with no model call; the contract
@@ -379,8 +379,8 @@ calls `launcher::run::launch`.
   the project right before the final fast-forward: the user's own merge takes its hooks from the usual
   place while every hook is proved to be the recorded one and the landed commits touch none, and
   otherwise from a folder of its own in the run dir. `record` leaves out a hook that a driver run changed
-  and the owner has not accepted; the project's record of that is in
-  `launcher/push/planted/across_runs.rs`. `git_for_run` is the hardened git for everything else that writes
+  and the owner has not accepted, be it a run of the project or of one around it; the projects' records of
+  that are in `launcher/push/planted/across_runs.rs`. `git_for_run` is the hardened git for everything else that writes
   to the project; it runs only while the project's git data is its own, and it switches off the hooks of
   the git config that are not proved. What cannot be proved does not start, is named, and never stops the landing.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
@@ -528,7 +528,8 @@ the planted-file check found nothing.
 **One check says whether git data is a repository's own.** `own_git_data` (`launcher/push/own_git.rs`)
 lists every entry by which git goes on to a place outside, from files only, and refuses each one that
 nobody accepted. For the project (`own_project_data`) the record of its driver runs says what is accepted
-(`accepted_in` in `push/planted/across_runs.rs`), for a clone (`own_clone_data`) its `own-git.json`. Every
+(`accepted_in` in `push/planted/across_runs.rs`), together with the records of the projects around it,
+whose runs can write in its git data (`around` there), for a clone (`own_clone_data`) its `own-git.json`. Every
 command that serves something from a project or a clone, or writes there, asks: the pushes, the clone of a
 new run, resumes, landings, settling and tracking, and the removals by proof. A driver launch asks as well,
 and only warns. First the scope of the run has to be gone (`scope::end` when a session ends, `scope::gone`

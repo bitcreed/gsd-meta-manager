@@ -253,7 +253,7 @@ project, also when the launcher was killed before it could compare. It is settle
 below) or when the entry is as it was before the run. What you change yourself while no run is open is
 normal for the next run. The record, `planted-known.json` beside the push mirror and outside every
 sandbox, decides which hooks start at a landing, and whether the git in the project gets a transport
-during a push. It also says which entries may lead out of the project's git data (see
+during a push, here and in the projects inside this one. It also says which entries may lead out of the project's git data (see
 [Own git data](#own-git-data)). When it cannot be read, or a launch cannot write it, the launch warns and goes on.
 Everything git could act on then counts as open, so no hook of the project starts at a landing until you
 accept. When the launch cannot leave a note of that beside the run's other host-side state either, only
@@ -289,7 +289,7 @@ your global and system git configuration switched off, so a committed `.gitattri
 activate a filter driver you defined there (git-lfs, for example).
 
 **What still stops a push:** git data that is not the project's own, a scope of the run that is still up,
-or another driver run at work in the project (all three under [Own git data](#own-git-data)), a
+or another driver run at work in the project or in one around it (all three under [Own git data](#own-git-data)), a
 credential in what it would send (see below), a destination outside
 `refs/heads/gsd-auto/<alias>/`, a run that is live or did not end as done, parked or stopped, no recorded
 branch (the first launch found a detached `HEAD`, or git data that is not the project's own), no pinned
@@ -303,7 +303,8 @@ gsd-meta-manager driver push <project> <run-id> --ack-planted
 ```
 
 That accepts everything that is open in the project, as it is at that moment. Any driver run of the project
-that ended as done, parked or stopped will do. A hook among it starts again when a one-off run is landed
+that ended as done, parked or stopped will do. What a run of a project around this one left here (see
+[Own git data](#own-git-data)) is accepted with a run of that project. A hook among it starts again when a one-off run is landed
 that was started afterwards (see "Hooks at a landing" in
 [CONFIGURATION.md](CONFIGURATION.md#one-off-tasks)). It also counts when there is nothing to push or no
 remote to push to. An entry that a later run changes once more is open again. The run goes on listing what
@@ -378,10 +379,10 @@ worktree or a clone made with `--reference`.
 
 What is accepted:
 
-- **In a project,** what was there before a driver run worked in it. `planted-known.json` (see
-  [Planted-file guard](#planted-file-guard)) has the list. An entry that appears while a driver run is
-  open stays refused as long as it is there, in later runs too. One that appears while none is open is
-  yours. Where no driver run ever worked, everything is accepted.
+- **In a project,** what was there before a driver run worked in it or in a project around it.
+  `planted-known.json` (see [Planted-file guard](#planted-file-guard)) has the list. An entry that appears
+  while a driver run is open stays refused as long as it is there, in later runs too. One that appears
+  while none is open is yours. Where no driver run ever worked in either, everything is accepted.
 - **In a one-off run's clone,** what the launcher put there when it made the clone: the alternates your
   project has too, and links from the template folder you have for new repositories. `own-git.json` beside
   the clone, which a sandboxed agent cannot write, has the list. In a clone without that file, only
@@ -389,7 +390,16 @@ What is accepted:
   cut. It is there only when the project's history is cut, and the clone's own `shallow` file does not
   count.
 
-A refusal names the entry and the way out. **No flag accepts such an entry**, `--ack-planted` included.
+**A project around another one** is a project whose folder contains the other one, or the git directory of
+the other one when that is a linked worktree or a submodule. A driver run can write everywhere in its
+project's folder, so what it leaves in the git data of the project inside is refused there too, also when
+you register that one later. An entry in the git data of the project around counts when git follows it for
+the inner one, and so does a link on the way there. The launcher finds these projects by the records of
+their driver runs, not by the registry.
+
+A refusal names the entry and the way out. **No flag accepts such an entry**, `--ack-planted` included,
+whether it is used with a run of the project or of the project around it. With a run of the project around,
+the flag accepts what that run left open in the inner project as well, such as a hook.
 
 | The message says the entry is | Way out in the project |
 |-------------------------------|------------------------|
@@ -410,9 +420,9 @@ the file.
 **The run has to be over.** git reads nothing from a checkout or clone until the systemd scope of its run
 is gone, because a process in it could still write. At the end of a run the launcher stops the scope and asks
 for up to 30 seconds. A run without a sandbox has no scope to ask about. A driver push also waits for
-every other driver run in the project, and so does a `task land push` that takes the work from the
-project's own branch: it is refused, and the message has the command to repeat. Landings, new one-off runs
-and pushes from a run's clone do not wait for driver runs.
+every other driver run in the project or in a project around it, and so does a `task land push` that takes
+the work from the project's own branch: it is refused, and the message names the run and has the command to
+repeat. Landings, new one-off runs and pushes from a run's clone do not wait for driver runs.
 
 A refused driver push is logged in `LOG.md` as `push-refused`, with the reason `git_data_not_own`,
 `run_scope_up` or `driver_run_live`. The run keeps its status, and the same command goes through once the
@@ -424,7 +434,12 @@ over:
 | Case | Way out |
 |------|---------|
 | The project folder was moved or renamed, or the launcher's data directory was deleted, after driver runs, and the project has alternates or a link in its git data. The record is kept by path. A linked worktree is recognized without it. | As in the table above. |
-| You added such an entry yourself while a driver run was open. | As in the table above. Or remove it, and put it back after the next driver run was launched and has ended. |
+| You added such an entry yourself while a driver run was open in the project or in a project around it. A worktree or submodule of a repository there, made with git, is no such entry. | As in the table above. Or remove it, and put it back after the next driver run there was launched and has ended. |
+| A driver run cloned a repository in its project with `--reference` to a place outside that repository, and you register the clone as a project afterwards. | As in the table above. |
+| A driver run made a repository in its project, and you gave that one alternates or a link in its git data afterwards. | As in the table above, or `--ack-planted` with the run that made it. |
+| The record of the project around could not be used. Only what was there at every launch of a driver run there is accepted in the inner project. | As in the table above. |
+| A `.git` file or a list of alternates of the inner project leads through a link you made in an ordinary folder of the project around it. | Let it name the place itself. |
+| The inner project has its working tree elsewhere (`core.worktree`), and a run of the project around changed its `config`. | As in the table above. |
 | A process of the run is still up in its scope. | `systemctl --user stop <unit>` with the unit from the message, then the same command again. |
 | systemd cannot be asked about the scope. | Repeat the command where `systemctl --user` works. |
 | Two driver runs in one project. | `driver push` after the other one has ended. `driver stop <project> <run-id>` ends one whose launcher died. |
@@ -483,6 +498,16 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   for one-off runs started after the change.
 - **A push sends the tip of the run's recorded branch, whoever committed it.** The credential scan and the
   destination check apply to it as to any other push. Review the pushed branch before you merge it.
+- **A run can change where a repository inside its project pushes to.** In the sandbox only the project's own
+  `.git/config` and `.git/hooks/` are read-only, and only when `.git` is a real folder and they exist at
+  launch. The `config` of a nested repository or of a submodule and every `config.worktree` stay writable.
+  When such a repository is a project of its own, its push address is pinned from `remote.origin.pushurl` or
+  `remote.origin.url` when its first driver run or one-off run is started, and an address that a run of the
+  project around it changed before is pinned as it is. That run lists `changed <folder>/.git/config`, or
+  `created` for a new repository. Look at `git remote -v` there before the first run.
+- **A project trusts the store it takes objects from.** When a project was cloned with `--reference` or
+  `--shared` from another project that is not around it, the driver runs of that other one can change what
+  is in the store. The record of that project is not asked.
 - **A project with alternates shares that store with the clones of its one-off runs.** A run can name any
   object of the store in its commits, and a landing or a push then takes it along. Review the landed range.
 - **Something else may write between the check and git.** The check for own git data runs right before git
