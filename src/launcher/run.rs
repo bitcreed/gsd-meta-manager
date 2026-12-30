@@ -31,8 +31,11 @@
 //!    * an exhausted quota (D-15) parks the run, never retried;
 //!    * anything else is classified ([`classify_exit`](crate::driverctl::counters::classify_exit))
 //!      `stalled` or `crashed`;
-//! 6. remove the socket and drop the store LAST so the lock is released after the
-//!    terminal status is on disk (R4).
+//! 6. once the run is over, prove that its scopes are gone ([`scope::end`]), compare the
+//!    checkout with the project's record, and push once. Without that proof nothing is
+//!    compared and the push refuses by itself;
+//! 7. remove the socket and drop the store LAST so the lock is released after the
+//!    terminal status is on disk.
 //!
 //! [`launch`] runs in the foreground of the caller; [`launch_detached`] (the
 //! default of `driver launch`, D-04) re-executes this binary as a daemon in its

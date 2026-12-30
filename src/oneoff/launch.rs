@@ -7,13 +7,15 @@
 //! quick 261103-hx7); the per-run lock `<run-dir>/run.lock`, held for the run's life;
 //! the signal handlers;
 //! `run.json` as `preparing`; the private clone `<run-dir>/work` (a `--no-hardlinks`
-//! clone on branch `gsd-oneoff/<run-id>` at the project's HEAD, recorded as `base`);
+//! clone on branch `gsd-oneoff/<run-id>` at the project's HEAD, recorded as `base`; beside it
+//! what may lead out of its git data and where its history is cut, see [`clone_project`]);
 //! the planted-file baseline of the clone; the push mirror (pinned before any
 //! sandbox); `report/`; the binary snapshot; the `$HOME` allowlist; the per-run config
 //! dir; the prompt; the egress server and the sandbox argv; the spawn through the
 //! launcher's process seam, whose redacting pump writes `stream.jsonl`; the wait with
 //! the host wall clock; then the host-side finalize (outcome, re-validated report,
-//! commit range, SUMMARY path) and `run.json` as `finished`. The lock is dropped last.
+//! commit range, SUMMARY path) and `run.json` as `finished`. git reads the clone only after the
+//! scope of the session is gone ([`settle_work`]). The lock is dropped last.
 //!
 //! Every agent fact comes from [`AgentRuntime::default`]; this file names none.
 

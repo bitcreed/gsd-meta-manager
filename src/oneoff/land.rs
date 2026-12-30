@@ -1,18 +1,20 @@
 //! Landing a finished one-off: merge, push or discard (C-18..C-21, I-4, I-10, I-11).
 //!
 //! * **merge** lands the recorded head in the user's checkout, only when the checkout is
-//!   clean and on a branch. The fetch from the run's clone starts nothing the clone names
-//!   ([`from_agent_clone`]). When the checkout's HEAD is an ancestor of the head it is the
-//!   user's own `git merge --ff-only`, with the hooks the project had when the run was started
-//!   ([`super::hooks`], C-19). Otherwise
-//!   the merge is made in a private clone and, when it conflicts, resolved by a sandboxed
-//!   agent session ([`super::resolve`], quick 261103-hx7, D-04, D-05); the checkout
-//!   changes only at the final fast-forward. A per-run land lock admits one landing of a
-//!   run at a time (I-13).
+//!   clean and on a branch. Clean is what plain `git status` says, except that changed files
+//!   inside a submodule do not count ([`status_in`]). The fetch from the run's clone starts
+//!   nothing the clone names ([`from_agent_clone`]). When the checkout's HEAD is an ancestor
+//!   of the head it is the user's own `git merge --ff-only`, with the hooks the project had
+//!   when the run was started ([`super::hooks`], C-19). Otherwise the merge is made
+//!   in a private clone and, when it conflicts, resolved by a sandboxed agent session
+//!   ([`super::resolve`]); the checkout changes only at the final fast-forward. A per-run
+//!   land lock admits one landing of a run at a time (I-13).
 //! * **push** sends the head only to `refs/heads/gsd-auto/<alias>/<run-id>`, from
 //!   the launcher's mirror whose URL was pinned before any sandbox, after the SAFE-03
-//!   scan, through the store-free core the driver's push uses. No pull request (I-11). It
-//!   holds the land lock until the push is recorded, and it cannot be stopped.
+//!   scan, through the store-free core the driver's push uses. No pull request. When the
+//!   clone of a partial clone lacks objects, it tries once more from the run's branch in the
+//!   project, which the owner may have completed. It holds the land lock until the push is
+//!   recorded, and it cannot be stopped.
 //! * **discard** deletes the run folder once the run is not live, and the run's tracked
 //!   branch `gsd-oneoff/<run-id>` while it still points at the recorded head. It holds the
 //!   land lock through the removal and refuses while a worktree uses that branch. It also
@@ -26,7 +28,8 @@
 //! What the planted-file check finds in a clone is a note, in the message
 //! ([`findings_lines`]) and in the record ([`note_findings`]). It stops nothing: new files are
 //! part of normal work, and no git that runs here starts what a clone names. A clone whose git
-//! data is not its own is not read at all.
+//! data is not its own is not read at all, and a merge or a push also needs a project whose git
+//! data is its own ([`own_project`]).
 //!
 //! Every refusal changes nothing in the checkout. The one thing that can leave it half updated
 //! is a fast-forward that ends before its branch moved: its filter failed or something killed

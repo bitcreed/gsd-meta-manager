@@ -34,6 +34,9 @@
 //! project's own ([`own_git`]). git would follow it into another repository and send that
 //! one's commits. So before the first git reads the checkout, and again after the tip was
 //! fetched, the project's git data is asked for; the refusal names the entry and the way out.
+//! Each time two questions come first, because whatever still writes there could change the answer:
+//! whether the scopes of the run are gone ([`scope`]), and whether another driver run is or may
+//! be at work in the project ([`planted::across_runs::live_beside`]).
 //!
 //! Of the checkout a push reads the recorded branch and its commits, with `for-each-ref`,
 //! `ls-remote` and `fetch`. The first takes its settings from a folder of this program, and
@@ -868,12 +871,12 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// Send the finished run's recorded branch tip to its reserved branch.
 ///
 /// The order is the decision; each step refuses before the next one can act:
-/// finished status, recorded branch, mirror and pinned URL, destination check, the project's
-/// own git data, "nothing
-/// new", the question what the remote has, "already sent", fetch of the tip into a private
-/// mirror ref, once more the project's own git data, credential scan of the tip's whole tree and of every commit the remote lacks,
-/// then the push itself, then the record. What the planted-file check finds is listed after
-/// the destination check and refuses nothing.
+/// finished status, recorded branch, mirror and pinned URL, destination check, the checkout as
+/// a source ([`project_as_source`]: the run's scopes gone, no other driver run at work, own git
+/// data), "nothing new", the question what the remote has, "already sent", fetch of the tip into
+/// a private mirror ref, once more the checkout as a source, credential scan of the tip's whole
+/// tree and of every commit the remote lacks, then the push itself, then the record. What the
+/// planted-file check finds is listed after the first look at the source and refuses nothing.
 ///
 /// `store` is the run's store, held by the caller together with the run lock.
 pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {

@@ -24,6 +24,8 @@
 //! on. Those git could act on ([`Finding::is_git_relevant`]) decide three things: whether the
 //! git in the checkout gets a transport during a push, which hooks of the project start at a
 //! landing ([`across_runs`]), and whether a clone may be deleted without being asked for.
+//! An entry that leads git out of the repository is a question of its own, which does stop a
+//! push or a landing: [`super::own_git`].
 //!
 //! The budgeted walks visit directory entries in file-name order, so a snapshot of
 //! one tree is the same on every file system, truncated or not (see

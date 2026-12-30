@@ -12,7 +12,8 @@
 //! that is asked before the rename, and after it once more. Only the owner's discard can say
 //! that a process nobody can look at has nothing to do with the run.
 //!
-//! What counts as proof for a clone is in [`prove_clone`]. Whatever cannot be answered (a
+//! What counts as proof for a clone is in [`prove_clone`]. A project whose git data is not its
+//! own proves nothing, so [`judge`] asks for that first. Whatever cannot be answered (a
 //! git that fails, a timeout, a warning in place of an answer, an unreadable file) keeps the
 //! work, with a reason the user is shown.
 //!

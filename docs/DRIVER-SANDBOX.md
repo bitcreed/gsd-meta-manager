@@ -226,10 +226,11 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
 The comparison reads files only and never runs git. **Findings are a notice:** they are recorded on the
 run as `planted`, logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. No launch,
-push or landing waits for them. Some of them **git could act on**: what is new or changed in a git
-directory and not plain data, a new repository or pointer, a config key that runs a program, the `.gitattributes` at the
-top of the project, a folder that can no longer be listed, and a checkout that became too large to look
-at in full. Only these decide anything: a push names them and gives the git in the project no transport
+push or landing waits for them. Only an entry that leads git out of the repository stops a push or a
+landing, see [Own git data](#own-git-data). Some findings **git could act on**: what is new or changed in
+a git directory and not plain data, a new repository or pointer, a config key that runs a program, the
+`.gitattributes` at the top of the project, a folder that can no longer be listed, and a checkout that
+became too large to look at in full. Only these decide anything: a push names them and gives the git in the project no transport
 (see below), and a hook among them does not start when a one-off run is landed. The other findings, among
 them everything that is only gone, are for you to read.
 
@@ -252,7 +253,8 @@ project, also when the launcher was killed before it could compare. It is settle
 below) or when the entry is as it was before the run. What you change yourself while no run is open is
 normal for the next run. The record, `planted-known.json` beside the push mirror and outside every
 sandbox, decides which hooks start at a landing, and whether the git in the project gets a transport
-during a push. When it cannot be read, or a launch cannot write it, the launch warns and goes on.
+during a push. It also says which entries may lead out of the project's git data (see
+[Own git data](#own-git-data)). When it cannot be read, or a launch cannot write it, the launch warns and goes on.
 Everything git could act on then counts as open, so no hook of the project starts at a landing until you
 accept. When the launch cannot leave a note of that beside the run's other host-side state either, only
 its warning says so.
@@ -262,27 +264,36 @@ data. They are listed like any other finding.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
 
-**A push lists the findings and goes on.** The push at the end of a run and `gsd-meta-manager driver push`
+**A push lists the findings and goes on**, as long as the project's git data is its own (see
+[Own git data](#own-git-data)). The push at the end of a run and `gsd-meta-manager driver push`
 name the findings git could act on, log them as `push-planted`, and send the commits. That starts nothing
 the findings name. The push itself runs in the mirror the launcher owns. In your project it only looks up
 and fetches the recorded branch: `for-each-ref` takes its settings from a folder the launcher makes, and
 for `ls-remote` and `fetch` git starts `git-upload-pack` there, which starts no hook, filter or
-`core.fsmonitor` of the project. What it could start is a transport, to fetch an object the project
-lacks. It gets none while the run has such findings, an earlier run left something open, the run has no
-state from its launch to compare with, or the record cannot be used. So a push from a partial clone that
-lacks an object fails then, and says that `objects may be missing in the project if it is a partial
-clone`. Look at the findings, run `git fetch --refetch --no-filter <remote>` in the project, and push
-again.
+`core.fsmonitor` of the project. What it could start is a transport, which git before 2.45 uses to complete
+a partial clone. It gets none while the run has such findings, an earlier run left something open, the run
+has no state from its launch to compare with, or the record cannot be used.
 
-Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
+**A partial clone** may lack objects of the run, and git 2.45 and later fetches none while it serves a
+push, with or without findings. The push then fails, says that `objects may be missing in the project,
+because it is a partial clone`, and names the command that completes it, to run in the project:
+`git fetch --refetch --no-filter <remote>`. That fetch uses the project's own settings, so look at the
+findings first when there are any; the message says so when something is found or open. Then push again.
+The project still counts as a partial clone afterwards, so a later fetch that fails for another reason has
+the same hint.
+
+Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`, and reads
+the commits as they are, without replace refs and grafts.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
 
-**What still stops a push** has nothing to do with new files: a credential in what it would send (next
-paragraph), a destination outside `refs/heads/gsd-auto/<alias>/`, a run that is live or did not end as
-done, parked or stopped, no recorded branch (the first launch found a detached `HEAD`), no pinned push
-URL, a remote that does not answer or refuses the push, and commits that cannot be fetched from the
+**What still stops a push:** git data that is not the project's own, a scope of the run that is still up,
+or another driver run at work in the project (all three under [Own git data](#own-git-data)), a
+credential in what it would send (see below), a destination outside
+`refs/heads/gsd-auto/<alias>/`, a run that is live or did not end as done, parked or stopped, no recorded
+branch (the first launch found a detached `HEAD`, or git data that is not the project's own), no pinned
+push URL, a remote that does not answer or refuses the push, and commits that cannot be fetched from the
 project or read for the scan.
 
 **Accepting what runs left is optional** and is about hooks. Once you have looked at it:
@@ -296,7 +307,9 @@ that ended as done, parked or stopped will do. A hook among it starts again when
 that was started afterwards (see "Hooks at a landing" in
 [CONFIGURATION.md](CONFIGURATION.md#one-off-tasks)). It also counts when there is nothing to push or no
 remote to push to. An entry that a later run changes once more is open again. The run goes on listing what
-it left. When the decision cannot be saved, that is a warning, and the push goes on.
+it left. When the decision cannot be saved, that is a warning, and the push goes on. The flag does not
+accept an entry that leads out of the project's git data; see [Own git data](#own-git-data) for the way
+past one.
 
 **The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
 launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
@@ -350,6 +363,78 @@ git in the project gets no transport, and while it is open no hook of the projec
 `scan-incomplete` decides nothing. In both cases the unvisited part of the checkout is not checked, so a
 plant there is not detected.
 
+## Own git data
+
+git follows some entries out of a repository, for example a `.git` file, a list of alternates or a link.
+What it then reads or writes belongs to another repository: a push would send that one's commits, and a
+landing would write there. So the launcher runs git for a push, a landing or a one-off run only in a
+repository whose git data is **its own**: every entry that leads out of it is known to be yours, and git
+takes its `.git` for a git directory. The check reads files only. It runs before git does, and again
+before a fetched result is used or your checkout is written.
+
+New files, hooks, configs, branches, submodules, nested repositories and worktrees made with
+`git worktree add` are no such entries and pass without a message. So does a project that is a linked
+worktree or a clone made with `--reference`.
+
+What is accepted:
+
+- **In a project,** what was there before a driver run worked in it. `planted-known.json` (see
+  [Planted-file guard](#planted-file-guard)) has the list. An entry that appears while a driver run is
+  open stays refused as long as it is there, in later runs too. One that appears while none is open is
+  yours. Where no driver run ever worked, everything is accepted.
+- **In a one-off run's clone,** what the launcher put there when it made the clone: the alternates your
+  project has too, and links from the template folder you have for new repositories. `own-git.json` beside
+  the clone, which a sandboxed agent cannot write, has the list. In a clone without that file, only
+  alternates that the project has too are accepted. `own-shallow` beside it says where the history of the clone is
+  cut. It is there only when the project's history is cut, and the clone's own `shallow` file does not
+  count.
+
+A refusal names the entry and the way out. **No flag accepts such an entry**, `--ack-planted` included.
+
+| The message says the entry is | Way out in the project |
+|-------------------------------|------------------------|
+| `the name of another git directory` (`.git`) | Put the project's own `.git` back. |
+| `the name of another git directory` (`commondir`) | Delete it. Below `worktrees/`, delete the folder it is in. |
+| `a list of objects elsewhere` | Delete it. If it is your own, run `git repack -a -d` in the project **first**: that copies the objects the project needs from there. |
+| `a link to ...` | Replace it with the file or folder that belongs there, or delete it. |
+| `a symbolic ref to ...` | `HEAD`: switch to a branch, or write `ref: refs/heads/<branch>` into it. Any other: delete it, or set it to the commit it should have. |
+| `a list with a table of refs elsewhere` | Delete that line of `tables.list`. |
+| `a configuration with the working tree ...` | Delete `core.worktree` there. |
+| `not there`, or `neither the name of a branch nor a commit` (`HEAD`) | Write `ref: refs/heads/<branch>` into it. |
+| `no folder` (`objects`, `refs`) | Put it back. |
+
+In a clone the ways out are the same, except that its `.git` has to be a directory and a list of objects
+elsewhere is simply deleted. A pipe, a device or an oversized file where git reads is an error that names
+the file.
+
+**The run has to be over.** git reads nothing from a checkout or clone until the systemd scope of its run
+is gone, because a process in it could still write. At the end of a run the launcher stops the scope and asks
+for up to 30 seconds. A run without a sandbox has no scope to ask about. A driver push also waits for
+every other driver run in the project, and so does a `task land push` that takes the work from the
+project's own branch: it is refused, and the message has the command to repeat. Landings, new one-off runs
+and pushes from a run's clone do not wait for driver runs.
+
+A refused driver push is logged in `LOG.md` as `push-refused`, with the reason `git_data_not_own`,
+`run_scope_up` or `driver_run_live`. The run keeps its status, and the same command goes through once the
+reason is gone.
+
+Some ordinary cases are refused as well, because nothing proves that the entry is yours or that the run is
+over:
+
+| Case | Way out |
+|------|---------|
+| The project folder was moved or renamed, or the launcher's data directory was deleted, after driver runs, and the project has alternates or a link in its git data. The record is kept by path. A linked worktree is recognized without it. | As in the table above. |
+| You added such an entry yourself while a driver run was open. | As in the table above. Or remove it, and put it back after the next driver run was launched and has ended. |
+| A process of the run is still up in its scope. | `systemctl --user stop <unit>` with the unit from the message, then the same command again. |
+| systemd cannot be asked about the scope. | Repeat the command where `systemctl --user` works. |
+| Two driver runs in one project. | `driver push` after the other one has ended. `driver stop <project> <run-id>` ends one whose launcher died. |
+| A one-off clone without `own-git.json` that has a link from your template folder. | Put the real file there. |
+
+Meanwhile the rest goes on. A driver launch is not refused: it warns. When it is the run's first launch, no
+branch is recorded, so remove the entry and launch the run again before you push it. `task land discard`
+still deletes the run's folder; the run's branch stays in the project, and the output says why. The
+dashboard, the Git tab, the diff views and `task status` do not ask, because they only show.
+
 ## Driver sandbox: residual risks
 
 These risks stay open. Some cannot be closed by a sandbox of this kind; the rest were accepted to
@@ -386,20 +471,38 @@ keep the driver usable on arbitrary projects. Each is its own entry.
 - **A config or hook an agent left behind runs when you run git there yourself.** Nothing is reverted, in
   your project or in a one-off run's clone that is still there. A git config, a hook, an `.envrc` or an
   editor task from the agent can run as soon as you use git, a shell or an editor in that folder. A shell
-  prompt or an editor that runs git by itself is enough. Look at the findings first.
+  prompt or an editor that runs git by itself is enough. Your own `git status`, `git stash` and `git fetch`
+  also go into submodules and use the settings there; that includes the `git stash` a landing that was cut
+  short tells you to run, and the `git fetch` that completes a partial clone. Look at the findings first.
 - **A landing uses the git configuration of your checkout.** The last step of landing a one-off run in the
   branch you have checked out is your own `git merge --ff-only`, with the filters, `core.fsmonitor` and
   included files the configuration names, also those a driver run put there. The `git status` before it
-  uses the filters as well. Only hooks are held back, and of them only those the guard has open: a changed
+  uses the filters as well. It differs from the merge you would type in this: it never stashes, stays out of
+  submodules, and reads the commits without replace refs and grafts. Hooks are held back too, but only those the guard has open: a changed
   hook in a folder of the project that `core.hooksPath` names is listed, but it counts as the project's own
   for one-off runs started after the change.
-- **A push sends what git finds in the checkout.** That is the tip of the run's recorded branch, whoever
-  committed it, also when a link or a pointer that a run changed leads git to another repository. The
-  credential scan and the destination check apply to it as to any other push. Review the pushed branch
-  before you merge it.
-- **A fetch from a run's clone takes every object the clone's git can see.** That includes objects of
-  another repository on this machine that the clone's `objects/info/alternates` names. They are content;
-  the fetch starts nothing. Review the landed range.
+- **A push sends the tip of the run's recorded branch, whoever committed it.** The credential scan and the
+  destination check apply to it as to any other push. Review the pushed branch before you merge it.
+- **A project with alternates shares that store with the clones of its one-off runs.** A run can name any
+  object of the store in its commits, and a landing or a push then takes it along. Review the landed range.
+- **Something else may write between the check and git.** The check for own git data runs right before git
+  reads or writes, but nothing locks the project: a process of yours, a run without a sandbox or a driver
+  run that starts at that moment can change it in between. Landings and new one-off runs do not wait for a
+  driver run.
+- **A run without a sandbox can write everywhere you can.** That includes the records the checks compare
+  with, and it has no scope that says whether its processes are gone.
+- **An orphan has no record of its scope.** For a one-off run folder without a `run.json`, the launcher asks
+  about the scope the run would have had. Only one that is clearly up keeps the folder from being read.
+- **Symbolic refs in a reftable repository are seen only by git.** The check reads files and cannot tell
+  where such a ref ends. Only the lookup of the pushed branch asks git and refuses one that ends outside the
+  branches.
+- **The dashboard, the Git tab and the diff views show what git finds.** They do not ask whether the git data
+  is the project's own, so they may show the content of another repository.
+- **What a driver run wrote into the project's objects and index is taken as git reads it.** An object file
+  can hold other content than its name says (`git fsck` finds it), and an index can hide a staged change from
+  `git status`, and so from the check before a landing. What a fetch brings is hashed.
+- **A run can commit `ignore = all` for a submodule.** With that in `.gitmodules`, git does not list a
+  submodule at another commit as a change, and neither does a landing.
 - **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
   64 MiB budget are not read. The push goes on and says how much was left out. The first push of a
   long history to an empty remote is the usual case for the budget.
