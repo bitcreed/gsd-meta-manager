@@ -3947,3 +3947,322 @@ fn a_new_worktree_of_a_project_with_fixtures_lists_nothing() {
         assert!(is_there(p) && is_there(&p.join("trees/side")), "{at}");
     }
 }
+
+// ---------------------------------------------------------------- a project inside another one
+
+/// Register the project at `path`, a canonical path, under `alias`.
+fn register(fx: &Fixture, alias: &str, path: &Path) {
+    let text = fs::read_to_string(fx.registry()).expect("registry");
+    let mut registry: serde_json::Value = serde_json::from_str(&text).expect("json");
+    registry["projects"][alias] =
+        serde_json::json!({"path": path, "added": "2026-01-01T00:00:00Z"});
+    fs::write(fx.registry(), registry.to_string()).expect("registry");
+}
+
+/// The launch of the driver run `run` of the project `alias` at `project`, not yet run.
+fn launch_in(fx: &Fixture, alias: &str, project: &Path, run: &str) -> Command {
+    let dir = project.join(".planning/meta-manager/drivers").join(run);
+    fs::create_dir_all(&dir).expect("run dir");
+    fs::write(dir.join("DIRECTION.md"), launcher_support::BODY).expect("DIRECTION.md");
+    fx.launch_command_for(alias, run, &[])
+}
+
+/// A driver run that does what `scenario` says, to its end. Returns what was said.
+fn drive_in(fx: &Fixture, alias: &str, project: &Path, run: &str, scenario: &str) -> String {
+    fx.write_scenario(scenario);
+    let mut launch = launch_in(fx, alias, project, run);
+    let launched = launch.output().expect("spawn driver launch");
+    let said = stdout(&launched) + &stderr(&launched);
+    assert!(launched.status.success(), "{said}");
+    said
+}
+
+/// The command `args`, whether it succeeded and what it said.
+fn command(fx: &Fixture, args: &[&str]) -> (bool, String) {
+    let mut cmd = fx.hermetic_command();
+    cmd.env("GSDMM_ONEOFF_IDLE_SETTLE_SECS", "1").args(args);
+    let out = cmd.output().expect("spawn the command");
+    (out.status.success(), stdout(&out) + &stderr(&out))
+}
+
+/// A one-off run of `alias` that commits a line in `file`. Returns its id when the project has
+/// its branch, and what was said.
+fn one_off_of(fx: &Fixture, alias: &str, file: &str) -> (Option<String>, String) {
+    let scenario = fx.scratch.path().join(format!("one-off-{alias}.sh"));
+    let work = format!(
+        "set -e\necho one >> {file}\nG='git -c user.name=t -c user.email=t@example.invalid'\n\
+         $G add {file}\n$G commit --quiet -m 'one-off work'\n\
+         gsd-meta-manager taskctl report --status done --headline Done --changed 'a file' \
+         --verified 'true: ok'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\"}}'\n"
+    );
+    fs::write(&scenario, work).expect("scenario");
+    let mut run = fx.hermetic_command();
+    // Its own file: a driver may still be reading the shared one.
+    run.env("FAKE_CLAUDE_SCENARIO", &scenario)
+        .env("GSDMM_ONEOFF_IDLE_SETTLE_SECS", "1")
+        .args(["task", "run", alias, "--text", "one file", "--foreground"]);
+    let ran = run.output().expect("spawn task run");
+    let said = stdout(&ran) + &stderr(&ran);
+    let mut status = fx.hermetic_command();
+    status.args(["task", "status", alias, "--json"]);
+    let status = status.output().expect("spawn task status");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap_or_default();
+    let record = &status["record"];
+    let id = record["run_id"].as_str().map(str::to_owned);
+    (id.filter(|_| record["tracked_branch"].is_string()), said)
+}
+
+/// A one-off run of `alias` whose branch the project has, without a word about git data.
+fn served_one_off(fx: &Fixture, alias: &str, file: &str) -> String {
+    let (id, said) = one_off_of(fx, alias, file);
+    assert!(!said.contains("git data"), "{alias}: {said}");
+    id.unwrap_or_else(|| panic!("{alias}: {said}"))
+}
+
+/// The fixture's project, by its canonical path, that ignores its own runs and what `ignored` says.
+fn project_around(ignored: &str) -> (Fixture, PathBuf) {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fs::canonicalize(fx.project()).expect("project");
+    let text = format!("/.planning/\n/.claude/\n{ignored}\n");
+    commit_file(&p, ".gitignore", &text);
+    (fx, p)
+}
+
+/// Give the repository `inner` the remote `<alias>.git` and what a landing needs, and register
+/// it.
+fn make_inner_project(fx: &Fixture, alias: &str, inner: &Path) -> Remote {
+    let remote = Remote::new(fx, &format!("{alias}.git"));
+    git(inner, &["config", "remote.origin.url", &remote.url()]);
+    set_identity(inner);
+    let exclude = inner.join(".git/info/exclude");
+    fs::write(exclude, "/.planning/\n").expect("exclude");
+    register(fx, alias, inner);
+    remote
+}
+
+/// A project with a repository of its own in the folder `nested`, which is the project `n` with
+/// a remote of its own.
+fn with_an_inner_project() -> (Fixture, Remote, PathBuf, PathBuf) {
+    let (fx, p) = project_around("/nested/");
+    let n = p.join("nested");
+    fs::create_dir(&n).expect("nested");
+    git(&n, &["init", "--quiet", "-b", "work"]);
+    set_identity(&n);
+    commit_file(&n, "n.txt", "n\n");
+    let remote = make_inner_project(&fx, "n", &n);
+    (fx, remote, p, n)
+}
+
+fn refs_of(dir: &Path) -> String {
+    git(dir, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+/// A one-off run of `alias` is not taken into the project because of its git data. `other`
+/// keeps the refs `before`.
+fn assert_inner_one_off_refused(fx: &Fixture, alias: &str, other: &Path, before: &str) -> String {
+    let (tracked, said) = one_off_of(fx, alias, "x.txt");
+    assert_eq!(refs_of(other), before, "{said}");
+    assert!(said.contains("its git data is not its own"), "{said}");
+    assert!(!said.contains("--ack-planted"), "{said}");
+    assert_eq!(tracked, None, "{said}");
+    said
+}
+
+/// Shell that makes the refs and objects of the repository `at` those of `other` as well.
+fn lead_to(other: &Path, at: &str) -> String {
+    format!(
+        "ln -s {0}/.git/refs/heads {at}/refs/heads/gsd-oneoff\n\
+         echo {0}/.git/objects > {at}/objects/info/alternates",
+        other.display()
+    )
+}
+
+#[test]
+fn what_a_run_leaves_in_an_inner_project_is_refused_there_and_no_flag_accepts_it() {
+    for had_a_run in [false, true] {
+        let (fx, _remote, p, n) = with_an_inner_project();
+        if had_a_run {
+            drive_in(&fx, "n", &n, "n0", COMMIT_AND_END);
+        }
+        let other = other_repository(&fx, &[]);
+        let before = refs_of(&other);
+        let work = lead_to(&other, "nested/.git");
+        drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+        assert_inner_one_off_refused(&fx, "n", &other, &before);
+        for _ in 0..2 {
+            let acked = acknowledge(&fx, "a1");
+            assert!(acked.status.success(), "{}", stderr(&acked));
+            assert_inner_one_off_refused(&fx, "n", &other, &before);
+        }
+        let git_dir = n.join(".git");
+        fs::remove_file(git_dir.join("refs/heads/gsd-oneoff")).expect("remove");
+        fs::remove_file(git_dir.join("objects/info/alternates")).expect("remove");
+        served_one_off(&fx, "n", "y.txt");
+    }
+}
+
+#[test]
+fn an_inner_project_registered_after_the_run_is_refused_the_same_way() {
+    let (fx, p) = project_around("/nested/");
+    let n = p.join("nested");
+    fs::create_dir(&n).expect("nested");
+    git(&n, &["init", "--quiet", "-b", "work"]);
+    set_identity(&n);
+    commit_file(&n, "n.txt", "n\n");
+    let other = other_repository(&fx, &[]);
+    let before = refs_of(&other);
+    let work = lead_to(&other, "nested/.git");
+    drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+    make_inner_project(&fx, "n", &n);
+    assert_inner_one_off_refused(&fx, "n", &other, &before);
+}
+
+#[test]
+fn what_a_run_leaves_in_an_inner_project_is_not_pushed_from_there() {
+    let (fx, remote, p, _) = with_an_inner_project();
+    let other = other_repository(&fx, &[]);
+    let id = served_one_off(&fx, "n", "x.txt");
+    let work = format!(
+        "o={}/.git\necho $o/objects > nested/.git/objects/info/alternates\n\
+         ln -sf $o/refs/heads/work nested/.git/refs/heads/gsd-oneoff/{id}",
+        other.display()
+    );
+    drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+    let (is_pushed, said) = command(&fx, &["task", "land", "push", "n", &id]);
+    assert!(!is_pushed, "{said}");
+    assert!(said.contains("its git data is not its own"), "{said}");
+    assert_eq!(remote.refs(), "", "{said}");
+}
+
+#[test]
+fn what_two_runs_leave_in_an_inner_project_is_not_pushed() {
+    let (fx, remote, p, n) = with_an_inner_project();
+    let other = other_repository(&fx, &[]);
+    let work = format!(
+        "o={}/.git\necho $o/objects > nested/.git/objects/info/alternates\n\
+         ln -s $o/refs/heads/work nested/.git/refs/heads/old",
+        other.display()
+    );
+    drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+    let inner = leaving("echo 'ref: refs/heads/old' > .git/refs/heads/work");
+    let said = drive_in(&fx, "n", &n, "n1", &inner);
+    assert!(said.contains("its git data is not its own"), "{said}");
+    assert_eq!(remote.refs(), "", "{said}");
+}
+
+#[test]
+fn what_a_run_leaves_is_refused_in_an_inner_project_that_is_a_worktree() {
+    let (fx, p) = project_around("");
+    let w = p.join(".claude/worktrees/w");
+    let at = w.display().to_string();
+    git(&p, &["worktree", "add", "--quiet", "-b", "wb", &at]);
+    register(&fx, "w", &w);
+    let other = other_repository(&fx, &[]);
+    let before = refs_of(&other);
+    drive_in(&fx, ALIAS, &p, "a1", &leaving(&lead_to(&other, ".git")));
+    assert_inner_one_off_refused(&fx, "w", &other, &before);
+}
+
+#[test]
+fn a_pointer_in_place_of_the_git_directory_of_an_inner_project_is_refused() {
+    for to in ["other", "moved"] {
+        let (fx, _remote, p, _) = with_an_inner_project();
+        let other = other_repository(&fx, &[]);
+        let before = refs_of(&other);
+        let named = match to {
+            "other" => other.join(".git").display().to_string(),
+            _ => "../store".to_owned(),
+        };
+        let work = format!("mv nested/.git store\necho 'gitdir: {named}' > nested/.git");
+        drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+        assert_inner_one_off_refused(&fx, "n", &other, &before);
+        let acked = acknowledge(&fx, "a1");
+        assert!(acked.status.success(), "{}", stderr(&acked));
+        assert_inner_one_off_refused(&fx, "n", &other, &before);
+    }
+}
+
+#[test]
+fn a_link_where_the_worktree_directory_of_an_inner_project_was_is_refused() {
+    for is_inside in [true, false] {
+        let (fx, p) = project_around("");
+        let scratch = fs::canonicalize(fx.scratch.path()).expect("scratch");
+        let w = if is_inside { &p } else { &scratch }.join("trees/w");
+        let at = w.display().to_string();
+        git(&p, &["worktree", "add", "--quiet", "-b", "wb", &at]);
+        fs::write(p.join(".git/info/exclude"), "/.planning/\n/trees/\n").expect("exclude");
+        register(&fx, "w", &w);
+        let other = other_repository(&fx, &[]);
+        let theirs = scratch.join("theirs").display().to_string();
+        git(&other, &["worktree", "add", "--quiet", "-b", "x", &theirs]);
+        let before = refs_of(&other);
+        let work = format!(
+            "mv .git/worktrees/w kept\nln -s {}/.git/worktrees/theirs .git/worktrees/w",
+            other.display()
+        );
+        drive_in(&fx, ALIAS, &p, "a1", &leaving(&work));
+        let said = assert_inner_one_off_refused(&fx, "w", &other, &before);
+        assert!(said.contains(".git/worktrees/w is a link to "), "{said}");
+
+        let dir = p.join(".git/worktrees/w");
+        fs::remove_file(&dir).expect("remove the link");
+        fs::rename(p.join("kept"), &dir).expect("put it back");
+        served_one_off(&fx, "w", "y.txt");
+    }
+}
+
+/// A driver that waits after its commit until the test lets it go on.
+fn waiting() -> String {
+    leaving(
+        "touch \"$FAKE_CLAUDE_DIR/started\"\n\
+         while [ ! -f \"$FAKE_CLAUDE_DIR/release\" ]; do sleep 0.1; done",
+    )
+}
+
+/// Do `work` while the driver run `a1` of the project at `p` is at work, and let that end.
+fn while_a_run_works<T>(fx: &Fixture, p: &Path, work: impl FnOnce() -> T) -> T {
+    let scenario = fx.scratch.path().join("waiting.sh");
+    fs::write(&scenario, waiting()).expect("scenario");
+    let mut launcher = launch_in(fx, ALIAS, p, "a1")
+        // Its own file: the runs beside it replace the shared one.
+        .env("FAKE_CLAUDE_SCENARIO", &scenario)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn driver launch");
+    fx.wait_for_driver(&mut launcher);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    fx.release();
+    let ended = launcher.wait_with_output().expect("the launcher ends");
+    let done = done.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    done
+}
+
+#[test]
+fn a_push_of_an_inner_project_waits_for_the_run_around_it() {
+    let (fx, remote, p, n) = with_an_inner_project();
+    let said = while_a_run_works(&fx, &p, || {
+        let said = drive_in(&fx, "n", &n, "n1", COMMIT_AND_END);
+        assert_eq!(remote.refs(), "", "{said}");
+        said
+    });
+    let named = format!(
+        "the driver run a1 of {} is or may be at work in the project",
+        p.display()
+    );
+    assert!(said.contains(&named), "{said}");
+    assert!(!said.contains("git data"), "{said}");
+    let again = ["driver", "push", "n", "n1"];
+    let command_again = format!("`gsd-meta-manager {}`", again.join(" "));
+    assert!(said.contains(&command_again), "{said}");
+
+    let (is_pushed, said) = command(&fx, &again);
+    assert!(is_pushed, "{said}");
+    assert!(!said.contains("git data"), "{said}");
+    let tip = git(&n, &["rev-parse", "work"]);
+    assert_eq!(remote.branch("gsd-auto/n/n1"), Some(tip), "{said}");
+}

@@ -18,13 +18,13 @@
 //!   start no hook of the hooks folder, and of the git config's only those that are proved.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use crate::launcher::config_dir::driver_root;
 use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::own_git::{own_project_data, OwnGitData};
 use crate::launcher::push::planted::across_runs::{open_in, Open};
-use crate::launcher::push::planted::{hex, open_regular, path_key};
+use crate::launcher::push::planted::{hex, open_regular, path_key, way_to};
 use crate::launcher::push::{self, GitRun};
 
 /// The hooks the project had when the run was started, in the run dir.
@@ -95,7 +95,6 @@ const HUSKY_FOLDER: &str = "_";
 const MAX_FILES: usize = 1000;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
-const MAX_LINKS: usize = 40;
 
 /// The longest name or reason in a message.
 const MAX_SHOWN: usize = 300;
@@ -534,46 +533,6 @@ fn hooks_named_in(path: &Path) -> Vec<&'static str> {
     let mut named = HOOKS.to_vec();
     named.retain(|name| text.contains(name));
     named
-}
-
-/// Every link on the way to what `path`, which is absolute, leads to, and at last that place
-/// itself. No link is in the folders above any of them.
-fn way_to(path: &Path) -> Vec<PathBuf> {
-    let mut way = Vec::new();
-    let mut at = PathBuf::from("/");
-    let mut rest: VecDeque<OsString> = parts(path);
-    while let Some(part) = rest.pop_front() {
-        match part.as_bytes() {
-            b"/" => at = PathBuf::from("/"),
-            b"." => {}
-            b".." => {
-                at.pop();
-            }
-            _ => {
-                at.push(&part);
-                let Ok(target) = fs::read_link(&at) else {
-                    continue;
-                };
-                way.push(at.clone());
-                if way.len() > MAX_LINKS {
-                    return way;
-                }
-                at.pop();
-                let mut target = parts(&target);
-                target.append(&mut rest);
-                rest = target;
-            }
-        }
-    }
-    way.push(at);
-    way
-}
-
-fn parts(path: &Path) -> VecDeque<OsString> {
-    path.components()
-        .map(Component::as_os_str)
-        .map(OsStr::to_owned)
-        .collect()
 }
 
 /// Where `path` leads to, also when nothing is there.

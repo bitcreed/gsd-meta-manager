@@ -8,8 +8,13 @@
 //! What was there before an agent worked there is accepted: for the user's checkout the
 //! project's record says what that is ([`super::planted::across_runs::accepted_in`]), for an
 //! agent's clone the record beside it ([`super::agent_clone::own_clone_data`]). So a linked
-//! worktree or a clone made with `--reference` is served. New files, hooks, configuration and
-//! repositories are no leads, and neither is what git writes for a submodule or a worktree.
+//! worktree or a clone made with `--reference` is served. An agent can write in a project from
+//! outside too, when it works in a project around it: one whose folder has this one in it, or
+//! its git directory, or a link on the way there ([`folders_leading_to`]). The record of such a
+//! project is asked as well, and its whole folder counts as a place an agent writes in.
+//!
+//! New files, hooks, configuration and repositories are no leads, and neither is what git writes
+//! for a submodule or a worktree.
 //!
 //! git searches when it does not take a `.git` for a git directory: in the folder itself, and
 //! above it. So the check also asks that git takes this one, and it returns the git directory
@@ -31,7 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::planted::{
-    across_runs, is_absence, lossy_key, open_regular, parse_config, path_key, MAX_CONFIG_BYTES,
+    across_runs, is_absence, key_path, lossy_key, open_regular, parse_config, path_key, way_to,
+    MAX_CONFIG_BYTES,
 };
 use crate::text::render_for_terminal;
 
@@ -116,14 +122,23 @@ pub(crate) struct OwnGitData {
 ///
 /// Both the git directory and the common directory are walked, wherever they are. Where a link
 /// or an alternate leads into one of them or into `root`, that place is walked too, because an
-/// agent can write there. Other places are not looked at: only the owner changes them.
+/// agent can write there. Other places are not looked at: only their owner changes them, or the
+/// runs of a project that is not around this one.
 pub(crate) fn leads_of(root: &Path, whose: Whose) -> Result<Leads, String> {
+    leads_with(root, whose, &[])
+}
+
+/// [`leads_of`] a repository with these projects `around` it, whose runs can write in their
+/// folders. Such a folder counts as `root` does, and each link in it that is on the way to a
+/// place a lead names is a lead too: a run can put it there without a change to the entry.
+pub(crate) fn leads_with(root: &Path, whose: Whose, around: &[PathBuf]) -> Result<Leads, String> {
     let root = canonical(root, whose)?;
     let mut walk = Walk::new(&root, whose);
     let Some((git_dir, common)) = walk.git_dirs()? else {
         return Ok(walk.leads);
     };
     walk.inside.extend([git_dir.clone(), common.clone()]);
+    walk.inside.extend_from_slice(around);
     let is_worktree = git_dir != common;
     walk.work_tree(&git_dir.join("config.worktree"), &git_dir)?;
     if !is_worktree {
@@ -134,21 +149,49 @@ pub(crate) fn leads_of(root: &Path, whose: Whose) -> Result<Leads, String> {
     while let Some((folder, role)) = walk.to_walk.pop() {
         walk.folder(&folder, role, &common)?;
     }
+    for link in std::mem::take(&mut walk.links) {
+        if around.iter().any(|folder| link.starts_with(folder)) {
+            let to = fs::read_link(&link).map_err(|e| walk.unreadable(&link, &e))?;
+            let folder = link.parent().unwrap_or(&link);
+            walk.add_place(LeadKind::Link, &link, &folder.join(to));
+        }
+    }
     Ok(walk.leads)
+}
+
+/// The folders that a run could work in and change where the git data of the project at `root`,
+/// a canonical path, is: all those above the project, its git directory and its common
+/// directory, and above every link on the way to these. Not `root` itself.
+///
+/// When the git data cannot be read these are the folders found up to there.
+pub(super) fn folders_leading_to(root: &Path) -> BTreeSet<PathBuf> {
+    let mut walk = Walk::new(root, Whose::Project);
+    // Without a lead both directories are in `root`.
+    let _ = walk.git_dirs();
+    let named = walk.leads.iter().map(|lead| key_path(root, &lead.to));
+    let mut folders: BTreeSet<PathBuf> = named
+        .chain(walk.links.iter().cloned())
+        .chain([root.to_path_buf()])
+        .flat_map(|place| place.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+        .collect();
+    folders.remove(root);
+    folders
 }
 
 /// The repository at `root`, when every lead in it is `accepted` and git takes its `.git` for a
 /// git directory. The error names the entry that is not, and the way out.
 ///
-/// With [`Accepted::Everything`] only the git directory is looked up.
+/// With [`Accepted::Everything`] only the git directory is looked up. `around` are the folders of
+/// the projects around it, see [`leads_with`].
 pub(crate) fn own_git_data(
     root: &Path,
     whose: Whose,
     accepted: &Accepted,
+    around: &[PathBuf],
 ) -> Result<OwnGitData, String> {
     let root = canonical(root, whose)?;
     if let Accepted::Only(accepted) = accepted {
-        let leads = leads_of(&root, whose)?;
+        let leads = leads_with(&root, whose, around)?;
         if let Some(lead) = leads.difference(accepted).next() {
             return Err(refusal(lead, whose));
         }
@@ -164,11 +207,13 @@ pub(crate) fn own_git_data(
     Ok(OwnGitData { root, git_dir })
 }
 
-/// [`own_git_data`] for the user's checkout, with what the project's record accepts.
+/// [`own_git_data`] for the user's checkout, with what its record accepts and those of the
+/// projects around it.
 pub(crate) fn own_project_data(driver_root: &Path, project: &Path) -> Result<OwnGitData, String> {
     let project = canonical(project, Whose::Project)?;
-    let accepted = across_runs::accepted_in(driver_root, &project);
-    own_git_data(&project, Whose::Project, &accepted)
+    let around = across_runs::around(driver_root, &project);
+    let accepted = across_runs::accepted_in(driver_root, &project, &around);
+    own_git_data(&project, Whose::Project, &accepted, &around)
 }
 
 /// Whether the `.git` file of `root` makes it a linked worktree of the repository in which its
@@ -387,6 +432,8 @@ struct Walk<'a> {
     /// The places an agent may write to.
     inside: Vec<PathBuf>,
     leads: Leads,
+    /// Every link on the way to a place that a lead names.
+    links: BTreeSet<PathBuf>,
     seen: BTreeSet<(PathBuf, Role)>,
     to_walk: Vec<(PathBuf, Role)>,
 }
@@ -398,6 +445,7 @@ impl<'a> Walk<'a> {
             whose,
             inside: vec![root.to_path_buf()],
             leads: Leads::new(),
+            links: BTreeSet::new(),
             seen: BTreeSet::new(),
             to_walk: Vec::new(),
         }
@@ -419,8 +467,12 @@ impl<'a> Walk<'a> {
         self.leads.insert(Lead { kind, entry, to });
     }
 
-    /// Add a lead to the path `to`, and return its canonical place when something is there.
+    /// Add a lead to the absolute path `to`, and return its canonical place when something is
+    /// there.
     fn add_place(&mut self, kind: LeadKind, entry: &Path, to: &Path) -> Option<PathBuf> {
+        let mut way = way_to(to);
+        way.pop();
+        self.links.extend(way);
         let place = fs::canonicalize(to).ok();
         let named = place.as_deref().unwrap_or(to);
         self.add(kind, entry, path_key(named));
@@ -874,7 +926,12 @@ mod tests {
         }
 
         fn check(&self, accepted: Leads) -> Result<OwnGitData, String> {
-            own_git_data(&self.project(), Whose::Project, &Accepted::Only(accepted))
+            own_git_data(
+                &self.project(),
+                Whose::Project,
+                &Accepted::Only(accepted),
+                &[],
+            )
         }
 
         /// The only lead of the project. It is refused, and served when it is accepted.
@@ -1104,7 +1161,7 @@ mod tests {
             mkfifo(&place);
             let project = w.project();
             let refused = within_5s(move || {
-                own_git_data(&project, Whose::Project, &Accepted::Only(Leads::new()))
+                own_git_data(&project, Whose::Project, &Accepted::Only(Leads::new()), &[])
             });
             let refused = refused.expect_err(entry);
             let named = format!("could not look at {entry} in the project: ");
