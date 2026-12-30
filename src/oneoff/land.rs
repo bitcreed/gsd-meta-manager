@@ -761,7 +761,8 @@ pub(crate) fn track_branch(
     };
     if let Some(existing) = own_branch(project, run_id)? {
         return if existing == head {
-            Ok(reference)
+            // The name may have been read through a link.
+            own_project(project).map(|_| reference)
         } else {
             Err(taken(&existing))
         };
@@ -792,13 +793,16 @@ pub(crate) fn track_branch(
         "",
     ];
     let made = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
+    let not_made = || {
+        let why = push::redact_urls(&made.last_error);
+        format!("could not make the branch {BRANCH_PREFIX}{run_id}: {why}")
+    };
     match ref_commit(project, &reference)? {
-        Some(sha) if sha == head => Ok(reference),
+        // When git failed, the name may have been read through a link in another repository.
+        Some(sha) if sha == head && (made.success || own_project(project).is_ok()) => Ok(reference),
+        Some(sha) if sha == head => Err(not_made()),
         Some(sha) => Err(taken(&sha)),
-        None => Err(format!(
-            "could not make the branch {BRANCH_PREFIX}{run_id}: {}",
-            push::redact_urls(&made.last_error)
-        )),
+        None => Err(not_made()),
     }
 }
 
@@ -1426,7 +1430,7 @@ pub(crate) fn update_target(
 /// ([`checkout_status`], [`without_ignored_submodules`]).
 pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
     let args = checkout_status(&[]);
-    let status = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
+    let status = super::hooks::status_for_run(project, run_id, &args, push::GIT_QUICK);
     without_ignored_submodules(project, status)
 }
 

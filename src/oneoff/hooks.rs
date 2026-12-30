@@ -16,6 +16,8 @@
 //!   start.
 //! * [`git_for_run`] is for the launcher's own git commands that write to the project. They
 //!   start no hook of the hooks folder, and of the git config's only those that are proved.
+//!   While a driver run is or may be at work in the project, they can write only in the
+//!   project's git directories, and so can the hooks they start.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,9 +35,10 @@ use sha2::{Digest, Sha256};
 use super::merge::clean_text;
 use super::store::project_dir_for;
 use crate::launcher::config_dir::driver_root;
+use crate::launcher::host::bwrap_works;
 use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::own_git::{own_project_data, OwnGitData};
-use crate::launcher::push::planted::across_runs::{open_in, Open};
+use crate::launcher::push::planted::across_runs::{live_beside, open_in, Open};
 use crate::launcher::push::planted::{hex, open_regular, path_key};
 use crate::launcher::push::{self, GitRun};
 
@@ -1077,31 +1080,64 @@ fn switched_off<'a>(names: impl Iterator<Item = &'a Vec<u8>>) -> Vec<OsString> {
     args
 }
 
-/// The user's checkout `project`, when its git data is its own ([`own_project_data`]). Every
-/// one-off command asks before its first git that writes there or serves something from there.
+/// The user's checkout `project`, when its git data is its own ([`own_project_data`]). A one-off
+/// command asks directly before each git that writes there, and before the first one that
+/// serves something from there.
 pub(super) fn own_project(project: &Path) -> Result<OwnGitData, String> {
     let root = driver_root().ok_or("the data directory is unknown")?;
     own_project_data(&root, project)
 }
 
 /// Hardened git in `project` for the run `run_id`: [`push::git`], which starts no hook of the
-/// hooks folder. It does not run unless the project's git data is its own. Of the hooks in the
-/// git config those start that are proved to be the ones the project had when the run was
-/// started.
+/// hooks folder. It does not run unless the project's git data is its own, which is asked
+/// directly before it. Of the hooks in the git config those start that are proved to be the
+/// ones the project had when the run was started.
+///
+/// A driver run that is at work can still change an entry after the question. While one is or
+/// may be, git can therefore write only in the git directories the answer named
+/// ([`push::git_writing_only_in`]). It runs as always where `bwrap` does not work, and where
+/// git writes elsewhere because of a link of the owner ([`OwnGitData::is_contained`]).
 pub(super) fn git_for_run<S: AsRef<OsStr>>(
     project: &Path,
     run_id: &str,
     args: &[S],
     budget: Duration,
 ) -> GitRun {
-    let real = match own_project(project) {
-        Ok(own) => own.root,
-        Err(why) => return GitRun::not_run(&why),
+    run_git(project, run_id, args, budget, true)
+}
+
+/// [`git_for_run`] for a git that writes nothing itself and is never kept from writing: a
+/// `status` starts the owner's filters, and they may write where they like.
+pub(super) fn status_for_run<S: AsRef<OsStr>>(
+    project: &Path,
+    run_id: &str,
+    args: &[S],
+    budget: Duration,
+) -> GitRun {
+    run_git(project, run_id, args, budget, false)
+}
+
+/// The body of both. `may_confine` says whether git may be kept from writing outside the
+/// project's git directories.
+fn run_git<S: AsRef<OsStr>>(
+    project: &Path,
+    run_id: &str,
+    args: &[S],
+    budget: Duration,
+    may_confine: bool,
+) -> GitRun {
+    let real = match fs::canonicalize(project) {
+        Ok(real) => real,
+        Err(e) => return GitRun::not_run(&format!("could not read the project: {e}")),
     };
     let mut now = Now::empty(&real);
     now.hooks.configured = now.look_at_config();
     if let Err(why) = &now.hooks.configured {
-        return GitRun::not_run(&format!("the project's hooks could not be read: {why}"));
+        // An entry that leads elsewhere can be the reason. That answer has the way out.
+        let why = own_project(project)
+            .err()
+            .unwrap_or_else(|| format!("the project's hooks could not be read: {why}"));
+        return GitRun::not_run(&why);
     }
     let recorded = match project_dir_for(project) {
         Some(runs) => recorded(&runs.join(run_id)),
@@ -1112,7 +1148,14 @@ pub(super) fn git_for_run<S: AsRef<OsStr>>(
     full.extend(switched_off(refused.keys()));
     full.extend(["-C".into(), project.into()]);
     full.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
-    push::git(full, budget)
+    let is_at_work = || driver_root().is_some_and(|root| live_beside(&root, &real, None).is_some());
+    let confine = may_confine && is_at_work() && bwrap_works();
+    // Nothing may come between this answer and git.
+    match own_project(project) {
+        Ok(own) if confine && own.is_contained => push::git_writing_only_in(&own, full, budget),
+        Ok(_) => push::git(full, budget),
+        Err(why) => GitRun::not_run(&why),
+    }
 }
 
 /// What the fast-forward of the checkout runs with.
