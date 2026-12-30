@@ -5405,6 +5405,34 @@ fn a_task_in_a_linked_worktree_is_landed_and_pushed() {
 }
 
 #[test]
+fn a_task_in_a_project_whose_git_directory_is_elsewhere_is_landed_and_pushed() {
+    for layout in ["a link", "a separate git directory", "a submodule"] {
+        let fx = fixture();
+        let dot_git = fx.project().join(".git");
+        match layout {
+            "a link" => {
+                let place = fx.scratch.path().join("git-data");
+                fs::rename(&dot_git, &place).unwrap();
+                std::os::unix::fs::symlink(&place, &dot_git).unwrap();
+            }
+            "a separate git directory" => with_a_separate_git_dir(&fx),
+            _ => {
+                let modules = fx.scratch.path().join("super/.git/modules");
+                fs::create_dir_all(&modules).unwrap();
+                let place = modules.join("project");
+                let root = fx.project().display().to_string();
+                git(fx.project(), &["config", "core.worktree", &root]);
+                fs::rename(&dot_git, &place).unwrap();
+                fs::write(&dot_git, format!("gitdir: {}\n", place.display())).unwrap();
+            }
+        }
+        let origin = with_origin(&fx);
+        let (id, _) = finished_run(&fx, &format!("{COMMITS_AND_REPORTS}{ENDS}"));
+        assert_pushed_and_landed(&fx, &origin, &id);
+    }
+}
+
+#[test]
 fn a_task_that_adds_a_worktree_and_a_submodule_is_landed_and_pushed() {
     let fx = fixture_to_drive();
     let origin = with_origin(&fx);

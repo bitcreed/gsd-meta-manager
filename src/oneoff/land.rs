@@ -1198,23 +1198,33 @@ pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> 
             kind,
         });
     };
-    let worktrees = parse_worktrees(&listed.stdout);
+    let mut worktrees = parse_worktrees(&listed.stdout);
+    // Two questions, because a path may hold a line end.
+    let asked = |which: &str| {
+        let dir = git_in(project, &["rev-parse", which]);
+        if !dir.success || dir.stdout.is_empty() {
+            return Err(format!(
+                "could not find the project's git directory: {}",
+                dir.last_error
+            ));
+        }
+        let dir = project.join(&dir.stdout);
+        fs::canonicalize(&dir).map_err(|e| format!("could not read {}: {e}", dir.display()))
+    };
+    let common = asked("--git-common-dir")?;
+    // The main worktree is the first in the list. git finds its path from that of the git
+    // directory, and names the git directory itself when that is not in the checkout. The
+    // project is the main worktree when it has no git directory of its own beside the common one.
+    if let (true, Some(main)) = (asked("--git-dir")? == common, worktrees.first_mut()) {
+        main.path = own.clone();
+    }
     for worktree in &worktrees {
         if let Some(reference) = &worktree.branch {
             add(reference.clone(), &worktree.path, UseKind::CheckedOut);
         }
     }
 
-    let common = git_in(project, &["rev-parse", "--git-common-dir"]);
-    if !common.success || common.stdout.is_empty() {
-        return Err(format!(
-            "could not find the project's git directory: {}",
-            common.last_error
-        ));
-    }
-    // The main worktree is the first in the list.
     let main = worktrees.first().map_or(project, |w| w.path.as_path());
-    let common = project.join(&common.stdout);
     let mut git_dirs = vec![(common.clone(), main.to_path_buf())];
     let linked = common.join("worktrees");
     let unreadable = |e: std::io::Error| format!("could not read {}: {e}", linked.display());
@@ -3540,6 +3550,69 @@ mod tests {
                 assert!(work.is_dir(), "{what}: the clone went");
                 assert!(world.record(RUN).landed.is_empty(), "{what}: recorded");
             }
+        }
+    }
+
+    /// Move the git directory of the project out of it, as each `layout` has it.
+    fn put_the_git_directory_elsewhere(world: &World, layout: &str) {
+        let around = fs::canonicalize(world.root.path()).unwrap();
+        let (dot_git, place) = (world.project.join(".git"), around.join("git-data"));
+        match layout {
+            "a link" => {
+                fs::rename(&dot_git, &place).unwrap();
+                std::os::unix::fs::symlink(&place, &dot_git).unwrap();
+            }
+            "a separate git directory" => {
+                let place = place.to_str().unwrap();
+                testing::git(&world.project, &["init", "-q", "--separate-git-dir", place]);
+            }
+            _ => {
+                testing::git(&around, &["init", "-q"]);
+                let add = ["submodule", "--quiet", "add", "./project", "project"];
+                testing::git(&around, &add);
+                let absorb = ["submodule", "--quiet", "absorbgitdirs", "project"];
+                testing::git(&around, &absorb);
+            }
+        }
+        let is_a_folder = fs::symlink_metadata(&dot_git).unwrap().is_dir();
+        assert!(!is_a_folder, "{layout}");
+    }
+
+    #[test]
+    fn another_worktree_with_the_branch_is_in_the_way_wherever_the_git_directory_is() {
+        for layout in ["a link", "a separate git directory", "a submodule"] {
+            let world = World::new();
+            testing::commit(&world.project, "b.txt", "two\n");
+            put_the_git_directory_elsewhere(&world, layout);
+            let project = &world.project;
+            let (_, head) = world.finished_run(RUN);
+            let main = world.main();
+
+            stop_in_a_rebase(project);
+            let why = land(&world).expect_err(layout);
+            let held = format!("is held by a rebase in the worktree {};", project.display());
+            assert!(why.contains(&held), "{layout}: {why}");
+            assert_eq!(world.main(), main, "{layout}");
+            testing::git(project, &["rebase", "--abort"]);
+
+            let second = fs::canonicalize(world.root.path()).unwrap().join("second");
+            let path = second.to_str().unwrap();
+            testing::git(project, &["worktree", "add", "-q", "--force", path, "main"]);
+            let why = land(&world).expect_err(layout);
+            let there = format!("is checked out in the worktree {path};");
+            assert!(why.contains(&there), "{layout}: {why}");
+            assert_eq!(world.main(), main, "{layout}");
+            for asked_from in [project, &second] {
+                let uses = branches_in_use(asked_from).unwrap();
+                let own: Vec<&PathBuf> = uses.iter().filter(|u| u.own).map(|u| &u.path).collect();
+                assert_eq!(own, [asked_from], "{layout}: {uses:?}");
+                let of_main = uses.iter().filter(|u| u.reference == "refs/heads/main");
+                assert_eq!(of_main.count(), 2, "{layout}: {uses:?}");
+            }
+
+            testing::git(project, &["worktree", "remove", "--force", path]);
+            land(&world).expect(layout);
+            assert_eq!(world.main(), head, "{layout}");
         }
     }
 
