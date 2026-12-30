@@ -691,13 +691,15 @@ fn not_readable(why: String) -> String {
     format!("the clone cannot be read: {why}")
 }
 
-/// The arguments of a hardened fetch of `refspec` from `source`, the arguments that name it.
+/// The arguments of a hardened fetch of `refspec` from `source`, the arguments that name it. A
+/// refspec may be the id of a commit: from the second version of the protocol on, a source
+/// gives every commit it has, without a ref that names it.
 pub(crate) fn fetch_from(
     source: impl IntoIterator<Item = OsString>,
     refspec: &str,
 ) -> Vec<OsString> {
     let options = ["--quiet", "--no-tags", "--no-recurse-submodules"];
-    let mut args: Vec<OsString> = vec!["fetch".into()];
+    let mut args: Vec<OsString> = vec!["-c".into(), "protocol.version=2".into(), "fetch".into()];
     args.extend(options.map(OsString::from));
     args.extend(source);
     args.push(refspec.into());

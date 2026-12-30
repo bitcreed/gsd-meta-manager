@@ -13,13 +13,14 @@
 //!    ([`super::launch::run_sandboxed_session`]), with the run's remaining budget and a
 //!    15 minute wall clock (C-22, C-24);
 //! 3. the host never trusts the resolver's report alone (C-15): a valid `done` report with a
-//!    `--verified` item, HEAD's parents exactly `[target tip, run head]`, a clean tree and no
-//!    conflict marker left in the conflicted files. What the session left for git to act on is
-//!    a note in the message and the record; no git that runs here starts it;
-//! 4. the merge commit is fetched into the project and, while the checkout is still
-//!    clean, on the same branch and at the target tip, the user's own
-//!    `git merge --ff-only` lands it (C-17). A moved target redoes the whole merge in a
-//!    new attempt dir, at most [`MAX_LAND_ATTEMPTS`] in total (C-18).
+//!    `--verified` item, HEAD's parents exactly `[target tip, run head]` in the text of the
+//!    commit, a clean tree and no conflict marker left in the conflicted files. What the
+//!    session left for git to act on is a note in the message and the record; no git that runs
+//!    here starts it, and none writes into the clone any more;
+//! 4. the merge commit is fetched into the project by its id, and its parents are read there
+//!    once more. Then, while the checkout is still clean, on the same branch and at the target
+//!    tip, the user's own `git merge --ff-only` lands it (C-17). A moved target redoes the
+//!    whole merge in a new attempt dir, at most [`MAX_LAND_ATTEMPTS`] in total (C-18).
 //!
 //! The user's tree changes only at that last step. Every failure leaves the tracked branch
 //! as it was, keeps every attempt dir and records `land_failure` in `run.json`. The checkout
@@ -47,8 +48,8 @@ use super::land::{
     checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, fetch_from,
     findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in, landed_warning,
     no_baseline, note_findings, one_line, record_already_landed, ref_commit, status_in,
-    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, RunSource, Target,
-    RUN_CLONE,
+    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, RunSource,
+    RunsGit, Target, RUN_CLONE,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -74,9 +75,6 @@ const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
 const MAX_RESOLVABLE_FILES: usize = 1000;
-
-/// The ref in the land clone that pins the merge commit while it is fetched out.
-const MERGE_REF: &str = "refs/gsdmm/land";
 
 /// A merge that landed.
 struct Merged {
@@ -159,6 +157,39 @@ fn pgit(project: &Path, args: &[&str]) -> push::GitRun {
 /// The commit a `git rev-parse --verify` run printed, if it succeeded.
 fn rev_of(run: &push::GitRun) -> Option<String> {
     (run.success && push::is_hex_sha(&run.stdout)).then(|| run.stdout.clone())
+}
+
+/// The commit `name` in the repository in which `git` runs, when it is a merge with exactly the
+/// parents `[first, second]` by its own text ([`merge_parents_ok`]); `None` when it is not. A
+/// git that fails is an error with its words, never a no.
+fn merge_of(
+    git: RunsGit<'_>,
+    name: &str,
+    first: &str,
+    second: &str,
+) -> Result<Option<String>, String> {
+    let failed = |run: &push::GitRun| {
+        let why = match run.last_error.as_str() {
+            "" => "git ended without a word",
+            why => why,
+        };
+        format!(
+            "could not read the merge commit: {}",
+            push::redact_urls(why)
+        )
+    };
+    let found = git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{name}^{{commit}}"),
+    ]);
+    let id = rev_of(&found).ok_or_else(|| failed(&found))?;
+    let text = git(&["cat-file", "commit", &id]);
+    if !text.success {
+        return Err(failed(&text));
+    }
+    Ok(merge_parents_ok(&text.stdout, first, second).then_some(id))
 }
 
 /// Append one line to `<dir>/launch.log`, the host's step log of an attempt (I-18).
@@ -715,25 +746,17 @@ fn attempt(
     // C-15 for both kinds: HEAD is a merge of exactly [target tip, run head], so the
     // final fast-forward brings in no other history. It says nothing about the merge's
     // content: a resolver may have edited any file, which `landed` reports.
-    let parents = push::git_in_clone(
-        &work,
-        &["rev-list", "--parents", "-n", "1", "HEAD"],
-        push::GIT_QUICK,
-    );
-    if !parents.success || !merge_parents_ok(&parents.stdout, &tip, land.head) {
-        return fail(
-            "the merge commit does not have exactly the target tip and the run's head as parents"
-                .to_owned(),
-        );
-    }
-    let Some(merge_sha) = parents
-        .stdout
-        .split_whitespace()
-        .next()
-        .filter(|sha| push::is_hex_sha(sha))
-        .map(str::to_owned)
-    else {
-        return fail("could not read the merge commit".to_owned());
+    let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
+    let merge_sha = match merge_of(&git, "HEAD", &tip, land.head) {
+        Ok(Some(merge_sha)) => merge_sha,
+        Ok(None) => {
+            return fail(
+                "the merge commit does not have exactly the target tip and the run's head as \
+                 parents"
+                    .to_owned(),
+            )
+        }
+        Err(why) => return fail(why),
     };
     if how == MergeHow::Resolved {
         if let Some(why) = first_unresolved(&work, &names) {
@@ -896,32 +919,18 @@ pub(crate) fn merge_master_into_run(
         how = MergeHow::Resolved;
         names = found;
     }
-    let parents = push::git_in_clone(
-        work,
-        &["rev-list", "--parents", "-n", "1", "HEAD"],
-        push::GIT_QUICK,
-    );
-    if !parents.success || !merge_parents_ok(&parents.stdout, job.old_head, job.tip) {
-        return Err(failed(
-            "the merge commit does not have exactly the run's head and the checkout's tip as parents"
-                .to_owned(),
-            attempts,
-            conflicted,
-        ));
-    }
-    let Some(merge_sha) = parents
-        .stdout
-        .split_whitespace()
-        .next()
-        .filter(|sha| push::is_hex_sha(sha))
-        .map(str::to_owned)
-    else {
-        return Err(failed(
-            "could not read the merge commit".to_owned(),
-            attempts,
-            conflicted,
-        ));
-    };
+    let merge_sha =
+        match merge_of(&git, "HEAD", job.old_head, job.tip) {
+            Ok(Some(merge_sha)) => merge_sha,
+            Ok(None) => return Err(failed(
+                "the merge commit does not have exactly the run's head and the checkout's tip as \
+                 parents"
+                    .to_owned(),
+                attempts,
+                conflicted,
+            )),
+            Err(why) => return Err(failed(why, attempts, conflicted)),
+        };
     if how == MergeHow::Resolved {
         if let Some(why) = first_unresolved(work, &names) {
             return Err(failed(
@@ -1113,16 +1122,12 @@ fn resolve_conflicts(
         return Err("the resolver's report has no --verified item".to_owned());
     }
     own_clone_data(work).map_err(|why| format!("the resolver's clone cannot be read: {why}"))?;
-    let parents = push::git_in_clone(
-        work,
-        &["rev-list", "--parents", "-n", "1", "HEAD"],
-        push::GIT_QUICK,
-    );
     let (first, second) = match job.direction {
         Direction::IntoTarget => (tip, job.head),
         Direction::IntoRun => (job.head, tip),
     };
-    if !parents.success || !merge_parents_ok(&parents.stdout, first, second) {
+    let git = |args: &[&str]| push::git_in_clone(work, args, push::GIT_QUICK);
+    if merge_of(&git, "HEAD", first, second)?.is_none() {
         return Err("the resolver did not commit a merge of the two heads it was given".to_owned());
     }
     let status = push::git_in_clone(
@@ -1141,8 +1146,9 @@ fn resolve_conflicts(
     Ok(findings)
 }
 
-/// The final step (C-17, C-19, I-14): fetch the merge commit into the project, re-check
-/// the checkout, and fast-forward it ([`fast_forward_checkout`]).
+/// The final step (C-17, C-19, I-14): fetch the merge commit into the project by its id, ask
+/// the project's own object for its parents, re-check the checkout, and fast-forward it
+/// ([`fast_forward_checkout`]). Nothing is written into the land clone.
 ///
 /// `Err` means nothing landed and no retry helps.
 fn fast_forward(
@@ -1153,16 +1159,9 @@ fn fast_forward(
     merge_sha: &str,
 ) -> Result<Forwarded, String> {
     let project = land.project;
-    let pinned = push::git_in_clone(work, &["update-ref", MERGE_REF, merge_sha], push::GIT_QUICK);
-    if !pinned.success {
-        return Err(format!(
-            "could not pin the merge commit: {}",
-            pinned.last_error
-        ));
-    }
     let not_fetched = |why: &str| format!("could not fetch the merge commit: {why}");
     let from = from_agent_clone(work).map_err(|why| not_fetched(&why))?;
-    let args = fetch_from(from, MERGE_REF);
+    let args = fetch_from(from, merge_sha);
     let fetch = super::hooks::git_for_run(project, land.run_id, &args, push::GIT_FETCH);
     if !fetch.success {
         return Err(not_fetched(&fetch.last_error));
@@ -1175,6 +1174,14 @@ fn fast_forward(
         != Some(merge_sha)
     {
         return Err("the fetched merge commit is not the one that was checked".to_owned());
+    }
+    let git = |args: &[&str]| pgit(project, args);
+    if merge_of(&git, merge_sha, tip, land.head)?.is_none() {
+        return Err(
+            "the commit that arrived in the project is not a merge of the target tip and the \
+             run's head; nothing was merged"
+                .to_owned(),
+        );
     }
 
     if !land.checked_out {

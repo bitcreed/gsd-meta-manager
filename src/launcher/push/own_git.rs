@@ -39,9 +39,12 @@ use crate::text::render_for_terminal;
 ///
 /// `--strict` serves exactly the git directory that is named: git does not look for another one
 /// in it or beside it. A multi-pack-index may name a pack by a path, so the git that serves
-/// does not use one.
+/// does not use one. It reads no grafts
+/// ([`COMMITS_AS_THEY_ARE`](super::COMMITS_AS_THEY_ARE)); this is in the option because git
+/// takes such variables and settings out of the environment of the git it starts there.
+/// Replace refs never count in `upload-pack`.
 pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
-    "--upload-pack=git -c core.multiPackIndex=false upload-pack --strict";
+    "--upload-pack=GIT_GRAFT_FILE= git -c core.multiPackIndex=false upload-pack --strict";
 
 /// How much of a file is read to see whether it is a symbolic ref.
 const REF_BYTES: u64 = 8 * 1024;

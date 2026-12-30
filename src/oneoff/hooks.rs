@@ -369,8 +369,21 @@ fn hooks_folder(project: &Path) -> Result<PathBuf, String> {
     Ok(project.join(OsStr::from_bytes(path)))
 }
 
-/// The environment of the user's own merge, and of the question which hooks it starts.
-pub(super) const MERGE_ENV: &[(&str, &str)] = &[("GIT_TERMINAL_PROMPT", "0")];
+/// The environment of the user's own merge, and of the question which hooks it starts. The
+/// commits are read as they are ([`push::COMMITS_AS_THEY_ARE`]), so the hooks of that merge see
+/// them that way too.
+pub(super) const MERGE_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    push::COMMITS_AS_THEY_ARE[0],
+    push::COMMITS_AS_THEY_ARE[1],
+];
+
+/// The settings of every git that writes in the project, before the others. Without the grafts
+/// ([`push::COMMITS_AS_THEY_ARE`]) its maintenance would clean away what only a graft of the
+/// user holds. The next command he types does the maintenance.
+fn settings() -> Vec<OsString> {
+    push::NO_MAINTENANCE.iter().map(OsString::from).collect()
+}
 
 // ----------------------------------------------------------------------------- looking at files
 
@@ -1092,7 +1105,8 @@ pub(super) fn git_for_run<S: AsRef<OsStr>>(
         None => Err(NO_RECORD.to_owned()),
     };
     let refused = refused_config(&now, &recorded, &Ok(Changed::default()), None);
-    let mut full = switched_off(refused.keys());
+    let mut full = settings();
+    full.extend(switched_off(refused.keys()));
     full.extend(["-C".into(), project.into()]);
     full.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
     push::git(full, budget)
@@ -1100,7 +1114,8 @@ pub(super) fn git_for_run<S: AsRef<OsStr>>(
 
 /// What the fast-forward of the checkout runs with.
 pub(super) struct ForMerge {
-    /// Arguments of git before the command. None while every hook may start.
+    /// Arguments of git before the command: its settings, and what switches off the hooks that
+    /// may not start.
     pub args: Vec<OsString>,
     /// The hooks that are there and do not start, each with the reason.
     pub not_run: Vec<String>,
@@ -1126,7 +1141,8 @@ impl ForMerge {
         let recorded = recorded(run_dir);
         let changed = Changed::between(&project, tip, new);
         let mut refused = Refused::of(&now, &recorded, &changed);
-        let mut args = switched_off(refused.configured.keys());
+        let mut args = settings();
+        args.extend(switched_off(refused.configured.keys()));
         let mut scripts = None;
         if refused.all.is_some() || !refused.by_name.is_empty() {
             let folder = match now.scripts(&refused, run_dir) {

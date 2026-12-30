@@ -35,7 +35,7 @@ use super::own_git::{
     Leads, OwnGitData, Whose, UPLOAD_PACK_OF_PROJECT,
 };
 use super::planted::written_in;
-use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK};
+use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK, NO_MAINTENANCE};
 use crate::state_reader::git_host_dir::HostGitDir;
 
 /// The environment of git in a clone an agent wrote: that of a mirror-only call
@@ -50,7 +50,9 @@ pub(super) const AGENT_CLONE_ENV: &[(&str, &str)] = &[
     ("GIT_ALLOW_PROTOCOL", ""),
 ];
 
-/// The settings of every command in a clone, before its own arguments.
+/// The settings of every command in a clone, before its own arguments. With
+/// [`NO_MAINTENANCE`]: that would run on after the command, when the folder with its settings
+/// is gone.
 const CLONE_SETTINGS: &[&str] = &[
     // No command goes on into a submodule.
     "-c",
@@ -60,11 +62,6 @@ const CLONE_SETTINGS: &[&str] = &[
     // `ignore` of a `.gitmodules` counts more; see `CloneCall::pass_over_submodules`.
     "-c",
     "diff.ignoreSubmodules=dirty",
-    // Maintenance runs on after the command, when the folder with its settings is gone.
-    "-c",
-    "maintenance.auto=false",
-    "-c",
-    "gc.auto=0",
     // It may name a pack by a path.
     "-c",
     "core.multiPackIndex=false",
@@ -81,7 +78,7 @@ const CLONE_SETTINGS: &[&str] = &[
 /// take the directory from [`own_clone_data`], or from
 /// [`own_project_data`](super::own_git::own_project_data).
 pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
-    "--upload-pack=GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false upload-pack --strict";
+    "--upload-pack=GIT_GRAFT_FILE= GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false upload-pack --strict";
 
 /// What the launcher put into a clone that leads out of its git data, beside the clone in its
 /// holder folder, which the sandbox does not let the agent write.
@@ -174,6 +171,7 @@ impl CloneCall {
     fn run(&self, args: &[&str], budget: Duration) -> GitRun {
         let mut full = os(&["-C", &self.clone]);
         full.extend(os(CLONE_SETTINGS));
+        full.extend(os(NO_MAINTENANCE));
         let mut args = args.to_vec();
         if let Some(at) = subcommand_at(&args) {
             if LISTS_CHANGES_AT_THE_END.contains(&args[at]) {
