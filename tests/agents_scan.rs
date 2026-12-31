@@ -29,7 +29,7 @@ use gsd_meta_manager::agents::worktrees::BranchPlan;
 use gsd_meta_manager::agents::{
     scan_project_with, scan_projects_guarded, AgentLiveness, ProjectAgents,
 };
-use gsd_meta_manager::session_detector::{PidObservation, ProcessProbe};
+use gsd_meta_manager::session_detector::{NoProcessProbe, PidObservation, ProcessProbe};
 use gsd_meta_manager::text::Untrusted;
 use tempfile::TempDir;
 
@@ -630,8 +630,22 @@ fn a_panicking_adapter_leaves_the_core_rows_intact() {
     assert_eq!(scan.rows[0].liveness, AgentLiveness::Live);
 }
 
+/// The scan's answers, in the order they come.
+fn answers_of(
+    projects: &[(String, PathBuf)],
+    probe: &dyn ProcessProbe,
+    position: &AtomicUsize,
+) -> Vec<(String, PathBuf, ProjectAgents)> {
+    let mut answers = Vec::new();
+    let now = SystemTime::now();
+    scan_projects_guarded(projects, probe, now, position, |alias, root, agents| {
+        answers.push((alias.to_owned(), root.to_owned(), agents));
+    });
+    answers
+}
+
 #[test]
-fn a_projects_scan_is_sorted_by_alias_and_isolates_failures() {
+fn each_project_answers_in_the_order_given_and_isolates_failures() {
     let Some((_tmp_c, with_agent)) = agents_fixture() else {
         return;
     };
@@ -639,35 +653,77 @@ fn a_projects_scan_is_sorted_by_alias_and_isolates_failures() {
         return;
     };
     let missing = with_agent.parent().unwrap().join("does-not-exist");
-    let projects = vec![
+    let projects = [
         ("charlie".to_string(), with_agent),
         ("bravo".to_string(), missing),
         ("alpha".to_string(), plain),
     ];
 
-    let scans = scan_projects_guarded(
-        &projects,
-        &gsd_meta_manager::session_detector::NoProcessProbe,
-        SystemTime::now(),
-        &Default::default(),
-    );
-    let aliases: Vec<&str> = scans.iter().map(|(alias, _)| alias.as_str()).collect();
-    assert_eq!(
-        aliases,
-        vec!["alpha", "bravo", "charlie"],
-        "sorted by alias"
-    );
-    assert!(scans[0].1.rows.is_empty(), "alpha has no linked worktree");
-    assert!(
-        scans[1].1.rows.is_empty(),
-        "a missing path scans to nothing"
-    );
-    assert!(scans[1].1.worktreeless.is_empty());
-    assert_eq!(
-        scans[2].1.rows.len(),
-        1,
-        "charlie's agent row is unaffected"
-    );
+    let answers = answers_of(&projects, &NoProcessProbe, &Default::default());
+    let places = answers
+        .iter()
+        .map(|(alias, root, _)| (alias.clone(), root.clone()));
+    assert_eq!(places.collect::<Vec<_>>(), projects);
+    let [(_, _, charlie), (_, _, bravo), (_, _, alpha)] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(charlie.rows.len(), 1, "charlie's agent row is unaffected");
+    assert!(bravo.rows.is_empty(), "a missing path scans to nothing");
+    assert!(bravo.worktreeless.is_empty());
+    assert!(alpha.rows.is_empty(), "alpha has no linked worktree");
+}
+
+#[test]
+fn an_answer_comes_before_the_next_project_is_scanned() {
+    let Some((_tmp, plain)) = plain_repo() else {
+        return;
+    };
+    let projects = ["a", "b", "c"].map(|alias| (alias.to_string(), plain.clone()));
+    let position = AtomicUsize::new(0);
+    let mut seen = Vec::new();
+    let now = SystemTime::now();
+    scan_projects_guarded(&projects, &NoProcessProbe, now, &position, |_, _, _| {
+        seen.push(position.load(Ordering::Relaxed));
+    });
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+/// Panics as long as the scan is at its first project.
+struct PanicsAtTheFirst<'a>(&'a AtomicUsize);
+
+impl PanicsAtTheFirst<'_> {
+    fn check(&self) {
+        assert_ne!(self.0.load(Ordering::Relaxed), 1, "the probe fails here");
+    }
+}
+
+impl ProcessProbe for PanicsAtTheFirst<'_> {
+    fn observe(&self, _pid: u32) -> PidObservation {
+        self.check();
+        PidObservation::Unknown
+    }
+
+    fn codex_cwds(&self) -> Option<&[PathBuf]> {
+        self.check();
+        None
+    }
+}
+
+#[test]
+fn a_panic_in_one_project_costs_only_its_own_answer() {
+    let (Some((_tmp_a, first)), Some((_tmp_b, second))) = (agents_fixture(), agents_fixture())
+    else {
+        return;
+    };
+    let projects = [("first".to_string(), first), ("second".to_string(), second)];
+    let position = AtomicUsize::new(0);
+    let answers = answers_of(&projects, &PanicsAtTheFirst(&position), &position);
+    let [(first, _, lost), (second, _, kept)] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    assert_eq!((first.as_str(), second.as_str()), ("first", "second"));
+    assert_eq!(*lost, ProjectAgents::default());
+    assert_eq!(kept.rows.len(), 1);
 }
 
 /// Notes where the scan says it is, each time a row asks about processes.
@@ -706,7 +762,7 @@ fn scan_line_position_is_the_project_being_scanned() {
     let plain = ("plain".to_string(), plain);
     for (projects, want) in [([plain.clone(), agent.clone()], 2), ([agent, plain], 1)] {
         let probe = PositionProbe::default();
-        scan_projects_guarded(&projects, &probe, SystemTime::now(), &probe.position);
+        answers_of(&projects, &probe, &probe.position);
         let seen = probe.seen.borrow();
         assert!(!seen.is_empty(), "the agent row asks the probe");
         assert!(seen.iter().all(|at| *at == want), "{want}: {seen:?}");

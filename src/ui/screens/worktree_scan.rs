@@ -23,9 +23,10 @@ use std::time::{Duration, SystemTime};
 ///
 /// At most one scan runs: while [`Self::is_running`] says so none is started, so a slow
 /// scan (a cold page cache, a fleet of worktrees) cannot stack up behind itself. It begins
-/// on the `Action::Tick` path **with** the start of its thread and ends in the
-/// `AgentsScanned` handler, whatever that holds. The thread always sends a result, an empty
-/// one after a panic, so a scan cannot stay running.
+/// **with** the start of its thread (`App::start_agents_scan`) and ends with
+/// `Action::AgentsScanEnded`, which the thread always sends, also after a panic, so a scan
+/// cannot stay running. The end marks no project as answered: each one does that with a
+/// result of its own.
 #[derive(Debug, Default)]
 pub struct AgentsScans {
     running: Option<RunningScan>,
@@ -52,9 +53,9 @@ impl AgentsScans {
         self.running = Some(RunningScan { projects, position });
     }
 
-    /// The running scan has ended. Returns the projects it covered.
-    pub(crate) fn finish(&mut self) -> Vec<(String, PathBuf)> {
-        self.running.take().map_or_else(Vec::new, |s| s.projects)
+    /// The running scan has ended.
+    pub(crate) fn finish(&mut self) {
+        self.running = None;
     }
 
     /// A scan has answered for `alias`. Returns whether it is the first one.
@@ -83,8 +84,8 @@ pub(crate) enum ScanStep {
     Waiting,
     /// The scan is at this project.
     ThisProject,
-    /// The scan is at another project, before this one's turn or after it: the results of
-    /// all projects arrive together.
+    /// The scan is at another project, before this one's turn or with its answer on the
+    /// way.
     OtherProject { position: usize, total: usize },
 }
 

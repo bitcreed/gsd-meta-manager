@@ -177,26 +177,26 @@ pub enum Action {
         launcher_markers:
             std::collections::HashMap<String, crate::ui::screens::driver_run::LauncherMarker>,
     },
-    /// One running-agents scan completed (AGENT-05, D-C01).
+    /// The running-agents scan answered for one project; it goes on with the next one.
     ///
-    /// The payload is the **whole** scan over the registered projects, not a
-    /// delta, because the scan is authoritative: a project whose agents all
-    /// ended, or which was unregistered between two scans, is expressed by its
-    /// absence and by nothing else. The handler replaces
-    /// `AppContext.agent_views` rather than merging into it for exactly that
-    /// reason — the rule [`Action::LauncherMarkersRescanned`] follows.
+    /// The answer is authoritative for its own project and says nothing about any other:
+    /// a project whose agents all ended answers with nothing, and one the scan has not
+    /// reached keeps its entry in `AppContext.agent_views`.
     ///
-    /// Every field of every `ProjectAgents` is plain data — paths, counts,
-    /// strings and times — never a file handle, a child process or a join
-    /// handle, so `Action` stays `Clone` (D-20). The scan is read-only, so
-    /// there is no handle to leak in the first place.
+    /// `root` is the folder that was scanned. The alias can have been removed or given
+    /// another path since.
     ///
-    /// No `Box`: a `Vec` is a fixed 24 bytes whatever it holds, so this variant
-    /// is far below the `clippy::large_enum_variant` threshold (RESEARCH §8.3
-    /// measured it firing on a ~200-byte difference between variants).
+    /// Every field of `ProjectAgents` is plain data (paths, counts, strings and times),
+    /// never a file handle, a child process or a join handle, so `Action` stays `Clone`.
+    /// Boxed, so that the enum stays small.
     AgentsScanned {
-        per_project: Vec<(String, crate::agents::ProjectAgents)>,
+        alias: String,
+        root: std::path::PathBuf,
+        agents: Box<crate::agents::ProjectAgents>,
     },
+    /// The running-agents scan has ended. It comes after the scan's last answer, always,
+    /// also after a panic: only this lets the next scan start.
+    AgentsScanEnded,
     /// The project's launcher runs were listed off the render thread (30-01, D-13).
     ///
     /// The whole result, **replaced and never merged** into
@@ -609,6 +609,7 @@ impl Action {
             Self::ArchiveLoaded { .. } => "ArchiveLoaded",
             Self::LauncherMarkersRescanned { .. } => "LauncherMarkersRescanned",
             Self::AgentsScanned { .. } => "AgentsScanned",
+            Self::AgentsScanEnded => "AgentsScanEnded",
             Self::LauncherRunsRefreshed { .. } => "LauncherRunsRefreshed",
             Self::LauncherRunRefreshed { .. } => "LauncherRunRefreshed",
             Self::LauncherMarkerScanned { .. } => "LauncherMarkerScanned",

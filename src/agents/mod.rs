@@ -678,20 +678,19 @@ pub fn scan_project_with_probe(
     }
 }
 
-/// Scan every registered project with the registered adapters, one project's
-/// failure never costing another project its rows (D-A03).
+/// Scan `projects` in the order given with the registered adapters and hand each
+/// result to `answer`, with the project's alias and path, before the next project is
+/// scanned. Every project gets exactly one answer.
 ///
 /// [`registered_adapters`](adapters::registered_adapters) is called once per
 /// call. Each project is scanned inside `catch_unwind`: a panic yields
 /// [`ProjectAgents::default()`] for that alias plus a `tracing::warn!` naming
-/// the alias only. The result is sorted by alias, so two scans of the same
-/// state compare equal.
+/// the alias only.
 ///
-/// **What the unwinding guard does and does not buy (Pitfall 6).** It keeps
-/// the scan — and therefore its caller's in-flight flag, which is cleared only
-/// when a result arrives — alive through a panicking adapter. The screen is safe
-/// too: the TUI's panic hook (`tui.rs`) only logs a panic outside the UI thread and
-/// leaves the terminal alone. But a caught panic costs the project all its rows, so
+/// **What the unwinding guard does and does not buy.** It keeps the scan going for the
+/// projects after a panicking one. The screen is safe too: the TUI's panic hook
+/// (`tui.rs`) only logs a panic outside the UI thread and leaves the terminal alone.
+/// But a caught panic costs the project all its rows of this scan, so
 /// adapters report failure as data, with no `unwrap` on external input, and this
 /// guard is defense in depth, not a license.
 ///
@@ -710,29 +709,24 @@ pub fn scan_projects_guarded(
     probe: &dyn ProcessProbe,
     now: SystemTime,
     position: &AtomicUsize,
-) -> Vec<(String, ProjectAgents)> {
+    mut answer: impl FnMut(&str, &Path, ProjectAgents),
+) {
     let adapters = catch_unwind(adapters::registered_adapters).unwrap_or_else(|_| {
         tracing::warn!("constructing the agent adapters panicked; scanning with none");
         Vec::new()
     });
-    let mut scans: Vec<(String, ProjectAgents)> = projects
-        .iter()
-        .enumerate()
-        .map(|(index, (alias, path))| {
-            // `Relaxed`: the number is only shown, nothing else is read by it.
-            position.store(index + 1, Ordering::Relaxed);
-            let scan = catch_unwind(AssertUnwindSafe(|| {
-                scan_project_with_probe(path, &adapters, probe, now)
-            }))
-            .unwrap_or_else(|_| {
-                    tracing::warn!(alias = %alias, "agent scan panicked; this project reports no agents this scan");
-                    ProjectAgents::default()
-                });
-            (alias.clone(), scan)
-        })
-        .collect();
-    scans.sort_by(|a, b| a.0.cmp(&b.0));
-    scans
+    for (index, (alias, path)) in projects.iter().enumerate() {
+        // `Relaxed`: the number is only shown, nothing else is read by it.
+        position.store(index + 1, Ordering::Relaxed);
+        let scan = catch_unwind(AssertUnwindSafe(|| {
+            scan_project_with_probe(path, &adapters, probe, now)
+        }));
+        let agents = scan.unwrap_or_else(|_| {
+            tracing::warn!(alias = %alias, "agent scan panicked; this project reports no agents this scan");
+            ProjectAgents::default()
+        });
+        answer(alias, path, agents);
+    }
 }
 
 #[cfg(test)]
