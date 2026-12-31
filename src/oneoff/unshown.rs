@@ -210,7 +210,7 @@ pub(super) fn refuse_lfs_objects(project: &Path, clone: &Path) -> Result<(), Str
 }
 
 /// The place below `lfs/objects` of the object that the LFS pointer `text` names.
-fn object_of(text: &str) -> Option<String> {
+pub(super) fn object_of(text: &str) -> Option<String> {
     const VERSIONS: [&str; 2] = [
         "version https://git-lfs.github.com/spec/v1",
         "version https://hawser.github.com/spec/v1",
@@ -225,7 +225,7 @@ fn object_of(text: &str) -> Option<String> {
 // ---------------------------------------------------------- contents of tracked files
 
 /// The largest file that is read as an LFS pointer.
-const MAX_POINTER: u64 = 1024;
+pub(super) const MAX_POINTER: u64 = 1024;
 
 /// How many files one git call is asked about.
 const FILES_PER_CALL: usize = 200;
@@ -408,7 +408,7 @@ mod tests {
     use super::*;
     use crate::oneoff::land::{merge, LandOptions};
     use crate::oneoff::removal::stops;
-    use crate::oneoff::testing::{add_with_lfs, commit, commit_gitlink, git, put, World, RUN};
+    use crate::oneoff::testing::{commit, commit_gitlink, git, put, World, RUN};
     use crate::oneoff::BRANCH_PREFIX;
 
     fn land(world: &World) -> String {
@@ -546,52 +546,31 @@ mod tests {
     }
     // -------------------------------------------------------------------- LFS objects
 
-    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`. Its checkout
-    /// writes the pointers: a git-lfs that the host has set up would fail the landing for an
-    /// object that the project lacks.
-    fn lfs_world() -> World {
-        let world = World::new();
-        // An empty `process` turns the host's `smudge` and `clean` off as well.
-        for (key, value) in [("process", ""), ("required", "false")] {
-            let key = format!("filter.lfs.{key}");
-            git(&world.project, &["config", &key, value]);
-        }
-        commit(&world.project, ".gitattributes", "*.bin filter=lfs -text\n");
-        git(&world.project, &["branch", "elsewhere"]);
-        world
-    }
-
-    /// The clone of a finished run with one image in LFS, and where its object is.
-    fn with_an_image(world: &World) -> (PathBuf, String) {
-        let work = world.dead_run(RUN);
-        let object = add_with_lfs(&work, &work.join(".git"), "img.bin", "an image\n");
-        git(&work, &["commit", "-qm", "image"]);
-        world.finish(RUN);
-        assert_eq!(git(&work, &["status", "--porcelain"]), "");
-        (work, object)
-    }
-
     #[test]
-    fn an_lfs_object_the_project_lacks_keeps_the_clone() {
+    fn an_lfs_object_the_landing_brought_lets_the_clone_go() {
         for elsewhere in [false, true] {
-            let world = lfs_world();
-            let (work, object) = with_an_image(&world);
+            let world = World::with_lfs();
+            let (work, object) = world.run_with_an_image();
             if elsewhere {
                 git(&world.project, &["switch", "-q", "elsewhere"]);
             }
             let said = land(&world);
-            assert!(work.is_dir(), "gone: {said}");
-            let id = object.rsplit('/').next().unwrap();
-            let reason = format!("1 LFS object(s) are not in the project: {id}");
-            assert!(said.contains(&reason), "{said}");
-            assert_eq!(fs::read(work.join("img.bin")).unwrap(), b"an image\n");
+            if elsewhere {
+                assert!(work.is_dir(), "gone: {said}");
+                let id = object.rsplit('/').next().unwrap();
+                let reason = format!("1 LFS object(s) are not in the project: {id}");
+                assert!(said.contains(&reason), "{said}");
+                assert_eq!(fs::read(work.join("img.bin")).unwrap(), b"an image\n");
+            } else {
+                assert!(!work.exists(), "{said}");
+            }
         }
     }
 
     #[test]
     fn an_lfs_object_the_project_has_lets_the_clone_go_unless_its_bytes_differ() {
-        let world = lfs_world();
-        let (work, object) = with_an_image(&world);
+        let world = World::with_lfs();
+        let (work, object) = world.run_with_an_image();
         let stored = format!(".git/lfs/objects/{object}");
         put(&world.project, &stored, "an imagE\n");
         let said = land(&world);
@@ -603,21 +582,20 @@ mod tests {
     }
 
     #[test]
-    fn an_lfs_object_whose_file_was_removed_again_keeps_the_clone() {
-        let world = lfs_world();
-        let (work, _) = with_an_image(&world);
+    fn an_lfs_object_whose_file_was_removed_again_lets_the_clone_go() {
+        let world = World::with_lfs();
+        let (work, _) = world.run_with_an_image();
         git(&work, &["rm", "-q", "img.bin"]);
         git(&work, &["commit", "-qm", "without it"]);
         world.finish(RUN);
         let said = land(&world);
-        assert!(work.is_dir(), "gone: {said}");
-        assert!(said.contains("1 LFS object(s) are not in"), "{said}");
+        assert!(!work.exists(), "{said}");
     }
 
     #[test]
     fn a_file_of_an_lfs_object_that_neither_has_keeps_the_clone() {
-        let world = lfs_world();
-        let (work, _) = with_an_image(&world);
+        let world = World::with_lfs();
+        let (work, _) = world.run_with_an_image();
         fs::remove_dir_all(work.join(".git/lfs")).unwrap();
         let said = land(&world);
         assert!(work.is_dir(), "gone: {said}");

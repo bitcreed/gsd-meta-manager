@@ -1,0 +1,1116 @@
+//! The LFS objects of landed commits on their way from a run's clone into the project.
+//!
+//! git stores a small text, the pointer, for a file that is kept in LFS. The content lies in
+//! `lfs/objects` of the git directory, and no fetch brings it along. Without it the owner's
+//! git-lfs cannot write such a file into his checkout, and the landing fails.
+//!
+//! An agent wrote the clone, so nothing in it is trusted. Only the pointers in the landed
+//! commits say which objects are looked for. They are read in the project, and neither a git in
+//! the clone nor git-lfs is started. An object is a regular file, reached without a link, and
+//! its size and sha256 are checked while it is copied. In the project nothing is replaced and
+//! nothing is written behind a link.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::File;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{
+    fsync, linkat, mkdirat, open, openat, renameat_with, unlinkat, AtFlags, Dir, Mode, OFlags,
+    RenameFlags,
+};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+
+use crate::launcher::push;
+
+use super::cancel::StopKind;
+use super::hooks::own_project;
+use super::land::DIFF_BUDGET;
+use super::merge::clean_text;
+use super::removal::{may_ask_git, step};
+use super::unshown::{object_of, MAX_POINTER};
+
+/// Asked again and again while objects are copied: how the user wants the landing to end.
+type Stop<'a> = &'a dyn Fn() -> Option<StopKind>;
+
+/// How many objects a message names.
+const NAMED: usize = 3;
+
+/// The folders to the LFS objects, below a git directory.
+const OBJECTS: [&str; 2] = ["lfs", "objects"];
+
+/// An LFS object that a landed commit names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pointer {
+    /// Its sha256, as 64 hexadecimal digits.
+    id: String,
+    size: u64,
+    /// A file it is the content of.
+    file: String,
+}
+
+impl Pointer {
+    /// What the blob `bytes` of `file` says, when it is a pointer with a size.
+    fn read(bytes: &[u8], file: &str) -> Option<Pointer> {
+        if bytes.len() as u64 > MAX_POINTER {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let place = object_of(text)?;
+        let size = text.lines().find_map(|line| line.strip_prefix("size "))?;
+        let is_decimal = size.bytes().all(|b| b.is_ascii_digit());
+        Some(Pointer {
+            id: place.rsplit('/').next()?.to_owned(),
+            size: size.parse().ok().filter(|_| is_decimal)?,
+            file: file.to_owned(),
+        })
+    }
+
+    /// The two folders below `lfs/objects` it lies in.
+    fn folders(&self) -> [&str; 2] {
+        [&self.id[..2], &self.id[2..4]]
+    }
+}
+
+/// Why an object was not put into the project.
+#[derive(Debug)]
+enum Not {
+    Put(String),
+    Stopped(StopKind),
+}
+
+impl From<String> for Not {
+    fn from(why: String) -> Not {
+        Not::Put(why)
+    }
+}
+
+/// Put the LFS objects that the commits from `tip` to `new` point to, that the project lacks
+/// and that one of the clones `sources` has, into the project's LFS objects. All commits count,
+/// also when a later one takes the file away again: a clone goes only once the project has its
+/// objects.
+///
+/// Returns what to say about objects that could not be put there; that is no reason not to
+/// land. The error is the user's wish to stop. What is there by then is whole and stays.
+///
+/// Without objects in the clones no git is started.
+pub(super) fn carry(
+    project: &Path,
+    sources: &[PathBuf],
+    tip: &str,
+    new: &str,
+    stop: Stop<'_>,
+) -> Result<Vec<String>, StopKind> {
+    let sources: Vec<&PathBuf> = sources.iter().filter(|clone| may_have(clone)).collect();
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let not_looked_at = |why: String| {
+        let why = clean_text(&why, 300);
+        vec![format!(
+            "the landed commits' LFS objects were not looked at: {why}"
+        )]
+    };
+    let pointers = match pointers_of_commits(project, tip, new) {
+        Ok(pointers) if pointers.is_empty() => return Ok(Vec::new()),
+        Ok(pointers) => pointers,
+        Err(why) => return Ok(not_looked_at(why)),
+    };
+    let common = match own_project(project) {
+        Ok(own) => own.common_dir,
+        Err(why) => return Ok(not_looked_at(why)),
+    };
+    let mut not_put = Vec::new();
+    for pointer in &pointers {
+        match bring(project, &common, &sources, pointer, stop) {
+            Ok(()) => {}
+            Err(Not::Put(why)) => not_put.push((pointer, why)),
+            Err(Not::Stopped(kind)) => return Err(kind),
+        }
+    }
+    Ok(lines_of(&not_put))
+}
+
+/// The lines for the objects that were not put into the project.
+fn lines_of(not_put: &[(&Pointer, String)]) -> Vec<String> {
+    let line = |(pointer, why): &(&Pointer, String)| {
+        format!(
+            "LFS object {} ({}) was not put into the project: {}",
+            pointer.id,
+            clean_text(&pointer.file, 100),
+            clean_text(why, 300)
+        )
+    };
+    let mut lines: Vec<String> = not_put.iter().take(NAMED).map(line).collect();
+    if not_put.len() > NAMED {
+        let more = not_put.len() - NAMED;
+        lines.push(format!(
+            "{more} more LFS object(s) were not put into the project"
+        ));
+    }
+    lines
+}
+
+// ------------------------------------------------------------- the pointers of the commits
+
+/// The LFS objects that files name which the commits from `tip` to `new` add or change. The
+/// project has the commits.
+fn pointers_of_commits(project: &Path, tip: &str, new: &str) -> Result<Vec<Pointer>, String> {
+    let above = format!("^{tip}");
+    let args = [
+        // Against each parent of a merge.
+        "-c",
+        "log.diffMerges=separate",
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "-m",
+        "--root",
+        "--raw",
+        "--no-abbrev",
+        // A renamed file so has its blob as an added one.
+        "--no-renames",
+        "--no-show-signature",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--format=",
+        new,
+        &above,
+    ];
+    let mut full: Vec<OsString> = vec!["-C".into(), project.into()];
+    full.extend(args.iter().map(OsString::from));
+    pointers_in(project, git_listing("log", full, None)?)
+}
+
+/// The pointers among the new blobs of `changes`, a listing in the `--raw` format of git.
+fn pointers_in(project: &Path, changes: File) -> Result<Vec<Pointer>, String> {
+    let blobs = new_blobs(BufReader::new(changes))?;
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sizes = cat_file(project, "--batch-check", blobs.iter().map(|(id, _)| id))?;
+    let mut small = Vec::new();
+    let mut sizes = BufReader::new(sizes).lines();
+    for (id, file) in &blobs {
+        let said = sizes.next().transpose().map_err(unreadable)?;
+        let size = said.as_deref().and_then(|line| size_of_blob(line, id));
+        let size = size.ok_or_else(|| format!("git did not find the file {file}, blob {id}"))?;
+        if size <= MAX_POINTER {
+            small.push((id, file, size));
+        }
+    }
+    if small.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let contents = cat_file(project, "--batch", small.iter().map(|(id, ..)| *id))?;
+    let mut contents = BufReader::new(contents);
+    let mut seen = HashSet::new();
+    let mut pointers = Vec::new();
+    for (id, file, size) in small {
+        let mut header = String::new();
+        contents.read_line(&mut header).map_err(unreadable)?;
+        // The content and a line end.
+        let mut bytes = vec![
+            0;
+            usize::try_from(size)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+        ];
+        let is_whole = size_of_blob(header.trim_end(), id) == Some(size)
+            && contents.read_exact(&mut bytes).is_ok()
+            && bytes.pop() == Some(b'\n');
+        if !is_whole {
+            return Err(format!("git did not return the file {file}, blob {id}"));
+        }
+        pointers.extend(Pointer::read(&bytes, file).filter(|p| seen.insert(p.id.clone())));
+    }
+    Ok(pointers)
+}
+
+/// Each new blob of a regular file in a `--raw` listing once, with the name of the file. A line
+/// is `:<mode> <mode> <id> <id> <letter><TAB><path>`, the new side second.
+fn new_blobs(changes: impl BufRead) -> Result<Vec<(String, String)>, String> {
+    let mut seen = HashSet::new();
+    let mut blobs = Vec::new();
+    for line in changes.split(b'\n') {
+        let line = line.map_err(unreadable)?;
+        if line.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line);
+        let parsed = line.strip_prefix(':').and_then(|line| {
+            let (facts, file) = line.split_once('\t')?;
+            let facts: Vec<&str> = facts.split(' ').collect();
+            let [_, mode, _, id, _] = facts[..] else {
+                return None;
+            };
+            push::is_hex_sha(id).then_some((mode, id, file))
+        });
+        let Some((mode, id, file)) = parsed else {
+            return Err("git listed the changed files in an unknown form".to_owned());
+        };
+        if mode.starts_with("100") && seen.insert(id.to_owned()) {
+            blobs.push((id.to_owned(), file.to_owned()));
+        }
+    }
+    Ok(blobs)
+}
+
+/// The size in `line`, what `cat-file` says about the blob `id`.
+fn size_of_blob(line: &str, id: &str) -> Option<u64> {
+    let size = line.strip_prefix(id)?.strip_prefix(" blob ")?;
+    size.parse().ok()
+}
+
+/// `git cat-file <how>` in the project for `ids`.
+fn cat_file<'a>(
+    project: &Path,
+    how: &str,
+    ids: impl Iterator<Item = &'a String>,
+) -> Result<File, String> {
+    let list = || -> io::Result<File> {
+        let mut list = tempfile::tempfile()?;
+        let mut text = String::new();
+        ids.for_each(|id| text.extend([id, "\n"]));
+        list.write_all(text.as_bytes())?;
+        list.rewind()?;
+        Ok(list)
+    };
+    let list = list().map_err(|e| format!("could not write a list for git: {e}"))?;
+    let args = vec!["-C".into(), project.into(), "cat-file".into(), how.into()];
+    git_listing("cat-file", args, Some(list))
+}
+
+/// What the git `command` with `args` prints.
+fn git_listing(command: &str, args: Vec<OsString>, input: Option<File>) -> Result<File, String> {
+    may_ask_git(command)?;
+    let made = tempfile::tempfile().and_then(|out| Ok((out.try_clone()?, out)));
+    let (sink, mut out) = made.map_err(|e| format!("could not make a temporary file: {e}"))?;
+    let run = match input {
+        Some(input) => push::git_from_file(args, input, sink, DIFF_BUDGET),
+        None => push::git_to_file(args, sink, DIFF_BUDGET),
+    };
+    if !run.success {
+        let why = push::redact_urls(&run.last_error);
+        return Err(format!("git {command} failed: {why}"));
+    }
+    out.rewind().map_err(unreadable)?;
+    Ok(out)
+}
+
+fn unreadable(e: io::Error) -> String {
+    format!("could not read what git listed: {e}")
+}
+
+// -------------------------------------------------------------------------- folders and files
+
+/// Read a folder, which is not a link.
+const FOLDER: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// What a folder that is not there means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Absent {
+    Make,
+    Tell,
+}
+
+/// Open the folder `names` below `root` one name after the other, each relative to the one
+/// before, so that no link is followed, also not one that is put there meanwhile. `None` when
+/// one is not there.
+fn folder(root: &Path, names: &[&str], absent: Absent) -> Result<Option<OwnedFd>, String> {
+    let said = |shown: &str, e: Errno| {
+        if [Errno::NOTDIR, Errno::LOOP].contains(&e) {
+            format!("{shown} is a link or no folder")
+        } else {
+            format!("could not open {shown}: {}", io::Error::from(e))
+        }
+    };
+    let mut shown = root.display().to_string();
+    let mut at = match open(root, FOLDER, Mode::empty()) {
+        Ok(at) => at,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(said(&shown, e)),
+    };
+    for name in names {
+        shown = format!("{shown}/{name}");
+        let mut opened = openat(&at, *name, FOLDER, Mode::empty());
+        if absent == Absent::Make && opened.as_ref().is_err_and(|e| *e == Errno::NOENT) {
+            match mkdirat(&at, *name, Mode::from_raw_mode(0o777)) {
+                Ok(()) => synced(&at).map_err(|e| said(&shown, e))?,
+                Err(Errno::EXIST) => {}
+                Err(e) => {
+                    let e = io::Error::from(e);
+                    return Err(format!("could not make {shown}: {e}"));
+                }
+            }
+            opened = openat(&at, *name, FOLDER, Mode::empty());
+        }
+        at = match opened {
+            Ok(next) => next,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(said(&shown, e)),
+        };
+    }
+    Ok(Some(at))
+}
+
+/// Bring the entries of `folder` to the disk, where its file system can do that.
+fn synced(folder: &OwnedFd) -> Result<(), Errno> {
+    match fsync(folder) {
+        Err(e) if ![Errno::INVAL, Errno::NOTSUP].contains(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The regular file `name` in `at`, with its size. `None` when nothing is there. Neither a link
+/// is followed nor another end of a pipe waited for.
+fn regular_file(at: &OwnedFd, name: &str) -> Result<Option<(File, u64)>, String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(at, name, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => return Err("it is a link".to_owned()),
+        Err(e) => return Err(format!("could not open it: {}", io::Error::from(e))),
+    };
+    let meta = file.metadata();
+    let meta = meta.map_err(|e| format!("could not look at it: {e}"))?;
+    if !meta.is_file() {
+        return Err("it is not a regular file".to_owned());
+    }
+    Ok(Some((file, meta.len())))
+}
+
+/// Whether the clone at `clone` has LFS objects. Whatever cannot be looked at counts: the
+/// message about each object then says why.
+fn may_have(clone: &Path) -> bool {
+    let objects = [".git", OBJECTS[0], OBJECTS[1]];
+    let entries = match folder(clone, &objects, Absent::Tell) {
+        Ok(Some(objects)) => Dir::new(objects),
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let is_own = |name: &[u8]| name == b"." || name == b"..";
+    entries.map_or(true, |mut entries| {
+        entries.any(|entry| entry.map_or(true, |entry| !is_own(entry.file_name().to_bytes())))
+    })
+}
+
+// ------------------------------------------------------------------------------ one object
+
+/// See to it that the project, whose common git directory is `common`, has the object of
+/// `pointer`. `Ok` also when nobody has it: git-lfs may fetch it from the remote.
+fn bring(
+    project: &Path,
+    common: &Path,
+    sources: &[&PathBuf],
+    pointer: &Pointer,
+    stop: Stop<'_>,
+) -> Result<(), Not> {
+    let [two, four] = pointer.folders();
+    if let Some(at) = folder(common, &[OBJECTS[0], OBJECTS[1], two, four], Absent::Tell)? {
+        if is_there(&at, pointer, stop)? {
+            return Ok(());
+        }
+    }
+    let mut first_reason = None;
+    for source in sources {
+        let folders = [".git", OBJECTS[0], OBJECTS[1], two, four];
+        let found = folder(source, &folders, Absent::Tell).and_then(|at| match at {
+            Some(at) => regular_file(&at, &pointer.id)
+                .map_err(|why| format!("in {}: {why}", source.display())),
+            None => Ok(None),
+        });
+        let put = match found {
+            Ok(None) => continue,
+            Ok(Some((file, size))) if size == pointer.size => {
+                // An entry that leads elsewhere may have come since the last answer.
+                let own = own_project(project)?;
+                put(&own.common_dir, pointer, &file, stop)
+            }
+            Ok(Some((_, size))) => Err(Not::Put(wrong_size(size, pointer))),
+            Err(why) => Err(Not::Put(why)),
+        };
+        match put {
+            Err(Not::Put(why)) => _ = first_reason.get_or_insert(why),
+            done => return done,
+        }
+    }
+    first_reason.map_or(Ok(()), |why| Err(Not::Put(why)))
+}
+
+fn wrong_size(found: u64, pointer: &Pointer) -> String {
+    let named = pointer.size;
+    format!("the clone's file has {found} byte(s), and the pointer says {named}")
+}
+
+/// Whether the object is in the folder `at` of the project. One with other bytes is an error: it
+/// is the owner's, and stays as it is.
+fn is_there(at: &OwnedFd, pointer: &Pointer, stop: Stop<'_>) -> Result<bool, Not> {
+    let in_the_way = |why| format!("something else is at its place there: {why}");
+    let Some((file, size)) = regular_file(at, &pointer.id).map_err(in_the_way)? else {
+        return Ok(false);
+    };
+    let (read, id) = read_whole(&file, size, None, stop)?;
+    if (read, id.as_str()) == (size, &pointer.id) {
+        return Ok(true);
+    }
+    let why = "a file with other bytes is at its place there, and was left alone";
+    Err(Not::Put(why.to_owned()))
+}
+
+/// Read `from`, up to one block more than `size` bytes, and write what was read `to` another
+/// file. Returns how much that was, and its sha256.
+fn read_whole(
+    mut from: &File,
+    size: u64,
+    mut to: Option<&File>,
+    stop: Stop<'_>,
+) -> Result<(u64, String), Not> {
+    const BLOCK: usize = 1024 * 1024;
+    let mut hash = Sha256::new();
+    let mut block = vec![0; BLOCK];
+    let mut read = 0;
+    while read <= size {
+        if let Some(kind) = stop() {
+            return Err(Not::Stopped(kind));
+        }
+        let more = match from.read(&mut block) {
+            Ok(0) => break,
+            Ok(more) => more,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Not::Put(format!("could not read it: {e}"))),
+        };
+        read += more as u64;
+        hash.update(&block[..more]);
+        if let Some(to) = to.as_mut().filter(|_| read <= size) {
+            let written = to.write_all(&block[..more]);
+            written.map_err(|e| format!("could not write it: {e}"))?;
+        }
+    }
+    let id = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((read, id))
+}
+
+/// Copy the object of `pointer` from the clone's file `from` to its place in `common`, the
+/// project's common git directory.
+///
+/// The bytes are proved in a temporary file, which then gets the name of the object. It lies
+/// where git-lfs keeps its own ones, under such a name, so git-lfs clears away what a killed
+/// landing leaves there.
+fn put(common: &Path, pointer: &Pointer, from: &File, stop: Stop<'_>) -> Result<(), Not> {
+    let made = |names: &[&str]| {
+        let gone = || format!("{} is gone", common.display());
+        folder(common, names, Absent::Make)?.ok_or_else(gone)
+    };
+    let temporary = made(&[OBJECTS[0], "tmp"])?;
+    let random = RandomState::new().build_hasher().finish();
+    let name = format!("{}-{random:016x}", pointer.id);
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = openat(&temporary, &name, flags, Mode::from_raw_mode(0o666));
+    let file = file.map_err(|e| {
+        let e = io::Error::from(e);
+        format!("could not make a temporary file: {e}")
+    })?;
+    let placed = || -> Result<Placed, Not> {
+        let file = File::from(file);
+        let (read, id) = read_whole(from, pointer.size, Some(&file), stop)?;
+        if read != pointer.size {
+            return Err(Not::Put(wrong_size(read, pointer)));
+        }
+        if id != pointer.id {
+            return Err(Not::Put("the clone's file has other bytes".to_owned()));
+        }
+        let synced = file.sync_all();
+        synced.map_err(|e| format!("could not write it to the disk: {e}"))?;
+        let [two, four] = pointer.folders();
+        let at = made(&[OBJECTS[0], OBJECTS[1], two, four])?;
+        step("put an LFS object into the project");
+        give_name(&temporary, &name, &at, pointer, stop)
+    };
+    let placed = placed();
+    if !matches!(placed, Ok(Placed::Renamed)) {
+        if let Err(e) = unlinkat(&temporary, &name, AtFlags::empty()) {
+            let why = match placed {
+                Err(Not::Put(why)) => why,
+                Err(stopped) => return Err(stopped),
+                Ok(_) => "it is there".to_owned(),
+            };
+            let e = io::Error::from(e);
+            let left =
+                format!("{why}; the temporary file lfs/tmp/{name} could not be deleted: {e}");
+            return Err(Not::Put(left));
+        }
+    }
+    placed.map(drop)
+}
+
+/// How an object came to its name.
+enum Placed {
+    Renamed,
+    /// The temporary file still has its own name.
+    Otherwise,
+}
+
+/// Give the file `name` in `temporary` the name of the object in the folder `at`, unless
+/// something has that name. An object that is there by now is as good.
+fn give_name(
+    temporary: &OwnedFd,
+    name: &str,
+    at: &OwnedFd,
+    pointer: &Pointer,
+    stop: Stop<'_>,
+) -> Result<Placed, Not> {
+    let id = pointer.id.as_str();
+    let mut placed = Placed::Renamed;
+    let mut named = renameat_with(temporary, name, at, id, RenameFlags::NOREPLACE);
+    // Not every file system can rename without replacing. A link never replaces.
+    let cannot = [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
+    if named.is_err_and(|e| cannot.contains(&e)) {
+        placed = Placed::Otherwise;
+        named = linkat(temporary, name, at, id, AtFlags::empty());
+    }
+    match named {
+        Ok(()) => {}
+        Err(Errno::EXIST) if is_there(at, pointer, stop)? => return Ok(Placed::Otherwise),
+        Err(e) => {
+            let e = io::Error::from(e);
+            return Err(Not::Put(format!("could not give it its name: {e}")));
+        }
+    }
+    if let Err(e) = synced(at) {
+        // The clone may go once the object is here, so it has to be on the disk.
+        let _ = unlinkat(at, id, AtFlags::empty());
+        let e = io::Error::from(e);
+        return Err(Not::Put(format!(
+            "could not write its name to the disk: {e}"
+        )));
+    }
+    Ok(placed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::launcher::process::run_bounded;
+    use crate::oneoff::land::{merge, LandOptions};
+    use crate::oneoff::removal::stops;
+    use crate::oneoff::testing::{add_with_lfs, commit, git, put as write, World, RUN};
+
+    const PUT: &str = "put an LFS object into the project";
+
+    fn pointer_to(bytes: &[u8]) -> Pointer {
+        let sum = Sha256::digest(bytes);
+        Pointer {
+            id: sum.iter().map(|b| format!("{b:02x}")).collect(),
+            size: bytes.len() as u64,
+            file: "img.bin".to_owned(),
+        }
+    }
+
+    // ------------------------------------------------------------------------- the copy
+
+    /// A project, and a folder that stands in for a clone and has the object of `pointer`.
+    struct Bench {
+        world: World,
+        clone: PathBuf,
+        pointer: Pointer,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            Bench::with(b"an image\n")
+        }
+
+        fn with(bytes: &[u8]) -> Bench {
+            let world = World::new();
+            let clone = world.root.path().join("clone");
+            let bench = Bench {
+                clone,
+                pointer: pointer_to(bytes),
+                world,
+            };
+            bench.put_in(&bench.source(), bytes);
+            bench
+        }
+
+        /// The place of the object below `git_dir`.
+        fn place(&self, git_dir: &Path) -> PathBuf {
+            let [two, four] = self.pointer.folders();
+            let folder = git_dir.join("lfs/objects").join(two).join(four);
+            folder.join(&self.pointer.id)
+        }
+
+        fn source(&self) -> PathBuf {
+            self.place(&self.clone.join(".git"))
+        }
+
+        fn common(&self) -> PathBuf {
+            self.world.project.join(".git")
+        }
+
+        fn target(&self) -> PathBuf {
+            self.place(&self.common())
+        }
+
+        fn put_in(&self, at: &Path, bytes: &[u8]) {
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, bytes).unwrap();
+        }
+
+        fn bring(&self) -> Result<(), String> {
+            self.bring_from(&[&self.clone])
+        }
+
+        fn bring_from(&self, sources: &[&PathBuf]) -> Result<(), String> {
+            let (project, common) = (&self.world.project, &self.common());
+            said(bring(project, common, sources, &self.pointer, &|| None))
+        }
+
+        /// The names in the folder for temporary files.
+        fn temporary(&self) -> Vec<String> {
+            let Ok(entries) = fs::read_dir(self.common().join("lfs/tmp")) else {
+                return Vec::new();
+            };
+            let name = |entry: fs::DirEntry| entry.file_name().into_string().unwrap();
+            entries.map(|entry| name(entry.unwrap())).collect()
+        }
+
+        /// The object is refused with `reason`, and nothing of it is in the project.
+        fn assert_refused(&self, reason: &str) {
+            let why = self.bring().expect_err(reason);
+            assert!(why.contains(reason), "{reason}: {why}");
+            assert!(fs::symlink_metadata(self.target()).is_err(), "{reason}");
+            assert_eq!(self.temporary(), [""; 0], "{reason}");
+        }
+    }
+
+    fn said(done: Result<(), Not>) -> Result<(), String> {
+        done.map_err(|not| match not {
+            Not::Put(why) => why,
+            Not::Stopped(kind) => format!("stopped: {kind:?}"),
+        })
+    }
+
+    #[test]
+    fn an_object_arrives_whole() {
+        let large: Vec<u8> = (0..2_500_000_u32).map(|n| (n % 251) as u8).collect();
+        for bytes in [b"an image\n".as_slice(), b"", &large] {
+            let bench = Bench::with(bytes);
+            assert_eq!(bench.bring(), Ok(()));
+            assert!(fs::read(bench.target()).unwrap() == bytes);
+            assert_eq!(bench.temporary(), [""; 0]);
+            let mode = fs::metadata(bench.target()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn an_object_with_other_bytes_or_another_size_is_refused() {
+        for (bytes, reason) in [
+            (b"an imagE\n".as_slice(), "has other bytes"),
+            (b"an im", "has 5 byte(s), and the pointer says 9"),
+            (b"an image\nmore", "has 13 byte(s), and the pointer says 9"),
+        ] {
+            let bench = Bench::new();
+            bench.put_in(&bench.source(), bytes);
+            bench.assert_refused(reason);
+        }
+    }
+
+    #[test]
+    fn an_object_that_grows_while_it_is_copied_is_refused() {
+        let bench = Bench::new();
+        bench.put_in(&bench.source(), b"an image\nmore");
+        let file = File::open(bench.source()).unwrap();
+        let why = said(put(&bench.common(), &bench.pointer, &file, &|| None));
+        let why = why.expect_err("it is longer");
+        assert!(why.contains("the pointer says 9"), "{why}");
+        assert_eq!(bench.temporary(), [""; 0]);
+        assert!(!bench.target().exists());
+        // It is not read to its end, so a file without one ends as well.
+        let (read, _) = read_whole(&File::open("/dev/zero").unwrap(), 9, None, &|| None).unwrap();
+        assert!(read > 9);
+    }
+
+    #[test]
+    fn an_object_behind_a_link_is_refused() {
+        let bench = Bench::new();
+        let owners = bench.world.root.path().join("owners");
+        fs::rename(bench.source(), &owners).unwrap();
+        symlink(&owners, bench.source()).unwrap();
+        bench.assert_refused("it is a link");
+
+        let [two, four] = Bench::new().pointer.folders().map(str::to_owned);
+        let folders = [".git", "lfs", "objects", &two, &four];
+        for depth in 1..=folders.len() {
+            let bench = Bench::new();
+            let folder = bench.clone.join(folders[..depth].join("/"));
+            let owners = bench.world.root.path().join("owners");
+            fs::rename(&folder, &owners).unwrap();
+            symlink(&owners, &folder).unwrap();
+            assert!(bench.source().is_file(), "the control");
+            assert!(may_have(&bench.clone), "it is looked for, and named");
+            bench.assert_refused(&format!("{} is a link or no folder", folder.display()));
+        }
+    }
+
+    #[test]
+    fn an_object_that_is_no_regular_file_is_refused() {
+        let bench = Bench::new();
+        fs::remove_file(bench.source()).unwrap();
+        fs::create_dir(bench.source()).unwrap();
+        bench.assert_refused("not a regular file");
+        fs::remove_dir(bench.source()).unwrap();
+        let args = [bench.source().into_os_string()];
+        let made = run_bounded("mkfifo", &args, None, &[], Duration::from_secs(60));
+        assert!(made.unwrap().status.success());
+        bench.assert_refused("not a regular file");
+    }
+
+    #[test]
+    fn a_clone_with_a_bad_object_does_not_hide_that_of_another() {
+        let bench = Bench::new();
+        let bad = bench.world.root.path().join("bad");
+        bench.put_in(&bench.place(&bad.join(".git")), b"an imagE\n");
+        let none = bench.world.root.path().join("none");
+        assert_eq!(bench.bring_from(&[&none, &bad, &bench.clone]), Ok(()));
+        assert_eq!(fs::read(bench.target()).unwrap(), b"an image\n");
+    }
+
+    #[test]
+    fn an_object_that_nobody_has_is_no_reason_to_say_something() {
+        let bench = Bench::new();
+        fs::remove_file(bench.source()).unwrap();
+        assert_eq!(bench.bring(), Ok(()));
+        assert!(!bench.target().exists());
+    }
+
+    #[test]
+    fn what_the_project_has_stays_as_it_is() {
+        let bench = Bench::new();
+        bench.put_in(&bench.target(), b"an image\n");
+        let before = fs::metadata(bench.target()).unwrap().ino();
+        let not_copied = |step: &str| panic!("it is there: {step}");
+        assert_eq!(stops::during(not_copied, || bench.bring()), Ok(()));
+        assert_eq!(fs::metadata(bench.target()).unwrap().ino(), before);
+
+        fs::write(bench.target(), b"an imagE\n").unwrap();
+        let why = bench.bring().expect_err("it has other bytes");
+        assert!(why.contains("a file with other bytes"), "{why}");
+        assert_eq!(fs::read(bench.target()).unwrap(), b"an imagE\n");
+        assert_eq!(fs::metadata(bench.target()).unwrap().ino(), before);
+
+        fs::remove_file(bench.target()).unwrap();
+        symlink("/no/such/place", bench.target()).unwrap();
+        let why = bench.bring().expect_err("it is a link");
+        assert!(why.contains("something else is at its place"), "{why}");
+        assert!(fs::symlink_metadata(bench.target()).unwrap().is_symlink());
+        assert_eq!(bench.temporary(), [""; 0]);
+    }
+
+    #[test]
+    fn nothing_is_made_behind_a_link_in_the_project() {
+        let [two, four] = Bench::new().pointer.folders().map(str::to_owned);
+        let below = format!("lfs/objects/{two}");
+        let deepest = format!("{below}/{four}");
+        for place in ["lfs", "lfs/tmp", "lfs/objects", &below, &deepest] {
+            let bench = Bench::new();
+            let elsewhere = bench.world.root.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let link = bench.common().join(place);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&elsewhere, &link).unwrap();
+            let file = File::open(bench.source()).unwrap();
+            let why = said(put(&bench.common(), &bench.pointer, &file, &|| None));
+            let why = why.expect_err(place);
+            let reason = format!("{} is a link or no folder", link.display());
+            assert!(why.contains(&reason), "{place}: {why}");
+            let made = fs::read_dir(&elsewhere).unwrap().count();
+            assert_eq!(made, 0, "{place}");
+            if place != "lfs" {
+                assert_eq!(bench.temporary(), [""; 0], "{place}");
+            }
+            // The same for the whole way, which asks first whose git data it is.
+            let why = bench.bring().expect_err(place);
+            assert!(why.contains("link"), "{place}: {why}");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{place}");
+        }
+    }
+
+    #[test]
+    fn the_git_data_is_asked_for_again_before_something_is_written() {
+        let bench = Bench::new();
+        let (project, before) = (&bench.world.project, bench.common());
+        let moved = bench.world.root.path().join("moved");
+        fs::rename(before, &moved).unwrap();
+        let done = bring(project, &moved, &[&bench.clone], &bench.pointer, &|| None);
+        let why = said(done).expect_err("the project has no git data");
+        assert!(why.contains(".git"), "{why}");
+        assert!(!moved.join("lfs").exists());
+    }
+
+    #[test]
+    fn an_object_that_appears_meanwhile_is_not_replaced() {
+        for (theirs, is_whole) in [(b"an image\n", true), (b"an imagE\n", false)] {
+            let bench = Bench::new();
+            let inode = Rc::new(RefCell::new(None));
+            let (target, note) = (bench.target(), inode.clone());
+            let appears = move |step: &str| {
+                assert_eq!(step, PUT);
+                fs::write(&target, theirs).unwrap();
+                note.replace(Some(fs::metadata(&target).unwrap().ino()));
+            };
+            let brought = stops::during(appears, || bench.bring());
+            assert_eq!(brought.is_ok(), is_whole, "{brought:?}");
+            assert_eq!(fs::read(bench.target()).unwrap(), theirs);
+            let found = fs::metadata(bench.target()).unwrap().ino();
+            assert_eq!(Some(found), inode.take());
+            assert_eq!(bench.temporary(), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_temporary_file_that_cannot_be_deleted_is_named() {
+        let bench = Bench::new();
+        let (folder, target) = (bench.common().join("lfs/tmp"), bench.target());
+        let takes = move |_: &str| {
+            fs::write(&target, "other\n").unwrap();
+            fs::remove_dir_all(&folder).unwrap();
+        };
+        let why = stops::during(takes, || bench.bring()).expect_err("something is there");
+        assert!(why.contains("could not be deleted"), "{why}");
+        assert!(
+            why.contains(&format!("lfs/tmp/{}-", bench.pointer.id)),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_pointer_needs_a_size_and_is_small() {
+        let head = "version https://git-lfs.github.com/spec/v1";
+        let id = "ab".repeat(32);
+        let pointer = |size: &str| format!("{head}\noid sha256:{id}\n{size}");
+        let found = Pointer::read(pointer("size 12\n").as_bytes(), "a").unwrap();
+        assert_eq!((found.id.as_str(), found.size), (id.as_str(), 12));
+        for size in [
+            "",
+            "size\n",
+            "size x\n",
+            "size +1\n",
+            "size -1\n",
+            "size \n",
+        ] {
+            assert_eq!(Pointer::read(pointer(size).as_bytes(), "a"), None, "{size}");
+        }
+        let too_large = format!("size {}0\n", u64::MAX);
+        assert_eq!(Pointer::read(pointer(&too_large).as_bytes(), "a"), None);
+        let pad = |to: usize| {
+            let text = pointer("size 12\n");
+            let rest = "x".repeat(to - text.len());
+            text + &rest
+        };
+        assert!(Pointer::read(pad(1024).as_bytes(), "a").is_some());
+        assert_eq!(Pointer::read(pad(1025).as_bytes(), "a"), None);
+        assert_eq!(Pointer::read(b"\xff\xfe", "a"), None);
+    }
+
+    #[test]
+    fn a_listing_in_another_form_is_an_error() {
+        let id = "1".repeat(40);
+        let line = |mode: &str| format!(":000000 {mode} {} {id} A\ta b.bin\n", "0".repeat(40));
+        let read = |text: String| new_blobs(text.as_bytes());
+        let blob = vec![(id.clone(), "a b.bin".to_owned())];
+        assert_eq!(read(line("100644") + "\n" + &line("100755")), Ok(blob));
+        for mode in ["000000", "120000", "160000"] {
+            assert_eq!(read(line(mode)), Ok(Vec::new()), "{mode}");
+        }
+        for text in ["warning: x\n", ":1 2 3\ta\n", ":100644 100644 1 2 M\ta\n"] {
+            assert!(read(text.to_owned()).is_err(), "{text}");
+        }
+    }
+
+    // ---------------------------------------------------------------------- the landings
+
+    fn land(world: &World) -> Result<String, String> {
+        merge(&world.project, RUN, &LandOptions::new(Vec::new())).map_err(String::from)
+    }
+
+    fn stored(world: &World, object: &str) -> PathBuf {
+        world.project.join(".git/lfs/objects").join(object)
+    }
+
+    /// The image of [`World::run_with_an_image`] is in the checkout of the project and in its
+    /// LFS objects, and nothing is changed.
+    fn assert_has_the_image(world: &World, object: &str, said: &str) {
+        let landed = fs::read(world.project.join("img.bin")).unwrap();
+        assert_eq!(landed, b"an image\n", "{said}");
+        assert_eq!(fs::read(stored(world, object)).unwrap(), b"an image\n");
+        assert_eq!(git(&world.project, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_run_that_adds_an_lfs_file_lands_with_its_object() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        let (work, object) = world.run_with_an_image();
+        let said = land(&world).unwrap();
+        assert_has_the_image(&world, &object, &said);
+        assert!(!work.exists(), "{said}");
+        assert!(!said.contains("LFS"), "{said}");
+    }
+
+    #[test]
+    fn the_object_of_a_file_that_was_removed_again_comes_along() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        let (work, object) = world.run_with_an_image();
+        git(&work, &["rm", "-q", "img.bin"]);
+        git(&work, &["commit", "-qm", "without it"]);
+        world.finish(RUN);
+        let said = land(&world).unwrap();
+        assert!(!world.project.join("img.bin").exists());
+        assert_eq!(fs::read(stored(&world, &object)).unwrap(), b"an image\n");
+        assert!(!work.exists(), "{said}");
+    }
+
+    #[test]
+    fn an_object_with_other_bytes_is_not_landed_with() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        let (work, object) = world.run_with_an_image();
+        write(&work, &format!(".git/lfs/objects/{object}"), "an imagE\n");
+        let main = world.main();
+        let why = land(&world).expect_err("the object is missing");
+        assert!(why.contains("smudge filter stand-in failed"), "{why}");
+        let id = object.rsplit('/').next().unwrap();
+        let line = format!("LFS object {id} (img.bin) was not put into the project: ");
+        assert!(why.contains(&line), "{why}");
+        assert_eq!(world.main(), main);
+        assert!(!stored(&world, &object).exists());
+        assert!(work.is_dir());
+    }
+
+    #[test]
+    fn an_object_that_no_landed_commit_names_stays_in_the_clone() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        let (work, object) = world.run_with_an_image();
+        let other = pointer_to(b"another\n").id;
+        let place = format!("{}/{}/{other}", &other[..2], &other[2..4]);
+        write(&work.join(".git/lfs/objects"), &place, "another\n");
+        let said = land(&world).unwrap();
+        assert_has_the_image(&world, &object, &said);
+        assert!(!stored(&world, &place).exists());
+        assert!(work.is_dir(), "gone: {said}");
+        let reason = format!("1 LFS object(s) are not in the project: {other}");
+        assert!(said.contains(&reason), "{said}");
+    }
+
+    #[test]
+    fn without_lfs_objects_in_the_clone_no_git_is_started() {
+        let world = World::with_lfs();
+        let tip = world.main();
+        let (work, _) = world.run_with_an_image();
+        let head = world.record(RUN).head.unwrap();
+        let objects = work.join(".git/lfs/objects");
+        let asked = || {
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let note = asked.clone();
+            let notes = move |command: &str| {
+                note.borrow_mut().push(command.to_owned());
+                false
+            };
+            let sources = [work.clone()];
+            let carry = || carry(&world.project, &sources, &tip, &head, &|| None);
+            assert_eq!(stops::failing(notes, carry), Ok(Vec::new()));
+            asked.take()
+        };
+        assert_eq!(asked(), ["log", "cat-file", "cat-file"], "the control");
+        // git-lfs leaves the empty folder when a hook of its runs.
+        fs::remove_dir_all(&objects).unwrap();
+        fs::create_dir(&objects).unwrap();
+        assert_eq!(asked(), [""; 0]);
+        fs::remove_dir_all(&objects).unwrap();
+        assert_eq!(asked(), [""; 0]);
+    }
+
+    #[test]
+    fn a_listing_that_fails_is_said_and_does_not_stop_the_landing() {
+        for command in ["log", "cat-file"] {
+            let world = World::with_lfs();
+            let (work, object) = world.run_with_an_image();
+            let said = stops::failing(move |c| c == command, || land(&world)).unwrap();
+            let line = format!("LFS objects were not looked at: git {command} failed");
+            assert!(said.contains(&line), "{said}");
+            assert!(!stored(&world, &object).exists());
+            assert!(work.is_dir(), "gone: {said}");
+        }
+    }
+
+    #[test]
+    fn a_message_names_a_few_objects_and_counts_the_rest() {
+        let pointers = [1, 2, 3, 4, 5].map(|n| Pointer {
+            file: format!("{n}\n.bin"),
+            ..pointer_to(b"x")
+        });
+        let not_put: Vec<_> = pointers
+            .iter()
+            .map(|p| (p, "why\nnot".to_owned()))
+            .collect();
+        let lines = lines_of(&not_put);
+        assert_eq!(lines.len(), 4);
+        let id = &pointers[0].id;
+        let first = format!("LFS object {id} (1 .bin) was not put into the project: why not");
+        assert_eq!(lines[0], first);
+        assert_eq!(
+            lines[3],
+            "2 more LFS object(s) were not put into the project"
+        );
+    }
+
+    #[test]
+    fn the_new_side_of_every_kind_of_commit_is_read() {
+        let world = World::new();
+        let project = &world.project;
+        let tip = commit(project, ".gitattributes", "*.bin filter=lfs -text\n");
+        let add = |name: &str, text: &str| {
+            add_with_lfs(project, &project.join(".git"), name, text);
+            git(project, &["commit", "-qm", name]);
+        };
+        add("changed.bin", "one\n");
+        add("changed.bin", "second\n");
+        git(project, &["switch", "-q", "-c", "side", &tip]);
+        add("caf\u{e9} \"x\".bin", "three\n");
+        git(project, &["switch", "-q", "main"]);
+        git(project, &["merge", "-q", "--no-ff", "-m", "both", "side"]);
+        git(project, &["mv", "changed.bin", "moved.bin"]);
+        git(project, &["commit", "-qm", "moved"]);
+        let found = |from: &str| -> Vec<String> {
+            let found = pointers_of_commits(project, from, "main").unwrap();
+            let mut files: Vec<String> = found.into_iter().map(|p| p.file).collect();
+            files.sort();
+            files
+        };
+        let all = found(&tip);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all[0].contains("caf\u{e9}"), "{all:?}");
+        assert_eq!(all[1..], ["changed.bin", "moved.bin"]);
+        assert_eq!(found("main~1"), ["moved.bin"]);
+        assert_eq!(found("main"), [""; 0]);
+    }
+}

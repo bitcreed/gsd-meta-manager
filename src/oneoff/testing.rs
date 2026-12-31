@@ -199,6 +199,63 @@ impl World {
         }
     }
 
+    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`. Its checkout
+    /// writes the pointers, also where the host has set up git-lfs.
+    pub(crate) fn with_lfs() -> World {
+        let world = World::new();
+        // An empty `process` turns the host's `smudge` and `clean` off as well.
+        for (key, value) in [("process", ""), ("required", "false")] {
+            let key = format!("filter.lfs.{key}");
+            git(&world.project, &["config", &key, value]);
+        }
+        commit(&world.project, ".gitattributes", "*.bin filter=lfs -text\n");
+        git(&world.project, &["branch", "elsewhere"]);
+        world
+    }
+
+    /// Have the project need a filter for its LFS files, as `git lfs install` does. The
+    /// stand-in takes a content from the project's LFS objects and fails when it is not there.
+    /// It has a name of its own, so that a git-lfs that the host has set up does not run.
+    pub(crate) fn require_lfs(&self) {
+        let folder = self.root.path().display();
+        let smudge = format!(
+            "id=$(sed -n 's/^oid sha256://p')\n\
+             two=$(echo \"$id\" | cut -c1-2); four=$(echo \"$id\" | cut -c3-4)\n\
+             exec cat '{}/.git/lfs/objects'/\"$two/$four/$id\"\n",
+            self.project.display()
+        );
+        let clean = format!(
+            "f='{folder}'/clean.$$; cat >\"$f\"\n\
+             if grep -q '^version https://git-lfs' \"$f\"; then cat \"$f\"; rm \"$f\"; exit; fi\n\
+             if command -v sha256sum >/dev/null; then sum=$(sha256sum <\"$f\")\n\
+             else sum=$(shasum -a 256 <\"$f\"); fi\n\
+             printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %d\\n' \\\n\
+             \"${{sum%% *}}\" $(wc -c <\"$f\")\nrm \"$f\"\n"
+        );
+        for (name, text) in [("smudge", smudge), ("clean", clean)] {
+            let script = self.root.path().join(format!("lfs-{name}.sh"));
+            fs::write(&script, text).unwrap();
+            let command = format!("sh '{}'", script.display());
+            let key = format!("filter.stand-in.{name}");
+            git(&self.project, &["config", &key, &command]);
+        }
+        let required = ["config", "filter.stand-in.required", "true"];
+        git(&self.project, &required);
+        let attributes = "*.bin filter=stand-in\n";
+        put(&self.project, ".git/info/attributes", attributes);
+    }
+
+    /// The clone of a finished run ([`RUN`]) with the image `img.bin` in LFS, and where its
+    /// object is below `lfs/objects`.
+    pub(crate) fn run_with_an_image(&self) -> (PathBuf, String) {
+        let work = self.dead_run(RUN);
+        let object = add_with_lfs(&work, &work.join(".git"), "img.bin", "an image\n");
+        git(&work, &["commit", "-qm", "image"]);
+        self.finish(RUN);
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        (work, object)
+    }
+
     /// Run `command` in a shell as the owner does, from another folder.
     pub(crate) fn type_in(&self, command: &str) {
         let home = self.root.path();

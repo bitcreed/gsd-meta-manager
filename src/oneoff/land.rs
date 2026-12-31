@@ -811,7 +811,7 @@ fn git_in(dir: &Path, args: &[&str]) -> push::GitRun {
 }
 
 /// The longest `git diff` of a landed merge may run.
-const DIFF_BUDGET: Duration = Duration::from_secs(60);
+pub(super) const DIFF_BUDGET: Duration = Duration::from_secs(60);
 
 /// The longest the full diff export may run.
 const EXPORT_BUDGET: Duration = Duration::from_secs(120);
@@ -2216,8 +2216,18 @@ fn merge_locked(
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
+    let mut carried = Vec::new();
     let forwarded = if target.checked_out {
-        fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)?
+        let clones: Vec<PathBuf> = match &source {
+            RunSource::Clone(clone) => vec![clone.clone()],
+            RunSource::Tracked => Vec::new(),
+        };
+        carried = match super::lfs::carry(project, &clones, &tip, &head, &stop) {
+            Ok(lines) => lines,
+            Err(kind) => return Err(record_stop(&view, kind).into()),
+        };
+        fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)
+            .map_err(|why| with_lines(why, &carried))?
     } else if let Some(kind) = stop() {
         Forwarded::Stopped(kind)
     } else {
@@ -2243,7 +2253,10 @@ fn merge_locked(
             return Err(why.into());
         }
         Forwarded::Stopped(kind) => return Err(record_stop(&view, kind).into()),
-        Forwarded::HalfDone(text) => return Err(record_half_done(&view, &text).into()),
+        Forwarded::HalfDone(text) => {
+            let text = with_lines(text, &carried);
+            return Err(record_half_done(&view, &text).into());
+        }
     };
     // mnr D-04: name what actually landed. The target advanced from `tip` to
     // `head`, which can be more than the agent's own commits: a resumed run carries the
@@ -2263,6 +2276,7 @@ fn merge_locked(
         &head[..head.len().min(12)],
     )];
     lines.extend(complaint);
+    lines.extend(carried);
     lines.extend(super::hooks::message(&hooks_not_run));
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
@@ -2285,6 +2299,15 @@ fn merge_locked(
     lines.extend(landed_warning(project, record, &tip, &head));
     lines.extend(findings);
     Ok((said(lines.join("\n")), branch))
+}
+
+/// `text` with `lines` behind it.
+pub(super) fn with_lines(mut text: String, lines: &[String]) -> String {
+    for line in lines {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text
 }
 
 /// Record that the user ended the landing before anything was merged. Returns the lines to

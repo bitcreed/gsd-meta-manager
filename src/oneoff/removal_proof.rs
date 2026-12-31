@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use chrono::{TimeDelta, Utc};
+use sha2::{Digest, Sha256};
 
 use super::land::{discard, merge, LandOptions};
 use super::occupants::stand_in;
@@ -75,6 +76,10 @@ fn model() -> World {
     commit(project, "b.txt", "two\n");
     commit(project, "a.txt", "three\n");
     commit(project, ".gitattributes", "*.bin filter=lfs -text\n");
+    // Whether the host has set up git-lfs makes no difference.
+    for (key, value) in [("process", ""), ("required", "false")] {
+        git(project, &["config", &format!("filter.lfs.{key}"), value]);
+    }
     commit_gitlink(project, "vendor/lib");
     git(project, &["branch", "elsewhere"]);
     git(project, &["branch", OF_ANOTHER_RUN]);
@@ -141,6 +146,16 @@ impl Scene {
             git(&clone, &["commit", "-qm", "without it"]);
         }
         self.did_commit(git(&clone, &["rev-parse", "HEAD"]));
+        self.work.push(Work::LfsObject { at, text });
+    }
+
+    /// The agent leaves an object in its LFS store that nothing it commits points to.
+    fn leave_an_lfs_object(&mut self) {
+        let text = self.unique("object ") + "\n";
+        let sum = Sha256::digest(text.as_bytes());
+        let id: String = sum.iter().map(|byte| format!("{byte:02x}")).collect();
+        let at = format!("{}/{}/{id}", &id[..2], &id[2..4]);
+        put(&self.clone().join(".git/lfs/objects"), &at, &text);
         self.work.push(Work::LfsObject { at, text });
     }
 
@@ -399,6 +414,10 @@ const UNSHOWN: &[Leave] = &[
     ("a file in .git", |s| s.write(".git/sdd/progress.md")),
     ("a tag", Scene::tag),
     (
+        "an LFS object that no commit names",
+        Scene::leave_an_lfs_object,
+    ),
+    (
         "a commit in a ref of a worktree",
         Scene::commit_in_a_ref_of_a_worktree,
     ),
@@ -436,7 +455,7 @@ const ROWS: &[Row] = &[
         "a landing with an LFS object",
         with_an_image,
         land,
-        "give the name back",
+        "put an LFS object into the project",
     ),
     (
         "a landing in a branch that is not checked out",
