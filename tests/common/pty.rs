@@ -149,6 +149,7 @@ impl Setup {
             .env("XDG_CONFIG_HOME", self.dir("xdg-config"))
             .env("XDG_STATE_HOME", self.dir("state"))
             .env("XDG_CACHE_HOME", self.dir("cache"))
+            .env("TMPDIR", self.dir("tmp"))
             .env("GSDMM_PROC_DIR", self.processes())
             .env(
                 "GSDMM_EXPERIMENTAL_FEATURES",

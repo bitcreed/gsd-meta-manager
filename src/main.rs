@@ -177,6 +177,9 @@ fn main() -> anyhow::Result<()> {
 
     color_eyre::install().map_err(|e| anyhow::anyhow!("{}", e))?;
 
+    // Dropped after the runtime and after the terminal is restored.
+    let _close = tui::CloseOnEnd;
+
     // Built explicitly, with every driver enabled and the multi-thread flavour,
     // so the runtime is exactly what `#[tokio::main]` used to build.
     let result = tokio::runtime::Builder::new_multi_thread()

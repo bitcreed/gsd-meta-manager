@@ -8,7 +8,9 @@
 mod common;
 
 use common::pty::{App, Fifo, Setup};
+use rustix::process::{kill_process, Pid, Signal};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Far less than the blocked work takes, which is forever, and enough for a busy machine.
@@ -60,6 +62,92 @@ fn a_session_poll_that_hangs_does_not_hold_the_app() {
     let mut app = setup.start(&[]);
     let _blocked = app.type_until(&[], "listing the processes", || file.reader_is_blocked());
     quits_cleanly(&mut app);
+}
+
+/// A read of git data takes its settings from a folder in the temporary directory. The
+/// thread of a scan is not waited for, so the app itself has to delete that folder.
+#[test]
+fn quitting_during_a_git_read_leaves_no_folder() {
+    leaves_no_folder(|app| {
+        app.quit(SOON);
+    });
+}
+
+#[test]
+fn a_terminate_signal_during_a_git_read_leaves_no_folder() {
+    leaves_no_folder(|app| {
+        let pid = Pid::from_raw(app.child.id() as i32).unwrap();
+        kill_process(pid, Signal::TERM).unwrap();
+    });
+}
+
+#[test]
+fn a_closed_terminal_during_a_git_read_leaves_no_folder() {
+    leaves_no_folder(|app| app.hang_up());
+}
+
+/// Start the app on a project with a worktree whose read never ends, `end` it, and look at
+/// its temporary directory.
+fn leaves_no_folder(end: impl FnOnce(&mut App)) {
+    let mut setup = Setup::new();
+    let planning = setup.project("a");
+    let project = planning.parent().unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(project)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "first"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        ".claude/worktrees/agent-0123456789abcdef",
+    ]);
+    // Only the scan reads a worktree, and only such a read has `GIT_WORK_TREE`.
+    let reader = setup.home.path().join("reader");
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    let script = format!(
+        "if [ -n \"$GIT_WORK_TREE\" ]; then echo $$ > '{0}.new'; mv '{0}.new' '{0}'; \
+         exec sleep 600; fi\nexec '{1}' \"$@\"",
+        reader.display(),
+        real.display()
+    );
+    setup.program("git", &script);
+
+    let folders = |home: &Path| -> Vec<String> {
+        std::fs::read_dir(home.join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("gsd-meta-manager-git-"))
+            .collect()
+    };
+    let mut app = setup.start(&["a"]);
+    let git_pid = app.type_until(&[], "reading the worktree", || {
+        let pid = std::fs::read_to_string(&reader).ok()?;
+        Pid::from_raw(pid.trim().parse().ok()?)
+    });
+    assert_ne!(folders(app.home.path()), Vec::<String>::new());
+    end(&mut app);
+    let status = app.exit();
+    // git is still at its read: the folder did not go because the read was given up.
+    let still_reading = kill_process(git_pid, Signal::KILL).is_ok();
+    assert_eq!(status.code(), Some(0), "{}", app.log());
+    assert!(still_reading, "the read ended before the app did");
+    assert_eq!(folders(app.home.path()), Vec::<String>::new());
 }
 
 /// Without this mode a paste arrives as keys, and as commands.

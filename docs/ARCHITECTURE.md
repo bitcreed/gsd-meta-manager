@@ -507,7 +507,10 @@ guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `late_answer_gu
 
 **Git reads use the settings of the user and of the program.** For each read of a project or of
 one of its worktrees, `git_host_dir.rs` makes a folder in the temporary directory and names it in
-`GIT_COMMON_DIR`; it is deleted when git has ended. Its configuration holds only the project's keys
+`GIT_COMMON_DIR`; it is deleted when git has ended. A read on a detached thread is not waited for
+when the TUI ends, so every end of the TUI that returns, unwinds or exits deletes the folders still in
+use and makes no more (`close_git_folders`); a git still running then fails or has nobody to answer.
+A killed process leaves its folders behind. Its configuration holds only the project's keys
 that are on the list `COPIED_KEYS`: plain data that an answer depends on, such as the object format,
 `core.fileMode` or `core.excludesFile`. Beside it are copies of `shallow` and of `info/exclude`,
 `info/attributes` and `info/grafts`. HEAD, the index, the refs and the objects are the project's own.
