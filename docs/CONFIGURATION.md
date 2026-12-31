@@ -530,7 +530,8 @@ three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
 - `merge`: your branch moved on. The launcher makes a fresh `--no-hardlinks` clone of
   your branch's tip in `<run-dir>/land/<n>/work`, fetches the run's branch into it and
   runs `git merge --no-ff` there with hooks off and your global git config off, using
-  the project's own `user.name`/`user.email` (no identity is a refusal). A clean merge
+  the project's own `user.name`/`user.email` (no identity is a refusal). No filter of your git
+  config runs in that clone, so a file in Git LFS is its pointer there, for a resolver too. A clean merge
   is committed as `Merge one-off <run-id> (<headline>)`; no agent is involved.
 - `resolved`: the merge conflicts. ONE sandboxed agent session, the same sandbox profile
   and agent seam a run uses, resolves them in that clone. It is told the conflicted
@@ -628,6 +629,19 @@ project, `git stash push --include-untracked`, and `rm` for the files the landin
 `.gitignore` covers. The stash has what you edited meanwhile, except in those ignored files; look
 at them before you delete them if you did. To finish the landing, undo it, land the run again, and drop the stash once you have seen that nothing of
 yours is in it. A name with control or invisible characters is counted and left out of the commands.
+
+**Files in Git LFS.** Before your branch moves, whichever way the run lands, the project gets the LFS
+objects that the landed commits name and that it does not have. They come from `.git/lfs/objects` of
+the run's clone, of the clones of the runs it continues and of the land clone, and go to
+`lfs/objects` of the project's git directory. git-lfs is not started for this and need not be
+installed. Only an object that a pointer file in the landed commits names is taken, and only when it
+is a regular file that no symbolic link leads to, with the size and the sha256 of the pointer.
+Nothing in the project is replaced: an object that is there with other bytes is left alone and named.
+What could not be put into the project is said in the message and is no reason to refuse. When your
+checkout then needs an object that is not there, your git-lfs may still fetch it from the remote; if
+it cannot, git's merge fails, and the message names the missing object and its file. All objects of
+one landing together have ten minutes. When `lfs.storage` is set, the project keeps its objects
+elsewhere, and the landing writes nothing there.
 
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
@@ -878,7 +892,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
   not count.
 - The project has every tag of the clone, under the same name and at the same object.
 - Every LFS object of the clone is in `lfs/objects` of the project's git directory, with the
-  same bytes.
+  same bytes. A landing brings those that its commits name (see "Files in Git LFS" above), so an
+  object keeps the clone only when it could not be brought or when no landed commit names it.
 - Nothing is uncommitted: no changed, staged or untracked file, in the clone and in each
   worktree in it, whatever its name is.
 - Every tracked file has the bytes that the project can give back: what git writes for the

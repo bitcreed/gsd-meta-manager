@@ -396,7 +396,7 @@ fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
 }
 
 /// Whether the error says that nothing is there.
-fn is_absent(e: &io::Error) -> bool {
+pub(super) fn is_absent(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory

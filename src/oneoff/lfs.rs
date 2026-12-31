@@ -12,11 +12,12 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{
     fsync, linkat, mkdirat, open, openat, renameat_with, unlinkat, AtFlags, Dir, Mode, OFlags,
@@ -29,16 +30,38 @@ use crate::launcher::push;
 
 use super::cancel::StopKind;
 use super::hooks::own_project;
-use super::land::DIFF_BUDGET;
+use super::land::{diff_args, DIFF_BUDGET};
 use super::merge::clean_text;
 use super::removal::{may_ask_git, step};
-use super::unshown::{object_of, MAX_POINTER};
+use super::resolve::CLONE_BUDGET;
+use super::unshown::{is_absent, object_of, MAX_POINTER};
 
-/// Asked again and again while objects are copied: how the user wants the landing to end.
-type Stop<'a> = &'a dyn Fn() -> Option<StopKind>;
+/// How long the objects of one landing may take, together: as long as a clone of the project.
+const BUDGET: Duration = CLONE_BUDGET;
+
+/// Asked again and again while objects are read and copied.
+#[derive(Clone, Copy)]
+struct Limits<'a> {
+    /// How the user wants the landing to end.
+    stop: &'a dyn Fn() -> Option<StopKind>,
+    end: Instant,
+}
+
+impl Limits<'_> {
+    fn ask(&self) -> Result<(), Not> {
+        match (self.stop)() {
+            Some(kind) => Err(Not::Stopped(kind)),
+            None if Instant::now() >= self.end => Err(Not::InTime),
+            None => Ok(()),
+        }
+    }
+}
 
 /// How many objects a message names.
 const NAMED: usize = 3;
+
+/// How many the reason of a failed landing names, which has less room.
+const NAMED_MISSING: usize = 2;
 
 /// The folders to the LFS objects, below a git directory.
 const OBJECTS: [&str; 2] = ["lfs", "objects"];
@@ -81,6 +104,7 @@ impl Pointer {
 enum Not {
     Put(String),
     Stopped(StopKind),
+    InTime,
 }
 
 impl From<String> for Not {
@@ -103,7 +127,7 @@ pub(super) fn carry(
     sources: &[PathBuf],
     tip: &str,
     new: &str,
-    stop: Stop<'_>,
+    stop: &dyn Fn() -> Option<StopKind>,
 ) -> Result<Vec<String>, StopKind> {
     let sources: Vec<&PathBuf> = sources.iter().filter(|clone| may_have(clone)).collect();
     if sources.is_empty() {
@@ -120,19 +144,69 @@ pub(super) fn carry(
         Ok(pointers) => pointers,
         Err(why) => return Ok(not_looked_at(why)),
     };
+    match storage(project) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            let why = "lfs.storage is set, so the project keeps its objects elsewhere, and \
+                       nothing is written there";
+            return Ok(not_looked_at(why.to_owned()));
+        }
+        Err(why) => return Ok(not_looked_at(why)),
+    }
     let common = match own_project(project) {
         Ok(own) => own.common_dir,
         Err(why) => return Ok(not_looked_at(why)),
     };
+    let limits = Limits {
+        stop,
+        end: Instant::now() + budget(),
+    };
     let mut not_put = Vec::new();
-    for pointer in &pointers {
-        match bring(project, &common, &sources, pointer, stop) {
+    let mut late = None;
+    for (n, pointer) in pointers.iter().enumerate() {
+        match bring(project, &common, &sources, pointer, limits) {
             Ok(()) => {}
             Err(Not::Put(why)) => not_put.push((pointer, why)),
             Err(Not::Stopped(kind)) => return Err(kind),
+            Err(Not::InTime) => {
+                late = Some(pointers.len() - n);
+                break;
+            }
         }
     }
-    Ok(lines_of(&not_put))
+    let mut lines = lines_of(&not_put);
+    lines.extend(late.map(|left| {
+        format!(
+            "{left} LFS object(s) of the landed commits were not looked at: the time for them, \
+             {} minutes, was over",
+            BUDGET.as_secs() / 60
+        )
+    }));
+    Ok(lines)
+}
+
+/// [`BUDGET`], or what a test set.
+#[cfg(not(test))]
+fn budget() -> Duration {
+    BUDGET
+}
+
+#[cfg(test)]
+fn budget() -> Duration {
+    tests::LESS_TIME.get().unwrap_or(BUDGET)
+}
+
+/// Where the project keeps its LFS objects when that is not in its git directory.
+fn storage(project: &Path) -> Result<Option<String>, String> {
+    may_ask_git("config")?;
+    // An empty answer is no failure, so a failure is one.
+    let args = ["config", "--default", "", "--get", "lfs.storage"];
+    let asked = push::git_in(project, &args, push::GIT_QUICK);
+    if !asked.success {
+        let why = push::redact_urls(&asked.last_error);
+        return Err(format!("git config failed: {why}"));
+    }
+    Ok(Some(asked.stdout).filter(|place| !place.is_empty()))
 }
 
 /// The lines for the objects that were not put into the project.
@@ -153,6 +227,65 @@ fn lines_of(not_put: &[(&Pointer, String)]) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// After git could not take the checkout of `project` from `tip` to `new`: the LFS objects that
+/// the project lacks for that. `None` when it has all of them.
+///
+/// The text fits into a reason with at least 80 characters of git's own words.
+pub(super) fn missing(project: &Path, tip: &str, new: &str) -> Option<String> {
+    let pointers = match missing_pointers(project, tip, new) {
+        Ok(pointers) => pointers,
+        Err(why) => {
+            let why = clean_text(&why, 200);
+            return Some(format!(
+                "LFS objects may be missing, which could not be read: {why}"
+            ));
+        }
+    };
+    if pointers.is_empty() {
+        return None;
+    }
+    let shown = pointers.iter().take(NAMED_MISSING);
+    let shown = shown.map(|p| format!("{} ({})", p.id, clean_text(&p.file, 40)));
+    let mut text = format!(
+        "git needs {} LFS object(s) that the project does not have: {}",
+        pointers.len(),
+        shown.collect::<Vec<_>>().join(", ")
+    );
+    if pointers.len() > NAMED_MISSING {
+        text.push_str(&format!(" and {} more", pointers.len() - NAMED_MISSING));
+    }
+    Some(text)
+}
+
+fn missing_pointers(project: &Path, tip: &str, new: &str) -> Result<Vec<Pointer>, String> {
+    let mut args = diff_args(project, &["--raw", "--no-abbrev"], tip, new);
+    args.splice(2..2, ["-c".into(), "core.quotePath=false".into()]);
+    let mut pointers = pointers_in(project, git_listing("diff", args, None)?)?;
+    if pointers.is_empty() {
+        return Ok(pointers);
+    }
+    // What is set is relative to the git directory, unless it is a whole path.
+    let place = storage(project)?.unwrap_or_else(|| OBJECTS[0].to_owned());
+    let objects = own_project(project)?
+        .common_dir
+        .join(place)
+        .join(OBJECTS[1]);
+    let mut unclear = None;
+    pointers.retain(|pointer| {
+        let [two, four] = pointer.folders();
+        let at = objects.join(two).join(four).join(&pointer.id);
+        match fs::metadata(&at) {
+            Ok(meta) => !meta.is_file(),
+            Err(e) if is_absent(&e) => true,
+            Err(e) => {
+                unclear = Some(format!("could not look at {}: {e}", at.display()));
+                false
+            }
+        }
+    });
+    unclear.map_or(Ok(pointers), Err)
 }
 
 // ------------------------------------------------------------- the pointers of the commits
@@ -413,11 +546,11 @@ fn bring(
     common: &Path,
     sources: &[&PathBuf],
     pointer: &Pointer,
-    stop: Stop<'_>,
+    limits: Limits<'_>,
 ) -> Result<(), Not> {
     let [two, four] = pointer.folders();
     if let Some(at) = folder(common, &[OBJECTS[0], OBJECTS[1], two, four], Absent::Tell)? {
-        if is_there(&at, pointer, stop)? {
+        if is_there(&at, pointer, limits)? {
             return Ok(());
         }
     }
@@ -434,7 +567,7 @@ fn bring(
             Ok(Some((file, size))) if size == pointer.size => {
                 // An entry that leads elsewhere may have come since the last answer.
                 let own = own_project(project)?;
-                put(&own.common_dir, pointer, &file, stop)
+                put(&own.common_dir, pointer, &file, limits)
             }
             Ok(Some((_, size))) => Err(Not::Put(wrong_size(size, pointer))),
             Err(why) => Err(Not::Put(why)),
@@ -454,12 +587,12 @@ fn wrong_size(found: u64, pointer: &Pointer) -> String {
 
 /// Whether the object is in the folder `at` of the project. One with other bytes is an error: it
 /// is the owner's, and stays as it is.
-fn is_there(at: &OwnedFd, pointer: &Pointer, stop: Stop<'_>) -> Result<bool, Not> {
+fn is_there(at: &OwnedFd, pointer: &Pointer, limits: Limits<'_>) -> Result<bool, Not> {
     let in_the_way = |why| format!("something else is at its place there: {why}");
     let Some((file, size)) = regular_file(at, &pointer.id).map_err(in_the_way)? else {
         return Ok(false);
     };
-    let (read, id) = read_whole(&file, size, None, stop)?;
+    let (read, id) = read_whole(&file, size, None, limits)?;
     if (read, id.as_str()) == (size, &pointer.id) {
         return Ok(true);
     }
@@ -473,16 +606,14 @@ fn read_whole(
     mut from: &File,
     size: u64,
     mut to: Option<&File>,
-    stop: Stop<'_>,
+    limits: Limits<'_>,
 ) -> Result<(u64, String), Not> {
     const BLOCK: usize = 1024 * 1024;
     let mut hash = Sha256::new();
     let mut block = vec![0; BLOCK];
     let mut read = 0;
     while read <= size {
-        if let Some(kind) = stop() {
-            return Err(Not::Stopped(kind));
-        }
+        limits.ask()?;
         let more = match from.read(&mut block) {
             Ok(0) => break,
             Ok(more) => more,
@@ -506,7 +637,7 @@ fn read_whole(
 /// The bytes are proved in a temporary file, which then gets the name of the object. It lies
 /// where git-lfs keeps its own ones, under such a name, so git-lfs clears away what a killed
 /// landing leaves there.
-fn put(common: &Path, pointer: &Pointer, from: &File, stop: Stop<'_>) -> Result<(), Not> {
+fn put(common: &Path, pointer: &Pointer, from: &File, limits: Limits<'_>) -> Result<(), Not> {
     let made = |names: &[&str]| {
         let gone = || format!("{} is gone", common.display());
         folder(common, names, Absent::Make)?.ok_or_else(gone)
@@ -522,7 +653,7 @@ fn put(common: &Path, pointer: &Pointer, from: &File, stop: Stop<'_>) -> Result<
     })?;
     let placed = || -> Result<Placed, Not> {
         let file = File::from(file);
-        let (read, id) = read_whole(from, pointer.size, Some(&file), stop)?;
+        let (read, id) = read_whole(from, pointer.size, Some(&file), limits)?;
         if read != pointer.size {
             return Err(Not::Put(wrong_size(read, pointer)));
         }
@@ -534,7 +665,7 @@ fn put(common: &Path, pointer: &Pointer, from: &File, stop: Stop<'_>) -> Result<
         let [two, four] = pointer.folders();
         let at = made(&[OBJECTS[0], OBJECTS[1], two, four])?;
         step("put an LFS object into the project");
-        give_name(&temporary, &name, &at, pointer, stop)
+        give_name(&temporary, &name, &at, pointer, limits)
     };
     let placed = placed();
     if !matches!(placed, Ok(Placed::Renamed)) {
@@ -567,7 +698,7 @@ fn give_name(
     name: &str,
     at: &OwnedFd,
     pointer: &Pointer,
-    stop: Stop<'_>,
+    limits: Limits<'_>,
 ) -> Result<Placed, Not> {
     let id = pointer.id.as_str();
     let mut placed = Placed::Renamed;
@@ -580,7 +711,7 @@ fn give_name(
     }
     match named {
         Ok(()) => {}
-        Err(Errno::EXIST) if is_there(at, pointer, stop)? => return Ok(Placed::Otherwise),
+        Err(Errno::EXIST) if is_there(at, pointer, limits)? => return Ok(Placed::Otherwise),
         Err(e) => {
             let e = io::Error::from(e);
             return Err(Not::Put(format!("could not give it its name: {e}")));
@@ -599,11 +730,10 @@ fn give_name(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::fs;
+    use std::cell::{Cell, RefCell};
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::launcher::process::run_bounded;
@@ -612,6 +742,19 @@ mod tests {
     use crate::oneoff::testing::{add_with_lfs, commit, git, put as write, World, RUN};
 
     const PUT: &str = "put an LFS object into the project";
+
+    thread_local! {
+        /// Stands in for `BUDGET`.
+        pub(super) static LESS_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Limits that nothing reaches.
+    fn no_limits() -> Limits<'static> {
+        Limits {
+            stop: &|| None,
+            end: Instant::now() + Duration::from_secs(600),
+        }
+    }
 
     fn pointer_to(bytes: &[u8]) -> Pointer {
         let sum = Sha256::digest(bytes);
@@ -678,7 +821,7 @@ mod tests {
 
         fn bring_from(&self, sources: &[&PathBuf]) -> Result<(), String> {
             let (project, common) = (&self.world.project, &self.common());
-            said(bring(project, common, sources, &self.pointer, &|| None))
+            said(bring(project, common, sources, &self.pointer, no_limits()))
         }
 
         /// The names in the folder for temporary files.
@@ -703,6 +846,7 @@ mod tests {
         done.map_err(|not| match not {
             Not::Put(why) => why,
             Not::Stopped(kind) => format!("stopped: {kind:?}"),
+            Not::InTime => "too late".to_owned(),
         })
     }
 
@@ -737,13 +881,14 @@ mod tests {
         let bench = Bench::new();
         bench.put_in(&bench.source(), b"an image\nmore");
         let file = File::open(bench.source()).unwrap();
-        let why = said(put(&bench.common(), &bench.pointer, &file, &|| None));
+        let why = said(put(&bench.common(), &bench.pointer, &file, no_limits()));
         let why = why.expect_err("it is longer");
         assert!(why.contains("the pointer says 9"), "{why}");
         assert_eq!(bench.temporary(), [""; 0]);
         assert!(!bench.target().exists());
         // It is not read to its end, so a file without one ends as well.
-        let (read, _) = read_whole(&File::open("/dev/zero").unwrap(), 9, None, &|| None).unwrap();
+        let (read, _) =
+            read_whole(&File::open("/dev/zero").unwrap(), 9, None, no_limits()).unwrap();
         assert!(read > 9);
     }
 
@@ -836,7 +981,7 @@ mod tests {
             fs::create_dir_all(link.parent().unwrap()).unwrap();
             symlink(&elsewhere, &link).unwrap();
             let file = File::open(bench.source()).unwrap();
-            let why = said(put(&bench.common(), &bench.pointer, &file, &|| None));
+            let why = said(put(&bench.common(), &bench.pointer, &file, no_limits()));
             let why = why.expect_err(place);
             let reason = format!("{} is a link or no folder", link.display());
             assert!(why.contains(&reason), "{place}: {why}");
@@ -858,7 +1003,13 @@ mod tests {
         let (project, before) = (&bench.world.project, bench.common());
         let moved = bench.world.root.path().join("moved");
         fs::rename(before, &moved).unwrap();
-        let done = bring(project, &moved, &[&bench.clone], &bench.pointer, &|| None);
+        let done = bring(
+            project,
+            &moved,
+            &[&bench.clone],
+            &bench.pointer,
+            no_limits(),
+        );
         let why = said(done).expect_err("the project has no git data");
         assert!(why.contains(".git"), "{why}");
         assert!(!moved.join("lfs").exists());
@@ -898,6 +1049,38 @@ mod tests {
             why.contains(&format!("lfs/tmp/{}-", bench.pointer.id)),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_stop_or_the_end_of_the_time_during_a_copy_leaves_nothing() {
+        let large = vec![7; 5_000_000];
+        for is_stop in [true, false] {
+            let bench = Bench::with(&large);
+            let file = File::open(bench.source()).unwrap();
+            let asked = Cell::new(0);
+            let common = bench.common();
+            let seen = Cell::new(false);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                seen.set(seen.get() || !bench.temporary().is_empty());
+                (is_stop && asked.get() == 3).then_some(StopKind::Hard)
+            };
+            let mut limits = Limits {
+                stop: &stop,
+                ..no_limits()
+            };
+            if !is_stop {
+                limits.end = Instant::now();
+            }
+            let ended = put(&common, &bench.pointer, &file, limits);
+            match is_stop {
+                true => assert!(matches!(ended, Err(Not::Stopped(StopKind::Hard)))),
+                false => assert!(matches!(ended, Err(Not::InTime))),
+            }
+            assert!(seen.get(), "the copy had begun");
+            assert_eq!(bench.temporary(), [""; 0]);
+            assert!(!bench.target().exists());
+        }
     }
 
     #[test]
@@ -1100,7 +1283,11 @@ mod tests {
             assert_eq!(stops::failing(notes, carry), Ok(Vec::new()));
             asked.take()
         };
-        assert_eq!(asked(), ["log", "cat-file", "cat-file"], "the control");
+        assert_eq!(
+            asked(),
+            ["log", "cat-file", "cat-file", "config"],
+            "the control"
+        );
         // git-lfs leaves the empty folder when a hook of its runs.
         fs::remove_dir_all(&objects).unwrap();
         fs::create_dir(&objects).unwrap();
@@ -1120,6 +1307,178 @@ mod tests {
             assert!(!stored(&world, &object).exists());
             assert!(work.is_dir(), "gone: {said}");
         }
+    }
+
+    /// A finished run that commits `names`, each with its name as the content. Those that end
+    /// with `.bin` are in LFS.
+    fn run_with(world: &World, names: &[&str]) -> PathBuf {
+        let work = world.dead_run(RUN);
+        for name in names {
+            if name.ends_with(".bin") {
+                add_with_lfs(&work, &work.join(".git"), name, name);
+            } else {
+                write(&work, name, name);
+                git(&work, &["add", name]);
+            }
+        }
+        git(&work, &["commit", "-qm", "files"]);
+        world.finish(RUN);
+        work
+    }
+
+    #[test]
+    fn an_object_that_neither_side_has_is_named_with_its_file() {
+        let id = pointer_to(b"img.bin").id;
+        for (first, is_half) in [("img.bin", false), ("a new file.txt", true)] {
+            let world = World::with_lfs();
+            world.require_lfs();
+            let work = run_with(&world, &[first, "img.bin"][usize::from(!is_half)..]);
+            fs::remove_dir_all(work.join(".git/lfs")).unwrap();
+            let why = land(&world).expect_err("the object is missing");
+            assert_eq!(why.contains("half updated"), is_half, "{why}");
+            let line = format!(
+                "img.bin: smudge filter stand-in failed; git needs 1 LFS object(s) that the project \
+                 does not have: {id} (img.bin)"
+            );
+            assert!(why.contains(&line), "{why}");
+            assert!(work.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_missing_object_is_named_whole_where_the_reason_is_cut() {
+        let long = "x".repeat(200) + ".bin";
+        for names in [&[long.as_str()][..], &[&long, "y.bin", "z.bin"]] {
+            let world = World::with_lfs();
+            world.require_lfs();
+            let work = run_with(&world, names);
+            fs::remove_dir_all(work.join(".git/lfs")).unwrap();
+            commit(&world.project, "owner.txt", "owner\n");
+            let why = land(&world).expect_err("the object is missing");
+            let reason = world.record(RUN).land_failure.unwrap().reason;
+            assert!(reason.chars().count() <= 400, "{reason}");
+            for said in [&why, &reason] {
+                assert!(said.contains("git merge --ff-only failed: "), "{said}");
+                for name in names.iter().take(2) {
+                    let id = pointer_to(name.as_bytes()).id;
+                    let named = format!("{id} ({}", &name[..name.len().min(40)]);
+                    assert!(said.contains(&named), "{named}: {said}");
+                }
+                assert_eq!(said.contains("and 1 more"), names.len() == 3, "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_failure_says_nothing_about_lfs() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        world.run_with_an_image();
+        let lock = world.project.join(".git/index.lock");
+        let locks = move |step: &str| {
+            if step == "fast-forward the checkout" {
+                fs::write(&lock, "").unwrap();
+            }
+        };
+        let why = stops::during(locks, || land(&world)).expect_err("the index is locked");
+        assert!(why.contains("index.lock"), "{why}");
+        assert!(!why.contains("LFS"), "{why}");
+    }
+
+    #[test]
+    fn a_look_for_missing_objects_that_fails_says_so() {
+        let world = World::with_lfs();
+        let tip = world.main();
+        let (_, _) = world.run_with_an_image();
+        let head = world.record(RUN).head.unwrap();
+        let look = |world: &World| missing(&world.project, &tip, &head);
+        for command in ["diff", "cat-file", "config"] {
+            let said = stops::failing(move |c| c == command, || look(&world)).unwrap();
+            assert!(said.contains(&format!("git {command} failed")), "{said}");
+        }
+        assert!(look(&world).unwrap().contains("(img.bin)"), "the control");
+        // A place that cannot be looked at is not an object that is not there.
+        let folder = pointer_to(b"an image\n").folders()[0].to_owned();
+        let objects = world.project.join(".git/lfs/objects");
+        fs::create_dir_all(&objects).unwrap();
+        std::os::unix::fs::symlink(&folder, objects.join(&folder)).unwrap();
+        let said = look(&world).unwrap();
+        assert!(said.contains("could not look at "), "{said}");
+    }
+
+    #[test]
+    fn a_stop_while_objects_are_copied_ends_the_landing_before_the_branch_moves() {
+        for diverged in [false, true] {
+            let world = World::with_lfs();
+            world.require_lfs();
+            let work = run_with(&world, &["one.bin", "two.bin"]);
+            if diverged {
+                commit(&world.project, "owner.txt", "owner\n");
+            }
+            let main = world.main();
+            let opts = LandOptions::new(Vec::new());
+            let flag = opts.user_stop.clone();
+            let stops_at_the_first = move |step: &str| {
+                if step == PUT {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            };
+            let landing = || merge(&world.project, RUN, &opts).map_err(String::from);
+            let why = stops::during(stops_at_the_first, landing).expect_err("stopped");
+            assert!(why.contains("the landing was stopped"), "{why}");
+            assert_eq!(world.main(), main);
+            let left = fs::read_dir(world.project.join(".git/lfs/tmp")).unwrap();
+            assert_eq!(left.count(), 0);
+            let is_stored = |name: &str| {
+                let pointer = pointer_to(name.as_bytes());
+                let [two, four] = pointer.folders();
+                stored(&world, &format!("{two}/{four}/{}", pointer.id)).exists()
+            };
+            assert_eq!(["one.bin", "two.bin"].map(is_stored), [true, false]);
+            let said = land(&world).unwrap();
+            assert_eq!(["one.bin", "two.bin"].map(is_stored), [true, true]);
+            assert_eq!(fs::read(world.project.join("two.bin")).unwrap(), b"two.bin");
+            assert!(!work.exists(), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_landing_goes_on_without_the_objects_when_their_time_is_over() {
+        let world = World::with_lfs();
+        let (work, object) = world.run_with_an_image();
+        LESS_TIME.set(Some(Duration::ZERO));
+        let said = land(&world);
+        LESS_TIME.set(None);
+        let said = said.unwrap();
+        assert!(
+            said.contains("1 LFS object(s) of the landed commits were not looked at: the time"),
+            "{said}"
+        );
+        assert!(!stored(&world, &object).exists());
+        assert!(work.is_dir(), "gone: {said}");
+    }
+
+    #[test]
+    fn a_store_that_is_kept_elsewhere_is_left_alone() {
+        let world = World::with_lfs();
+        let (work, object) = world.run_with_an_image();
+        let tip = world.main();
+        let elsewhere = world.root.path().join("elsewhere");
+        let place = elsewhere.to_str().unwrap();
+        git(&world.project, &["config", "lfs.storage", place]);
+        let said = land(&world).unwrap();
+        assert!(said.contains("lfs.storage is set"), "{said}");
+        assert!(!elsewhere.exists() && !stored(&world, &object).exists());
+        assert!(work.is_dir(), "gone: {said}");
+        // It is where a missing object is looked for.
+        let look = || missing(&world.project, &tip, "main");
+        assert!(look().unwrap().contains("(img.bin)"));
+        write(&elsewhere.join("objects"), &object, "an image\n");
+        assert_eq!(look(), None);
+        git(&world.project, &["config", "lfs.storage", "kept"]);
+        assert!(look().is_some());
+        write(&world.project.join(".git/kept/objects"), &object, "x");
+        assert_eq!(look(), None);
     }
 
     #[test]
@@ -1157,7 +1516,9 @@ mod tests {
         git(project, &["switch", "-q", "-c", "side", &tip]);
         add("caf\u{e9} \"x\".bin", "three\n");
         git(project, &["switch", "-q", "main"]);
-        git(project, &["merge", "-q", "--no-ff", "-m", "both", "side"]);
+        // A file that the merge commit alone adds, as a resolver can.
+        git(project, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+        add("own.bin", "four\n");
         git(project, &["mv", "changed.bin", "moved.bin"]);
         git(project, &["commit", "-qm", "moved"]);
         let found = |from: &str| -> Vec<String> {
@@ -1167,10 +1528,13 @@ mod tests {
             files
         };
         let all = found(&tip);
-        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all.len(), 4, "{all:?}");
         assert!(all[0].contains("caf\u{e9}"), "{all:?}");
-        assert_eq!(all[1..], ["changed.bin", "moved.bin"]);
+        assert_eq!(all[1..], ["changed.bin", "moved.bin", "own.bin"]);
         assert_eq!(found("main~1"), ["moved.bin"]);
         assert_eq!(found("main"), [""; 0]);
+        let unknown = "0".repeat(40);
+        let why = pointers_of_commits(project, &unknown, "main").map(|found| found.len());
+        assert!(why.expect_err("git fails").starts_with("git log failed: "));
     }
 }

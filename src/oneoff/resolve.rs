@@ -49,7 +49,7 @@ use super::land::{
     fetch_from, findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in,
     landed_warning, no_baseline, note_findings, one_line, record_already_landed, ref_commit,
     status_in, tracked_ref, update_target, with_lines, write_or_say, Forwarded, LandOptions,
-    NotLanded, RunSource, RunsGit, Target, RUN_CLONE,
+    NotLanded, RunSource, RunsGit, Target, MAX_REASON, RUN_CLONE,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -67,7 +67,7 @@ use super::stream::spend_of_file;
 use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_DIR};
 
 /// The clone of a large repository may take a while, and so may writing all of its files.
-const CLONE_BUDGET: Duration = Duration::from_secs(600);
+pub(super) const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
 /// The merge in the land clone.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
@@ -444,7 +444,7 @@ pub(crate) fn land_by_merge(
         Some(kind) => stop_reason(kind).to_owned(),
         // Its commands are of no use when they are cut, and neither is what the branch has.
         None if half_done || is_unrecorded => one_line(&failure),
-        None => clean_text(&failure, 400),
+        None => clean_text(&failure, MAX_REASON),
     };
     record.land_failure = Some(LandFailure {
         at: rfc3339(Utc::now()),
