@@ -67,6 +67,8 @@ fn task(fx: &Fixture, args: &[&str]) -> Command {
     // Fake scenarios that end a turn without writing a report must not wait the
     // production 120 s idle settle (every e2e launch goes through here).
     cmd.env("GSDMM_ONEOFF_IDLE_SETTLE_SECS", "1");
+    // A git-lfs that the machine has set up for everyone stays out of it.
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.arg("task").args(args);
     cmd
 }
@@ -2175,6 +2177,159 @@ fn a_conflicting_merge_is_resolved_by_the_agent_and_lands() {
     );
     // A sha that is not one is refused before git runs.
     assert!(gsd_meta_manager::oneoff::land::merge_diff(fx.project(), "HEAD", &[]).is_err());
+}
+
+/// The place of the LFS object with the content `text` below `lfs/objects`, and its pointer.
+fn lfs_object(text: &str) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let sum = Sha256::digest(text.as_bytes());
+    let id: String = sum.iter().map(|byte| format!("{byte:02x}")).collect();
+    let size = text.len();
+    let pointer =
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{id}\nsize {size}\n");
+    (format!("{}/{}/{id}", &id[..2], &id[2..4]), pointer)
+}
+
+/// The shell lines by which an agent stages `name` in LFS. The file is the pointer itself, so
+/// that it is unchanged for a git with the filter and for one without it.
+fn stages_with_lfs(name: &str, text: &str) -> String {
+    let (object, pointer) = lfs_object(text);
+    let at = format!(".git/lfs/objects/{object}");
+    format!(
+        "mkdir -p \"$(dirname {at})\"\nprintf '%s' '{text}' > {at}\n\
+         printf '%s' '{pointer}' > {name}\n\
+         $G -c filter.lfs.process= -c filter.lfs.required=false add {name}\n"
+    )
+}
+
+/// `git` in the project as its owner types it, with the configuration of his home.
+fn owners_git(fx: &Fixture, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(fx.project())
+        .env("HOME", fx.home())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Give the host of `fx` a stand-in for git-lfs in its own git configuration, and the project
+/// the LFS file `old.bin`. The filter takes a content from the objects of the repository it
+/// works in, else from those of the project, and fails without one.
+fn with_lfs(fx: Fixture) -> Fixture {
+    let project = fs::canonicalize(fx.project()).unwrap();
+    let script = fx.scratch.path().join("lfs-filter.sh");
+    let text = format!(
+        r#"f='{scratch}'/lfs-filter.$$
+cat >"$f"
+if [ "$1" = smudge ]; then
+  id=$(sed -n 's/^oid sha256://p' "$f"); rm "$f"
+  at=lfs/objects/$(echo "$id" | cut -c1-2)/$(echo "$id" | cut -c3-4)/$id
+  if [ -f ".git/$at" ]; then exec cat ".git/$at"; fi
+  exec cat '{project}'/.git/"$at"
+fi
+if grep -q '^version https://git-lfs' "$f"; then cat "$f"; rm "$f"; exit; fi
+if command -v sha256sum >/dev/null; then sum=$(sha256sum <"$f"); else sum=$(shasum -a 256 <"$f"); fi
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n' "${{sum%% *}}" $(wc -c <"$f")
+rm "$f"
+"#,
+        scratch = fx.scratch.path().display(),
+        project = project.display()
+    );
+    fs::write(&script, text).unwrap();
+    let script = script.display();
+    let config = format!(
+        "[filter \"lfs\"]\n\trequired = true\n\tsmudge = sh '{script}' smudge\n\
+         \tclean = sh '{script}' clean\n"
+    );
+    fs::write(fx.home().join(".gitconfig"), config).unwrap();
+
+    let (object, pointer) = lfs_object("old\n");
+    let stored = project.join(".git/lfs/objects").join(object);
+    fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    fs::write(stored, "old\n").unwrap();
+    fs::write(project.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    fs::write(project.join("old.bin"), pointer).unwrap();
+    git(&project, &["add", ".gitattributes", "old.bin"]);
+    git(&project, &["commit", "-qm", "large files"]);
+    fs::remove_file(project.join("old.bin")).unwrap();
+    owners_git(&fx, &["checkout", "--", "old.bin"]);
+    assert_eq!(
+        fs::read_to_string(project.join("old.bin")).unwrap(),
+        "old\n"
+    );
+    fx
+}
+
+/// The file `name` of the project has the content `text`, and so has its LFS object.
+fn assert_has_lfs_file(fx: &Fixture, name: &str, text: &str) {
+    let (object, pointer) = lfs_object(text);
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+    assert_eq!(read(fx.project().join(name)), text);
+    let stored = fx.project().join(".git/lfs/objects").join(object);
+    assert_eq!(read(stored), text);
+    let committed = git_text(fx.project(), &["show", &format!("HEAD:{name}")]);
+    assert_eq!(committed, pointer.trim());
+}
+
+#[test]
+fn a_changed_lfs_file_lands_with_a_merge_where_the_host_has_the_filter() {
+    let fx = with_lfs(with_identity(fixture()));
+    let stages = stages_with_lfs("old.bin", "a new image\n");
+    fx.write_scenario(&format!(
+        r#"
+set -e
+G="git -c user.name=t -c user.email=t@example.com"
+{stages}
+$G commit -qm "a new image"
+gsd-meta-manager taskctl report --status done --headline "Changed it" --verified "true: ok"
+{ENDS}
+"#
+    ));
+    let out = run(&fx, &["run", ALIAS, "--text", "change the image"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let id = started_id(&out);
+    let done = wait_run_finished(&fx, &id);
+    assert_eq!(done["record"]["commits"], 1, "{done}");
+    fs::write(fx.project().join("unrelated.txt"), "x").unwrap();
+    git(fx.project(), &["add", "unrelated.txt"]);
+    git(fx.project(), &["commit", "-qm", "moved on"]);
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(head_parents(fx.project()).len(), 3, "{merged:?}");
+    assert_has_lfs_file(&fx, "old.bin", "a new image\n");
+    assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
+    let work = run_dir(&fx, &id).join("work");
+    assert!(!work.exists(), "{merged:?}");
+}
+
+#[test]
+fn a_resolved_merge_brings_the_lfs_objects_of_the_run_and_of_the_resolver() {
+    let fx = with_lfs(conflict_fixture());
+    let by_run = stages_with_lfs("run.bin", "from the run\n");
+    let by_resolver = stages_with_lfs("resolver.bin", "from the resolver\n");
+    let edits = "  echo run-side > shared.txt\n";
+    let scenario = merge_scenario(&format!("{by_resolver}{RESOLVES}"));
+    assert!(scenario.contains(edits));
+    let scenario = scenario.replace(edits, &format!("{edits}{by_run}"));
+    let (id, _, _) = conflicting_run(&fx, &scenario);
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let landed = status_of_run(&fx, &id)["record"]["landed"][0].clone();
+    assert_eq!(landed["how"], "resolved", "{landed}");
+    assert_has_lfs_file(&fx, "run.bin", "from the run\n");
+    assert_has_lfs_file(&fx, "resolver.bin", "from the resolver\n");
+    assert_has_lfs_file(&fx, "old.bin", "old\n");
+    assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
+    let said = String::from_utf8_lossy(&merged.stdout);
+    assert!(!said.contains("LFS"), "{said}");
 }
 
 #[test]

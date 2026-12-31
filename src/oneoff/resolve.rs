@@ -39,7 +39,7 @@ use chrono::Utc;
 
 use crate::launcher::config_dir::driver_root;
 use crate::launcher::host::{detect, Posture};
-use crate::launcher::push::agent_clone::{clone_project, own_clone_data};
+use crate::launcher::push::agent_clone::{clone_project_without_files, own_clone_data};
 use crate::launcher::push::{self, planted};
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
@@ -48,8 +48,8 @@ use super::land::{
     arrived_whole, checked_out_branch, clear_tracking_after_landing, fast_forward_checkout,
     fetch_from, findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in,
     landed_warning, no_baseline, note_findings, one_line, record_already_landed, ref_commit,
-    status_in, tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded,
-    RunSource, RunsGit, Target, RUN_CLONE,
+    status_in, tracked_ref, update_target, with_lines, write_or_say, Forwarded, LandOptions,
+    NotLanded, RunSource, RunsGit, Target, RUN_CLONE,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -66,11 +66,10 @@ use super::store::{
 use super::stream::spend_of_file;
 use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_DIR};
 
-/// The clone of a large repository may take a while.
+/// The clone of a large repository may take a while, and so may writing all of its files.
 const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// The steps that write a working tree in the land clone: the checkout of the target tip
-/// and the merge itself.
+/// The merge in the land clone.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
@@ -87,7 +86,7 @@ struct Merged {
     complaint: Option<String>,
     /// The hooks of the project that did not run, each with the reason.
     hooks_not_run: Vec<String>,
-    /// What to say about the entries the resolver left in the land clone.
+    /// What to say about the entries the resolver left in the land clone, and about LFS objects.
     findings: Vec<String>,
 }
 
@@ -359,6 +358,8 @@ struct Land<'a> {
     /// Where the run's work is fetched from: the run's clone, or the project itself when
     /// the clone was removed and `gsd-oneoff/<id>` holds the work.
     source: &'a RunSource,
+    /// The clones that can have the LFS objects of the run's commits.
+    clones: &'a [PathBuf],
     opts: &'a LandOptions,
 }
 
@@ -372,12 +373,14 @@ impl Land<'_> {
 /// Land the run's `head` into `target_branch` of `project` with a merge commit, a
 /// resolver session resolving conflicts when there are any. `view` is the finished,
 /// landable run; the caller holds the run's land lock and has made every precondition
-/// check (the checkout is clean and on `target_branch` when `target.checked_out`).
+/// check (the checkout is clean and on `target_branch` when `target.checked_out`). `clones`
+/// are those that can have the LFS objects of the run's commits.
 pub(crate) fn land_by_merge(
     project: &Path,
     view: &OneoffView,
     target: &Target,
     source: &RunSource,
+    clones: &[PathBuf],
     opts: &LandOptions,
 ) -> Result<String, NotLanded> {
     let mut record = view.record.clone();
@@ -393,6 +396,7 @@ pub(crate) fn land_by_merge(
         target_branch: &target.branch,
         checked_out: target.checked_out,
         source,
+        clones,
         opts,
     };
     let mut attempts: Vec<String> = Vec::new();
@@ -613,15 +617,18 @@ fn attempt(
         &format!("attempt {n}: target {} at {tip}", land.target_branch),
     );
 
-    // C-11: a fresh clone of the target tip.
+    // C-11: a fresh clone of the target tip. The checkout writes the files as the commit has
+    // them, a file in LFS as its pointer.
     let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
-    if let Err(why) = root.and_then(|root| clone_project(&root, project, &work, CLONE_BUDGET)) {
+    let cloned =
+        root.and_then(|root| clone_project_without_files(&root, project, &work, CLONE_BUDGET));
+    if let Err(why) = cloned {
         return fail(format!("could not clone the project: {why}"));
     }
     let switch = push::git_in_clone(
         &work,
         &["checkout", "--quiet", "-B", land.target_branch, &tip],
-        MERGE_BUDGET,
+        CLONE_BUDGET,
     );
     if !switch.success {
         return fail(format!(
@@ -770,27 +777,30 @@ fn attempt(
     if let Some(kind) = land.stop_wanted() {
         return Step::Stopped(kind);
     }
-    match fast_forward(land, &work, &label, &tip, &merge_sha) {
-        Ok(Forwarded::Landed {
+    let (forwarded, carried) = match fast_forward(land, &work, &label, &tip, &merge_sha) {
+        Ok(ended) => ended,
+        Err(why) => return fail(why),
+    };
+    match forwarded {
+        Forwarded::Landed {
             complaint,
             hooks_not_run,
-        }) => Step::Landed(Merged {
+        } => Step::Landed(Merged {
             merge_sha,
             how,
             conflicted: recorded_names(&names),
             tip,
             complaint,
             hooks_not_run,
-            findings,
+            findings: findings.into_iter().chain(carried).collect(),
         }),
-        Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
-        Ok(Forwarded::HalfDone(text)) => Step::HalfDone(text),
-        Ok(Forwarded::Unrecorded(text)) => Step::Unrecorded(text),
-        Ok(Forwarded::Moved) => {
+        Forwarded::Stopped(kind) => Step::Stopped(kind),
+        Forwarded::HalfDone(text) => Step::HalfDone(text),
+        Forwarded::Unrecorded(text) => Step::Unrecorded(text),
+        Forwarded::Moved => {
             log_line(&dir, "the target moved; starting a new attempt");
             Step::Moved
         }
-        Err(why) => fail(why),
     }
 }
 
@@ -1150,6 +1160,10 @@ fn resolve_conflicts(
 /// the project's own object for its parents, re-check the checkout, and fast-forward it
 /// ([`fast_forward_checkout`]). Nothing is written into the land clone.
 ///
+/// Before the branch moves the project gets the LFS objects of the landed commits, those of the
+/// resolver included. What there is to say about them is returned beside the outcome, and is
+/// in the text of one that failed.
+///
 /// `Err` means nothing landed and no retry helps.
 fn fast_forward(
     land: &Land<'_>,
@@ -1157,7 +1171,7 @@ fn fast_forward(
     label: &str,
     tip: &str,
     merge_sha: &str,
-) -> Result<Forwarded, String> {
+) -> Result<(Forwarded, Vec<String>), String> {
     let project = land.project;
     let not_fetched = |why: &str| format!("could not fetch the merge commit: {why}");
     let from = from_agent_clone(work).map_err(|why| not_fetched(&why))?;
@@ -1185,30 +1199,47 @@ fn fast_forward(
         );
     }
 
-    if !land.checked_out {
+    if land.checked_out {
+        let status = status_in(project, land.run_id);
+        if !status.success {
+            return Err(format!("git status failed: {}", status.last_error));
+        }
+        if !status.stdout.is_empty() {
+            return Err(format!(
+                "the checkout has uncommitted changes; the merge is kept in {label}"
+            ));
+        }
+    }
+    let stop = || land.stop_wanted();
+    let mut clones = land.clones.to_vec();
+    clones.push(work.to_path_buf());
+    let carried = match super::lfs::carry(project, &clones, tip, merge_sha, &stop) {
+        Ok(lines) => lines,
+        Err(kind) => return Ok((Forwarded::Stopped(kind), Vec::new())),
+    };
+    let forwarded = if land.checked_out {
+        fast_forward_checkout(
+            project,
+            land.run_dir,
+            land.target_branch,
+            tip,
+            merge_sha,
+            &stop,
+        )
+    } else {
         // o2r D-C, I-05: the branch is moved by `update-ref` with the expected old value.
         // A tip that changed, or a worktree that took the branch, refuses with nothing
         // changed; there is no retry.
-        return update_target(project, land.target_branch, merge_sha, tip, land.run_id);
+        update_target(project, land.target_branch, merge_sha, tip, land.run_id)
+    };
+    match forwarded {
+        Ok(Forwarded::HalfDone(text)) => {
+            let text = with_lines(text, &carried);
+            Ok((Forwarded::HalfDone(text), Vec::new()))
+        }
+        Ok(forwarded) => Ok((forwarded, carried)),
+        Err(why) => Err(one_line(&with_lines(why, &carried))),
     }
-    let status = status_in(project, land.run_id);
-    if !status.success {
-        return Err(format!("git status failed: {}", status.last_error));
-    }
-    if !status.stdout.is_empty() {
-        return Err(format!(
-            "the checkout has uncommitted changes; the merge is kept in {label}"
-        ));
-    }
-    let stop = || land.stop_wanted();
-    fast_forward_checkout(
-        project,
-        land.run_dir,
-        land.target_branch,
-        tip,
-        merge_sha,
-        &stop,
-    )
 }
 
 #[cfg(test)]

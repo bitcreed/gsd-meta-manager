@@ -2059,6 +2059,21 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
     )
 }
 
+/// The clones that can have the LFS objects of the landed commits: the run's own, and those of
+/// the runs it continues, whose commits land with it. One that is gone only went because the
+/// project has its objects.
+fn clones_with_lfs_objects(project: &Path, record: &RunRecord, source: &RunSource) -> Vec<PathBuf> {
+    let own = match source {
+        RunSource::Clone(clone) => Some(clone.clone()),
+        RunSource::Tracked => None,
+    };
+    let continued = project_dir_for(project)
+        .map(|dir| resume_predecessors(&dir, record))
+        .unwrap_or_default();
+    let continued = continued.iter().map(|view| view.run_dir.join(WORK_DIR));
+    own.into_iter().chain(continued).collect()
+}
+
 /// Land the run's recorded head in the branch the run was dispatched from (or `--into`):
 /// a fast-forward when that branch's tip is an ancestor of it, otherwise a merge commit
 /// made in a private clone (with a sandboxed agent session resolving conflicts). Never a
@@ -2202,6 +2217,7 @@ fn merge_locked(
     facts.ancestor = is_in(project, &tip, &head)?;
     merge_decision(&facts)?;
     let branch = target.branch.clone();
+    let clones = clones_with_lfs_objects(project, record, &source);
     if !facts.ancestor {
         // I-24: a head the target already contains would make a `--no-ff` merge that
         // creates nothing.
@@ -2209,31 +2225,28 @@ fn merge_locked(
             return Err(format!("the run already landed in {branch}; nothing to merge").into());
         }
         let mut lines = vec![super::resolve::land_by_merge(
-            project, &view, &target, &source, opts,
+            project, &view, &target, &source, &clones, opts,
         )?];
         lines.extend(findings);
         return Ok((said(lines.join("\n")), branch));
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
-    let mut carried = Vec::new();
+    // Also for a branch that is not checked out: its next checkout needs the objects, and the
+    // clone goes now.
+    let carried = match super::lfs::carry(project, &clones, &tip, &head, &stop) {
+        Ok(lines) => lines,
+        Err(kind) => return Err(record_stop(&view, kind).into()),
+    };
     let forwarded = if target.checked_out {
-        let clones: Vec<PathBuf> = match &source {
-            RunSource::Clone(clone) => vec![clone.clone()],
-            RunSource::Tracked => Vec::new(),
-        };
-        carried = match super::lfs::carry(project, &clones, &tip, &head, &stop) {
-            Ok(lines) => lines,
-            Err(kind) => return Err(record_stop(&view, kind).into()),
-        };
         fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)
-            .map_err(|why| with_lines(why, &carried))?
     } else if let Some(kind) = stop() {
-        Forwarded::Stopped(kind)
+        Ok(Forwarded::Stopped(kind))
     } else {
         // D-C, I-05: not checked out, so nothing but the ref moves.
-        update_target(project, &target.branch, &head, &tip, run_id)?
+        update_target(project, &target.branch, &head, &tip, run_id)
     };
+    let forwarded = forwarded.map_err(|why| with_lines(why, &carried))?;
     let (complaint, hooks_not_run) = match forwarded {
         Forwarded::Landed {
             complaint,

@@ -550,20 +550,12 @@ mod tests {
     fn an_lfs_object_the_landing_brought_lets_the_clone_go() {
         for elsewhere in [false, true] {
             let world = World::with_lfs();
-            let (work, object) = world.run_with_an_image();
+            let (work, _) = world.run_with_an_image();
             if elsewhere {
                 git(&world.project, &["switch", "-q", "elsewhere"]);
             }
             let said = land(&world);
-            if elsewhere {
-                assert!(work.is_dir(), "gone: {said}");
-                let id = object.rsplit('/').next().unwrap();
-                let reason = format!("1 LFS object(s) are not in the project: {id}");
-                assert!(said.contains(&reason), "{said}");
-                assert_eq!(fs::read(work.join("img.bin")).unwrap(), b"an image\n");
-            } else {
-                assert!(!work.exists(), "{said}");
-            }
+            assert!(!work.exists(), "{said}");
         }
     }
 

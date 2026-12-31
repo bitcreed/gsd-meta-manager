@@ -16,7 +16,7 @@
 //! * for `merge` alone, changed files together with a repository at the place of a recorded
 //!   submodule commit ([`CloneCall::refuse_a_merge_that_looks_into_repositories`]).
 //!
-//! [`clone_project`] makes these clones and records what may lead out of their git data.
+//! [`clone_project`] and [`clone_project_without_files`] make these clones and record what may lead out of their git data.
 //!
 //! It records as well where the history of the clone is cut ([`SHALLOW_RECORD_FILE`]). The
 //! clone's own `shallow` file does not count: a line in it can hide commits.
@@ -333,13 +333,40 @@ fn unreadable_list(why: &str) -> String {
 
 /// Clone the user's `project` for an agent to `into`, a new folder in its holder folder, and
 /// record beside it where its history is cut ([`SHALLOW_RECORD_FILE`]) and what leads out of it
-/// ([`CLONE_RECORD_FILE`], written last, so a clone that has this record has both). The one way
-/// the program clones a project. Nothing is there after an error.
+/// ([`CLONE_RECORD_FILE`], written last, so a clone that has this record has both). With
+/// [`clone_project_without_files`] the one way the program clones a project. Nothing is there
+/// after an error.
 ///
 /// The project's git data is checked before git reads it and again before the clone is used.
 /// A clone of a project with alternates takes its objects from there too, so a store that is
 /// shared is not copied. It may have no others.
 pub(crate) fn clone_project(
+    driver_root: &Path,
+    project: &Path,
+    into: &Path,
+    budget: Duration,
+) -> Result<(), String> {
+    clone_with(&[], driver_root, project, into, budget)
+}
+
+/// [`clone_project`] without the files of a commit, for a clone in which this program merges.
+/// The checkout that follows there ([`git_in_clone`]) writes them.
+///
+/// A filter in the host's configuration, as git-lfs has one there, would write something else
+/// than the commit has. No git that works in the clone reads that configuration, so the file
+/// would count as changed, and git merges nothing that touches it.
+pub(crate) fn clone_project_without_files(
+    driver_root: &Path,
+    project: &Path,
+    into: &Path,
+    budget: Duration,
+) -> Result<(), String> {
+    clone_with(&["--no-checkout"], driver_root, project, into, budget)
+}
+
+/// The body of both, with `options` for `git clone`.
+fn clone_with(
+    options: &[&str],
     driver_root: &Path,
     project: &Path,
     into: &Path,
@@ -359,6 +386,7 @@ pub(crate) fn clone_project(
         "--quiet",
         UPLOAD_PACK_OF_PROJECT,
     ]);
+    args.extend(os(options));
     args.extend([own.root.into_os_string(), into.as_os_str().to_owned()]);
     let cloned = super::git(args, budget);
     let mut has_cuts = false;
@@ -1299,6 +1327,44 @@ mod tests {
         let why = clone_project(&root, &project, &second, GIT_QUICK).expect_err("the other");
         assert!(why.contains(CLONE_RECORD_FILE), "{why}");
         assert!(!second.exists() && !record.exists());
+    }
+
+    #[test]
+    fn a_clone_without_files_has_the_same_records_and_gets_the_files_from_a_checkout() {
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("path");
+        let (_, project) = cut_clone(&top);
+        fs::write(project.join("a.txt"), "one\n").expect("file");
+        plain_ok(&project, &["add", "a.txt"]);
+        plain_ok(&project, &["commit", "-q", "-m", "a file"]);
+        let root = top.join("driver");
+        let (with, without) = (top.join("with/work"), top.join("without/work"));
+        for clone in [&with, &without] {
+            fs::create_dir(clone.parent().expect("holder")).expect("holder");
+        }
+        clone_project(&root, &project, &with, GIT_QUICK).expect("a clone");
+        clone_project_without_files(&root, &project, &without, GIT_QUICK).expect("a clone");
+        for record in [SHALLOW_RECORD_FILE, CLONE_RECORD_FILE] {
+            let text = |clone: &Path| fs::read(clone.with_file_name(record)).expect("a record");
+            assert_eq!(text(&with), text(&without), "{record}");
+        }
+        let names = |clone: &Path| -> BTreeSet<_> {
+            let entries = fs::read_dir(clone).expect("clone");
+            entries.map(|e| e.expect("entry").file_name()).collect()
+        };
+        assert_eq!(names(&without), BTreeSet::from([".git".into()]));
+        let tip = plain_ok(&project, &["rev-parse", "HEAD"]);
+        let out = in_clone(&without, &["checkout", "-B", "target", &tip]);
+        assert!(out.success, "{}", out.last_error);
+        assert!(names(&with).len() > 1, "the control");
+        assert_eq!(names(&without), names(&with));
+        assert_eq!(plain_ok(&without, &["status", "--porcelain"]), "");
+
+        let why = clone_project_without_files(&root, &project, &without, GIT_QUICK);
+        assert!(why.expect_err("it is there").contains("is there already"));
+        let second = top.join("without/second");
+        clone_project_without_files(&root, &project, &second, GIT_QUICK).expect_err("records");
+        assert!(!second.exists());
     }
 
     #[test]

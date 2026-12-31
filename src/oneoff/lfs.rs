@@ -975,6 +975,66 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_that_is_not_checked_out_gets_the_objects_too() {
+        let world = World::with_lfs();
+        world.require_lfs();
+        let (work, object) = world.run_with_an_image();
+        git(&world.project, &["switch", "-q", "elsewhere"]);
+        let said = land(&world).unwrap();
+        assert!(!work.exists(), "{said}");
+        assert!(!world.project.join("img.bin").exists());
+        git(&world.project, &["switch", "-q", "main"]);
+        assert_has_the_image(&world, &object, &said);
+    }
+
+    #[test]
+    fn a_landing_with_a_merge_commit_brings_the_objects() {
+        for elsewhere in [false, true] {
+            let world = World::with_lfs();
+            world.require_lfs();
+            let (work, object) = world.run_with_an_image();
+            commit(&world.project, "owner.txt", "owner\n");
+            if elsewhere {
+                git(&world.project, &["switch", "-q", "elsewhere"]);
+            }
+            let said = land(&world).unwrap();
+            assert!(said.contains("merge commit"), "{said}");
+            assert!(!work.exists(), "{said}");
+            git(&world.project, &["switch", "-q", "main"]);
+            assert_has_the_image(&world, &object, &said);
+        }
+    }
+
+    #[test]
+    fn a_resumed_run_brings_the_objects_of_the_run_it_continues() {
+        for diverged in [false, true] {
+            let world = World::with_lfs();
+            world.require_lfs();
+            let (old, object) = world.run_with_an_image();
+            let next = "oneoff-20260101-110000";
+            let work = world.dead_run(next);
+            let head = world.record(RUN).head.unwrap();
+            git(&work, &["reset", "-q", "--hard", &head]);
+            commit(&work, "more.txt", "more\n");
+            world.edit(next, |r| {
+                r.base = Some(head);
+                r.resumed_from = Some(RUN.to_owned());
+            });
+            world.edit(RUN, |r| r.resumed_by = Some(next.to_owned()));
+            world.finish(next);
+            if diverged {
+                commit(&world.project, "owner.txt", "owner\n");
+            }
+            assert!(!work.join(".git/lfs").exists(), "only the old clone has it");
+            let said = merge(&world.project, next, &LandOptions::new(Vec::new()));
+            let said = said.map_err(String::from).unwrap();
+            assert_has_the_image(&world, &object, &said);
+            assert!(world.project.join("more.txt").is_file());
+            assert!(!old.exists() && !work.exists(), "{said}");
+        }
+    }
+
+    #[test]
     fn the_object_of_a_file_that_was_removed_again_comes_along() {
         let world = World::with_lfs();
         world.require_lfs();
