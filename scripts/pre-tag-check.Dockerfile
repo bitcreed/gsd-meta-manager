@@ -25,6 +25,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 # git with version-sensitive flags, so the image should run the git the runner
 # runs. No test pins a git version any more (Phase 31 retired the witness).
 #
+# `git-lfs` because the runner has it, and its package sets up the `lfs` filter in
+# the system git config: every checkout of a file with `filter=lfs` then runs it.
+#
 # The rest is the ordinary build toolchain plus the small utilities the gates
 # and the test suite shell out to.
 RUN apt-get update -qq \
@@ -33,7 +36,7 @@ RUN apt-get update -qq \
  && add-apt-repository -y ppa:git-core/ppa \
  && apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
-      git build-essential pkg-config libssl-dev jq unzip xz-utils procps coreutils tar \
+      git git-lfs build-essential pkg-config libssl-dev jq unzip xz-utils procps coreutils tar \
  && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
  && apt-get install -y -qq --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/*
