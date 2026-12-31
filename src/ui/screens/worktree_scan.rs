@@ -1,21 +1,22 @@
 //! What the phase lists say until a project's first worktree scan has answered.
 //!
-//! A phase that only a linked worktree holds is listed when a scan has found it, which
-//! can be seconds after the project was opened. Until the first answer, the Phases and
-//! the Roadmap list draw one dim line below their entries ([`AppContext::scan_line`]).
+//! A phase that only a linked worktree holds is listed when a scan has found it. A scan
+//! answers project by project, and takes one that was opened without an answer right after
+//! the project it is at ([`AppContext::scan_next`]). Until the first answer, the Phases
+//! and the Roadmap list draw one dim line below their entries ([`AppContext::scan_line`]).
 //!
 //! "No agent view" does not mean "not scanned", because a project with nothing to show
 //! has none. So [`AgentsScans`] keeps the projects that had an answer in a set of its own.
 //!
-//! The line holds fixed words and numbers only, never a name from a project.
+//! The line holds fixed words only, never a name from a project.
 
 use super::settle_pending::spinner;
 use super::AppContext;
+use crate::agents::ScanCursor;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -36,11 +37,11 @@ pub struct AgentsScans {
 
 #[derive(Debug)]
 struct RunningScan {
-    /// The projects the scan covers, with the paths they had when it started.
+    /// The projects the scan covers, with the paths they had when it started. The
+    /// cursor's indexes point into this list.
     projects: Vec<(String, PathBuf)>,
-    /// The position in `projects` the scan is at, counted from 1. The scan's thread
-    /// writes it; 0 until it reaches the first project.
-    position: Arc<AtomicUsize>,
+    /// Shared with the scan's thread.
+    cursor: Arc<ScanCursor>,
 }
 
 impl AgentsScans {
@@ -48,9 +49,9 @@ impl AgentsScans {
         self.running.is_some()
     }
 
-    /// A scan of `projects` was started, which writes to `position` where it is.
-    pub(crate) fn begin(&mut self, projects: Vec<(String, PathBuf)>, position: Arc<AtomicUsize>) {
-        self.running = Some(RunningScan { projects, position });
+    /// A scan of `projects` was started, which shares `cursor`.
+    pub(crate) fn begin(&mut self, projects: Vec<(String, PathBuf)>, cursor: Arc<ScanCursor>) {
+        self.running = Some(RunningScan { projects, cursor });
     }
 
     /// The running scan has ended.
@@ -84,19 +85,17 @@ pub(crate) enum ScanStep {
     Waiting,
     /// The scan is at this project.
     ThisProject,
-    /// The scan is at another project, before this one's turn or with its answer on the
-    /// way.
-    OtherProject { position: usize, total: usize },
+    /// The scan is at another project. This one comes right after it, or its answer is on
+    /// the way.
+    OtherProject,
 }
 
 impl ScanStep {
-    fn text(self) -> String {
+    fn text(self) -> &'static str {
         match self {
-            Self::Waiting => "Waiting to scan worktrees \u{2026}".to_owned(),
-            Self::ThisProject => "Scanning worktrees \u{2026}".to_owned(),
-            Self::OtherProject { position, total } => {
-                format!("Scanning other projects ({position} of {total}) \u{2026}")
-            }
+            Self::Waiting => "Waiting to scan worktrees \u{2026}",
+            Self::ThisProject => "Scanning worktrees \u{2026}",
+            Self::OtherProject => "Scanning another project first \u{2026}",
         }
     }
 }
@@ -112,26 +111,39 @@ impl AppContext {
     /// What the line for `alias` names. `None` once a scan has answered, and where no scan
     /// can: without an event sender, and for an alias the registry does not hold.
     fn scan_step(&self, alias: &str) -> Option<ScanStep> {
-        let path = &self.config.projects.get(alias)?.path;
+        self.config.projects.get(alias)?;
         if self.event_tx.is_none() || self.agents_scans.has_answered(alias) {
             return None;
         }
-        let Some(scan) = &self.agents_scans.running else {
+        let Some((cursor, own)) = self.place_in_scan(alias) else {
             return Some(ScanStep::Waiting);
         };
-        // A scan of a folder the alias had before is not one of this project.
-        let mut projects = scan.projects.iter();
-        let own = projects.position(|(other, at)| other == alias && at == path);
-        let position = scan.position.load(Ordering::Relaxed);
-        Some(match own {
+        Some(match cursor.at() {
             None => ScanStep::Waiting,
-            Some(_) if position == 0 => ScanStep::Waiting,
-            Some(index) if position == index + 1 => ScanStep::ThisProject,
-            Some(_) => ScanStep::OtherProject {
-                position,
-                total: scan.projects.len(),
-            },
+            Some(at) if at == own => ScanStep::ThisProject,
+            Some(_) => ScanStep::OtherProject,
         })
+    }
+
+    /// The running scan's cursor and the index of `alias` in that scan. `None` when no scan
+    /// runs or the running one does not cover the project: a scan of a folder the alias had
+    /// before is not one of this project.
+    fn place_in_scan(&self, alias: &str) -> Option<(&ScanCursor, usize)> {
+        let path = &self.config.projects.get(alias)?.path;
+        let scan = self.agents_scans.running.as_ref()?;
+        let mut projects = scan.projects.iter();
+        let own = projects.position(|(other, at)| other == alias && at == path)?;
+        Some((&scan.cursor, own))
+    }
+
+    /// Have the running scan take `alias` next, when its first result is outstanding.
+    pub(crate) fn scan_next(&self, alias: &str) {
+        if self.agents_scans.has_answered(alias) {
+            return;
+        }
+        if let Some((cursor, own)) = self.place_in_scan(alias) {
+            cursor.ask_for(own);
+        }
     }
 
     /// The line below the phase entries of `alias`, while its first result is outstanding.
@@ -177,18 +189,22 @@ mod tests {
         let mut moved = all.clone();
         moved[1].1 = PathBuf::from("/nonexistent/before");
         let without = [all[0].clone(), all[2].clone()];
-        for (projects, position, want) in [
-            (&all[..], 0, waiting),
-            (&all[..], 1, "Scanning other projects (1 of 3) \u{2026}"),
-            (&all[..], 2, "Scanning worktrees \u{2026}"),
-            (&all[..], 3, "Scanning other projects (3 of 3) \u{2026}"),
-            (&moved[..], 2, waiting),
-            (&moved[..], 3, waiting),
-            (&without[..], 2, waiting),
+        let other = "Scanning another project first \u{2026}";
+        for (projects, at, want) in [
+            (&all[..], None, waiting),
+            (&all[..], Some(0), other),
+            (&all[..], Some(1), "Scanning worktrees \u{2026}"),
+            (&all[..], Some(2), other),
+            (&moved[..], Some(1), waiting),
+            (&moved[..], Some(2), waiting),
+            (&without[..], Some(1), waiting),
         ] {
-            let at = Arc::new(AtomicUsize::new(position));
-            ctx.agents_scans.begin(projects.to_vec(), at);
-            assert_eq!(text(&ctx), want, "{projects:?} at {position}");
+            let cursor = Arc::new(ScanCursor::default());
+            if let Some(index) = at {
+                cursor.set_at(index);
+            }
+            ctx.agents_scans.begin(projects.to_vec(), cursor);
+            assert_eq!(text(&ctx), want, "{projects:?} at {at:?}");
         }
     }
 }

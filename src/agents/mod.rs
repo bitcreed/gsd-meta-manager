@@ -678,9 +678,48 @@ pub fn scan_project_with_probe(
     }
 }
 
-/// Scan `projects` in the order given with the registered adapters and hand each
-/// result to `answer`, with the project's alias and path, before the next project is
-/// scanned. Every project gets exactly one answer.
+/// Where a running scan is and which project it takes next, shared by the thread that
+/// scans and the one that shows it. Both are indexes into the scan's list of projects.
+///
+/// Atomics and no lock, because the UI thread uses it and must not wait. `Relaxed` is
+/// enough: only the numbers are used, nothing else is read by them.
+#[derive(Debug, Default)]
+pub struct ScanCursor {
+    /// The project being scanned, counted from 1; 0 before the first one.
+    at: AtomicUsize,
+    /// The project asked for, counted from 1; 0 for none.
+    next: AtomicUsize,
+}
+
+impl ScanCursor {
+    /// The project being scanned, or the last one once the scan is done. `None` before the
+    /// first one.
+    pub fn at(&self) -> Option<usize> {
+        self.at.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    pub(crate) fn set_at(&self, index: usize) {
+        self.at.store(index + 1, Ordering::Relaxed);
+    }
+
+    /// Have the project at `index` scanned right after the one being scanned, unless its
+    /// turn is over. Replaces a request the scan has not taken yet.
+    pub fn ask_for(&self, index: usize) {
+        self.next.store(index + 1, Ordering::Relaxed);
+    }
+
+    /// The project asked for, once per request.
+    pub(crate) fn take_asked(&self) -> Option<usize> {
+        self.next.swap(0, Ordering::Relaxed).checked_sub(1)
+    }
+}
+
+/// Scan `projects` with the registered adapters and hand each result to `answer`, with the
+/// project's alias and path, before the next project is scanned.
+///
+/// They are scanned in the order given, except that a project `cursor` is asked for comes
+/// next. Every project gets exactly one answer: asking for one that is done changes
+/// nothing, and a request delays the others by one project at most.
 ///
 /// [`registered_adapters`](adapters::registered_adapters) is called once per
 /// call. Each project is scanned inside `catch_unwind`: a panic yields
@@ -701,23 +740,25 @@ pub fn scan_project_with_probe(
 /// memo means one read per distinct lock pid per scan. [`NoProcessProbe`]
 /// gives the mtime-only scan.
 ///
-/// `position` tells other threads where the scan is: the position in `projects` of the
-/// project being scanned, counted from 1. A 0 from the caller stands until the first one is
-/// reached, and the last position stays when the scan is done.
+/// `cursor` is a fresh one for each scan and also tells other threads where the scan is.
 pub fn scan_projects_guarded(
     projects: &[(String, PathBuf)],
     probe: &dyn ProcessProbe,
     now: SystemTime,
-    position: &AtomicUsize,
+    cursor: &ScanCursor,
     mut answer: impl FnMut(&str, &Path, ProjectAgents),
 ) {
     let adapters = catch_unwind(adapters::registered_adapters).unwrap_or_else(|_| {
         tracing::warn!("constructing the agent adapters panicked; scanning with none");
         Vec::new()
     });
-    for (index, (alias, path)) in projects.iter().enumerate() {
-        // `Relaxed`: the number is only shown, nothing else is read by it.
-        position.store(index + 1, Ordering::Relaxed);
+    let mut to_do: Vec<usize> = (0..projects.len()).collect();
+    while !to_do.is_empty() {
+        let asked = cursor.take_asked();
+        let turn = asked.and_then(|asked| to_do.iter().position(|index| *index == asked));
+        let index = to_do.remove(turn.unwrap_or(0));
+        cursor.set_at(index);
+        let (alias, path) = &projects[index];
         let scan = catch_unwind(AssertUnwindSafe(|| {
             scan_project_with_probe(path, &adapters, probe, now)
         }));

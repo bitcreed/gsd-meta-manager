@@ -112,7 +112,7 @@ impl App {
     /// promotion.
     pub fn start_loader(&mut self, launch: Option<&str>) {
         let stale_days = self.ctx.config.preferences.owner_stale_days();
-        let projects = self.ctx.projects_launch_first(launch);
+        let projects = self.ctx.projects_with_first(launch);
         self.watch_projects(&projects);
         let Some(loader) = self.ctx.loader() else {
             return;
@@ -296,18 +296,17 @@ impl App {
 }
 
 impl AppContext {
-    /// Every registered `(alias, root)`, the launch target first, the others in
+    /// Every registered `(alias, root)`, that of `first` in front, the others in
     /// the dashboard's alphabetical order.
-    fn projects_launch_first(&self, launch: Option<&str>) -> Vec<(String, PathBuf)> {
+    pub(crate) fn projects_with_first(&self, first: Option<&str>) -> Vec<(String, PathBuf)> {
         let mut projects: Vec<(String, PathBuf)> = self
             .config
             .projects
             .iter()
             .map(|(alias, project)| (alias.clone(), project.path.clone()))
             .collect();
-        projects.sort_by_cached_key(|(alias, _)| {
-            (Some(alias.as_str()) != launch, alias.to_lowercase())
-        });
+        projects
+            .sort_by_cached_key(|(alias, _)| (Some(alias.as_str()) != first, alias.to_lowercase()));
         projects
     }
 

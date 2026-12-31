@@ -1,4 +1,5 @@
 use crate::action::Action;
+use crate::agents::ScanCursor;
 use crate::background::{spawn_detached, Job, Spot};
 use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
@@ -12,7 +13,6 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -1300,10 +1300,14 @@ impl App {
     /// selected row. An open project view keeps its project when the dashboard behind it
     /// selects another row, for example because its project has left the filter.
     fn project_on_screen(&self) -> Option<String> {
+        let open = self.open_project().map(str::to_owned);
+        open.or_else(|| self.ctx.selected_alias())
+    }
+
+    /// The project of the topmost screen that shows one.
+    fn open_project(&self) -> Option<&str> {
         let mut screens = self.screen_stack.iter().rev();
-        let open = screens.find_map(|screen| screen.project_alias());
-        open.map(str::to_owned)
-            .or_else(|| self.ctx.selected_alias())
+        screens.find_map(|screen| screen.project_alias())
     }
 
     /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on.
@@ -2912,6 +2916,9 @@ impl App {
     /// is scanned, and `Action::AgentsScanEnded` allows the next scan; one scan at a time
     /// (see `AgentsScans`).
     ///
+    /// The open project comes first, then those without an answer yet, then the others. A
+    /// row that is only selected on the dashboard is no open project.
+    ///
     /// Off the UI thread, because it runs `git worktree list`, `git status` and small reads
     /// per project, and on a detached thread, because on a busy machine that takes long
     /// enough for the runtime's wait for a blocking task to keep `q` from ending the
@@ -2923,16 +2930,14 @@ impl App {
         let Some(tx) = self.ctx.event_tx.clone() else {
             return;
         };
-        let projects: Vec<(String, PathBuf)> = self
-            .ctx
-            .config
-            .projects
-            .iter()
-            .map(|(alias, project)| (alias.clone(), project.path.clone()))
-            .collect();
+        let open = self.open_project();
+        let mut projects = self.ctx.projects_with_first(open);
+        projects.sort_by_key(|(alias, _)| {
+            Some(alias.as_str()) != open && self.ctx.agents_scans.has_answered(alias)
+        });
         let covered = projects.clone();
-        let position = Arc::new(AtomicUsize::new(0));
-        let at = Arc::clone(&position);
+        let cursor = Arc::new(ScanCursor::default());
+        let shared = Arc::clone(&cursor);
         let started = spawn_detached("agents", move || {
             let scan = std::panic::AssertUnwindSafe(|| {
                 // One probe per scan. Off Linux it answers "unknown" to everything and the
@@ -2946,7 +2951,13 @@ impl App {
                         agents: Box::new(agents),
                     });
                 };
-                crate::agents::scan_projects_guarded(&projects, probe.as_ref(), now, &at, answer);
+                crate::agents::scan_projects_guarded(
+                    &projects,
+                    probe.as_ref(),
+                    now,
+                    &cursor,
+                    answer,
+                );
             });
             // Whatever happened, the end is sent, so a scan cannot stay running. The panic
             // hook has logged a panic.
@@ -2954,7 +2965,7 @@ impl App {
             let _ = tx.send(Action::AgentsScanEnded);
         });
         if started {
-            self.ctx.agents_scans.begin(covered, position);
+            self.ctx.agents_scans.begin(covered, shared);
         }
     }
 
@@ -4287,7 +4298,12 @@ impl App {
 
     /// Put `screen` on top. The one place a screen is opened after startup, so that an
     /// answer from the background can tell that the user has moved on.
+    ///
+    /// A running agents scan takes the project of the screen next.
     fn open_screen(&mut self, screen: Box<dyn Screen>) {
+        if let Some(alias) = screen.project_alias() {
+            self.ctx.scan_next(alias);
+        }
         self.screen_stack.push(screen);
         self.ctx.background.screens_changed();
     }
@@ -9768,6 +9784,92 @@ mod tests {
             "a scan already in flight must not be joined by a second one"
         );
         assert!(app.ctx.agents_scans.is_running(), "only its end ends it");
+    }
+
+    /// An app on the dashboard with a project in a folder of its own for each of `aliases`.
+    fn app_with_folders(
+        root: &std::path::Path,
+        aliases: &[&str],
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        let (mut app, rx) = obs_app(root);
+        app.ctx.config.projects.clear();
+        for alias in aliases {
+            let path = root.join(alias);
+            std::fs::create_dir_all(&path).expect("a project folder");
+            let entry = registered(&path, "2026-01-01");
+            app.ctx.config.projects.insert(alias.to_string(), entry);
+        }
+        app.ctx.recompute_filtered_aliases();
+        (app, rx)
+    }
+
+    fn detail_of(app: &mut App, alias: &str) -> Box<dyn Screen> {
+        let tab = DetailSubView::Pipeline;
+        let ctx = &mut app.ctx;
+        Box::new(crate::ui::screens::detail::DetailScreen::opened_on(
+            alias.to_string(),
+            tab,
+            ctx,
+        ))
+    }
+
+    #[tokio::test]
+    async fn agents_scan_takes_the_open_project_then_the_unanswered_ones() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (open, want) in [
+            (Some("echo"), ["echo", "charlie", "delta", "alpha", "bravo"]),
+            // A selected row is no open project.
+            (None, ["charlie", "delta", "alpha", "bravo", "echo"]),
+        ] {
+            let aliases = ["alpha", "bravo", "charlie", "delta", "echo"];
+            let (mut app, mut rx) = app_with_folders(dir.path(), &aliases);
+            for alias in ["alpha", "bravo", "echo"] {
+                app.ctx.agents_scans.mark_answered(alias);
+            }
+            app.ctx.table_state.select(Some(0));
+            assert_eq!(app.ctx.selected_alias().as_deref(), Some("alpha"));
+            if let Some(alias) = open {
+                let screen = detail_of(&mut app, alias);
+                app.screen_stack.push(screen);
+            }
+
+            app.start_agents_scan();
+            let scan = next_agents_scan(&mut rx, std::time::Duration::from_secs(60))
+                .await
+                .expect("the scan ends");
+            assert_eq!(answered_aliases(&scan), want, "{open:?} is open");
+        }
+    }
+
+    #[tokio::test]
+    async fn agents_scan_brings_an_opened_project_forward() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = app_with_folders(dir.path(), &["alpha", "bravo", "charlie", "delta"]);
+        let mut covered = ["alpha", "bravo", "charlie", "delta"]
+            .map(|alias| (alias.to_string(), dir.path().join(alias)));
+        covered[3].1 = dir.path().join("before");
+        let cursor = Arc::new(ScanCursor::default());
+        app.ctx
+            .agents_scans
+            .begin(covered.to_vec(), Arc::clone(&cursor));
+        app.ctx.agents_scans.mark_answered("bravo");
+
+        for (alias, asked) in [
+            ("charlie", Some(2)),
+            ("bravo", None), // has an answer
+            ("delta", None), // the scan covers its old folder
+        ] {
+            let screen = detail_of(&mut app, alias);
+            app.open_screen(screen);
+            assert_eq!(cursor.take_asked(), asked, "{alias}");
+        }
+        assert_eq!(Arc::strong_count(&cursor), 2, "no second scan took over");
+
+        app.update(Action::AgentsScanEnded);
+        let screen = detail_of(&mut app, "charlie");
+        app.open_screen(screen);
+        assert_eq!(cursor.take_asked(), None, "no scan runs");
+        assert!(!app.ctx.agents_scans.is_running(), "opening starts none");
     }
 
     /// Two registered projects, `proj` and `other`, with a view each and a running scan of
