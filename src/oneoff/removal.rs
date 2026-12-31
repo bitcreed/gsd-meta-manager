@@ -825,6 +825,7 @@ fn prove_clone(
     let findings: Vec<String> = planted_findings(holder, &clone.now, &snapshot)
         .iter()
         .filter(|finding| !names_an_own_worktree(finding, &clone.now, &worktrees))
+        .filter(|finding| !unshown::is_a_hook_of_the_project(project, &clone.now, finding))
         .map(planted::Finding::render)
         .collect();
     if !findings.is_empty() {
@@ -1372,7 +1373,13 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
             "--ignore-submodules=none",
         ],
     )?;
-    refuse_files(&status_names(&changed), "uncommitted change(s)", place)?;
+    let mut uncommitted = Vec::new();
+    for entry in status_names_with_entries(&changed) {
+        if !unshown::is_lfs_content(tree, entry.0)? {
+            uncommitted.push(entry.1);
+        }
+    }
+    refuse_files(&uncommitted, "uncommitted change(s)", place)?;
 
     let listed = list_files(tree, &["--others", "--exclude-per-directory=.gitignore"])?;
     let mut caches = Caches::of(tree);
@@ -1437,6 +1444,12 @@ pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
 /// with its kind, so trimming the answer takes nothing from a name. One of another form is
 /// named as it is.
 pub(super) fn status_names(text: &str) -> Vec<&str> {
+    let entries = status_names_with_entries(text);
+    entries.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Each entry of such output with its path.
+fn status_names_with_entries(text: &str) -> Vec<(&str, &str)> {
     let name = |entry: &'_ str| -> Option<usize> {
         let fields_before = match entry.split_once(' ')?.0 {
             "?" => 1,
@@ -1448,7 +1461,7 @@ pub(super) fn status_names(text: &str) -> Vec<&str> {
         Some(blank + 1)
     };
     fields(text)
-        .map(|entry| &entry[name(entry).unwrap_or(0)..])
+        .map(|entry| (entry, &entry[name(entry).unwrap_or(0)..]))
         .collect()
 }
 

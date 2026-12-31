@@ -373,6 +373,9 @@ calls `launcher::run::launch`.
   session, with the checkout changing only at the final fast-forward. `merge.rs` is the pure half
   (resolver budget, conflict-marker scan, merge subject, and `diff_view`, which builds the capped,
   per-file-summarized merge diff the TUI shows; `o` in that popup exports the full diff to a file).
+  Before the target branch moves, the LFS objects that the landed commits name and the project lacks
+  are copied from the clones into the project's `lfs/objects` (`lfs.rs`), each checked by size and
+  sha256; git-lfs is not started.
   A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
   function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
   after the target ref was read back at the commit. A commit is fetched into the project by its id or
@@ -475,7 +478,8 @@ src/
 ├── envelope/                push branch policy, PR ledger, credential-shape scan
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
 ├── oneoff/                  one-off runs: launch, hooks, session, inbox, stream, cancel, resume,
-│                            land, resolve, merge, store, report, runtime, prompt, todos
+│                            land, resolve, merge, store, report, runtime, prompt, todos,
+│                            lfs (the LFS objects of landed commits)
 └── ui/
     ├── mod.rs               ui::render entry point — delegates to top screen
     ├── roadmap_view.rs, roadmap_graph.rs   Roadmap tab widgets

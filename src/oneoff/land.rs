@@ -104,6 +104,10 @@ const MERGE_BUDGET: Duration = Duration::from_secs(300);
 /// How often a second Ctrl-C is looked for while that merge runs.
 const MERGE_POLL: Duration = Duration::from_millis(200);
 
+/// The longest reason for a failed landing with a merge that is shown and recorded, in
+/// characters.
+pub(super) const MAX_REASON: usize = 400;
+
 /// How long a second landing of the same run waits for the land lock before refusing.
 const LAND_LOCK_WAIT: Duration = Duration::from_millis(250);
 
@@ -811,7 +815,7 @@ fn git_in(dir: &Path, args: &[&str]) -> push::GitRun {
 }
 
 /// The longest `git diff` of a landed merge may run.
-const DIFF_BUDGET: Duration = Duration::from_secs(60);
+pub(super) const DIFF_BUDGET: Duration = Duration::from_secs(60);
 
 /// The longest the full diff export may run.
 const EXPORT_BUDGET: Duration = Duration::from_secs(120);
@@ -1657,7 +1661,8 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
 ///
 /// Afterwards the branch alone decides: it is read, and unless it is at `new` nothing
 /// landed, whatever git's exit status was. When git ended by itself or was killed, what it
-/// left in the checkout is looked at ([`Leftovers`]). `Err` says why trying again cannot help.
+/// left in the checkout is looked at ([`Leftovers`]), and whether it lacked an LFS object. `Err`
+/// says why trying again cannot help.
 pub(crate) fn fast_forward_checkout(
     project: &Path,
     run_dir: &Path,
@@ -1760,6 +1765,10 @@ pub(crate) fn fast_forward_checkout(
     if found.as_deref() != Some(tip) {
         return Ok(Forwarded::Moved);
     }
+    let complaint = complaint.map(|why| match super::lfs::missing(project, tip, new) {
+        Some(missing) => with_missing_objects(&why, &missing),
+        None => why,
+    });
     let left = Leftovers::of(project, branch, tip, new);
     if left.is_half_done() {
         let why = complaint.unwrap_or_else(|| "did not advance the branch".to_owned());
@@ -1779,6 +1788,18 @@ pub(crate) fn fast_forward_checkout(
              nothing was recorded"
         ),
     })
+}
+
+/// `why`, git's words about the merge, with `missing` behind it, which says what LFS objects it
+/// needs. git's words are cut where the whole would not fit into a reason: a cut id is of no use.
+fn with_missing_objects(why: &str, missing: &str) -> String {
+    let around = "git merge --ff-only ...; ".len();
+    let room = MAX_REASON.saturating_sub(around + missing.chars().count());
+    let mut said = super::merge::clean_text(why, room);
+    if said.chars().count() < why.chars().count() {
+        said.push_str("...");
+    }
+    format!("{said}; {missing}")
 }
 
 /// [`MERGE_BUDGET`], or what a test set.
@@ -1901,7 +1922,7 @@ impl Leftovers {
         };
         let mut lines = vec![format!(
             "git merge --ff-only {}. It was cut short: {branch} is still at {}, and {state}",
-            super::merge::clean_text(why, 400),
+            super::merge::clean_text(why, MAX_REASON),
             &tip[..tip.len().min(12)]
         )];
         let if_alone = "if no other git is at work in the project";
@@ -2059,6 +2080,21 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
     )
 }
 
+/// The clones that can have the LFS objects of the landed commits: the run's own, and those of
+/// the runs it continues, whose commits land with it. One that is gone only went because the
+/// project has its objects.
+fn clones_with_lfs_objects(project: &Path, record: &RunRecord, source: &RunSource) -> Vec<PathBuf> {
+    let own = match source {
+        RunSource::Clone(clone) => Some(clone.clone()),
+        RunSource::Tracked => None,
+    };
+    let continued = project_dir_for(project)
+        .map(|dir| resume_predecessors(&dir, record))
+        .unwrap_or_default();
+    let continued = continued.iter().map(|view| view.run_dir.join(WORK_DIR));
+    own.into_iter().chain(continued).collect()
+}
+
 /// Land the run's recorded head in the branch the run was dispatched from (or `--into`):
 /// a fast-forward when that branch's tip is an ancestor of it, otherwise a merge commit
 /// made in a private clone (with a sandboxed agent session resolving conflicts). Never a
@@ -2202,6 +2238,7 @@ fn merge_locked(
     facts.ancestor = is_in(project, &tip, &head)?;
     merge_decision(&facts)?;
     let branch = target.branch.clone();
+    let clones = clones_with_lfs_objects(project, record, &source);
     if !facts.ancestor {
         // I-24: a head the target already contains would make a `--no-ff` merge that
         // creates nothing.
@@ -2209,21 +2246,28 @@ fn merge_locked(
             return Err(format!("the run already landed in {branch}; nothing to merge").into());
         }
         let mut lines = vec![super::resolve::land_by_merge(
-            project, &view, &target, &source, opts,
+            project, &view, &target, &source, &clones, opts,
         )?];
         lines.extend(findings);
         return Ok((said(lines.join("\n")), branch));
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
+    // Also for a branch that is not checked out: its next checkout needs the objects, and the
+    // clone goes now.
+    let carried = match super::lfs::carry(project, &clones, &tip, &head, &stop) {
+        Ok(lines) => lines,
+        Err(kind) => return Err(record_stop(&view, kind).into()),
+    };
     let forwarded = if target.checked_out {
-        fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)?
+        fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)
     } else if let Some(kind) = stop() {
-        Forwarded::Stopped(kind)
+        Ok(Forwarded::Stopped(kind))
     } else {
         // D-C, I-05: not checked out, so nothing but the ref moves.
-        update_target(project, &target.branch, &head, &tip, run_id)?
+        update_target(project, &target.branch, &head, &tip, run_id)
     };
+    let forwarded = forwarded.map_err(|why| with_lines(why, &carried))?;
     let (complaint, hooks_not_run) = match forwarded {
         Forwarded::Landed {
             complaint,
@@ -2243,7 +2287,10 @@ fn merge_locked(
             return Err(why.into());
         }
         Forwarded::Stopped(kind) => return Err(record_stop(&view, kind).into()),
-        Forwarded::HalfDone(text) => return Err(record_half_done(&view, &text).into()),
+        Forwarded::HalfDone(text) => {
+            let text = with_lines(text, &carried);
+            return Err(record_half_done(&view, &text).into());
+        }
     };
     // mnr D-04: name what actually landed. The target advanced from `tip` to
     // `head`, which can be more than the agent's own commits: a resumed run carries the
@@ -2263,6 +2310,7 @@ fn merge_locked(
         &head[..head.len().min(12)],
     )];
     lines.extend(complaint);
+    lines.extend(carried);
     lines.extend(super::hooks::message(&hooks_not_run));
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
@@ -2285,6 +2333,15 @@ fn merge_locked(
     lines.extend(landed_warning(project, record, &tip, &head));
     lines.extend(findings);
     Ok((said(lines.join("\n")), branch))
+}
+
+/// `text` with `lines` behind it.
+pub(super) fn with_lines(mut text: String, lines: &[String]) -> String {
+    for line in lines {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text
 }
 
 /// Record that the user ended the landing before anything was merged. Returns the lines to

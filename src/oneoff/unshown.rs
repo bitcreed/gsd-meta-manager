@@ -8,8 +8,11 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::launcher::push;
 use crate::launcher::push::planted::plain::{self, Kind};
+use crate::launcher::push::planted::{Finding, FindingKind};
 
 use super::merge::clean_text;
 use super::removal::{
@@ -163,10 +166,34 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
 // ------------------------------------------------------------------------ LFS objects
 
 /// Where the project keeps its LFS objects.
+/// Whether `finding` is about a hook of the clone that the project has under the same name with
+/// the same bytes, as git-lfs writes its own into every repository it works in. Nothing is lost
+/// with such a file, and no git of the proof starts a hook.
+pub(super) fn is_a_hook_of_the_project(project: &Path, clone: &Path, finding: &Finding) -> bool {
+    let inside = finding.path.strip_prefix(".git/hooks/");
+    let Some(name) = inside.filter(|name| !name.contains('/')) else {
+        return false;
+    };
+    if !matches!(finding.kind, FindingKind::Created | FindingKind::Changed) {
+        return false;
+    }
+    let Ok(project) = common_dir(project) else {
+        return false;
+    };
+    let is_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let (ours, theirs) = (clone.join(&finding.path), project.join("hooks").join(name));
+    is_file(&ours) && is_file(&theirs) && same_bytes(&ours, &theirs) == Ok(true)
+}
+
 fn lfs_store(project: &Path) -> Result<PathBuf, String> {
+    Ok(common_dir(project)?.join("lfs/objects"))
+}
+
+/// The git directory that the worktrees of the project share.
+fn common_dir(project: &Path) -> Result<PathBuf, String> {
     let args = ["rev-parse", "--git-common-dir"];
     let common = ask_project(project, &args, push::GIT_QUICK)?;
-    Ok(project.join(common).join("lfs/objects"))
+    Ok(project.join(common))
 }
 
 /// Whether `file` is in `store` at the place `inside`, with the same bytes.
@@ -210,7 +237,7 @@ pub(super) fn refuse_lfs_objects(project: &Path, clone: &Path) -> Result<(), Str
 }
 
 /// The place below `lfs/objects` of the object that the LFS pointer `text` names.
-fn object_of(text: &str) -> Option<String> {
+pub(super) fn object_of(text: &str) -> Option<String> {
     const VERSIONS: [&str; 2] = [
         "version https://git-lfs.github.com/spec/v1",
         "version https://hawser.github.com/spec/v1",
@@ -225,7 +252,7 @@ fn object_of(text: &str) -> Option<String> {
 // ---------------------------------------------------------- contents of tracked files
 
 /// The largest file that is read as an LFS pointer.
-const MAX_POINTER: u64 = 1024;
+pub(super) const MAX_POINTER: u64 = 1024;
 
 /// How many files one git call is asked about.
 const FILES_PER_CALL: usize = 200;
@@ -236,7 +263,8 @@ const FILES_PER_CALL: usize = 200;
 /// written out once more, into a folder in `holder`, and compared. A file that differs
 /// passes when it is the blob itself, or the content of an LFS object the project has.
 ///
-/// This comes last, when git has said that no tracked file was changed.
+/// This comes last, when git has said that no tracked file was changed, or only that one holds
+/// the content of its LFS pointer ([`is_lfs_content`]).
 pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Result<(), String> {
     let place = &tree.place;
     let mut tracked = index_of(tree)?;
@@ -333,6 +361,51 @@ pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Res
     ))
 }
 
+/// Whether the entry `line` of `git status --porcelain=v2` is a file of `tree` that holds the
+/// content of the LFS object its pointer in the index names, with nothing else changed. A clone
+/// made where git-lfs is set up has such files, and no filter runs for the git that looks at
+/// them here: it reads one again when its time or size is not what the index has, and calls it
+/// changed. Whether the project has the object is asked by [`refuse_contents`].
+pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
+    let fields: Vec<&str> = line.splitn(9, ' ').collect();
+    let ["1", ".M", "N...", _, mode, found, _, id, name] = fields[..] else {
+        return Ok(false);
+    };
+    let path = tree.path.join(name);
+    let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+    if mode != found || !mode.starts_with("100") || is_garbled(name) || !is_file {
+        return Ok(false);
+    }
+    let size = read_tree(tree, &["cat-file", "-s", id])?;
+    if !size
+        .trim()
+        .parse()
+        .is_ok_and(|size: u64| size <= MAX_POINTER)
+    {
+        return Ok(false);
+    }
+    let Some(object) = object_of(&read_tree(tree, &["cat-file", "blob", id])?) else {
+        return Ok(false);
+    };
+    let unreadable = |e: io::Error| format!("could not read {}: {e}", path.display());
+    Ok(object.ends_with(&sha256_of(&path).map_err(unreadable)?))
+}
+
+/// The sha256 of the bytes of `path`, in hex.
+fn sha256_of(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let (mut hash, mut block) = (Sha256::new(), vec![0; 64 * 1024]);
+    loop {
+        match file.read(&mut block) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&block[..read]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The LFS object that the file `path`, as git writes it, is a pointer to.
 fn lfs_object_at(path: &Path) -> Result<Option<String>, String> {
     let unreadable = |e: io::Error| format!("could not read {}: {e}", path.display());
@@ -396,7 +469,7 @@ fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
 }
 
 /// Whether the error says that nothing is there.
-fn is_absent(e: &io::Error) -> bool {
+pub(super) fn is_absent(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -408,7 +481,7 @@ mod tests {
     use super::*;
     use crate::oneoff::land::{merge, LandOptions};
     use crate::oneoff::removal::stops;
-    use crate::oneoff::testing::{add_with_lfs, commit, commit_gitlink, git, put, World, RUN};
+    use crate::oneoff::testing::{commit, commit_gitlink, git, put, World, RUN};
     use crate::oneoff::BRANCH_PREFIX;
 
     fn land(world: &World) -> String {
@@ -546,52 +619,23 @@ mod tests {
     }
     // -------------------------------------------------------------------- LFS objects
 
-    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`. Its checkout
-    /// writes the pointers: a git-lfs that the host has set up would fail the landing for an
-    /// object that the project lacks.
-    fn lfs_world() -> World {
-        let world = World::new();
-        // An empty `process` turns the host's `smudge` and `clean` off as well.
-        for (key, value) in [("process", ""), ("required", "false")] {
-            let key = format!("filter.lfs.{key}");
-            git(&world.project, &["config", &key, value]);
-        }
-        commit(&world.project, ".gitattributes", "*.bin filter=lfs -text\n");
-        git(&world.project, &["branch", "elsewhere"]);
-        world
-    }
-
-    /// The clone of a finished run with one image in LFS, and where its object is.
-    fn with_an_image(world: &World) -> (PathBuf, String) {
-        let work = world.dead_run(RUN);
-        let object = add_with_lfs(&work, &work.join(".git"), "img.bin", "an image\n");
-        git(&work, &["commit", "-qm", "image"]);
-        world.finish(RUN);
-        assert_eq!(git(&work, &["status", "--porcelain"]), "");
-        (work, object)
-    }
-
     #[test]
-    fn an_lfs_object_the_project_lacks_keeps_the_clone() {
+    fn an_lfs_object_the_landing_brought_lets_the_clone_go() {
         for elsewhere in [false, true] {
-            let world = lfs_world();
-            let (work, object) = with_an_image(&world);
+            let world = World::with_lfs();
+            let (work, _) = world.run_with_an_image();
             if elsewhere {
                 git(&world.project, &["switch", "-q", "elsewhere"]);
             }
             let said = land(&world);
-            assert!(work.is_dir(), "gone: {said}");
-            let id = object.rsplit('/').next().unwrap();
-            let reason = format!("1 LFS object(s) are not in the project: {id}");
-            assert!(said.contains(&reason), "{said}");
-            assert_eq!(fs::read(work.join("img.bin")).unwrap(), b"an image\n");
+            assert!(!work.exists(), "{said}");
         }
     }
 
     #[test]
     fn an_lfs_object_the_project_has_lets_the_clone_go_unless_its_bytes_differ() {
-        let world = lfs_world();
-        let (work, object) = with_an_image(&world);
+        let world = World::with_lfs();
+        let (work, object) = world.run_with_an_image();
         let stored = format!(".git/lfs/objects/{object}");
         put(&world.project, &stored, "an imagE\n");
         let said = land(&world);
@@ -603,26 +647,95 @@ mod tests {
     }
 
     #[test]
-    fn an_lfs_object_whose_file_was_removed_again_keeps_the_clone() {
-        let world = lfs_world();
-        let (work, _) = with_an_image(&world);
+    fn an_lfs_object_whose_file_was_removed_again_lets_the_clone_go() {
+        let world = World::with_lfs();
+        let (work, _) = world.run_with_an_image();
         git(&work, &["rm", "-q", "img.bin"]);
         git(&work, &["commit", "-qm", "without it"]);
         world.finish(RUN);
         let said = land(&world);
-        assert!(work.is_dir(), "gone: {said}");
-        assert!(said.contains("1 LFS object(s) are not in"), "{said}");
+        assert!(!work.exists(), "{said}");
     }
 
     #[test]
     fn a_file_of_an_lfs_object_that_neither_has_keeps_the_clone() {
-        let world = lfs_world();
-        let (work, _) = with_an_image(&world);
+        let world = World::with_lfs();
+        let (work, _) = world.run_with_an_image();
         fs::remove_dir_all(work.join(".git/lfs")).unwrap();
         let said = land(&world);
         assert!(work.is_dir(), "gone: {said}");
         let reason = "1 tracked file(s) in the clone differ from what is committed: img.bin";
         assert!(said.contains(reason), "{said}");
+    }
+
+    /// A clone made where git-lfs is set up has the contents of its LFS files, and the git
+    /// that looks at it runs without the filter. It reads such a file again when its time or
+    /// size is not what the index has.
+    #[test]
+    fn an_lfs_file_with_the_content_of_its_pointer_is_not_an_uncommitted_change() {
+        let cases = [
+            ("old\n", 0o644, false),
+            ("olD\n", 0o644, true),
+            // A mode that changed is a change, whatever the content is.
+            ("old\n", 0o755, true),
+        ];
+        for (content, mode, kept) in cases {
+            let world = World::with_lfs();
+            // No filter runs in this project: what is committed is the pointer itself.
+            let id = Sha256::digest(b"old\n")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let object = format!(".git/lfs/objects/{}/{}/{id}", &id[..2], &id[2..4]);
+            put(&world.project, &object, "old\n");
+            let version = "version https://git-lfs.github.com/spec/v1";
+            let pointer = format!("{version}\noid sha256:{id}\nsize 4\n");
+            commit(&world.project, "old.bin", &pointer);
+            let (work, _) = world.finished_run(RUN);
+            git(&work, &["worktree", "add", "-q", "--detach", "build/wt"]);
+            put(&work, "old.bin", content);
+            put(&work, "build/wt/old.bin", content);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(work.join("old.bin"), mode).unwrap();
+            for tree in [work.clone(), work.join("build/wt")] {
+                let status = git(&tree, &["status", "--porcelain", "--untracked-files=no"]);
+                assert_eq!(status, "M old.bin", "git sees a change");
+            }
+            let said = land(&world);
+            assert_eq!(work.is_dir(), kept, "{said}");
+            let reason = "1 uncommitted change(s) in the clone: old.bin";
+            assert_eq!(said.contains(reason), kept, "{said}");
+        }
+    }
+
+    /// git-lfs writes its hooks into each repository it works in, the project and the clone
+    /// of a run that commits one of its files alike.
+    #[test]
+    fn a_hook_of_the_clone_that_the_project_has_does_not_keep_the_clone() {
+        const HOOK: &str = ".git/hooks/post-commit";
+        type Leave = fn(&World, &Path);
+        let same: Leave = |_, work| put(work, HOOK, "#!/bin/sh\nexit 0\n");
+        let other_bytes: Leave = |_, work| put(work, HOOK, "#!/bin/sh\nexit 1\n");
+        let other_name: Leave = |_, work| put(work, ".git/hooks/post-merge", "#!/bin/sh\nexit 0\n");
+        let link: Leave = |world, work| {
+            fs::create_dir_all(work.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(world.project.join(HOOK), work.join(HOOK)).unwrap();
+        };
+        for (leave, kept) in [
+            (same, false),
+            (other_bytes, true),
+            (other_name, true),
+            (link, true),
+        ] {
+            let world = World::new();
+            put(&world.project, HOOK, "#!/bin/sh\nexit 0\n");
+            let (work, _) = world.finished_run(RUN);
+            leave(&world, &work);
+            let said = land(&world);
+            assert_eq!(work.is_dir(), kept, "{said}");
+            let reason = "git-relevant planted finding(s) in the clone";
+            assert_eq!(said.contains(reason), kept, "{said}");
+        }
     }
 
     // -------------------------------------------------------- contents of tracked files

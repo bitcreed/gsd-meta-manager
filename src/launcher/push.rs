@@ -621,6 +621,16 @@ pub(crate) fn git_to_file(args: Vec<OsString>, out: fs::File, budget: Duration) 
     git_files(args, &[], None, out, budget)
 }
 
+/// [`git_to_file`] with `input` as its stdin.
+pub(crate) fn git_from_file(
+    args: Vec<OsString>,
+    input: fs::File,
+    out: fs::File,
+    budget: Duration,
+) -> GitRun {
+    git_files(args, &[], Some(input), out, budget)
+}
+
 /// `git --git-dir <mirror> <args...>` with the host's git configuration off, its stdin
 /// from `input` and its stdout into `out`.
 fn git_mirror_files(
