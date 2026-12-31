@@ -825,6 +825,7 @@ fn prove_clone(
     let findings: Vec<String> = planted_findings(holder, &clone.now, &snapshot)
         .iter()
         .filter(|finding| !names_an_own_worktree(finding, &clone.now, &worktrees))
+        .filter(|finding| !unshown::is_a_hook_of_the_project(project, &clone.now, finding))
         .map(planted::Finding::render)
         .collect();
     if !findings.is_empty() {

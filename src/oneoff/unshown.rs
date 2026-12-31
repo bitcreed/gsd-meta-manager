@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::launcher::push;
 use crate::launcher::push::planted::plain::{self, Kind};
+use crate::launcher::push::planted::{Finding, FindingKind};
 
 use super::merge::clean_text;
 use super::removal::{
@@ -165,10 +166,34 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
 // ------------------------------------------------------------------------ LFS objects
 
 /// Where the project keeps its LFS objects.
+/// Whether `finding` is about a hook of the clone that the project has under the same name with
+/// the same bytes, as git-lfs writes its own into every repository it works in. Nothing is lost
+/// with such a file, and no git of the proof starts a hook.
+pub(super) fn is_a_hook_of_the_project(project: &Path, clone: &Path, finding: &Finding) -> bool {
+    let inside = finding.path.strip_prefix(".git/hooks/");
+    let Some(name) = inside.filter(|name| !name.contains('/')) else {
+        return false;
+    };
+    if !matches!(finding.kind, FindingKind::Created | FindingKind::Changed) {
+        return false;
+    }
+    let Ok(project) = common_dir(project) else {
+        return false;
+    };
+    let is_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let (ours, theirs) = (clone.join(&finding.path), project.join("hooks").join(name));
+    is_file(&ours) && is_file(&theirs) && same_bytes(&ours, &theirs) == Ok(true)
+}
+
 fn lfs_store(project: &Path) -> Result<PathBuf, String> {
+    Ok(common_dir(project)?.join("lfs/objects"))
+}
+
+/// The git directory that the worktrees of the project share.
+fn common_dir(project: &Path) -> Result<PathBuf, String> {
     let args = ["rev-parse", "--git-common-dir"];
     let common = ask_project(project, &args, push::GIT_QUICK)?;
-    Ok(project.join(common).join("lfs/objects"))
+    Ok(project.join(common))
 }
 
 /// Whether `file` is in `store` at the place `inside`, with the same bytes.
@@ -679,6 +704,36 @@ mod tests {
             let said = land(&world);
             assert_eq!(work.is_dir(), kept, "{said}");
             let reason = "1 uncommitted change(s) in the clone: old.bin";
+            assert_eq!(said.contains(reason), kept, "{said}");
+        }
+    }
+
+    /// git-lfs writes its hooks into each repository it works in, the project and the clone
+    /// of a run that commits one of its files alike.
+    #[test]
+    fn a_hook_of_the_clone_that_the_project_has_does_not_keep_the_clone() {
+        const HOOK: &str = ".git/hooks/post-commit";
+        type Leave = fn(&World, &Path);
+        let same: Leave = |_, work| put(work, HOOK, "#!/bin/sh\nexit 0\n");
+        let other_bytes: Leave = |_, work| put(work, HOOK, "#!/bin/sh\nexit 1\n");
+        let other_name: Leave = |_, work| put(work, ".git/hooks/post-merge", "#!/bin/sh\nexit 0\n");
+        let link: Leave = |world, work| {
+            fs::create_dir_all(work.join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(world.project.join(HOOK), work.join(HOOK)).unwrap();
+        };
+        for (leave, kept) in [
+            (same, false),
+            (other_bytes, true),
+            (other_name, true),
+            (link, true),
+        ] {
+            let world = World::new();
+            put(&world.project, HOOK, "#!/bin/sh\nexit 0\n");
+            let (work, _) = world.finished_run(RUN);
+            leave(&world, &work);
+            let said = land(&world);
+            assert_eq!(work.is_dir(), kept, "{said}");
+            let reason = "git-relevant planted finding(s) in the clone";
             assert_eq!(said.contains(reason), kept, "{said}");
         }
     }

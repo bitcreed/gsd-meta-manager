@@ -879,7 +879,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - The planted-file check finds nothing in the clone that git could act on and saw all of it, and no
   other git repository and no worktree outside the clone hangs on it. Only this removal depends on the
   check: a run with findings lands, and its clone stays until they are gone or you discard the
-  run.
+  run. A hook of the clone that the project has under the same name with the same bytes is no
+  such finding here, as the hooks are that git-lfs writes into both.
 - The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
   the tools the planted-file check knows write there themselves. A lock file, an object in
   `lost-found` and a patch that was being edited keep the clone as well.
