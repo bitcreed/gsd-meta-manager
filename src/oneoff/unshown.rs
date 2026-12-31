@@ -546,9 +546,16 @@ mod tests {
     }
     // -------------------------------------------------------------------- LFS objects
 
-    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`.
+    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`. Its checkout
+    /// writes the pointers: a git-lfs that the host has set up would fail the landing for an
+    /// object that the project lacks.
     fn lfs_world() -> World {
         let world = World::new();
+        // An empty `process` turns the host's `smudge` and `clean` off as well.
+        for (key, value) in [("process", ""), ("required", "false")] {
+            let key = format!("filter.lfs.{key}");
+            git(&world.project, &["config", &key, value]);
+        }
         commit(&world.project, ".gitattributes", "*.bin filter=lfs -text\n");
         git(&world.project, &["branch", "elsewhere"]);
         world
