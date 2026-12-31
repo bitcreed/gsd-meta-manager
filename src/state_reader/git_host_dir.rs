@@ -11,13 +11,16 @@
 //! A read that gets no folder does not run git. There is no way back to the repository's
 //! own settings.
 //!
+//! A read on a detached thread is not waited for when the program ends, so
+//! [`close_git_folders`] deletes the folders still in use then.
+//!
 //! This module starts no process. It asks the repository for its settings through
 //! [`git_ops::ask_repository`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
 
@@ -79,10 +82,110 @@ const COPIED_FILES: &[&str] = &["shallow", "info/exclude", "info/attributes", "i
 /// The most that is read of one file of a git directory.
 const FILE_CAP: u64 = 1 << 20;
 
+/// The folders of this process that are in use.
+static FOLDERS: Folders = Folders::new();
+
+/// Delete the folders of the reads that are still running, and make no more: every later
+/// read is an error and starts no git. For the end of the program. It waits for no read
+/// and no git.
+pub fn close_git_folders() {
+    FOLDERS.close();
+}
+
+/// A set of folders that can be deleted at once. Every change on disk that could bring a
+/// deleted folder back, or add to one being deleted, is made under its lock.
+struct Folders(Mutex<InUse>);
+
+struct InUse {
+    closed: bool,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl Folders {
+    const fn new() -> Folders {
+        Folders(Mutex::new(InUse {
+            closed: false,
+            paths: BTreeSet::new(),
+        }))
+    }
+
+    fn in_use(&self) -> MutexGuard<'_, InUse> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The locked set, while it still takes changes.
+    fn open(&self) -> anyhow::Result<MutexGuard<'_, InUse>> {
+        let in_use = self.in_use();
+        anyhow::ensure!(
+            !in_use.closed,
+            "gsd-meta-manager is ending, so no git is read"
+        );
+        Ok(in_use)
+    }
+
+    /// A new folder in the temporary directory, filled by `fill`.
+    fn make(&self, fill: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<Folder<'_>> {
+        let mut in_use = self.open()?;
+        let folder = tempfile::Builder::new()
+            .prefix("gsd-meta-manager-git-")
+            .tempdir()
+            .context("cannot make a folder for a git read")?;
+        fill(folder.path())?;
+        let path = folder.keep();
+        in_use.paths.insert(path.clone());
+        Ok(Folder { set: self, path })
+    }
+
+    fn close(&self) {
+        let mut in_use = self.in_use();
+        in_use.closed = true;
+        for path in std::mem::take(&mut in_use.paths) {
+            delete(&path);
+        }
+    }
+}
+
+/// One folder of a set, deleted when dropped.
+struct Folder<'a> {
+    set: &'a Folders,
+    path: PathBuf,
+}
+
+impl Folder<'_> {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Write the file `name` in the folder, unless the set is closed.
+    fn write(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let _open = self.set.open()?;
+        write(&self.path.join(name), bytes)
+    }
+}
+
+impl Drop for Folder<'_> {
+    fn drop(&mut self) {
+        let mut in_use = self.set.in_use();
+        if in_use.paths.remove(&self.path) {
+            delete(&self.path);
+        }
+    }
+}
+
+/// Delete a folder of a read, without following links. `refs` goes first: without it git
+/// takes the folder for no repository, so a git that starts meanwhile fails.
+fn delete(folder: &Path) {
+    let _ = std::fs::remove_dir(folder.join("refs"));
+    if let Err(error) = std::fs::remove_dir_all(folder) {
+        tracing::warn!("cannot delete {}: {error}", folder.display());
+    }
+}
+
 /// The folder of one read. It is made for that read, readable by its owner only, and
-/// deleted when the value is dropped, which must not be before git has ended.
+/// deleted when the value is dropped, which must not be before git has ended, or by
+/// [`close_git_folders`].
 pub(crate) struct HostGitDir {
-    folder: tempfile::TempDir,
+    folder: Folder<'static>,
     objects: PathBuf,
     settings: Arc<Settings>,
 }
@@ -107,7 +210,7 @@ impl HostGitDir {
         let mut made = Self::with_settings(settings_of(project_root, dirs)?)?;
         for name in COPIED_FILES {
             if let Some(bytes) = read_if_there(&dirs.common.join(name))? {
-                write(&made.folder.path().join(name), &bytes)?;
+                made.folder.write(name, &bytes)?;
             }
         }
         made.objects = dirs.common.join("objects");
@@ -115,16 +218,14 @@ impl HostGitDir {
     }
 
     fn with_settings(settings: Arc<Settings>) -> anyhow::Result<HostGitDir> {
-        let folder = tempfile::Builder::new()
-            .prefix("gsd-meta-manager-git-")
-            .tempdir()
-            .context("cannot make a folder for a git read")?;
-        for name in ["refs", "objects", "info"] {
-            let path = folder.path().join(name);
-            std::fs::create_dir(&path)
-                .with_context(|| format!("cannot create {}", path.display()))?;
-        }
-        write(&folder.path().join("config"), &settings.config)?;
+        let folder = FOLDERS.make(|folder| {
+            for name in ["refs", "objects", "info"] {
+                let path = folder.join(name);
+                std::fs::create_dir(&path)
+                    .with_context(|| format!("cannot create {}", path.display()))?;
+            }
+            write(&folder.join("config"), &settings.config)
+        })?;
         let objects = folder.path().join("objects");
         Ok(HostGitDir {
             folder,
@@ -163,7 +264,7 @@ impl HostGitDir {
                 format!("[submodule \"{name}\"]\n\tignore = dirty\n").as_bytes(),
             );
         }
-        write(&path, &config)
+        self.folder.write("config", &config)
     }
 
     /// Whether git can say which files of a checkout changed. It cannot where the
@@ -450,6 +551,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
         assert!(made.pass_over_submodules(&["a\nb"]).is_err());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    }
+
+    #[test]
+    fn closing_deletes_the_folders_in_use_and_makes_no_more() {
+        let folders = Folders::new();
+        let fill = |folder: &Path| write(&folder.join("config"), b"");
+        let dropped = folders.make(fill).unwrap();
+        let live = folders.make(fill).unwrap();
+        let dropped_path = dropped.path().to_path_buf();
+        let live_path = live.path().to_path_buf();
+        drop(dropped);
+        assert!(!dropped_path.exists());
+        // Its name is free again: what is there now is not of this set.
+        std::fs::create_dir(&dropped_path).unwrap();
+
+        folders.close();
+
+        let left_alone = dropped_path.exists();
+        std::fs::remove_dir(&dropped_path).ok();
+        assert!(left_alone, "a dropped folder was still listed");
+        assert!(!live_path.exists(), "a folder in use was not deleted");
+        assert!(folders.make(fill).is_err(), "a folder after closing");
+        assert!(live.write("config", b"").is_err(), "a write after closing");
+        assert!(!live_path.exists());
     }
 
     #[test]

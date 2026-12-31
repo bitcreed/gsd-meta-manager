@@ -67,7 +67,7 @@ graph TD
     loader --> state
     app -->|detached thread| agents
     loader -->|summary, state, digest| eventbus
-    agents -->|AgentsScanned| eventbus
+    agents -->|AgentsScanned, AgentsScanEnded| eventbus
     app --> registry
     registry --> config
     main -->|driver / task| launcher
@@ -137,10 +137,15 @@ A typical update cycle proceeds as follows:
 4. **Background completion re-enters the loop.** When the parse finishes, its result is
    sent through the same channel as a new `Action`, which `App::update` then applies to
    `AppContext.project_states` and invokes `change_tracker::detect_changes` to surface
-   user-facing change notifications. The running-agents observer rides the same shape on the
-   tick: `Action::Tick` every 20 ticks → `agents::scan_projects_guarded` on a detached thread →
-   `Action::AgentsScanned` → `waves::derive` → `AppContext.agent_views`, which the dashboard
+   user-facing change notifications. The running-agents observer has the same shape: a scan
+   starts with the app and then every 20 ticks → `agents::scan_projects_guarded` on a detached
+   thread → one `Action::AgentsScanned` per project, as soon as that project is scanned →
+   `waves::derive` → the project's entry in `AppContext.agent_views`, which the dashboard
    Status cell and the detail view's Sessions › Agents sub-view read without computing anything.
+   The open project comes first, then those without an answer yet, then the others; one that is
+   opened without an answer is the next one of the running scan. `Action::AgentsScanEnded` ends
+   the scan, also after a panic, and only then can another start. An answer that comes before the
+   project's state is derived again when the state is loaded.
    The Driver tab's launcher-run refresh and the one-off popups follow the same
    request-action → background thread → result-action pairing (for example
    `OneoffRunRequested` → `OneoffRunStarted`, `OneoffDiffRequested` → `OneoffDiffLoaded`).
@@ -157,7 +162,8 @@ A typical update cycle proceeds as follows:
   input and timing (`Tick`, `RawKey`, `Mouse`, `Paste`, `Resize`); project state (`FileChanged`,
   `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`, `ProjectLoadFailed`,
   `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
-  `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`);
+  `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`,
+  `AgentsScanEnded`);
   startup housekeeping (`WorktreesPruned`, `InstallDetected`);
   launcher and driver (`LauncherRunsRefreshed`, `LauncherRunRefreshed`, `LauncherMarker*`,
   `LauncherStopRequested` / `LauncherStopped`, `DriverSteer*`, `DriverEdit*`,
@@ -501,7 +507,10 @@ guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `late_answer_gu
 
 **Git reads use the settings of the user and of the program.** For each read of a project or of
 one of its worktrees, `git_host_dir.rs` makes a folder in the temporary directory and names it in
-`GIT_COMMON_DIR`; it is deleted when git has ended. Its configuration holds only the project's keys
+`GIT_COMMON_DIR`; it is deleted when git has ended. A read on a detached thread is not waited for
+when the TUI ends, so every end of the TUI that returns, unwinds or exits deletes the folders still in
+use and makes no more (`close_git_folders`); a git still running then fails or has nobody to answer.
+A killed process leaves its folders behind. Its configuration holds only the project's keys
 that are on the list `COPIED_KEYS`: plain data that an answer depends on, such as the object format,
 `core.fileMode` or `core.excludesFile`. Beside it are copies of `shallow` and of `info/exclude`,
 `info/attributes` and `info/grafts`. HEAD, the index, the refs and the objects are the project's own.
@@ -575,7 +584,8 @@ Rendering is **opt-in** rather than every-frame:
 - The loop reconciles `ctx.needs_redraw` into `app.needs_redraw` before each `pump`, draws
   if set, then clears the flag.
 - The 250ms tick expires status messages and drives periodic polling (new Claude sessions,
-  launcher markers and the agents scan, every 20 ticks ≈ 5s). It repaints only while something on
+  launcher markers and the agents scan, every 20 ticks ≈ 5s; the first session poll and the first
+  agents scan start with the app). It repaints only while something on
   screen moves on its own: the heartbeat age of a live launcher run, the badge of a pending settle
   or the worktree scan line.
 

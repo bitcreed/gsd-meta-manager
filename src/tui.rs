@@ -26,6 +26,7 @@ use crossterm::terminal::{
 };
 use gsd_meta_manager::background::{exit_after, PendingWrites};
 use gsd_meta_manager::input::TerminalHandoff;
+use gsd_meta_manager::state_reader::close_git_folders;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
 use std::io::{stderr, stdout, Write};
@@ -54,6 +55,22 @@ static WRITES: OnceLock<PendingWrites> = OnceLock::new();
 /// How long the app may take to end once its terminal is gone. A write that is still
 /// running then is waited for all the same.
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// Ends what a detached git read would leave behind, when dropped: for every way out of
+/// `main` that returns or unwinds.
+pub struct CloseOnEnd;
+
+impl Drop for CloseOnEnd {
+    fn drop(&mut self) {
+        close_git_folders();
+    }
+}
+
+/// `std::process::exit` for the TUI, which [`CloseOnEnd`] does not see.
+fn end_process(code: i32) -> ! {
+    close_git_folders();
+    std::process::exit(code);
+}
 
 /// Enter the alternate screen and raw mode, and install the panic hook once.
 pub fn init() -> std::io::Result<DefaultTerminal> {
@@ -91,7 +108,7 @@ fn install_panic_hook() {
         // The report is printed with `eprintln!`, which panics on a dead stderr, and
         // a panic in here aborts. Unwinding would print there too.
         if stderr().write_all(b"\n").is_err() {
-            exit_after(Duration::ZERO, &writes(), || std::process::exit(101));
+            exit_after(Duration::ZERO, &writes(), || end_process(101));
         }
         previous(info);
     }));
@@ -134,7 +151,7 @@ pub fn limit_exit() {
                 exit_after(EXIT_LIMIT, &writes(), || {
                     tracing::warn!("still busy long after the terminal went away, exiting");
                     gsd_meta_manager::project_creator::stop_all();
-                    std::process::exit(0);
+                    end_process(0);
                 });
             });
     });
@@ -168,7 +185,7 @@ pub fn stop_creations_when_interrupted() {
         })?;
         INTERRUPTED.store(code, Ordering::SeqCst);
         gsd_meta_manager::project_creator::stop_all();
-        std::process::exit(code);
+        end_process(code);
     };
     let started = std::thread::Builder::new()
         .name("gsdmm-interrupt".to_string())
@@ -188,7 +205,7 @@ pub fn stop_creations_when_interrupted() {
 pub fn exit_if_interrupted() {
     let code = INTERRUPTED.load(Ordering::SeqCst);
     if code != 0 {
-        std::process::exit(code);
+        end_process(code);
     }
 }
 

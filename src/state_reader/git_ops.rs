@@ -524,14 +524,13 @@ fn read_pointer_file(path: &Path) -> Option<String> {
 /// How long one git read of the agents scan may take before it is killed and
 /// read as a failure (Phase 25 review WR-02).
 ///
-/// The agents scan runs on a blocking task and is re-spawned only after its
-/// result arrives, so a `git status` that never returns — a stuck mount, a
-/// file system that stopped answering — used to freeze the scan for the rest of the
-/// session. Ten seconds is far above any healthy read of these commands (a
-/// `status` of a large worktree on a cold cache takes a few seconds) and still
-/// short enough that a wedged worktree costs one late scan rather than every
-/// later one. A read that runs out renders as `?`, like any other git failure
-/// (D-C16) [inferred budget].
+/// The next agents scan starts only after the last one has ended, so without a limit a
+/// `git status` that never returns — a stuck mount, a file system that stopped
+/// answering — would freeze the scan for the rest of the session. Ten seconds is far
+/// above any healthy read of these commands (a `status` of a large worktree on a cold
+/// cache takes a few seconds) and still short enough that a wedged worktree costs one
+/// late scan rather than every later one. A read that runs out renders as `?`, like any
+/// other git failure [inferred budget].
 pub(crate) const AGENT_GIT_BUDGET: Duration = Duration::from_secs(10);
 
 /// [`git_read_raw`], killed after `budget` (Phase 25 review WR-02).

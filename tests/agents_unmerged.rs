@@ -325,14 +325,16 @@ fn the_guarded_scan_carries_unmerged_work_to_the_summary_forms() {
     };
     put(&wt, SUMMARY_13_01, "summary\n", true);
 
-    let scans = scan_projects_guarded(
+    let mut scans = Vec::new();
+    scan_projects_guarded(
         &[("demo".to_string(), root.clone())],
         &NoProcessProbe,
         SystemTime::now(),
         &Default::default(),
+        |_, _, agents| scans.push(agents),
     );
     assert_eq!(scans.len(), 1);
-    let view = waves::derive(&scans[0].1, &ProjectState::default());
+    let view = waves::derive(&scans[0], &ProjectState::default());
     assert_eq!(
         view.summary_forms(),
         vec!["\u{2206}1 unmerged".to_string(), "\u{2206}1".to_string()]

@@ -1578,12 +1578,11 @@ pub struct AppContext {
     ///   (ARCHITECTURE AP1).
     /// * It holds ids, counts, strings and times — **never a file handle, a
     ///   child process or a join handle** (D-20).
-    /// * It is **replaced wholesale** by every scan, and every scan covers the
-    ///   registered projects and nothing else (the `AgentsScanned` handler also
-    ///   drops any alias the registry does not hold). That replacement is its
-    ///   prune: an unregistered project's entry cannot outlive the next scan,
-    ///   so this map cannot reintroduce the Phase 16 leak and needs no entry in
-    ///   `App::prune_driver_maps`.
+    /// * A scan answers project by project, and each answer replaces or removes the
+    ///   entry of its own project only: one the scan has not reached keeps what it
+    ///   has. [`AppContext::forget_project`] drops the entry of a project that leaves
+    ///   the registry or gets another path, with `App::prune_driver_maps` as the
+    ///   backstop.
     /// * A project with no agent rows and no worktree-less agents has **no
     ///   entry**, which is what keeps its dashboard row byte-identical to one
     ///   the scan never saw (D-C14).
