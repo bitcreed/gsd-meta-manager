@@ -12,15 +12,16 @@
 
 use super::settle_pending::spinner;
 use super::AppContext;
-use crate::agents::ScanCursor;
+use crate::agents::{ProjectAgents, ScanCursor};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// The running agents scan, and the projects a scan has answered for.
+/// The running agents scan, the projects a scan has answered for, and the answers that came
+/// before their project's state.
 ///
 /// At most one scan runs: while [`Self::is_running`] says so none is started, so a slow
 /// scan (a cold page cache, a fleet of worktrees) cannot stack up behind itself. It begins
@@ -33,6 +34,10 @@ pub struct AgentsScans {
     running: Option<RunningScan>,
     /// Aliases whose first result is in, also when it was empty.
     answered: HashSet<String>,
+    /// The newest answer for each alias whose state is not loaded yet. An agent view needs
+    /// the state for its waves and workstreams, so it is derived again from this answer when
+    /// the state arrives, and does not wait for the next scan.
+    early: HashMap<String, ProjectAgents>,
 }
 
 #[derive(Debug)]
@@ -68,13 +73,25 @@ impl AgentsScans {
         self.answered.contains(alias)
     }
 
+    /// Keep `agents`, the newest answer for `alias`, until its state arrives.
+    pub(crate) fn keep_early(&mut self, alias: &str, agents: ProjectAgents) {
+        self.early.insert(alias.to_owned(), agents);
+    }
+
+    /// The answer kept for `alias`, whose state is there now.
+    pub(crate) fn take_early(&mut self, alias: &str) -> Option<ProjectAgents> {
+        self.early.remove(alias)
+    }
+
     /// `alias` left the registry or stands for another folder now.
     pub(crate) fn forget(&mut self, alias: &str) {
         self.answered.remove(alias);
+        self.early.remove(alias);
     }
 
     pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.answered.retain(|alias| keep(alias));
+        self.early.retain(|alias, _| keep(alias));
     }
 }
 

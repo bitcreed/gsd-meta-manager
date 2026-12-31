@@ -2972,8 +2972,9 @@ impl App {
     /// Make `agents`, the newest answer of a scan, what `alias` shows.
     ///
     /// The wave model is derived here, once per answer, against the parsed `ProjectState`,
-    /// never at render time.
-    pub(crate) fn show_agents(&mut self, alias: &str, agents: &crate::agents::ProjectAgents) {
+    /// never at render time. Without a state the view has no waves, so the answer is kept
+    /// and shown again when the state arrives ([`App::settle_first_load`]).
+    pub(crate) fn show_agents(&mut self, alias: &str, agents: crate::agents::ProjectAgents) {
         // No entry for a project with nothing to show, so that its dashboard row says
         // nothing about agents. Unmerged worktree work alone is something to show: its `∆N`
         // is a pending action. Worktree-held plans are too, in the Phases pane and on the
@@ -2992,8 +2993,11 @@ impl App {
         let view = (!nothing).then(|| {
             let none = ProjectState::default();
             let state = self.ctx.project_states.get(alias).unwrap_or(&none);
-            crate::agents::waves::derive(agents, state)
+            crate::agents::waves::derive(&agents, state)
         });
+        if !self.ctx.project_states.contains_key(alias) {
+            self.ctx.agents_scans.keep_early(alias, agents);
+        }
         if self.ctx.agent_views.get(alias) == view.as_ref() {
             return;
         }
@@ -3534,7 +3538,7 @@ impl App {
                 if self.ctx.agents_scans.mark_answered(&alias) {
                     self.needs_redraw = true;
                 }
-                self.show_agents(&alias, &agents);
+                self.show_agents(&alias, *agents);
             }
             Action::AgentsScanEnded => self.ctx.agents_scans.finish(),
             // 28-07, D-11: stop a launcher run through the library function the
@@ -9958,6 +9962,66 @@ mod tests {
                 assert!(app.ctx.agents_scans.has_answered("other"));
             }
         }
+    }
+
+    /// The view needs the state for its waves. The answer that came first is joined with it
+    /// when it is there, without another scan.
+    #[tokio::test]
+    async fn agents_scan_answer_before_the_state_is_joined_with_it() {
+        for initial in [true, false] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut app, _rx) = obs_app(dir.path());
+            app.update(live_executor_scan(&app, OBS_ALIAS));
+            app.update(Action::AgentsScanEnded);
+            let view = &app.ctx.agent_views[OBS_ALIAS];
+            assert_eq!(view.agents.len(), 1, "shown at once");
+            assert!(view.waves.is_empty(), "main's plans are not known yet");
+
+            let alias = OBS_ALIAS.to_string();
+            let mut state = wave_state();
+            state.project_root = dir.path().to_path_buf();
+            app.update(if initial {
+                Action::InitialStateLoaded {
+                    alias,
+                    state: Box::new(state),
+                }
+            } else {
+                Action::ProjectStateLoaded {
+                    alias,
+                    state: Box::new(state),
+                    digest: None,
+                }
+            });
+            assert_eq!(app.ctx.agent_views[OBS_ALIAS].waves.len(), 2);
+            assert!(!app.ctx.agents_scans.is_running(), "no second scan");
+            let screen = render_top_screen(&app);
+            assert!(screen.contains("w2/2 \u{2219} 1 run"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn agents_scan_answer_kept_for_the_state_goes_with_the_project() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for moved in [false, true] {
+            let (mut app, _rx) = obs_app(dir.path());
+            app.update(live_executor_scan(&app, OBS_ALIAS));
+            let mut fresh = app.ctx.config.clone();
+            let project = fresh.projects.remove(OBS_ALIAS).expect("registered");
+            app.ctx.adopt_config(fresh.clone());
+            if moved {
+                let path = dir.path().join("elsewhere");
+                let project = crate::config::RegisteredProject { path, ..project };
+                fresh.projects.insert(OBS_ALIAS.to_string(), project);
+                app.ctx.adopt_config(fresh);
+            }
+            assert!(app.ctx.agents_scans.take_early(OBS_ALIAS).is_none());
+        }
+        // The backstop for a removal that does not come through the adoption.
+        let (mut app, _rx) = obs_app(dir.path());
+        app.update(live_executor_scan(&app, OBS_ALIAS));
+        app.ctx.config.projects.remove(OBS_ALIAS);
+        app.prune_driver_maps();
+        assert!(app.ctx.agents_scans.take_early(OBS_ALIAS).is_none());
     }
 
     /// What a panic outside all projects leaves: the end without an answer.

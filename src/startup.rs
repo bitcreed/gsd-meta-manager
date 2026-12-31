@@ -12,7 +12,9 @@
 //!    made while a project is read is therefore reported.
 //! 4. [`App::start_housekeeping`] starts the work that is not about a project's
 //!    state, on detached threads (D-05): stale worktree entries, the installed
-//!    gsd-core, running sessions.
+//!    gsd-core, running sessions, and the first scan of the worktrees, the launch
+//!    target first. That scan can answer before a project's state is there; see
+//!    [`App::settle_first_load`].
 //!
 //! Each step answers with an `Action`; `App::update` delegates those here.
 //! Detached std threads rather than tokio blocking tasks, because the runtime
@@ -176,6 +178,7 @@ impl App {
             let _ = tx.send(Action::InstallDetected { global });
         });
         self.poll_sessions();
+        self.start_agents_scan();
     }
 
     /// `InitialStateLoaded`: store a project's first state, silently, and ask for
@@ -208,11 +211,15 @@ impl App {
     }
 
     /// A first state for `alias` arrived, by whichever route: it is neither
-    /// loading nor failed any more.
+    /// loading nor failed any more, and an answer of the agents scan that came before the
+    /// state is shown with it.
     pub(crate) fn settle_first_load(&mut self, alias: &str) {
         self.ctx.loads.pending.remove(alias);
         self.ctx.loads.failed.remove(alias);
         self.ctx.loads.summaries.remove(alias);
+        if let Some(agents) = self.ctx.agents_scans.take_early(alias) {
+            self.show_agents(alias, agents);
+        }
         crate::ui::screens::detail::open_docs_when_loaded(alias, &mut self.ctx);
     }
 
@@ -492,6 +499,40 @@ mod tests {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
+    }
+
+    /// The first scan starts with the app and not when the tick counter first runs out.
+    #[test]
+    fn agents_scan_starts_with_the_housekeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["alder", "birch", "cedar"]);
+        let mut rx = connect(&mut app, Arc::new(crate::loader::read_job));
+        // The cleanup of one-off runs writes.
+        app.ctx.experimental = false;
+        app.prepare_first_frame(Some("cedar"));
+
+        app.start_housekeeping();
+        assert!(app.ctx.agents_scans.is_running());
+
+        let mut answered = Vec::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while app.ctx.agents_scans.is_running() {
+            assert!(Instant::now() < deadline, "the scan did not end in time");
+            match rx.try_recv() {
+                Ok(action) => {
+                    if let Action::AgentsScanned { alias, .. } = &action {
+                        answered.push(alias.clone());
+                    }
+                    // The others hold what runs on this machine.
+                    if action.name().starts_with("AgentsScan") {
+                        app.update(action);
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(answered, ["cedar", "alder", "birch"]);
+        assert_eq!(app.session_poll_counter, 0, "no tick was needed");
     }
 
     /// D-01, D-02, D-04, D-07: with every worker blocked the first frame is drawn
