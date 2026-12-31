@@ -1,7 +1,8 @@
 //! Stop hook that keeps the top-level driver from ending its turn with a dispatch unreported, at
 //! most [`GUARD_LIMIT`] times each.
 //! The counter is model-writable and untrusted: forging it cannot raise the limit. Writes only
-//! under `CLAUDE_CONFIG_DIR`, always exits 0, and allows when the counter cannot be written.
+//! under `CLAUDE_CONFIG_DIR`, always exits 0, and allows when the log cannot be
+//! read or the counter cannot be written.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -106,14 +107,19 @@ fn write_count(path: &Path, key: &str, n: u64) -> io::Result<()> {
     written
 }
 
-/// `<run dir>/LOG.md` as text; absent or unreadable is empty.
-fn read_log(run_dir: &Path) -> String {
-    let Ok(file) = fs::File::open(run_dir.join("LOG.md")) else {
-        return String::new();
+/// `<run dir>/LOG.md` as text; an absent one is empty, one that cannot be read to its end within
+/// [`MAX_LOG_BYTES`] an error.
+fn read_log(run_dir: &Path) -> io::Result<String> {
+    let file = match fs::File::open(run_dir.join("LOG.md")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        opened => opened?,
     };
     let mut bytes = Vec::new();
-    let _ = file.take(MAX_LOG_BYTES).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    file.take(MAX_LOG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LOG_BYTES {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Reads `<run_dir>/LOG.md` and, with `cfg_dir`, the counter there. The caller prints
@@ -155,7 +161,10 @@ fn decide(
     if truthy(payload.get("background_tasks")) {
         return "allow reason=background".to_owned();
     }
-    let events = parse_log(&read_log(run_dir));
+    let Ok(log) = read_log(run_dir) else {
+        return "allow reason=log-unreadable".to_owned();
+    };
+    let events = parse_log(&log);
     if events.iter().any(|e| e.item == "RUN" && e.event == "end") {
         return "allow reason=run-end".to_owned();
     }
@@ -408,6 +417,32 @@ mod tests {
         assert!(out.stdout.is_empty());
         assert!(out.lines[0].ends_with("allow reason=no-config-dir"));
         assert_eq!(fs::read_dir(&fx.cfg).unwrap().count(), 0);
+    }
+
+    /// A `LOG.md` that cannot be read, or not to its end, says nothing about open dispatches.
+    #[test]
+    fn an_unreadable_log_allows_with_its_own_reason_and_keeps_the_counter() {
+        type Spoil = fn(&Path);
+        let no_file: Spoil = |log| {
+            fs::remove_file(log).unwrap();
+            fs::create_dir(log).unwrap();
+        };
+        let too_long: Spoil = |log| {
+            fs::write(log, format!("{DISPATCH}{REPORT}")).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(log).unwrap();
+            file.set_len(MAX_LOG_BYTES + 1).unwrap();
+        };
+        for spoil in [no_file, too_long] {
+            let fx = Fx::new(DISPATCH);
+            fx.call(STOP);
+            let counter = fx.counter();
+            spoil(&fx.rd.join("LOG.md"));
+            assert_eq!(
+                fx.call(STOP),
+                (false, "allow reason=log-unreadable".to_owned())
+            );
+            assert_eq!(fx.counter(), counter);
+        }
     }
 
     #[test]
