@@ -1,90 +1,15 @@
 #!/usr/bin/env bash
-#
-# pre-tag-check.sh — a LOCAL dry-run of .github/workflows/release.yml, runnable
-# BEFORE the `v*` tag exists.
-#
-# It reproduces the gates that workflow runs on a tag push (tag/version match,
-# MSRV compile, release build, test, clippy, package verify, and the
-# cross-target check + clippy matrix) so a release can be rehearsed
-# locally instead of discovered broken after the tag is already pushed.
-#
-# GATE ORDER IS DELIBERATELY INVERTED relative to the CI job graph. In
-# release.yml the `msrv` job is a `needs:` prerequisite of `publish`, so CI only
-# reaches the tag/version check after a full MSRV compile. Locally the tag check
-# costs one `cargo metadata` call, so it runs FIRST and hard-stops: there is no
-# point spending minutes of compilation to validate a tag the manifest does not
-# carry. Do not "fix" this back to the CI ordering.
-#
-# .github/workflows/release.yml IS THE AUTHORITY. Wherever this script and that
-# workflow disagree, the workflow is right and this script is stale.
-#
-# --container RUNS THESE SAME GATES INSIDE AN ubuntu-24.04 LOOKALIKE. A BARE
-# local run cannot certify the publish job: this machine has GSD installed, so
-# the test that has actually blocked publication — the router-conformance oracle
-# test, which fails by design when the oracle is absent, as it is on a bare
-# runner — passes here on precisely the trees CI rejects. Container mode builds
-# scripts/pre-tag-check.Dockerfile, provisions the oracle in there with the
-# same scripts/install-conformance-oracle.sh the publish job calls, and re-runs
-# this script inside it.
-#
-# Environment:
-#   PRE_TAG_CONTAINER_RUNTIME   force a specific container runtime instead of
-#                               probing docker then podman. It exists for two
-#                               reasons: unusual rootless setups, and so the
-#                               no-usable-runtime failure path is TESTABLE
-#                               (point it at a name that does not exist).
-#   PRE_TAG_CHECK_IN_CONTAINER  set by the dispatch on the INNER run. Asking
-#                               for --container while it is set is a hard error.
-#   PRE_TAG_LOG_DIR             set by the dispatch on the INNER run: the host folder,
-#                               mounted at its own path, that the gate logs go into,
-#                               since the container's own /tmp is gone afterwards. It
-#                               is not TMPDIR, because the tests would then put their
-#                               temp folders on that mount.
-#   PRE_TAG_CONTAINER_CACHE_MAX_GB
-#                               cap on EACH cache volume, in decimal GB (10^9
-#                               bytes, as `docker system df` reports). Default
-#                               20. Whole numbers only; 0 wipes both volumes on
-#                               every run. A volume over the cap is wiped before
-#                               the run, so that run is cold.
-#   PRE_TAG_CONTAINER_CLEAN     1 is equivalent to --clean (0, empty or unset is
-#                               off; anything else is a usage error).
-#   CARGO_NET_OFFLINE           cargo's own variable, honoured by every cargo gate
-#                               in a BARE run; set true to run gate 6 offline on a
-#                               warm cache. It is not passed into the container
-#                               (which forwards only explicit -e variables and
-#                               needs the network anyway). Gate 6 deliberately has
-#                               no --offline flag and no offline fallback: see the
-#                               comment above it.
-#
-# STORAGE IS BOUNDED. --container used to grow Docker storage without limit
-# (one cache volume reached 115 GB). Now:
-#   - Ownership is the label gsdmm.pre-tag-check=1 PLUS the fixed volume names
-#     gsdmm-pretag-target and gsdmm-pretag-cargo-home. Deletions go by exact name,
-#     by the image repository, or by that label, never global.
-#   - The container of the gate run is always called gsdmm-pretag-run. While one of
-#     that name exists, no other run and no --clean starts, since both would work on
-#     the same volumes. The script stops its own container on Ctrl-C, but never
-#     removes one it finds at the start: that may be a live run.
-#   - The cap is checked before EVERY run, inside the privileged prep step; a
-#     volume over it is wiped, making that run cold.
-#   - The inner run sets CARGO_INCREMENTAL=0, as CI does, so debug/incremental
-#     stops growing.
-#   - After each build the script prunes only its own DANGLING labelled images.
-#   - The BuildKit builder cache cannot be scoped by label, so the script leaves
-#     it alone; pruning it is the operator's global decision. It grows by one Rust
-#     toolchain layer, and the small layers above it, per day with a run.
-#   - gsdmm-target and gsdmm-cargo are NOT this script's. It never touches them.
-#   - --clean (or PRE_TAG_CONTAINER_CLEAN=1) removes both volumes and every image
-#     of the repository or carrying the label, then exits (or, with --container,
-#     goes on to a cold run).
-#
+# Local dry run of .github/workflows/release.yml before the `v*` tag exists; the workflow wins on
+# any disagreement. The tag check runs first (cheap), unlike CI. --container reruns the gates on an
+# ubuntu-24.04 lookalike, as a bare local pass cannot certify the publish job.
+# Env: PRE_TAG_CONTAINER_RUNTIME forces a runtime; PRE_TAG_CONTAINER_CACHE_MAX_GB caps each cache
+# volume (default 20, 0 wipes); PRE_TAG_CONTAINER_CLEAN=1 equals --clean.
+# Deletes only its own labeled or exactly named images and volumes, never the builder cache,
+# gsdmm-target or gsdmm-cargo.
 # Usage: ./scripts/pre-tag-check.sh [--container] [--clean] [vX.Y.Z]
 
-# `set -u` only, on purpose:
-#   - no `set -e`: gates 2-7 must ALL run and report, so the operator gets the
-#     whole picture from one invocation rather than one failure at a time.
-#   - no `pipefail`: the MSRV toolchain lookup ends in `head -1`, whose SIGPIPE
-#     would be misread as a pipeline failure.
+# No `set -e`: every gate must run and report. No `pipefail`: `head -1`'s SIGPIPE would read as
+# failure.
 set -u
 
 PROG="${0##*/}"
@@ -207,8 +132,8 @@ case "${PRE_TAG_CONTAINER_CLEAN:-0}" in
 	exit 2
 	;;
 esac
-# A bare run never touches container storage, so a TAG alongside a clean-only
-# request is a mistake worth refusing rather than silently ignoring.
+# A bare run never touches container storage, so a TAG with a clean-only request is a mistake:
+# refuse.
 if [ "$CLEAN" -eq 1 ] && [ "$CONTAINER" -eq 0 ] && [ "$HAVE_TAG" -eq 1 ]; then
 	echo "$PROG: --clean without --container takes no TAG (got: $TAG_ARG)" >&2
 	usage >&2
@@ -218,48 +143,18 @@ fi
 RULE="================================================================================"
 THIN="--------------------------------------------------------------------------------"
 
-# ===========================================================================
-# release.yml cross-target-check MATRIX PARSER (gate 7, and the --container
-# build arg)
-#
-# WHY THIS EXISTS. The v2.2.0 and v2.3.0 tags both died in release.yml's
-# `cross-target-check` job: on x86_64-pc-windows-gnu clippy rejected a test
-# helper as dead code, and no local gate could see it, because every other gate
-# lints the HOST target only.
-#
-# DERIVE, NEVER COPY. The target list is READ from release.yml at run time. A
-# copy kept in this script (or in the Dockerfile) would be a second source of
-# truth that drifts the first time someone adds a target, and a drifted gate is
-# a false certificate. The --container dispatch hands the same parsed list to
-# the image build as a build arg, so the image cannot drift either.
-#
-# THE SYNC GUARD. Deriving the list is not enough: if CI's COMMANDS change (a
-# new flag, a dropped --all-targets) or the matrix grows a key this gate does not
-# model (exclude:, features:, os:), then the gate keeps passing while it no longer
-# mirrors the job. So the parser REFUSES unless the job still contains, as fixed
-# non-comment lines, exactly the three lines gate 7 models (Check run, the
-# `if: matrix.clippy` condition, Clippy run), and REFUSES any matrix key other
-# than the `include` entries' target / check_args / clippy. The gate is then
-# updated deliberately, never silently stale. Comment lines are skipped
-# everywhere, so a quoted copy in a comment can never satisfy the guard.
-#
-# Resolved from this script's OWN location, never cwd: the container dispatch
-# runs before any cwd check, and the inner run may be started from anywhere.
-#
-# awk/grep/sed only: yq and python are not guaranteed in the image. Structure is
-# checked in awk (portable to mawk, so no regex intervals there); value syntax is
-# checked in bash below, where [[ =~ ]] has intervals.
-# ===========================================================================
+# Gate 7's targets are read from release.yml, never copied. The parser refuses the job unless it has
+# exactly the three lines gate 7 models and only the matrix keys target / check_args / clippy, so
+# the gate cannot go silently stale.
+# awk/grep/sed only (no yq or python in the image); no regex intervals in awk (mawk).
 XT_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 XT_WORKFLOW="$XT_SCRIPT_DIR/../.github/workflows/release.yml"
 XT_CHECK_LINE='run: cargo check --locked --target "${{ matrix.target }}" ${{ matrix.check_args }}'
 XT_IF_LINE='if: matrix.clippy'
 XT_CLIPPY_LINE='run: cargo clippy --locked --target "${{ matrix.target }}" --all-targets -- -D warnings'
 
-# Prints one `target<TAB>check_args<TAB>clippy` line per include entry on stdout.
-# On refusal prints the reason on stderr and returns non-zero. An absent
-# check_args is empty and an absent clippy is false: exactly how CI's
-# `${{ matrix.check_args }}` and `if: matrix.clippy` treat a missing key.
+# One `target<TAB>check_args<TAB>clippy` line per include entry; on refusal the reason on stderr.
+# Absent check_args is empty and absent clippy false, as in CI.
 xt_parse_matrix() {
 	local yml="$1"
 	if [ ! -f "$yml" ]; then
@@ -331,9 +226,7 @@ END {
 ' "$yml"
 }
 
-# Parses AND validates, filling XT_TARGETS / XT_ARGS / XT_CLIPPY (parallel
-# arrays). Values reach cargo argv and a docker build arg, so each one is
-# validated against a strict shape; a refusal is a refusal, never a fallback.
+# Values reach cargo argv and a docker build arg, so each is validated against a strict shape.
 xt_load() {
 	XT_TARGETS=()
 	XT_ARGS=()
@@ -346,8 +239,7 @@ xt_load() {
 	fi
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		# Split by parameter expansion, not `read`: an empty check_args between two
-		# tabs would collapse under IFS=tab and shift the fields.
+		# Not `read`: under IFS=tab an empty check_args would collapse and shift the fields.
 		tgt=${line%%$'\t'*}
 		rest=${line#*$'\t'}
 		chk=${rest%%$'\t'*}
@@ -379,10 +271,8 @@ xt_load() {
 	return 0
 }
 
-# Prints the toolchain that release.yml's msrv job installs, for gate 2: of its last
-# dtolnay/rust-toolchain step the `toolchain` input, else the ref when that names a
-# version or a channel (a commit does not). Prints nothing when there is none, or
-# when `with:` is not written as a block. Comments are skipped, as above.
+# The toolchain of the msrv job's last dtolnay/rust-toolchain step: the `toolchain` input, else a
+# ref naming a version or channel; nothing if neither or `with:` is not a block.
 msrv_job_toolchain() {
 	awk '
 function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
@@ -422,27 +312,10 @@ END { end_step(); print found }
 ' "$1"
 }
 
-# ===========================================================================
-# --container DISPATCH
-#
-# PLACEMENT IS DELIBERATE: after RULE/THIN (this block shouts with them) and
-# BEFORE the EXIT trap is installed further down. That trap prints a seven-gate
-# summary describing gates that never ran in THIS process — on a container
-# dispatch every line of it would read NOT REACHED, a confusing lie stapled to
-# the end of a real run. The INNER run prints its own banner and its own
-# summary, streamed straight through to this terminal, and that is the only
-# summary a --container invocation should show. So this block must exit before
-# the trap exists.
-#
-# Nothing below this block is reachable in container mode, and nothing in it
-# runs at all in bare mode.
-# ===========================================================================
+# Must exit before the EXIT trap is installed: its seven-gate summary would describe gates this
+# process never ran.
 if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
-	# --- 1. RECURSION GUARD -------------------------------------------------
-	# The dispatch never passes --container inward, so this is belt-and-braces.
-	# It is explicit anyway because an accidental recursion in a script that
-	# builds images and runs ~2100 tests is expensive enough to be worth a
-	# named variable and a hard stop.
+	# Recursion guard; the dispatch never passes --container inward.
 	if [ -n "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
 		echo "$RULE" >&2
 		if [ "$CONTAINER" -eq 1 ]; then
@@ -460,13 +333,8 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 		exit 2
 	fi
 
-	# --- 1b. CACHE CAP VALIDATION ------------------------------------------
-	# A USAGE error, so it runs before ANY side effect (runtime probe, build,
-	# volume operation). The value ends up in a script that runs as root and
-	# deletes files, so it is validated down to 1-9 decimal digits here and is
-	# later handed over as a positional argument, never spliced into script text.
-	#
-	# Consumed only by --container: a bare run never touches container storage.
+	# A usage error, so checked before any side effect. The value reaches a root script that deletes
+	# files: 1-9 digits, passed as an argument, never spliced.
 	if [ "$CONTAINER" -eq 1 ]; then
 		CACHE_MAX_GB_RAW="${PRE_TAG_CONTAINER_CACHE_MAX_GB:-}"
 		[ -n "$CACHE_MAX_GB_RAW" ] || CACHE_MAX_GB_RAW=20
@@ -484,20 +352,13 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 			usage >&2
 			exit 2
 		fi
-		# 10# forces base 10: a value like 08 must never be read as (invalid) octal.
-		# GB is 10^9 bytes, the unit `docker system df` reports in. 0 falls out as
-		# "wipe every run": du of even an empty volume is more than 0 bytes.
+		# 10# so 08 is not read as bad octal. GB is 10^9 bytes; 0 wipes on every run.
 		CACHE_MAX_GB=$((10#$CACHE_MAX_GB_RAW))
 		CACHE_CAP_BYTES=$((CACHE_MAX_GB * 1000000000))
 	fi
 
-	# --- 1c. CROSS-TARGET MATRIX -------------------------------------------
-	# Gate 7 runs inside the container against rustup targets baked into the
-	# image, and the image gets its target list from release.yml through a build
-	# arg. So the matrix must be derived (and found modelable) BEFORE any side
-	# effect: a refusal here is a HARD ERROR, because building an image around a
-	# matrix this script cannot model would hand back a green run that certifies
-	# nothing about the cross-target-check job (the v2.2.0/v2.3.0 failure).
+	# The matrix must parse before any side effect: an image built around an unmodelable matrix would
+	# certify nothing.
 	if [ "$CONTAINER" -eq 1 ]; then
 		if ! xt_load; then
 			echo "$RULE" >&2
@@ -512,9 +373,7 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 		CONTAINER_CROSS_TARGETS="${XT_TARGETS[*]}"
 	fi
 
-	# --- 2. RUNTIME RESOLUTION ---------------------------------------------
-	# A runtime BINARY whose daemon does not answer is not a usable runtime, so
-	# probe `<runtime> info` and not merely `command -v`.
+	# `<runtime> info`, not `command -v`: a binary whose daemon does not answer is unusable.
 	if [ -n "${PRE_TAG_CONTAINER_RUNTIME:-}" ]; then
 		RUNTIME_CANDIDATES="$PRE_TAG_CONTAINER_RUNTIME"
 	else
@@ -557,9 +416,7 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 		exit 1
 	fi
 
-	# Resolve the repo root from this script's OWN location. The container
-	# dispatch runs BEFORE the run-from-the-repo-root check further down, so it
-	# cannot lean on cwd to decide what to bind-mount.
+	# From the script's own location: this runs before the repo-root check.
 	CONTAINER_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 	CONTAINER_REPO_ROOT=$(cd -- "$CONTAINER_SCRIPT_DIR/.." && pwd)
 	CONTAINER_IMAGE_REPO="gsdmm-pre-tag-check"
@@ -567,18 +424,11 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	CONTAINER_TARGET_VOL="gsdmm-pretag-target"
 	CONTAINER_CARGO_VOL="gsdmm-pretag-cargo-home"
 	CONTAINER_RUN_NAME="gsdmm-pretag-run"
-	# OWNERSHIP. Every image this script builds and every volume it creates
-	# carries this one label, held in one variable so build, volume create and
-	# prune cannot drift apart. The two volumes are ALSO owned by their FIXED
-	# NAMES: volumes created before the label existed carry none, and a volume
-	# cannot be relabelled. So every deletion goes by exact name or by label,
-	# never global. gsdmm-target and gsdmm-cargo are NOT ours; never touch them.
+	# Deletions go by exact name or this label, never global; the volume names are needed too, as a
+	# volume cannot be relabeled. gsdmm-target and gsdmm-cargo are not ours.
 	CONTAINER_LABEL="gsdmm.pre-tag-check=1"
 
-	# --- 2a. ONE RUN AT A TIME ----------------------------------------------
-	# Before anything is wiped, built or chowned: another gate run, or what is left
-	# of one, works on the same cache volumes. It is reported and not removed,
-	# because this script cannot tell a live run from a forgotten one.
+	# A container of this name may be a live run on the same volumes: report it, never remove it.
 	if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
 		echo "$RULE" >&2
 		echo "HARD ERROR: a container named $CONTAINER_RUN_NAME already exists." >&2
@@ -590,14 +440,8 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 		exit 1
 	fi
 
-	# --- 2b. CLEAN ----------------------------------------------------------
-	# Remove ONLY what this script owns: the two volumes by EXACT name, and every
-	# image of the gsdmm-pre-tag-check repository (all tags) or carrying the
-	# label. Never a global prune, never any other volume name (gsdmm-target and
-	# gsdmm-cargo are NOT ours). Anything absent is reported and tolerated;
-	# anything PRESENT that cannot be removed (e.g. in use by a running container)
-	# is a HARD ERROR and no run follows. Runs AFTER cap validation, so a bad cap
-	# never wipes and then fails.
+	# Removes only our two volumes and our images (repository or label), never a global prune;
+	# something present that cannot be removed is a hard error.
 	if [ "$CLEAN" -eq 1 ]; then
 		echo "$RULE"
 		echo "!!! CLEAN !!!"
@@ -670,18 +514,8 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	echo "$RULE"
 	echo
 
-	# --- 3. BUILD ----------------------------------------------------------
-	# Build on EVERY invocation, because a stale image is a lie about what was
-	# tested. The layer cache makes a second build of the same day near-instant. The
-	# first one of a day installs the Rust toolchains again: RUST_STABLE_STAMP is the
-	# UTC date, so that `stable` is the one CI would install and not the one of the
-	# first build ever.
-	# The build context is scripts/ and the Dockerfile copies nothing from it:
-	# the repo arrives as a bind mount at run time, not as an image layer.
-	#
-	# PRE_TAG_CROSS_TARGETS is the list step 1c derived from release.yml. The
-	# Dockerfile keeps no copy of it, so the image installs exactly the targets
-	# gate 7 will ask for; the layer cache keys on the arg value.
+	# Built every time, so the image is never stale; RUST_STABLE_STAMP (UTC date) refreshes `stable`
+	# daily. The target list comes from release.yml, so the image cannot drift.
 	RUST_STABLE_STAMP=$(date -u +%F)
 	echo "+ $RUNTIME build --label $CONTAINER_LABEL --build-arg RUST_STABLE_STAMP=$RUST_STABLE_STAMP --build-arg PRE_TAG_CROSS_TARGETS=\"$CONTAINER_CROSS_TARGETS\" -t $CONTAINER_IMAGE -f pre-tag-check.Dockerfile $CONTAINER_SCRIPT_DIR"
 	if ! "$RUNTIME" build \
@@ -699,27 +533,16 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	fi
 	echo
 
-	# Reclaim OUR superseded images: the first build of a day, or one after a
-	# Dockerfile edit, re-tags :latest and leaves the previous image dangling.
-	# Scoped to dangling images carrying our label (no -a), so nothing of anyone
-	# else's can match.
-	# The BuildKit builder cache is deliberately NOT pruned: its prune has no
-	# label filter and would hit every other project's cache on this machine.
-	# Reclaiming it is the operator's global decision, not this script's.
+	# Only dangling images with our label. The BuildKit cache is left alone: its prune would hit other
+	# projects.
 	echo "+ $RUNTIME image prune -f --filter label=$CONTAINER_LABEL"
 	if ! "$RUNTIME" image prune -f --filter "label=$CONTAINER_LABEL"; then
 		echo "WARNING: pruning this script's dangling images failed; continuing." >&2
 	fi
 	echo
 
-	# --- 4. VOLUME BOOTSTRAP + CACHE CAP -----------------------------------
-	# Two stable named volumes so the cargo cache survives between runs — a cold
-	# run is three profiles compiled from scratch. Nothing ever reclaimed them, so
-	# they are now BOUNDED: each is measured before every run and wiped when over
-	# the cap (the next build is then cold).
-	#
-	# Inspect-then-create (not a blind create): podman's create errors on an
-	# existing name, while docker silently ignores labels on an existing one.
+	# Named volumes keep the cargo cache, each wiped when over the cap. Inspect before create: podman
+	# errors on an existing name, docker ignores its labels.
 	for vol in "$CONTAINER_TARGET_VOL" "$CONTAINER_CARGO_VOL"; do
 		if ! "$RUNTIME" volume inspect "$vol" >/dev/null 2>&1; then
 			if ! "$RUNTIME" volume create --label "$CONTAINER_LABEL" "$vol" >/dev/null; then
@@ -732,15 +555,8 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 		fi
 	done
 
-	# Named volumes are created ROOT-OWNED, and the gate run is unprivileged, so
-	# the privileged step also chowns them. It runs the SAME freshly-built image
-	# (deliberately: no second image to pull, audit or keep current), mounts ONLY
-	# the two volumes and never the repo.
-	#
-	# The script is a SINGLE-QUOTED CONSTANT. Host values (cap, uid:gid, the
-	# name=mountpoint pairs) arrive as positional arguments and are never spliced
-	# into its text. Report mode never reaches the delete path, and the post-run
-	# report additionally mounts the volumes :ro as a backstop.
+	# Volumes are root-owned and the gate run is not, so a root step chowns them; it never mounts the
+	# repo. The script is single-quoted: host values arrive only as arguments.
 	CONTAINER_PREP_SCRIPT='
 set -eu
 mode=$1
@@ -790,10 +606,7 @@ fi
 		exit 1
 	fi
 
-	# --- 5. RUN ------------------------------------------------------------
-	# The inner command mirrors the publish job INCLUDING its provisioning step.
-	# That is precisely what makes a green container run mean a green publish
-	# job: same script, same order, same absent-until-provisioned oracle.
+	# Mirrors the publish job including its provisioning step.
 	CONTAINER_INNER="./scripts/install-conformance-oracle.sh && ./scripts/pre-tag-check.sh"
 	if [ "$HAVE_TAG" -eq 1 ]; then
 		CONTAINER_INNER="$CONTAINER_INNER $(printf '%q' "$TAG_ARG")"
@@ -809,23 +622,19 @@ fi
 		fi
 	}
 
-	# STOPPABLE. bash is PID 1 in the container and ignores the signals the client
-	# passes on. A trap around a client in the foreground is not enough, because bash
-	# runs a trap only after that client has ended; an init process (--init) is not
-	# enough either, because it signals only the shell below it. So the client runs in
-	# the background, `wait` returns at once on a signal, and the trap kills the
-	# container by its name.
+	# bash as PID 1 ignores the client's signals, a trap waits for a foreground client, and --init
+	# signals only the shell: so the client runs in the background and the trap kills the container by
+	# name.
 	stop_gate_run() {
-		# $1 = signal name, $2 = exit status.
-		# A second Ctrl-C must not end the kill, and neither must a message to an
-		# output that is gone (a closed terminal, a `tee` that got the same Ctrl-C).
+		# $1 = signal name, $2 = exit status. A second Ctrl-C or writing to a closed output must not end
+		# the kill.
 		trap '' INT TERM HUP PIPE
-		# Not `jobs`: after an interrupted `wait` it can list a client that has ended.
-		# $! is unset while no client was started.
+		# Not `jobs`: after an interrupted `wait` it can list an ended client. $! is unset if none
+		# started.
 		local client="${!:-}"
 		local killed=0 deadline=$((SECONDS + 10))
-		# Repeated, because the signal can come before the container exists. After the
-		# kill, wait for the client: it returns once --rm has removed the container.
+		# Repeated, as the signal can precede the container; then wait for the client (--rm removes the
+		# container).
 		while :; do
 			if [ "$killed" -eq 0 ] && "$RUNTIME" kill "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
 				killed=1
@@ -834,8 +643,8 @@ fi
 			[ "$SECONDS" -lt "$deadline" ] || break
 			sleep 0.2
 		done
-		# A client that was cut off between creating and starting the container leaves
-		# one that `kill` refuses. The name was free when this run began, so it is ours.
+		# A client cut off between create and start leaves a container `kill` refuses; the name was free
+		# at start, so it is ours.
 		if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
 			"$RUNTIME" rm -f "$CONTAINER_RUN_NAME" >/dev/null 2>&1
 		fi
@@ -851,14 +660,13 @@ fi
 		echo "$RULE"
 		exit "$2"
 	}
-	# Set before the log folder is made: without a trap, bash forgets a SIGINT that
-	# comes while a short command runs and ends normally.
+	# Trap before creating the log folder: without one, bash forgets a SIGINT that comes during a short
+	# command.
 	trap 'stop_gate_run INT 130' INT
 	trap 'stop_gate_run TERM 143' TERM
 	trap 'stop_gate_run HUP 129' HUP
 
-	# The log folder has the same path inside and outside, so the path that the inner
-	# summary prints is right on the host too.
+	# Same path inside and outside, so the printed log path is right on the host.
 	if ! CONTAINER_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX") ||
 		! CONTAINER_LOG_DIR=$(cd -- "$CONTAINER_LOG_DIR" && pwd); then
 		echo "$RULE" >&2
@@ -868,20 +676,9 @@ fi
 		exit 1
 	fi
 
-	# --cpuset-cpus 0-3 so `nproc` reports 4 in there, like the runner: test
-	# parallelism is one of the few things that changes which flakes surface.
-	#
-	# A DEDICATED CARGO_TARGET_DIR IS REQUIRED. Sharing the host's target/ would
-	# thrash the developer's build cache between two different environments,
-	# with every subsequent local build paying for this run.
-	#
-	# The /work bind mount is READ-WRITE, like the checkout in CI. No cargo gate
-	# changes Cargo.lock through it: they all run with --locked and fail on a
-	# stale one, as the publish job does.
-	#
-	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
-	# release.yml exports it into that job.
-	# It also stops debug/incremental (3.5 GB measured) from regrowing.
+	# --cpuset-cpus 0-3 matches the runner's 4 cores (parallelism changes which flakes show). Own
+	# CARGO_TARGET_DIR spares the host cache; CARGO_INCREMENTAL=0 mirrors CI and stops
+	# debug/incremental regrowing.
 	"$RUNTIME" run --rm --name "$CONTAINER_RUN_NAME" \
 		-u "$(id -u):$(id -g)" \
 		--cpuset-cpus 0-3 \
@@ -902,8 +699,7 @@ fi
 	CONTAINER_RC=$?
 	trap - INT TERM HUP
 
-	# Evidence only: report each volume's size after the run. Read-only mounts,
-	# report mode, and a failure here is a WARNING that never alters CONTAINER_RC.
+	# Report only: read-only mounts, a failure never changes CONTAINER_RC.
 	echo
 	if ! "$RUNTIME" run --rm -u 0:0 \
 		-v "$CONTAINER_TARGET_VOL:/cargo-target:ro" \
@@ -924,14 +720,8 @@ fi
 	exit "$CONTAINER_RC"
 fi
 
-# ---------------------------------------------------------------------------
-# State consumed by the summary. Everything the EXIT trap reads must be
-# initialised BEFORE the trap is installed, because the trap also fires on
-# gate 1's hard stop.
-#
-# "NOT REACHED" is the honest initial value: an early exit must not report a
-# gate as skipped (a judgement) when it was simply never run.
-# ---------------------------------------------------------------------------
+# Set everything the EXIT trap reads before installing it. "NOT REACHED", not skipped, for gates
+# never run.
 G1_STATUS="NOT REACHED"
 G2_STATUS="NOT REACHED"
 G3_STATUS="NOT REACHED"
@@ -998,9 +788,7 @@ echo "Rust toolchain: $(rustc --version 2>&1), $(cargo clippy --version 2>&1)"
 echo
 
 run_gate() {
-	# $1 = log file basename, $2.. = command to run.
-	# The exit status comes from PIPESTATUS[0] — the command's own status — and
-	# never from tee, which succeeds whatever the command did.
+	# Returns the command's status (PIPESTATUS[0]), never tee's.
 	local logfile="$LOG_DIR/$1"
 	shift
 	echo "+ $*"
@@ -1015,11 +803,7 @@ section() {
 	echo "$THIN"
 }
 
-# ---------------------------------------------------------------------------
-# GATE 1 — tag / Cargo.toml version
-# Mirrors the publish job's "Check tag matches Cargo.toml version" step,
-# including the same ${VAR#v} leading-v strip.
-# ---------------------------------------------------------------------------
+# Mirrors the publish job's tag check, leading-v strip included.
 section "GATE 1 — tag vs Cargo.toml version"
 CARGO_META=$(cargo metadata --no-deps --format-version 1 2>/dev/null)
 CRATE_VERSION=$(printf '%s' "$CARGO_META" | jq -r '.packages[0].version' 2>/dev/null)
@@ -1053,24 +837,14 @@ else
 	fi
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 2 — MSRV
-# Mirrors the `msrv` job. The floor is DERIVED from cargo metadata's
-# rust_version — the same field that job reads — so it cannot go stale when the
-# floor moves.
-#
-# Inside the container a missing floor toolchain is FAILED, as a missing target is in
-# gate 7: the image pins that toolchain, so the pin is stale and a green run would
-# certify nothing about the msrv job. That job fails on its own stale toolchain
-# only after the tag is pushed, so this gate compares it with the floor too, in both
-# modes and whatever the compile check said.
-# ---------------------------------------------------------------------------
+# The floor comes from cargo metadata's rust_version, as in the `msrv` job. In the container a
+# missing toolchain FAILS (stale image pin); the job's toolchain is compared with the floor in both
+# modes.
 section "GATE 2 — MSRV (declared floor compiles)"
 MANIFEST_MSRV=$(printf '%s' "$CARGO_META" | jq -r '.packages[0].rust_version' 2>/dev/null)
 
 if [ -z "$MANIFEST_MSRV" ] || [ "$MANIFEST_MSRV" = "null" ]; then
-	# CI errors out in this case too: a floor that does not exist cannot be
-	# certified. Not a skip.
+	# CI errors here too: not a skip.
 	G2_STATUS="FAILED"
 	G2_NOTE="Cargo.toml declares no rust-version"
 	echo "FAILED: Cargo.toml declares no [package] rust-version; there is no floor"
@@ -1082,17 +856,8 @@ elif ! command -v rustup >/dev/null 2>&1 && [ -z "${PRE_TAG_CHECK_IN_CONTAINER:-
 	echo "SKIPPED: rustup is not on PATH, so the floor toolchain cannot be selected."
 else
 	echo "Declared floor (Cargo.toml rust-version): $MANIFEST_MSRV"
-	# Select the toolchain BY NAME from the installed list. Match the declared
-	# floor followed by '.', '-', or end-of-name, because the floor may be
-	# declared two-component ("1.88") while the installed toolchain may be
-	# spelled either "1.88-<triple>" or "1.88.0-<triple>". Take the first field
-	# of each line: rustup annotates the active/default entry.
-	#
-	# NEVER probe with `cargo +<floor> --version` to test for presence: rustup
-	# AUTO-DOWNLOADS AND INSTALLS a missing toolchain on that probe. That both
-	# lies about the skip condition (it can no longer be reached) and mutates
-	# the developer's machine as a side effect of a read-only-looking check.
-	# Detection here is read-only: `rustup toolchain list` and nothing else.
+	# Match the floor followed by '.', '-' or end ("1.88" vs "1.88.0-<triple>"). Never probe with
+	# `cargo +<floor>`: rustup would download and install it.
 	FLOOR_ESCAPED=$(printf '%s' "$MANIFEST_MSRV" | sed -E 's/\./\\./g')
 	MSRV_TOOLCHAIN=$(rustup toolchain list 2>/dev/null | awk '{print $1}' | grep -E "^${FLOOR_ESCAPED}([.-]|$)" | head -1)
 	if [ -z "$MSRV_TOOLCHAIN" ] && [ -n "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
@@ -1135,9 +900,6 @@ if [ -n "$MANIFEST_MSRV" ] && [ "$MANIFEST_MSRV" != "null" ]; then
 	fi
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 3 — release build (publish job's "Build" step)
-# ---------------------------------------------------------------------------
 section "GATE 3 — cargo build --release --locked"
 if run_gate "gate3-build.log" cargo build --release --locked; then
 	G3_STATUS="PASS"
@@ -1146,13 +908,7 @@ else
 	G3_NOTE="see gate3-build.log"
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 4 — tests (publish job's "Test" step)
-#
-# `--no-fail-fast`, as in CI. Fail-fast stops at the first failing test BINARY
-# and hides every later suite behind it, so a release would find its
-# environment-dependent failures one tag at a time.
-# ---------------------------------------------------------------------------
+# `--no-fail-fast` as in CI, or the first failing test binary hides every later suite.
 section "GATE 4 — cargo test --locked --no-fail-fast"
 if run_gate "gate4-test.log" cargo test --locked --no-fail-fast; then
 	G4_STATUS="PASS"
@@ -1161,12 +917,8 @@ else
 	G4_NOTE="see gate4-test.log"
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 5 — clippy (publish job's "Clippy" step)
-#
-# `--all-targets` because the tests gated to Linux compile in neither of gate 7's
-# foreign targets: this is the only gate that lints them.
-# ---------------------------------------------------------------------------
+# `--all-targets`: Linux-only tests compile in neither of gate 7's foreign targets, so only this
+# gate lints them.
 section "GATE 5 — cargo clippy --locked --all-targets -- -D warnings"
 if run_gate "gate5-clippy.log" cargo clippy --locked --all-targets -- -D warnings; then
 	G5_STATUS="PASS"
@@ -1175,42 +927,11 @@ else
 	G5_NOTE="see gate5-clippy.log"
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 6 — cargo package (publish job's "Publish" step, minus the upload)
-#
-# This mirrors the publish job's Publish step, `cargo publish --locked`, up to
-# and EXCLUDING the upload. `cargo package` assembles the .crate from the
-# manifest's file list and then builds the unpacked tarball; that build is the
-# step that failed v1.15.0 (`failed to verify package tarball`), when an
-# unanchored `assets/` exclude dropped three `include_str!` targets.
-#
-# The subcommand has no upload path, needs no token and no crates.io account.
-# This script neither reads nor forwards CARGO_REGISTRY_TOKEN.
-#
-# It sits after clippy because Publish follows Clippy in release.yml.
-#
-# Its output (the .crate and the unpacked tree) lands under the target dir's
-# package/ subtree: target/ in bare mode, /cargo-target/ in container mode,
-# inside the capped cache volume. The script does not delete it: cargo overwrites
-# it on the next run, and the .crate is useful evidence.
-#
-# WHY --allow-dirty, ALWAYS. Step 3 of docs/RELEASE.md runs BEFORE the
-# step-5 release commit, so the step-1 version bump and the step-2 `cargo update`
-# are uncommitted BY DESIGN. Without the flag this gate would fail on every
-# correctly run release. The container dispatch bind-mounts the same working
-# tree at /work and does not copy it, so the dirty state is identical in both
-# modes and one flag serves both. Every other gate also tests the working tree,
-# not HEAD. The dirty-tree advisory below is what keeps the flag from hiding a
-# real problem.
-#
-# WHY NO --offline AND NO OFFLINE FALLBACK. Measured: `cargo package` contacts
-# the crates.io index even on a warm cache, unlike the check, build, test and
-# clippy gates, and the publish job runs online. A retry-offline fallback would
-# be a second code path that green CI never takes. The escape hatch for a bare
-# offline run on a warm cache is cargo's own CARGO_NET_OFFLINE=true, which every
-# cargo gate honours. The container passes only explicit `-e` variables and
-# needs the network anyway for its image build and oracle install.
-# ---------------------------------------------------------------------------
+# Mirrors `cargo publish --locked` without the upload, and reads no token; the tarball build catches
+# bad excludes.
+# --allow-dirty: the release steps leave the version bump uncommitted. No --offline or fallback:
+# `cargo package` contacts the index even with a warm cache; for an offline bare run use
+# CARGO_NET_OFFLINE=true.
 section "GATE 6 — cargo package --locked (the publish step's tarball verify; never uploads)"
 if run_gate "gate6-package.log" cargo package --locked --allow-dirty; then
 	G6_STATUS="PASS"
@@ -1219,9 +940,8 @@ else
 	G6_NOTE="see gate6-package.log"
 fi
 
-# DIRTY-TREE ADVISORY. Runs whatever the verdict is, and NEVER alters it — a
-# hint must not be able to hide, or invent, a failure. The pathspec is exactly the packaged paths whose
-# content changes what compiles.
+# Advisory only, never changes the verdict; the pathspec is the packaged paths that affect
+# compilation.
 if DIRTY_PATHS=$(git status --porcelain --untracked-files=all -- src tests Cargo.toml Cargo.lock 2>/dev/null); then
 	if [ -n "$DIRTY_PATHS" ]; then
 		DIRTY_COUNT=$(printf '%s\n' "$DIRTY_PATHS" | wc -l | tr -d ' ')
@@ -1240,33 +960,9 @@ else
 	echo "          worktree seen from inside the container). Verdict unchanged."
 fi
 
-# ---------------------------------------------------------------------------
-# GATE 7 — cross-target check + clippy (release.yml `cross-target-check` job)
-#
-# WHY. v2.2.0 and v2.3.0 both died in that job, on a Windows-only dead-code lint
-# in a test helper whose callers were gated to linux/macos. Gates 3-5 lint the
-# HOST target only, so nothing local could see it. This gate runs the job's two
-# commands verbatim for every target in its matrix.
-#
-# DERIVED, NOT COPIED, AND GUARDED. The target list, each entry's check_args and
-# its clippy flag come from release.yml through xt_load (see the parser comment
-# above), which also refuses any matrix or job it cannot model. A refusal is
-# FAILED: a gate that cannot say what CI runs must not say PASS.
-#
-# NEVER INSTALLS. Like gate 2, detection is read-only (`rustup target list
-# --installed`); `rustup target add` mutates the developer's toolchain, and an
-# auto-install would also hide an image that drifted from release.yml.
-#   - bare run, target missing   -> SKIPPED, with the exact `rustup target add`.
-#   - --container, target missing -> FAILED: the image is built with exactly the
-#     release.yml list, so a gap means the image drifted and the certificate
-#     would be a lie. (PRE_TAG_CHECK_IN_CONTAINER is the dispatch's marker.)
-#
-# CLIPPY IS SKIPPED AFTER A FAILED CHECK. CI's Clippy step carries `if:
-# matrix.clippy`, which has an implicit success(), so a failed Check skips it
-# there too; the same rule here keeps one root cause from being reported twice.
-# check_args is split with `read -ra` (no globbing, no eval) and every value is
-# passed to cargo as its own argv element.
-# ---------------------------------------------------------------------------
+# Runs release.yml's cross-target check + clippy per matrix target, as gates 3-5 lint only the host.
+# Never installs targets: a missing one is SKIPPED bare, FAILED in the container (image drift).
+# Clippy is skipped after a failed check, as in CI.
 section "GATE 7 — cross-target check + clippy (release.yml cross-target-check matrix)"
 if ! xt_load; then
 	G7_STATUS="FAILED"

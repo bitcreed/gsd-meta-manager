@@ -2,17 +2,14 @@ use crate::state_reader::ProjectState;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 
-/// A single change event detected for a project.
 #[derive(Debug, Clone)]
 pub struct ChangeEvent {
     pub description: String,
-    /// When this build noticed the change. The wall clock, because the monotonic one
-    /// stands still while the machine is suspended.
+    /// The wall clock, because the monotonic one stands still while the machine is suspended.
     pub timestamp: DateTime<Utc>,
 }
 
-/// The latest change of each project since app launch: a status transition, a phase
-/// completion or completed plans. In memory only.
+/// The latest change of each project since app launch, in memory only.
 pub struct ChangeTracker {
     changes: HashMap<String, ChangeEvent>,
 }
@@ -30,8 +27,7 @@ impl ChangeTracker {
         }
     }
 
-    /// Compare old and new states and keep the most important change between them. When
-    /// nothing changed, the change of an earlier refresh stays.
+    /// Keeps the most important change; with none, an earlier refresh's change stays.
     pub fn detect_changes(&mut self, alias: &str, old: &ProjectState, new: &ProjectState) {
         // In ascending importance: each check overrides the one before it.
         let mut latest = None;
@@ -74,23 +70,19 @@ impl ChangeTracker {
         }
     }
 
-    /// Drop the change of `alias`.
     pub(crate) fn forget(&mut self, alias: &str) {
         self.changes.remove(alias);
     }
 
-    /// Keep only the changes of the aliases `keep` accepts.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.changes.retain(|alias, _| keep(alias));
     }
 
-    /// Get the most recent change event for a project.
     pub fn latest_change(&self, alias: &str) -> Option<&ChangeEvent> {
         self.changes.get(alias)
     }
 
-    /// The age of `event` at `now` in words. An event in the future is `just now`: the
-    /// wall clock can be set back.
+    /// An event in the future is `just now`: the wall clock can be set back.
     pub fn format_elapsed(event: DateTime<Utc>, now: DateTime<Utc>) -> String {
         let elapsed = (now - event).num_seconds();
         if elapsed < 60 {

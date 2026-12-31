@@ -1,119 +1,10 @@
-//! The terminal-multiplexer backend seam (Phase 33, D-01, D-02).
-//!
-//! Where a Claude session is focused or opened used to be hardcoded to tmux in
-//! `terminal_switch`. This module replaces that with one object-safe trait,
-//! [`MultiplexerBackend`], a static [`REGISTRY`] of backends, and a small set of
-//! seam functions the UI calls instead of spawning anything itself:
-//!
-//! * [`launch`] opens a new or resumed session where the user is: the
-//!   innermost detected backend, then the GUI terminal chain ([`gui`]).
-//! * [`focus_message`] focuses an existing session: the backends the SESSION
-//!   itself lives in are tried first, innermost-first, then the TUI's own, and
-//!   the first success wins ([`plan_focus`]).
-//!
-//! # Launch follows the TUI, focus follows the session
-//!
-//! Launching opens a session where the user is looking, so it targets the
-//! TUI's innermost multiplexer ([`launch_with`], D-10). Focusing goes to a
-//! session that already exists, wherever it lives, so it is routed by the
-//! session's own `/proc/<pid>/environ` markers and ancestry
-//! ([`SessionContext`]), never by where the TUI happens to run: a TUI in tmux
-//! focuses a session under a herdr server, a TUI in herdr focuses a session in
-//! tmux (on the tmux server named by the SESSION's `$TMUX`), and both then
-//! bring forward the terminal that displays the result (`reveal_client`).
-//! This supersedes Phase 33's "controlling a multiplexer the TUI is not running
-//! inside" exclusion, for focus only. Both UI paths (the Sessions panel and the
-//! tab-switch) call the one [`focus_message`].
-//!
-//! # Pure core, impure edges (D-04)
-//!
-//! Detection and ordering are pure functions over an injected [`EnvSnapshot`]
-//! ([`order_innermost`], [`plan_launch`], [`launch_with`]). Commands and the
-//! herdr control socket run only at each backend's own edge. No command-runner
-//! abstraction is shared across backends: tmux's `list-panes` / `new-window` and
-//! herdr's socket request share nothing but the question "are we inside it?".
-//!
-//! # One fail-closed argv sink (D-05)
-//!
-//! Every backend's [`MultiplexerBackend::open`] takes an [`ExecArgv`], and an
-//! `ExecArgv` can only be built by [`ExecArgv::new`], which refuses a vector a
-//! multiplexer would hand to a command interpreter. The refusal therefore holds
-//! for every backend, present and future, rather than by a rule each one has to
-//! remember.
-//!
-//! # Design note: the trait against every surveyed tool (MUX-01, D-14)
-//!
-//! This is the canonical copy of the design record. The trait has three
-//! operations, and each column below is what one operation needs from a tool:
-//! **detect** (is the TUI inside it, and is it drivable from here), **focus**
-//! (find the pane that runs a session by some join key, then select it) and
-//! **open** (run a program vector in a directory as a new window or tab).
-//! Confidence tags are research's: \[VERIFIED\] was run on this machine,
-//! \[CITED\] comes from the tool's documentation, \[ASSUMED\] is unconfirmed.
-//!
-//! | Tool | detect (env gate; ancestor comm) | focus (join key) | open in cwd with argv | exec-direct? | status |
-//! |---|---|---|---|---|---|
-//! | tmux | `$TMUX` set; comm `tmux: server` \[VERIFIED\] | `list-panes -a -F '#{pane_tty} #{pane_id} ...'`, exact tty, then `select-window` and `select-pane` by pane id, after `switch-client` when the user's terminal (the client in `list-clients` that shows `$TMUX_PANE`) shows another session \[VERIFIED\] | `new-window <argv...>`, started in the directory \[VERIFIED\] | yes with 2 or more args \[CITED: man tmux\] | implemented |
-//! | herdr TUI 0.9.5 | `HERDR_ENV=1` and `HERDR_SOCKET_PATH`; comm `herdr` \[VERIFIED\] | `pane list`, then `agent_session.value`, else pid via `pane process-info`, else a unique same-cwd pane herdr reports running the session's agent (reported as a directory-only match), then `agent focus <pane_id>` with `tab focus` as fallback \[VERIFIED\] | socket `layout.apply` with `{root:{type:pane,cwd,command:[...]}}` \[VERIFIED\] | `layout.apply` yes; `pane run` no, it types into a shell \[VERIFIED\] | implemented |
-//! | herdr-core / `hc` | Unsupported until verified: a separate server, not the TUI's \[CITED: secondary sources\] | `hc ls --json` \[CITED\] | `hc run --json --cwd <dir> -- <cmd>` \[CITED\] | unknown \[ASSUMED: argv after `--`\] | deferred, MUX-F06 |
-//! | Rex | Unsupported until verified: detection unknown, closed-source public beta | `rex` CLI with `--json` \[CITED: secondary sources\] | the CLI creates sessions and runs commands \[CITED: secondary sources\] | unknown | deferred, MUX-F05 |
-//! | zellij | `$ZELLIJ`, `$ZELLIJ_SESSION_NAME` \[ASSUMED\]; `$ZELLIJ_PANE_ID` \[CITED\] | `zellij action list-panes -j`, then `focus-pane-id <id>` \[CITED\] | `zellij action new-pane --cwd <cwd> -- <argv>` \[CITED\] | likely \[ASSUMED\] | deferred, MUX-F01 |
-//! | WezTerm mux | `$WEZTERM_PANE` \[CITED\] | `wezterm cli list --format json`, then `activate-pane --pane-id` \[ASSUMED\] | `wezterm cli spawn --cwd <cwd> -- <argv>` \[CITED\] | likely \[ASSUMED\] | deferred, MUX-F02 |
-//! | kitty remote control | `$KITTY_WINDOW_ID` \[CITED\]; drivable only with `allow_remote_control` and `KITTY_LISTEN_ON` \[CITED\], so "inside" differs from "reachable" | `kitten @ ls` (id, cwd, pid, cmdline per window), then `focus-window --match id:<n>` \[CITED\] | `kitten @ launch --type=tab --cwd <cwd> <argv>` \[ASSUMED for `--cwd`\] | likely \[ASSUMED\] | deferred, MUX-F03 |
-//! | GNU screen | `$STY` \[CITED: man screen\] | `screen -Q windows` (weak: no tty or pid), then `-X select <n>` | open is Unsupported: `-X chdir` then `-X screen <cmd>` is re-tokenized by screen's own command parser \[ASSUMED\], which would put a parser in the path | no \[ASSUMED\] | deferred, MUX-F04, focus only |
-//!
-//! ## How each trait method maps onto the table
-//!
-//! * [`MultiplexerBackend::detect`] is the "detect" column, asked of the
-//!   SESSION's environment for focus and of the TUI's for launch. It returns
-//!   [`Detection`], which keeps `inside` (the marker is set) apart from
-//!   `reachable` (the tool can be driven from here), because kitty shows the two
-//!   differ and herdr can carry its marker without a socket (D-02). The
-//!   "ancestor comm" half of the column is [`MultiplexerBackend::is_server_comm`],
-//!   used only to order a nesting ([`order_innermost`]).
-//! * [`MultiplexerBackend::focus`] is the "focus" column: the join key is what
-//!   the tool exposes about a pane. tmux exposes a tty, herdr exposes an agent
-//!   session id and pids but no tty, GNU screen exposes neither, which is why
-//!   its focus is weak. A tool that cannot satisfy the join answers
-//!   [`MuxError::Unsupported`], the trait default.
-//! * [`MultiplexerBackend::locate_session`] is the same "focus" column without
-//!   the select: the join that finds the pane, used by the Sessions tab's
-//!   location column ([`location`]). `focus` is built on it.
-//! * [`MultiplexerBackend::client_ttys`] and [`MultiplexerBackend::focus_tty`]
-//!   (whose lookup half is [`MultiplexerBackend::locate_tty`]) are the reveal
-//!   step after a focus: a headless server's pane (herdr) is on
-//!   a terminal only its CLIENT process shows, and that terminal is usually a
-//!   pane of another multiplexer (tmux), found by tty. Defaults: no client
-//!   concept, and [`MuxError::Unsupported`].
-//! * [`MultiplexerBackend::open`] is the "open" column and takes an
-//!   [`ExecArgv`], so the "exec-direct?" column is enforced for every backend by
-//!   the one sink (D-05). A tool whose only path re-parses text (GNU screen,
-//!   herdr's `pane run`) answers [`MuxError::Unsupported`] or refuses; it is
-//!   never given a quoted command line.
-//!
-//! ## Who uses the seam
-//!
-//! The UI opens a session through [`launch`] and focuses one through
-//! [`focus_message`], and spawns no multiplexer command itself.
-//! `tests/focus_entry_guard.rs` holds the list of the files that may call
-//! [`focus_message`] and pins that nothing outside this module reaches a backend.
-//!
-//! ## Recorded but unused, and superseded
-//!
-//! * `TERM_PROGRAM` names the innermost multiplexer in both nestings
-//!   (`tmux` and `herdr`, measured) and would work off Linux too. It is a
-//!   candidate signal that is deliberately NOT used, so as not to invent a
-//!   second heuristic beside the env gate plus ancestry (D-07). It is also
-//!   fragile: tmux older than 3.2 does not set it.
-//! * D-04 supersedes the old note that only `in_tmux()` was shared between
-//!   focusing and launching: the detection layer is now shared, the command
-//!   runners are not.
-//! * D-11's tty step is replaced by a pid step in herdr's focus, because herdr
-//!   exposes no tty (`herdr.rs` module docs). The exact-match and refuse-on-
-//!   ambiguity rules are unchanged.
+//! The terminal-multiplexer seam: [`launch`] opens a session where the user is (innermost detected
+//! backend, then the [`gui`] chain); [`focus_message`] goes where the SESSION lives, from its own
+//! environ and ancestry.
+//! Every `open` takes an [`ExecArgv`], which refuses a vector a multiplexer would hand to a shell.
+//! UI code reaches backends only through these two (`tests/focus_entry_guard.rs`).
 
-// Every user of these fixtures is a `#[cfg(unix)]` test module (they run
-// `#!/bin/sh` scripts), so the module is gated to exactly that cfg.
+// Its users run `#!/bin/sh` scripts, so it is unix-only.
 #[cfg(all(test, unix))]
 pub(crate) mod fixtures;
 pub mod gui;
@@ -131,43 +22,20 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-/// Why a backend did not do what it was asked (D-03).
-///
-/// The four variants fall into three classes. **The class describes why the
-/// backend did not act; it does not decide what the seam does next.** Both seam
-/// functions treat every error alike: a failing backend is reported and the next
-/// step is tried ([`focus_with`] moves on to the next detected backend,
-/// [`launch_with`] falls through to the GUI terminal chain), and the first
-/// success wins \[inferred, for audit: review WR-03 found the previous docs
-/// promising retry rules the seam never applied\].
-///
-/// * **Not mine / not found** ([`MuxError::NotFound`], [`MuxError::Unsupported`]):
-///   this backend has nothing to act on.
-/// * **Refused for safety** ([`MuxError::RefusedForSafety`]): the request itself
-///   would put a command interpreter in the path, or the backend would have to
-///   guess. Falling through is safe because no later step reuses the refused
-///   vector: the GUI argv is built separately, and a later backend runs its own
-///   join. A future step that did reuse it would have to stop here instead.
-/// * **Failed** ([`MuxError::Failed`]): the backend tried and the attempt broke.
-///
-/// `Display` prints only the inner reason, so the reasons tmux already produced
-/// stay byte-identical in focus status lines (the launch line shows
-/// [`MuxError::launch_phrase`] instead). The backend name is added by the
-/// caller.
+/// The class says why a backend did not act; both seam functions treat all errors alike (report,
+/// try the next). A step that reused a refused argv would have to stop instead. `Display` prints
+/// only the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuxError {
     /// The thing to act on does not exist here (no pane, no tty recorded).
     NotFound(String),
-    /// This backend does not implement the operation.
     Unsupported(String),
-    /// Refused before any process or socket was touched, for safety.
+    /// Refused before any process or socket was touched.
     RefusedForSafety(String),
-    /// The backend ran and failed.
     Failed(String),
 }
 
 impl MuxError {
-    /// The reason, without the variant.
     fn reason(&self) -> &str {
         match self {
             Self::NotFound(r)
@@ -177,10 +45,8 @@ impl MuxError {
         }
     }
 
-    /// A short, human phrase for the launch status line (review UI-01). The
-    /// full [`MuxError`] text can carry socket paths, exit statuses and herdr's
-    /// own error JSON, which a status line should not show; it goes to the log
-    /// instead. The phrase depends on the class only.
+    /// By class only: the full text can carry socket paths and herdr's error JSON, and goes to the
+    /// log.
     pub fn launch_phrase(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "no target found",
@@ -199,58 +65,13 @@ impl fmt::Display for MuxError {
 
 impl std::error::Error for MuxError {}
 
-/// A program vector a multiplexer may exec directly. **The only way to hand a
-/// backend something to run.**
-///
-/// The private field, the absence of `Default` and the absence of any
-/// `From<Vec<String>>` mean a value of this type exists only if
-/// [`ExecArgv::new`] accepted it.
-///
-/// # The fail-closed direct-exec boundary (D-03, D-05, T-W0D-01, T-W0D-04)
-///
-/// `man tmux`, verbatim: *"the new-window ... and respawn-pane commands allow
-/// shell-command to be given as multiple arguments and executed directly
-/// (without 'sh -c'). This can avoid issues with shell quoting."* A
-/// shell-command given as a **single** argument still goes through `sh -c`.
-///
-/// So the arity of this vector decides whether a command interpreter is in the
-/// path, and an interpreter in this path is precisely the defect CR-01 /
-/// T-21-27-01 / T-21-27-02 closed at the GUI spawn sites. **This is the
-/// boundary at which that fix could silently regress**, so the check lives on
-/// the type every future caller must pass through, rather than on each builder
-/// where a new builder could simply not inherit it. Both refusals happen BEFORE
-/// any process or socket is touched, which is also what lets them be tested on a
-/// machine with no multiplexer at all.
-///
-/// The in-tree builders make `len() >= 2` true *by construction* by beginning
-/// every vector with the literal `env`, so this refusal is unreachable from
-/// them, and that is the intent. `env` is not a command interpreter: it has no
-/// program-string mode, it consumes leading `NAME=VALUE`/option words and then
-/// `execvp`s the first non-option word with the remainder passed through
-/// **unparsed**, so no byte of a fused resume element can be reinterpreted by
-/// it.
-///
-/// A head beginning with `-` is refused for a second, independent reason:
-/// tmux's own option parser would consume it as one of ITS options rather than
-/// treating it as the program.
-///
-/// The working directory travels outside this vector: as the directory the tmux
-/// process or the GUI terminal is started in, or as herdr's JSON `cwd` field;
-/// never as a `cd` written into a program string (T-W0D-03).
-///
-/// # Why the messages are backend-neutral \[inferred, for audit\]
-///
-/// The refusals used to live on tmux's `open_new_window` and named "a tmux
-/// window". They now sit on a type every backend's `open` must take (D-05), and
-/// `launch_with` adds the backend name itself, so a herdr launch would have read
-/// `herdr: refusing to open a tmux window ...` (review IN-02). The text now says
-/// "a new window"; the substrings `directly` and `option` that the tests pin are
-/// unchanged, and the tmux status line no longer shows this text anyway (UI-01).
+/// The only thing a backend runs. tmux runs a single-argument command through `sh -c`, so at least
+/// two are required (builders start with `env`); a head starting with `-` is refused, as tmux would
+/// read an option. The cwd is never a `cd` in a program string.
 #[derive(Debug, Clone)]
 pub struct ExecArgv(Vec<String>);
 
 impl ExecArgv {
-    /// Validate and wrap a program vector.
     pub fn new(argv: Vec<String>) -> Result<ExecArgv, MuxError> {
         if argv.len() < 2 {
             return Err(MuxError::RefusedForSafety(format!(
@@ -272,14 +93,12 @@ impl ExecArgv {
         Ok(ExecArgv(argv))
     }
 
-    /// The validated elements, in order.
     pub fn as_slice(&self) -> &[String] {
         &self.0
     }
 }
 
-/// The environment keys detection reads. A fixed list, so the snapshot is a
-/// complete record of what the decisions below depend on.
+/// A fixed list, so the snapshot records all that the decisions depend on.
 pub const ENV_KEYS: &[&str] = &[
     "TMUX",
     "TMUX_PANE",
@@ -288,20 +107,14 @@ pub const ENV_KEYS: &[&str] = &[
     "HERDR_WORKSPACE_ID",
 ];
 
-/// The values of [`ENV_KEYS`] at one moment. A set-but-empty value is kept
-/// distinct from an unset one.
-///
-/// [`EnvSnapshot::from_process`] is the only place detection reads
-/// `std::env` (the impure edge). Everything after it is a pure function of the
-/// snapshot, which is also what lets a fixture describe an environment nobody
-/// is running in. Markers are compared as exact strings with no normalization.
+/// Set-but-empty stays distinct from unset. Only [`EnvSnapshot::from_process`] reads `std::env`;
+/// markers compare as exact strings.
 #[derive(Debug, Clone, Default)]
 pub struct EnvSnapshot {
     values: BTreeMap<String, String>,
 }
 
 impl EnvSnapshot {
-    /// Read [`ENV_KEYS`] from the process environment.
     pub fn from_process() -> Self {
         let mut values = BTreeMap::new();
         for key in ENV_KEYS {
@@ -312,17 +125,8 @@ impl EnvSnapshot {
         Self { values }
     }
 
-    /// Read [`ENV_KEYS`] from another process's `/proc/<pid>/environ` block
-    /// (`KEY=VALUE` entries separated by NUL). **Pure.**
-    ///
-    /// Only the [`ENV_KEYS`] are kept. The FIRST entry for a key wins, as
-    /// `getenv` would have it; an entry without `=`, with a key that is not
-    /// UTF-8, or for another key is skipped. Values are read lossily.
-    ///
-    /// This is untrusted input: another process's environment. A control
-    /// socket path is accepted only when it is an absolute path
-    /// (`accept_session_value`); anything else is dropped, so it can neither
-    /// make a backend a candidate nor reach a command line.
+    /// Only [`ENV_KEYS`], first entry wins as in `getenv`. Untrusted input: a control socket path
+    /// must be absolute (`accept_session_value`), else it is dropped.
     pub fn from_environ_block(block: &[u8]) -> Self {
         let mut first: BTreeMap<&'static str, &[u8]> = BTreeMap::new();
         for entry in block.split(|byte| *byte == 0) {
@@ -345,15 +149,13 @@ impl EnvSnapshot {
         Self { values }
     }
 
-    /// `self` with every key `over` sets replaced by `over`'s value. Keys `over`
-    /// does not set keep `self`'s. **Pure.**
+    /// `over`'s keys win.
     pub fn overlaid_with(&self, over: &EnvSnapshot) -> Self {
         let mut values = self.values.clone();
         values.extend(over.values.iter().map(|(k, v)| (k.clone(), v.clone())));
         Self { values }
     }
 
-    /// Build a fixture from `(key, value)` pairs.
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
         Self {
             values: pairs
@@ -369,14 +171,8 @@ impl EnvSnapshot {
     }
 }
 
-/// May `value` of `key`, read from ANOTHER process's environment, be believed?
-///
-/// A control socket named there is something this build would connect a CLI to,
-/// so it must be an absolute path: a relative one would resolve against this
-/// process's working directory instead of the session's. `TMUX` is
-/// `<socket>,<server pid>,<session index>` and its socket is the part before the
-/// first comma ([`tmux::socket_of`]). `TMUX_PANE` names the user's own pane and so
-/// comes from the TUI's environment only. Every other key is only a marker.
+/// A socket path from another process must be absolute (a relative one resolves against our cwd);
+/// `TMUX_PANE` names the user's own pane and comes from the TUI only. Other keys are markers.
 fn accept_session_value(key: &str, value: &str) -> bool {
     match key {
         "HERDR_SOCKET_PATH" => Path::new(value).is_absolute(),
@@ -386,18 +182,13 @@ fn accept_session_value(key: &str, value: &str) -> bool {
     }
 }
 
-/// What a backend says about the current environment. "Inside" and "reachable"
-/// are separate states (D-02): the TUI can be inside herdr (the marker is set)
-/// while its control socket is not reachable.
+/// The marker can be set while the control socket is unreachable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
-    /// The environment says the TUI runs inside this multiplexer.
     pub inside: bool,
-    /// Whether the backend can be driven from here; `Err` carries the reason.
     pub reachable: Result<(), String>,
 }
 
-/// A backend that detected itself, with what it detected.
 #[derive(Clone)]
 pub struct Detected {
     pub backend: &'static dyn MultiplexerBackend,
@@ -413,7 +204,6 @@ impl fmt::Debug for Detected {
     }
 }
 
-/// How a focus request found its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchedBy {
     SessionId,
@@ -422,41 +212,30 @@ pub enum MatchedBy {
     Cwd,
 }
 
-/// A successful focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusOutcome {
     pub by: MatchedBy,
-    /// The human note when focus landed short of the exact pane.
+    /// Set when focus landed short of the exact pane.
     pub partial: Option<String>,
 }
 
-/// One process as `/proc` shows it: the facts the reveal step needs to tell a
-/// multiplexer's CLIENT (the process that displays it in a terminal) from its
-/// server and from short-lived CLI calls.
+/// What tells a multiplexer's CLIENT from its server and CLI calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcEntry {
     pub pid: u32,
-    /// The command name from `/proc/<pid>/stat`.
+    /// From `/proc/<pid>/stat`.
     pub comm: String,
-    /// `/proc/<pid>/cmdline`, split on NUL. Empty when it could not be read.
+    /// `/proc/<pid>/cmdline` split on NUL; empty when unreadable.
     pub argv: Vec<String>,
-    /// The terminal on the process's stdin in `pts/N` / `ttyN` form (see
-    /// `terminal_name`). `None` when stdin is not a terminal or unreadable.
+    /// `pts/N` or `ttyN`; `None` when stdin is not a terminal or unreadable.
     pub tty: Option<String>,
 }
 
-/// Look up the processes whose command name EQUALS `comm`. Handed to
-/// [`MultiplexerBackend::client_ttys`] so that a backend with no client concept
-/// never causes a `/proc` walk. The real implementation is `ProcFs::scan`.
+/// A closure, so a backend with no client concept never causes a `/proc` walk.
 pub type ProcScan<'a> = dyn Fn(&str) -> Vec<ProcEntry> + 'a;
 
-/// One terminal multiplexer. Object-safe, stateless, registered statically.
-///
-/// `focus` and `open` default to [`MuxError::Unsupported`], the same
-/// "knows nothing" default shape as `session_detector::ProcessProbe`. The
-/// snapshot is passed back into `focus` and `open` so that a stateless static
-/// registry entry acts on the environment it was detected from [inferred
-/// refinement of D-02's method list].
+/// The snapshot is passed back into `focus` and `open`, so a stateless entry acts on what it
+/// detected.
 pub trait MultiplexerBackend: Sync {
     /// The name shown in status lines (`"tmux: <reason>"`).
     fn name(&self) -> &'static str;
@@ -464,8 +243,7 @@ pub trait MultiplexerBackend: Sync {
     /// `Some` when this backend has anything to say about `env`.
     fn detect(&self, env: &EnvSnapshot) -> Option<Detection>;
 
-    /// Focus the pane or tab running `session` on the server `env` names. `viewer`
-    /// is the TUI's own environment: it tells which terminal the user looks at.
+    /// `viewer` is the TUI's own environment: which terminal the user looks at.
     fn focus(
         &self,
         _env: &EnvSnapshot,
@@ -478,12 +256,8 @@ pub trait MultiplexerBackend: Sync {
         )))
     }
 
-    /// Find the pane running `session` and select nothing: `focus`'s join
-    /// without the act. The Sessions tab's location column is built on it, and
-    /// `focus` is rebuilt on the same join, so the two cannot disagree. Like
-    /// `focus`, it answers [`MuxError::NotFound`] when the session is not here
-    /// and [`MuxError::Unsupported`] by default. What it reads goes through `memo`,
-    /// so that many sessions on one server cost one listing.
+    /// `focus`'s join without the act, so the two cannot disagree. Reads go through `memo`, so many
+    /// sessions on one server cost one listing.
     fn locate_session(
         &self,
         _env: &EnvSnapshot,
@@ -496,7 +270,6 @@ pub trait MultiplexerBackend: Sync {
         )))
     }
 
-    /// Open `argv` as a new window or tab in `cwd`.
     fn open(&self, _env: &EnvSnapshot, _cwd: &Path, _argv: &ExecArgv) -> Result<(), MuxError> {
         Err(MuxError::Unsupported(format!(
             "{} cannot open a session",
@@ -504,27 +277,14 @@ pub trait MultiplexerBackend: Sync {
         )))
     }
 
-    /// The terminals (`pts/N`) of this backend's own CLIENT processes: the
-    /// processes that DISPLAY it. **Reveal step, part 1.**
-    ///
-    /// A pane that a headless server owns (herdr) is on no terminal the user can
-    /// see; a client process shows it, and that client usually sits in a pane of
-    /// ANOTHER multiplexer (tmux). Once this backend has focused the session, the
-    /// seam asks it which terminals show it, so the other multiplexer can bring
-    /// that terminal forward ([`MultiplexerBackend::focus_tty`]).
-    ///
-    /// `None` means the backend has no such notion (the default; tmux), so the
-    /// seam does no `/proc` walk for it. `Some(vec![])` means it has one and no
-    /// client is attached. The list is sorted and holds no duplicates.
+    /// Reveal step, part 1: terminals of this backend's CLIENT processes. `None`: no such notion
+    /// (no `/proc` walk); `Some(vec![])`: none attached. Sorted, unique.
     fn client_ttys(&self, _scan: &ProcScan<'_>) -> Option<Vec<String>> {
         None
     }
 
-    /// Find the pane that shows one of `ttys` and select nothing: the reveal
-    /// step's lookup ([`MultiplexerBackend::focus_tty`]) without the select. The
-    /// Sessions tab's `via` part is built on it. Returns the pane's address in
-    /// this backend's own terms. What it reads goes through `memo`, as in
-    /// [`MultiplexerBackend::locate_session`]. The default is [`MuxError::Unsupported`].
+    /// [`MultiplexerBackend::focus_tty`] without the select, for the Sessions tab's `via`; reads go
+    /// through `memo`.
     fn locate_tty(
         &self,
         _env: &EnvSnapshot,
@@ -537,10 +297,8 @@ pub trait MultiplexerBackend: Sync {
         )))
     }
 
-    /// Bring forward the pane that shows one of `ttys`. **Reveal step, part 2**,
-    /// run on a backend OTHER than the one that focused the session. `viewer` is the
-    /// TUI's own environment, as in [`MultiplexerBackend::focus`]. The default is
-    /// [`MuxError::Unsupported`]; tmux overrides it.
+    /// Reveal step, part 2, run on a backend OTHER than the one that focused; `viewer` is the TUI's
+    /// environment.
     fn focus_tty(
         &self,
         _env: &EnvSnapshot,
@@ -553,52 +311,18 @@ pub trait MultiplexerBackend: Sync {
         )))
     }
 
-    /// Is `comm` (a `/proc/<pid>/stat` command name) this backend's server
-    /// process? Used only to order nested multiplexers ([`order_innermost`]).
-    /// Exact equality, never a prefix or substring test. Defaults to `false`:
-    /// a backend that cannot be recognised by its process name never wins the
-    /// ancestry rule and keeps its static rank.
+    /// Only orders nested multiplexers. Exact equality; `false` keeps the static rank.
     fn is_server_comm(&self, _comm: &str) -> bool {
         false
     }
 }
 
-/// Every backend, in the static tie-break order: tmux first (D-07, SC2).
+/// Tie-break order: tmux first.
 pub static REGISTRY: &[&dyn MultiplexerBackend] = &[&tmux::TMUX, &herdr::HERDR];
 
-/// The backends that detected themselves as "inside", innermost first, each at
-/// most once. **Pure**: it reads only its arguments.
-///
-/// Detection returns an ordered list, innermost first, because focus and launch
-/// use the order differently (D-08): focus tries each in turn, launch takes the
-/// first. The detection layer is now shared, superseding the old note that only
-/// `in_tmux()` was shared between focusing and launching (D-04). Two detected
-/// backends are never merged and none is duplicated.
-///
-/// # The rule (MUX-02, D-07)
-///
-/// 1. The candidates are the registry entries whose own `detect` says "inside",
-///    in `registry` order (the static tie-break, tmux first).
-/// 2. `ancestry` is the TUI's own process chain, nearest first (see
-///    `proc_chain`). The FIRST entry whose comm is some candidate's
-///    [`MultiplexerBackend::is_server_comm`] names the innermost multiplexer,
-///    and that candidate moves to the front. Nothing else reorders.
-/// 3. An ancestor naming a backend whose env gate failed is ignored: the env
-///    marker decides candidacy, the ancestry only decides order.
-///
-/// # Why both signals
-///
-/// * Env alone cannot order a nesting, because tmux-in-herdr carries both
-///   marker sets: herdr leaves its `HERDR_*` variables in the environment of
-///   the tmux server started from a herdr pane (research E5).
-/// * The walk is nearest-first and first-hit-wins, not "is X anywhere in the
-///   chain", because a freshly started herdr server is a child of its client, so
-///   one chain can hold both multiplexers' servers (E5).
-/// * The static order, tmux first, applies whenever the chain is inconclusive:
-///   empty, unreadable, or naming no candidate. Off Linux the chain is always
-///   empty, so the static order is the only rule there (SC2, D-07's fallback).
-/// * `TERM_PROGRAM` also names the innermost multiplexer in both nestings, but
-///   it is deliberately unused, so as not to invent a second heuristic (D-07).
+/// Env markers decide candidacy (tmux-in-herdr carries both sets); the nearest server ancestor in
+/// `ancestry` only moves its candidate to the front. Without one (always off Linux) registry order
+/// holds. `TERM_PROGRAM` is deliberately unused.
 pub fn order_innermost(
     registry: &[&'static dyn MultiplexerBackend],
     env: &EnvSnapshot,
@@ -629,43 +353,32 @@ pub fn order_innermost(
     found
 }
 
-/// The comm of a `/proc/<pid>/stat` line: from the first `(` to the LAST `)`,
-/// the kernel's own rule, because the comm may itself contain spaces and `)`.
-/// Sibling of `session_detector::parse_stat_starttime`.
+/// From the first `(` to the LAST `)`: a comm may contain spaces and `)`.
 pub(crate) fn parse_stat_comm(stat: &str) -> Option<&str> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     stat.get(open + 1..close)
 }
 
-/// The parent pid of a `/proc/<pid>/stat` line: the second whitespace field
-/// after the comm (the first is the state). Truncated, non-numeric or
-/// out-of-range input is `None`.
+/// The second field after the comm.
 pub(crate) fn parse_stat_ppid(stat: &str) -> Option<u32> {
     let after_comm = stat.rfind(')')?.checked_add(1)?;
     let rest = stat.get(after_comm..)?;
     rest.split_whitespace().nth(1)?.parse::<u32>().ok()
 }
 
-/// How long one `tmux` or `herdr` call may take. They answer in milliseconds; a wedged
-/// server must not keep a background job, and with it the end of the app, waiting.
+/// A wedged server must not keep a background job, and so the app's end, waiting.
 const CLI_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The longest chain `ProcFs::chain` will walk. Bounds a cyclic or absurd chain.
+/// Bounds a cyclic or absurd chain.
 const PROC_CHAIN_MAX: usize = 64;
 
-/// The most bytes of one `environ` or `cmdline` that are read. Another
-/// process's data is bounded before it is parsed.
+/// Another process's data is bounded before it is parsed.
 const PROC_READ_MAX: u64 = 1 << 20;
 
-/// The most `/proc` entries one `ProcFs::scan` looks at.
 const PROC_SCAN_MAX: usize = 262_144;
 
-/// The terminal name of a `/proc/<pid>/fd/0` link target: `pts/N` for a
-/// pseudo-terminal, `ttyN` / `ttyS0` for a console. **Pure.** `/dev/null`, a
-/// pipe, a socket or a path outside `/dev` is not a terminal and gives `None`,
-/// which is what keeps a headless server (stdin `/dev/null`) from looking like
-/// a client.
+/// `/dev/null`, pipes and sockets give `None`, so a headless server never looks like a client.
 pub(crate) fn terminal_name(link: &Path) -> Option<String> {
     let link = link.to_str()?;
     let rest = link.strip_prefix("/dev/")?;
@@ -677,15 +390,8 @@ pub(crate) fn terminal_name(link: &Path) -> Option<String> {
     (is_pts || is_console).then(|| rest.to_string())
 }
 
-/// Where `/proc` is read from, and the ONLY reader of it in this module.
-///
-/// A value, not a hardcoded path, so a test can describe a process table nobody
-/// is running (a herdr server and its client, a session, a tmux server) by
-/// laying out a directory. **Facts only**: every method answers "could not say"
-/// (empty, `None`) rather than an error, and none of them spawns anything. Off
-/// Linux [`ProcFs::system`] has no root, so there is no `/proc` read at all and
-/// no `ps` call (that would add a spawn site); D-07's static order is then the
-/// only rule, and focus falls back to the TUI-derived backends.
+/// A value, so tests can lay out a directory. Facts only, no spawning; off Linux there is no root
+/// and no `ps`.
 #[derive(Debug, Clone)]
 pub(crate) struct ProcFs {
     root: Option<std::path::PathBuf>,
@@ -707,7 +413,6 @@ impl ProcFs {
         }
     }
 
-    /// No procfs at all.
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         Self { root: None }
@@ -719,7 +424,6 @@ impl ProcFs {
             .map(|root| root.join(pid.to_string()).join(file))
     }
 
-    /// At most [`PROC_READ_MAX`] bytes of `/proc/<pid>/<file>`.
     fn read_bounded(&self, pid: u32, file: &str) -> Option<Vec<u8>> {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -731,12 +435,8 @@ impl ProcFs {
         Some(bytes)
     }
 
-    /// `start` and then each of its ancestors as `(pid, comm)`, nearest first,
-    /// read from `/proc/<pid>/stat`. **Facts only**: an empty or short chain
-    /// means "could not say", never "no multiplexer".
-    ///
-    /// The walk stops at ppid 0, at the first unreadable or unparsable entry, on
-    /// a repeated pid, or after 64 entries, and never guesses past a gap.
+    /// Nearest first; an empty or short chain means "could not say". Stops at ppid 0, an unreadable
+    /// entry, a repeated pid or 64 entries.
     pub(crate) fn chain(&self, start: u32) -> Vec<(u32, String)> {
         let mut chain: Vec<(u32, String)> = Vec::new();
         let mut pid = start;
@@ -759,10 +459,7 @@ impl ProcFs {
         chain
     }
 
-    /// The processes whose comm EQUALS `comm`, each with its argv and stdin
-    /// terminal. Unreadable entries are skipped. Bounded by [`PROC_SCAN_MAX`]
-    /// entries, and only the matching processes have their cmdline and `fd/0`
-    /// read.
+    /// Only matches have cmdline and `fd/0` read; bounded by [`PROC_SCAN_MAX`].
     pub(crate) fn scan(&self, comm: &str) -> Vec<ProcEntry> {
         let Some(root) = &self.root else {
             return Vec::new();
@@ -799,9 +496,7 @@ impl ProcFs {
         found
     }
 
-    /// The [`SessionContext`] of `pid`: its `environ` markers and its ancestry.
-    /// Each half degrades to "unknown" on its own (another uid's environ is
-    /// unreadable, a process that exited has no chain).
+    /// Each half degrades to "unknown" on its own.
     pub(crate) fn session_context(&self, pid: u32) -> SessionContext {
         SessionContext {
             env: self
@@ -813,15 +508,11 @@ impl ProcFs {
     }
 }
 
-/// `start` and each of its ancestors as `(pid, comm)`, nearest first, from the
-/// real `/proc` (`ProcFs::chain`).
 pub(crate) fn proc_chain(start: u32) -> Vec<(u32, String)> {
     ProcFs::system().chain(start)
 }
 
-/// Snapshot the process environment and order [`REGISTRY`] over it and the
-/// TUI's own ancestry. **The impure edge**; only the production seam functions
-/// call it.
+/// The impure edge; only the production seam functions call it.
 pub fn detect_current() -> (EnvSnapshot, Vec<Detected>) {
     let env = EnvSnapshot::from_process();
     let ancestry = proc_chain(std::process::id());
@@ -829,59 +520,27 @@ pub fn detect_current() -> (EnvSnapshot, Vec<Detected>) {
     (env, backends)
 }
 
-/// What the SESSION's own process says about where it lives: the
-/// [`ENV_KEYS`] of its `/proc/<pid>/environ` and its own ancestry (nearest
-/// first, as `ProcFs::chain` returns it).
-///
-/// Focus has to follow the session, not the TUI: the TUI can run in tmux while
-/// the session runs under a herdr server that is a sibling daemon, not an
-/// ancestor of the TUI, so the TUI's own markers say nothing about it.
-/// `Default` is "unknown" (no markers, no chain): everything then falls back to
-/// the TUI-derived list, which is exactly the behaviour before this type existed.
+/// The session's own markers and ancestry: it may run under a herdr server that is no ancestor of
+/// the TUI. `Default` is unknown: the TUI-derived list applies.
 #[derive(Debug, Clone, Default)]
 pub struct SessionContext {
-    /// The session's own [`ENV_KEYS`].
     pub env: EnvSnapshot,
-    /// The session's ancestry, nearest first.
+    /// Nearest first.
     pub ancestry: Vec<(u32, String)>,
 }
 
-/// Which backends to try to focus a session, innermost first, and the
-/// environment they act on (like [`LaunchPlan`], decided once and purely).
 pub struct FocusPlan {
     /// The environment the backends act on: the TUI's, overlaid with the
     /// session's own markers (the session wins).
     pub env: EnvSnapshot,
     /// The TUI's own environment, without the overlay: where the user is looking.
     pub viewer: EnvSnapshot,
-    /// The backends to try, in order.
     pub backends: Vec<Detected>,
 }
 
-/// Decide which backends to try to focus a session. **Pure.**
-///
-/// # Focus follows the SESSION's multiplexer, wherever the TUI runs
-///
-/// The user's rule is "jump to either herdr or tmux depending on context": the
-/// TUI's location decides only where a NEW session launches. Focus is decided by
-/// where the target session lives, read from the session's own facts:
-///
-/// 1. **The session's backends first**: [`order_innermost`] over the session's
-///    own `environ` markers and ancestry (`session`). The same pure rule as for
-///    the TUI, so a session nested in two multiplexers is ordered innermost-first
-///    and an ancestor whose env gate fails is ignored.
-/// 2. **Then the TUI's backends**, de-duplicated by name: D-09's "not found is
-///    not final", and the whole answer when nothing is known about the session
-///    (non-Linux, another uid, an exited process). With an empty `session` the
-///    plan is exactly the TUI-derived one, over the TUI's own environment.
-/// 3. **The environment they act on** is the TUI's overlaid with the session's
-///    markers, the session winning. That is what lets herdr reach the SESSION's
-///    server socket (named herdr sessions have different sockets) and tmux
-///    address the SESSION's tmux server (`tmux -S <socket>`, from the session's
-///    `$TMUX`), neither of which the TUI's environment has to mention.
-///
-/// A `Detected`'s reachability is judged against the environment it was
-/// detected from (the session's for rule 1, the TUI's for rule 2).
+/// Pure. The session's backends first, then the TUI's (deduplicated). They act on the TUI's
+/// environment overlaid with the session's markers, so herdr reaches the session's socket and tmux
+/// its server.
 pub fn plan_focus(
     registry: &[&'static dyn MultiplexerBackend],
     tui_env: &EnvSnapshot,
@@ -904,48 +563,19 @@ pub fn plan_focus(
     }
 }
 
-/// What to do about a launch request.
-///
-/// **It carries BOTH answers on purpose.** The launch order is "the innermost
-/// multiplexer, and on failure a GUI terminal", so a caller that gets an `Err`
-/// back from a backend must be able to fall through without re-deriving
-/// anything — and re-deriving is exactly where a second, differently-ordered
-/// copy of the decision would grow. Computing the GUI answer unconditionally is
-/// also what makes the whole order testable as a pure function: a plan can be
-/// asserted for an environment nobody is running in.
+/// Carries both answers, so a failed backend falls through to the GUI without deriving the order a
+/// second time.
 pub struct LaunchPlan {
-    /// The environment the backends were detected from.
     pub env: EnvSnapshot,
-    /// Detected backends, innermost first. Launch tries only the first.
+    /// Innermost first; launch tries only the first.
     pub backends: Vec<Detected>,
-    /// The GUI terminal to use — either because no backend was detected, or
-    /// because the innermost one was tried and failed.
+    /// Used when no backend was detected or the innermost one failed.
     pub gui: Option<String>,
 }
 
-/// Decide where a Claude session should be opened. **Pure**: no I/O, no
-/// environment reads, no spawning.
-///
-/// # D-01 — a multiplexer OUTRANKS `$TERMINAL`
-///
-/// `$TERMINAL` expresses which *GUI emulator* the user prefers, not *where the
-/// session should appear*. It is commonly exported globally from a shell
-/// profile, so it is rarely a per-invocation intent. If it outranked tmux,
-/// every user with `$TERMINAL` set would keep hitting exactly the reported bug:
-/// a GUI window opening while they sit inside a tmux session.
-///
-/// The D-01 argument applies to every detected multiplexer, not just tmux, so
-/// `$TERMINAL` ranks below any of them (D-10).
-///
-/// **Residual, stated rather than fixed:** a user sitting inside tmux can no
-/// longer force a GUI window by setting `$TERMINAL`. No new environment
-/// variable and no config key is added to recover that. `$TERMINAL` is not
-/// lost — the backend branch falls through to it whenever no multiplexer is
-/// detected, no server is reachable, or the open call fails.
-///
-/// # D-02 — the GUI order, with the reason each rank is where it is
-///
-/// See [`gui::rank_gui`].
+/// Pure. A multiplexer outranks `$TERMINAL`, which is often exported globally and names a GUI
+/// emulator, not a place; so inside tmux it cannot force a GUI window. GUI order:
+/// [`gui::rank_gui`].
 pub fn plan_launch(
     env: EnvSnapshot,
     backends: Vec<Detected>,
@@ -961,29 +591,8 @@ pub fn plan_launch(
 /// The GUI spawner [`launch_with`] calls: `(terminal, argv, cwd)`.
 pub type GuiSpawner<'a> = dyn FnMut(&str, &[String], &Path) -> std::io::Result<()> + 'a;
 
-/// Open a session where the user is, and report what happened. **Pure over its
-/// injected collaborators**: the argv result, the GUI argv builder and the GUI
-/// spawner are all arguments, so the whole decision runs in a test without a
-/// multiplexer or a terminal (D-10).
-///
-/// 1. Take the innermost detected backend and **never any later entry**: a
-///    session must not open in an outer multiplexer the user is not looking at.
-///    If it exists, derive a reason it did not launch: its detection's
-///    unreachable text, else the argv's refusal (with `open` not called), else
-///    call `open`. `open` succeeding returns `success`; failing gives the
-///    error's text as the reason.
-/// 2. Then the GUI: with `plan.gui` set, spawn it with `gui_argv(term)` in
-///    `cwd`. A fall-through is REPORTED rather than silent, as
-///    `"<backend>: <phrase> — opened in <term>"`; the user asked for a session
-///    where they are and got one somewhere else.
-/// 3. With no GUI, `"<backend>: <phrase>; no terminal emulator found (set
-///    $TERMINAL)"`, or the bare `"No terminal emulator found (set $TERMINAL)"`
-///    when no backend was involved.
-///
-/// `<phrase>` is a short human phrase for the failure class
-/// ([`MuxError::launch_phrase`], or `"not reachable"` for an unreachable
-/// detection), never the raw reason: that can carry socket paths and herdr's
-/// error JSON, so it is logged at `warn` instead (UI-01) \[inferred, for audit\].
+/// Tries only the innermost backend, never an outer one the user is not looking at, then the GUI. A
+/// fall-through is reported with a short phrase; the raw reason is logged.
 pub fn launch_with(
     plan: &LaunchPlan,
     cwd: &Path,
@@ -992,8 +601,7 @@ pub fn launch_with(
     spawn_gui: &mut GuiSpawner<'_>,
     success: &str,
 ) -> String {
-    // The backend's name and the short phrase the status line shows. The full
-    // reason goes to the log (UI-01).
+    // The full reason goes to the log.
     let mut fallthrough: Option<(&'static str, &'static str)> = None;
     if let Some(innermost) = plan.backends.first() {
         let (phrase, reason) = match &innermost.detection.reachable {
@@ -1031,9 +639,7 @@ pub fn launch_with(
     }
 }
 
-/// [`launch_with`] with the real GUI spawner. **The real-environment entry.** A
-/// test that called it inside herdr would open a real tab, so tests use
-/// [`launch_with`] with injected backends.
+/// A test calling it inside herdr would open a real tab; tests use [`launch_with`].
 pub fn launch(
     plan: &LaunchPlan,
     cwd: &Path,
@@ -1051,33 +657,12 @@ pub fn launch(
     )
 }
 
-/// The text a successful focus message starts with. `focus_with` builds the
-/// message from it and callers that react to a success (the inbox's `v`, which
-/// then adds the command to type) test for it, so a rewording cannot silently
-/// drop the hint (Phase 37 IN-03).
+/// Callers test for it (the inbox's `v`), so a rewording cannot silently drop the hint.
 pub const FOCUS_OK_PREFIX: &str = "Switched to";
 
-/// Focus the pane or tab running `session` and report what happened (D-09).
-/// **Pure over the plan's backends**: tests pass fakes. Reads `/proc` only for the
-/// reveal step (`reveal_client`).
-///
-/// * With no backend detected: `"Tab-switching requires running inside <names>
-///   (none detected)"`, where `<names>` is the [`REGISTRY`] names joined with
-///   `" or "`, so a future backend appears automatically.
-/// * Otherwise each backend is tried in order (the SESSION's own first, see
-///   [`plan_focus`]) and **the first success wins**. Not found is not final: the
-///   session may live in an outer multiplexer. A detection that is `inside` but
-///   not `reachable` counts as that backend's failure with its reason, and its
-///   `focus` is not called.
-/// * On success the winner's client, if it has one, is revealed in the other
-///   backends (`reveal_client`). The reveal is best effort and can only add a
-///   note, never turn the success into an error.
-/// * On success: `"Switched to <label>"`, or `"Switched to <label> (<note>)"`
-///   when the focus landed short of the exact pane or of the user's screen. The
-///   matched identity goes to the log only.
-/// * When all fail: a single tried backend gives its reason verbatim (so tmux
-///   failures are byte-identical); several give `"<name>: <reason>"` joined with
-///   `"; "`, in the order tried.
+/// Tries each backend in order; the first success wins, not found is not final, and an unreachable
+/// one counts as failed. The reveal is best effort and only adds a note. A single failure is
+/// reported verbatim.
 pub fn focus_with(plan: &FocusPlan, session: &ClaudeSession, label: &str) -> String {
     focus_with_procs(plan, session, label, &ProcFs::system())
 }
@@ -1127,13 +712,8 @@ pub(crate) fn focus_with_procs(
     }
 }
 
-/// The head of the reveal step, shared by `reveal_client` (which then selects)
-/// and the location column (which only looks): the OTHER reachable backends, and
-/// the terminals of the `winner`'s clients.
-///
-/// `None` when there is no other reachable backend (decided BEFORE any `/proc`
-/// walk) or when the winner has no client concept. Otherwise `others` in plan
-/// order and the client ttys, which may be empty (no client attached).
+/// `None` without another reachable backend (decided BEFORE any `/proc` walk) or a client concept;
+/// the ttys may be empty.
 fn reveal_targets<'a>(
     winner: &Detected,
     backends: &'a [Detected],
@@ -1154,27 +734,9 @@ fn reveal_targets<'a>(
     Some((others, ttys))
 }
 
-/// After `winner` focused the session, bring forward the terminal that shows
-/// it. **Best effort: it can add a note to `outcome`, never an error.**
-///
-/// A pane that a headless server owns (herdr) is on no terminal the user can
-/// see. The server's CLIENT process shows it, and that client usually sits in a
-/// pane of another multiplexer in the plan (tmux), which is what the user is
-/// looking at. So: ask the winner for its client terminals
-/// ([`MultiplexerBackend::client_ttys`]) and have each other reachable backend
-/// try to select the pane that shows one ([`MultiplexerBackend::focus_tty`]).
-///
-/// * Nothing to reveal into (the winner is the only backend), or a winner with
-///   no client concept (tmux): nothing happens, no `/proc` walk, no note.
-/// * The winner has clients and one is shown in a pane of another backend: that
-///   pane is selected, with no note but the other backend's own, if it has one (that
-///   the pane is still on no screen, say). With several clients the other backend
-///   picks deterministically (the first match in its own listing order); it can only
-///   choose which already-correct view to show, never route input elsewhere,
-///   because the winner's focus was exact.
-/// * No client attached, a client in a terminal no other backend manages, or a
-///   reveal that failed: success with a note saying so. The note never repeats a
-///   backend's own "not found" error, because the session WAS focused.
+/// Best effort: adds a note, never an error. A headless server's pane is seen only through its
+/// client, usually in another multiplexer's pane, which is selected. With several clients that only
+/// chooses the view, never where input goes.
 fn reveal_client(
     winner: &Detected,
     plan: &FocusPlan,
@@ -1237,12 +799,8 @@ fn reveal_client(
     outcome
 }
 
-/// [`focus_with`] over the detected process environment. **The
-/// real-environment entry.**
-///
-/// There is ONE entry for every focus path, so they cannot route differently.
-/// `tests/focus_entry_guard.rs` pins its callers and that no UI code reaches a
-/// backend another way.
+/// The ONE entry for every focus path, so they cannot route differently
+/// (`tests/focus_entry_guard.rs`).
 pub fn focus_message(session: &ClaudeSession, label: &str) -> String {
     focus_message_in(
         &ProcFs::system(),
@@ -1254,10 +812,7 @@ pub fn focus_message(session: &ClaudeSession, label: &str) -> String {
     )
 }
 
-/// [`focus_message`] with its inputs explicit: the `/proc` to read, the
-/// registry, the TUI's own environment and pid. The whole decision, from the
-/// session's `/proc` facts to the status text, runs in a test against a process
-/// table laid out in a directory and backends pointed at fixture scripts.
+/// [`focus_message`] with its inputs explicit, for tests.
 pub(crate) fn focus_message_in(
     procfs: &ProcFs,
     registry: &[&'static dyn MultiplexerBackend],
@@ -1272,11 +827,7 @@ pub(crate) fn focus_message_in(
     focus_with_procs(&plan, session, label, procfs)
 }
 
-/// Accept one connection on `listener`, giving up after `limit`. For the test
-/// listeners only: a blocking `accept` hangs the whole suite when the client
-/// under test fails before it connects, so a regression would look like a CI
-/// timeout (review IN-05). The accepted stream gets a read timeout for the same
-/// reason.
+/// A blocking `accept` would hang the suite when the client fails before connecting.
 #[cfg(all(test, unix))]
 pub(crate) fn accept_within(
     listener: &std::os::unix::net::UnixListener,
@@ -1311,8 +862,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    /// A test-only backend that records the calls it receives. Leaked so it can
-    /// be `&'static`, as a registry entry must be.
+    /// Leaked so it can be `&'static`.
     struct FakeBackend {
         name: &'static str,
         open_result: Result<(), MuxError>,
@@ -1417,10 +967,7 @@ mod tests {
         vec![format!("--sep-for-{term}"), "claude".to_string()]
     }
 
-    /// **The fail-closed sink for the direct-exec boundary** (D-03, T-W0D-01),
-    /// moved from the tmux `open_new_window` test with its assertions kept.
-    /// Reached without any multiplexer, because the refusals happen before a
-    /// process or socket is touched.
+    /// The refusals happen before any process or socket, so no multiplexer is needed.
     #[test]
     fn exec_argv_refuses_a_vector_tmux_would_hand_to_an_interpreter() {
         let one = vec!["claude".to_string()];
@@ -1498,12 +1045,7 @@ mod tests {
         plan.backends.iter().map(|d| d.backend.name()).collect()
     }
 
-    /// **The whole launch order, as a pure function** (D-01, D-02).
-    ///
-    /// This table spawns nothing, reads no environment variable and does not
-    /// depend on which terminals happen to be installed on the machine running
-    /// it — which is the entire point of `plan_launch` taking its facts as an
-    /// argument instead of reading them.
+    /// Spawns nothing and reads no environment.
     #[test]
     fn plan_launch_ranks_tmux_first_and_then_the_discovered_default() {
         let rows: Vec<LaunchRow> = vec![
@@ -1577,13 +1119,7 @@ mod tests {
         }
     }
 
-    /// **The reported bug, pinned with the user's exact measured environment.**
-    ///
-    /// `$TERMINAL` unset, `$TMUX` set, `xdg-terminal-exec` resolving,
-    /// `x-terminal-emulator` present, and `ptyxis`/`gnome-terminal`/`xterm` all
-    /// installed. The TUI opened a **gnome-terminal** window while the user was
-    /// sitting inside tmux. Nothing in this environment may produce a plan that
-    /// declines to try tmux.
+    /// With `$TMUX` set, `xdg-terminal-exec` and GUI terminals present, no plan may skip tmux.
     #[test]
     fn a_gui_terminal_must_not_be_chosen_while_the_user_is_sitting_in_tmux() {
         let plan = plan_for(
@@ -1643,10 +1179,7 @@ mod tests {
         assert_eq!(found[0].backend.name(), "tmux");
     }
 
-    /// IN-01: `inside` is a deliberate part of [`Detection`] (D-02: a backend may
-    /// have something to say about the environment without the TUI being inside
-    /// it), but no in-tree backend returns `inside: false`. This fixture is the
-    /// one that exercises the branch, so it cannot rot unnoticed.
+    /// No in-tree backend returns `inside: false`; this fixture exercises the branch.
     #[test]
     fn order_innermost_skips_a_backend_that_is_not_inside() {
         struct Elsewhere;
@@ -1669,8 +1202,6 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|d| d.backend.name()).collect();
         assert_eq!(names, vec!["tmux"]);
     }
-
-    // ---- nesting precedence (MUX-02, D-07) ---------------------------------
 
     const TMUX_ENV: (&str, &str) = ("TMUX", "/tmp/tmux-1000/default,1,0");
     const HERDR_ENV_ON: (&str, &str) = ("HERDR_ENV", "1");
@@ -1820,9 +1351,7 @@ mod tests {
         );
     }
 
-    /// Env markers and the server comm of every backend. A backend added to
-    /// [`REGISTRY`] without a row here fails the test below: this is what makes
-    /// "add a backend" carry its own detection and nesting fixtures.
+    /// A backend added to [`REGISTRY`] without a row here fails the test below.
     type BackendFixture = (
         &'static str,
         &'static [(&'static str, &'static str)],
@@ -2064,8 +1593,6 @@ mod tests {
         );
     }
 
-    // ---- focus (D-09) -------------------------------------------------------
-
     fn session() -> ClaudeSession {
         ClaudeSession {
             pid: 4242,
@@ -2202,21 +1729,12 @@ mod tests {
         assert_eq!(run_focus(&[detected(&BARE)]), "bare cannot focus a session");
     }
 
-    // ---- focus routing: where the SESSION lives, not where the TUI runs -----
-    //
-    // Debug session `herdr-session-focus-from-tmux`. Measured 2026-11-10: the
-    // TUI ran in a tmux pane (`$TMUX` set, no `HERDR_*`), while the sessions ran
-    // under a herdr SERVER that is a sibling daemon under systemd, not an
-    // ancestor of the TUI: claude(672012) -> fish -> herdr(`herdr server`,
-    // 671927) -> systemd, environ `HERDR_ENV=1`, `HERDR_SOCKET_PATH=...`, no
-    // `$TMUX`, stdin `/dev/pts/3`. Focus offered the session only to tmux, which
-    // answered "TTY pts/3 not found in any tmux pane (session may have exited)"
-    // because pts/3 is owned by the herdr server and tmux has no such pane.
+    // A session under a sibling herdr server has a tty tmux does not own, so routing by the TUI
+    // finds nothing.
 
-    /// herdr's default control socket, as the measured session's environ had it.
     const SESSION_HERDR_SOCKET: &str = "/home/blk/.config/herdr/herdr.sock";
 
-    /// The tmux symptom, verbatim from the user's status line.
+    /// tmux's "not found" text, verbatim.
     const TMUX_NOT_FOUND: &str = "TTY pts/3 not found in any tmux pane (session may have exited)";
 
     /// The TUI in a plain tmux pane: `$TMUX` set, no `HERDR_*`, and a chain that
@@ -2228,8 +1746,7 @@ mod tests {
         )
     }
 
-    /// The TUI inside a herdr pane (the Phase 33 SC1 topology): `HERDR_*` set,
-    /// no `$TMUX`, a chain through the herdr server.
+    /// The TUI inside a herdr pane: `HERDR_*` set, no `$TMUX`, a chain through the herdr server.
     fn tui_in_herdr() -> (EnvSnapshot, Vec<(u32, String)>) {
         (
             EnvSnapshot::from_pairs(&[HERDR_ENV_ON, HERDR_SOCK]),
@@ -2237,8 +1754,7 @@ mod tests {
         )
     }
 
-    /// A session hosted by a herdr server: the markers and chain measured for
-    /// pid 672012, with no tmux anywhere.
+    /// A session hosted by a herdr server, with no tmux anywhere.
     fn session_in_herdr() -> SessionContext {
         SessionContext {
             env: EnvSnapshot::from_pairs(&[
@@ -2262,11 +1778,8 @@ mod tests {
         plan.backends.iter().map(|d| d.backend.name()).collect()
     }
 
-    /// A backend that, like the real ones, is a candidate only when ITS OWN
-    /// marker is in the snapshot it is shown, names its server's comm for the
-    /// nesting rule, and records every `focus` call with the herdr socket the
-    /// snapshot it acted on carried. No process is spawned and no socket is
-    /// opened, so it runs where no multiplexer exists.
+    /// A candidate only when its own marker is in the snapshot; records each `focus` call with the
+    /// herdr socket. Spawns nothing.
     struct Gated {
         name: &'static str,
         marker: fn(&EnvSnapshot) -> bool,
@@ -2321,10 +1834,8 @@ mod tests {
         }
     }
 
-    /// **The reported bug, routing half, through the real registry.** A TUI in
-    /// tmux and a session under a sibling herdr server: the plan must offer
-    /// herdr, first, and hand it the SESSION's socket (the herdr backend reads
-    /// the socket only from the snapshot it acts on, and the TUI's has none).
+    /// A TUI in tmux, a session under a herdr server: herdr is offered first, with the SESSION's
+    /// socket.
     #[test]
     fn plan_focus_routes_a_herdr_session_to_herdr_when_the_tui_runs_in_tmux() {
         let (tui_env, tui_ancestry) = tui_in_tmux();
@@ -2346,9 +1857,7 @@ mod tests {
         );
     }
 
-    /// The same defect mirrored: a TUI inside herdr and a session in a tmux
-    /// pane. The TUI-derived list is `[herdr]` alone, so tmux (which owns the
-    /// session's tty) is never asked.
+    /// The mirror case: TUI in herdr, session in a tmux pane, so tmux must be asked.
     #[test]
     fn plan_focus_routes_a_tmux_session_to_tmux_when_the_tui_runs_in_herdr() {
         let (tui_env, tui_ancestry) = tui_in_herdr();
@@ -2363,10 +1872,7 @@ mod tests {
         );
     }
 
-    /// **The reported bug, end to end** through `plan_focus` and `focus_with`
-    /// with fake backends (no multiplexer): the user must get the herdr focus,
-    /// not tmux's "not found" text, and herdr must have acted on the session's
-    /// socket.
+    /// End to end: the user gets the herdr focus on the session's socket, not tmux's "not found".
     #[test]
     fn a_herdr_session_is_focused_in_herdr_instead_of_failing_in_tmux() {
         let log = new_log();
@@ -2409,8 +1915,7 @@ mod tests {
         );
     }
 
-    /// **Guard, passes before and after the fix (SC2).** A tmux-only user (TUI
-    /// and session both in tmux) keeps exactly the old list: tmux alone.
+    /// A tmux-only user gets tmux alone.
     #[test]
     fn plan_focus_keeps_tmux_only_routing_for_a_tmux_session_in_a_tmux_tui() {
         let (tui_env, tui_ancestry) = tui_in_tmux();
@@ -2418,9 +1923,7 @@ mod tests {
         assert_eq!(plan_names(&plan), vec!["tmux"]);
     }
 
-    /// **Guard, passes before and after the fix.** When nothing can be read
-    /// about the session (non-Linux, another uid, an exited process) the plan is
-    /// the TUI-derived one, over the TUI's own environment, as before.
+    /// When nothing can be read about the session, the plan is the TUI-derived one.
     #[test]
     fn plan_focus_without_session_facts_falls_back_to_the_tuis_own_backends() {
         let (tui_env, tui_ancestry) = tui_in_tmux();
@@ -2434,8 +1937,6 @@ mod tests {
         assert_eq!(plan.env.get("TMUX"), tui_env.get("TMUX"));
         assert_eq!(plan.env.get("HERDR_SOCKET_PATH"), None);
     }
-
-    // ---- the tracer's end-to-end check: a fake herdr socket ----------------
 
     /// Serve ONE request on a Unix socket in a tempdir: read a line, hand it to
     /// the test, then write `reply` (when `Some`) and close.
@@ -2486,9 +1987,8 @@ mod tests {
         }
     }
 
-    /// **The tracer**: the real herdr backend, a fake socket, one
-    /// `layout.apply` request whose pane command equals the `ExecArgv` element
-    /// for element, no shell and no GUI spawn (MUX-05, D-12, D-13).
+    /// The real herdr backend against a fake socket: one `layout.apply` whose pane command equals
+    /// the `ExecArgv` elements; no shell, no GUI spawn.
     #[cfg(unix)]
     #[test]
     fn launch_inside_herdr_opens_a_tab_through_layout_apply() {
@@ -2536,9 +2036,6 @@ mod tests {
         assert_eq!(spawned.len(), 1);
     }
 
-    // ---- the session's own facts: environ block, overlay, plan ---------------
-
-    /// A `/proc/<pid>/environ` block from `KEY=VALUE` entries.
     fn environ_block(entries: &[&str]) -> Vec<u8> {
         entries
             .iter()
@@ -2664,8 +2161,7 @@ mod tests {
         }
     }
 
-    /// A session nested in BOTH multiplexers is ordered by its own chain, like
-    /// the TUI's was.
+    /// A session nested in BOTH multiplexers is ordered by its own chain.
     #[test]
     fn plan_focus_orders_a_nested_session_by_its_own_ancestry() {
         let (tui_env, tui_ancestry) = tui_in_tmux();
@@ -2733,8 +2229,6 @@ mod tests {
         assert_eq!(plan.backends[1].detection.reachable, Ok(()));
     }
 
-    // ---- ProcFs on a fake /proc ----------------------------------------------
-
     #[cfg(unix)]
     mod procfs {
         use super::*;
@@ -2800,9 +2294,7 @@ mod tests {
             assert_eq!(comms, vec!["claude", "fish", "herdr", "systemd"]);
         }
 
-        /// Another uid's process, or one that exited: nothing can be read, and
-        /// the answer is "unknown", which plan_focus turns into the TUI-derived
-        /// plan.
+        /// Nothing readable means "unknown", which plan_focus turns into the TUI-derived plan.
         #[test]
         fn an_unreadable_session_is_unknown_not_an_error() {
             let proc = FakeProc::new();
@@ -2854,8 +2346,6 @@ mod tests {
             assert!(ProcFs::none().scan("herdr").is_empty());
         }
     }
-
-    // ---- the reveal step, with fake backends ---------------------------------
 
     /// A backend that can focus, report its clients and reveal a client's
     /// terminal, recording each call. No process, no socket.
@@ -3144,13 +2634,8 @@ mod tests {
         );
     }
 
-    // ---- focus_message_in: fake /proc + fixture programs, end to end ---------
-    //
-    // Both UI paths (the Sessions panel and the project tab-switch) call the one
-    // `focus_message`, which is `focus_message_in` over the real `/proc`;
-    // `tests/focus_entry_guard.rs` pins that nothing else reaches a backend. These tests drive that entry with a process table laid
-    // out in a directory and `herdr` / `tmux` fixture scripts, so they cover the
-    // SAME code for both.
+    // Both UI paths call `focus_message`, so driving `focus_message_in` with a laid-out `/proc` and
+    // fixture scripts covers both.
 
     #[cfg(unix)]
     mod entry {
@@ -3160,10 +2645,8 @@ mod tests {
             LIST_PANES_ARGS, TMUX_SOCKET,
         };
 
-        // The fake processes' cmdline carries no `--resume <id>`: the session id
-        // reaches the focus path through `ClaudeSession::session_id` (the
-        // detector's job), and spelling the option here would make this file a
-        // `claude` argv site the census in `session_detector` must adjudicate.
+        // No `--resume <id>` in the fake cmdline: it would make this file a `claude` argv site for
+        // the census in `session_detector`.
         const SID_P1: &str = "6e02a046-aa43-4f2c-9b1e-0123456789ab";
         const SID_P2: &str = "f1644e8e-63f3-4d51-8a7c-0123456789ab";
         const SID_KNIT: &str = "c0ffee00-1111-4222-8333-444455556666";
@@ -3186,11 +2669,8 @@ mod tests {
             "TERM_PROGRAM=herdr",
         ];
 
-        /// The measured topology (debug session `herdr-session-focus-from-tmux`).
-        /// The herdr server 671927 is headless under systemd; two Claude
-        /// sessions hang off it. The herdr CLIENT 3630647 is on pts/13, which
-        /// is tmux pane 0:0.0, a child of the tmux server 3628116 through fish.
-        /// The TUI 3631000 sits in tmux pane 0:0.1 (pts/8) of the same window.
+        /// A headless herdr server (671927) with two sessions, its client (pts/13) in tmux pane
+        /// 0:0.0, the TUI in pane 0:0.1 (pts/8).
         fn measured_topology() -> FakeProc {
             let p = FakeProc::new();
             p.process(1, "systemd", 0, &["/sbin/init"], &[], None)
@@ -3264,10 +2744,8 @@ mod tests {
             format!("herdr {rest} sock={HERDR_SOCKET}")
         }
 
-        /// The TUI in a tmux pane, the session under a sibling herdr server,
-        /// the herdr client in the neighbouring tmux pane: herdr focuses
-        /// w2:p1, THEN tmux selects 0:0.0. This is the reported bug, end to
-        /// end, for the Sessions panel and the tab-switch alike.
+        /// herdr focuses w2:p1, THEN tmux selects 0:0.0, for the Sessions panel and the tab-switch
+        /// alike.
         #[test]
         fn a_herdr_session_is_focused_in_herdr_then_its_client_pane_is_selected_in_tmux() {
             let proc = measured_topology();
@@ -3323,9 +2801,7 @@ mod tests {
             );
         }
 
-        /// Several clients attached (two herdr sessions, or two terminals): the
-        /// pick is the first match in tmux's own listing order, so it is the
-        /// same every time, and it is a view of an already-correct focus.
+        /// With several clients the first match in tmux's listing order wins, every time.
         #[test]
         fn several_clients_give_a_deterministic_tmux_pick() {
             let proc = measured_topology();
@@ -3370,11 +2846,8 @@ mod tests {
             );
         }
 
-        // ---- locate: the Sessions tab's location column, read-only ------------
-        //
-        // `locate_sessions_in` is the location twin of `focus_message_in`: the
-        // same process table, the same fixture programs, the same routing. The
-        // call log of every test here may hold only the read verbs.
+        // The location column: same process table, fixtures and routing as focus; the call log may
+        // hold only read verbs.
 
         /// The label of `session`'s location (`-` when none), through the real
         /// `locate_sessions_in`, with the fixture programs' call log.
@@ -3475,10 +2948,7 @@ mod tests {
             assert!(calls.is_empty(), "nothing was spawned: {calls:?}");
         }
 
-        /// The user's exact topology: the session under a sibling herdr server,
-        /// the herdr client in tmux pane 0:0.0, the TUI in tmux pane 0:0.1. The
-        /// herdr pane and the tmux pane that shows its client are found with one
-        /// `pane list` and one `list-panes`, and nothing is focused.
+        /// Found with one `pane list` and one `list-panes`; nothing is focused.
         #[test]
         fn locate_a_herdr_session_names_its_pane_and_the_tmux_pane_showing_its_client() {
             let proc = measured_topology();
@@ -3518,9 +2988,8 @@ mod tests {
             assert_reads_only(&calls);
         }
 
-        /// The herdr client runs in a terminal that is not a tmux pane (a plain
-        /// terminal emulator): the herdr focus succeeded, so no error, only a
-        /// note, and tmux selects nothing.
+        /// A herdr client in a plain terminal: the focus succeeded, so only a note, and tmux
+        /// selects nothing.
         #[test]
         fn a_client_in_a_non_tmux_terminal_is_a_note_with_no_tmux_step() {
             let proc = measured_topology();
@@ -3547,8 +3016,7 @@ mod tests {
 
         #[test]
         fn no_attached_client_is_a_clear_partial_outcome_and_tmux_is_never_asked() {
-            // The measured topology with the client gone: only the server, the
-            // session and the TUI remain.
+            // The topology without the client.
             let gone = FakeProc::new();
             gone.process(1, "systemd", 0, &[], &[], None)
                 .process(2384, "systemd", 1, &[], &[], None)
@@ -3600,11 +3068,8 @@ mod tests {
             );
         }
 
-        /// Live case B1. The TUI is in herdr pane w2:p5; the `knit` project's
-        /// session is herdr pane w6:p1 in ANOTHER workspace. herdr focuses
-        /// workspace, tab and pane in one `agent focus`. v2.2.0 answered
-        /// "Tab-switching requires running inside tmux (no $TMUX set)" here;
-        /// that text is gone, and this pins that it does not come back.
+        /// TUI and session in different herdr workspaces: one `agent focus`, and no "requires
+        /// running inside tmux" answer.
         #[test]
         fn a_herdr_tui_focuses_a_herdr_session_in_another_workspace() {
             let proc = FakeProc::new();
@@ -3672,9 +3137,8 @@ mod tests {
             );
         }
 
-        /// Live case B2. The TUI runs in herdr (no `$TMUX` in its environment);
-        /// the session lives in tmux. The tmux server is addressed from the
-        /// SESSION's `$TMUX`, with `-S`, and herdr is never asked.
+        /// TUI in herdr, session in tmux: tmux is addressed with `-S` from the session's `$TMUX`;
+        /// herdr is not asked.
         #[test]
         fn a_herdr_tui_focuses_a_tmux_session_through_the_sessions_own_tmux_socket() {
             let proc = FakeProc::new();
@@ -3788,8 +3252,7 @@ mod tests {
             );
         }
 
-        /// A `$TMUX` in the session's environment that names no absolute socket
-        /// is dropped, so it can neither route to tmux nor reach `tmux -S`.
+        /// A `$TMUX` that names no absolute socket is dropped, so it never reaches `tmux -S`.
         #[test]
         fn a_relative_tmux_socket_in_a_sessions_environment_is_never_used() {
             let proc = FakeProc::new();
@@ -3839,8 +3302,7 @@ mod tests {
             assert!(!message.starts_with("Switched"), "{message}");
         }
 
-        /// SC2 guard, through the whole entry: a tmux-only user (TUI and
-        /// session on the same tmux server) gets the tmux-only behaviour.
+        /// A tmux-only user gets the tmux-only behavior.
         #[test]
         fn a_tmux_session_in_a_tmux_tui_is_focused_by_tmux_alone() {
             let proc = FakeProc::new();
@@ -3878,9 +3340,8 @@ mod tests {
             assert!(calls.iter().all(|c| c.starts_with("tmux")), "{calls:?}");
         }
 
-        /// When the session's process cannot be read (it exited, or belongs to
-        /// another uid), the TUI-derived plan applies and tmux's wording is
-        /// byte-identical to the tmux-only days.
+        /// When the session's process cannot be read, the TUI-derived plan and tmux's own wording
+        /// apply.
         #[test]
         fn an_unreadable_session_falls_back_to_the_tuis_own_backends_verbatim() {
             let proc = FakeProc::new();
@@ -3916,8 +3377,7 @@ mod tests {
             );
         }
 
-        /// With no multiplexer anywhere (neither the TUI nor the session), the
-        /// message is the unchanged "none detected" text.
+        /// With no multiplexer anywhere, the "none detected" text.
         #[test]
         fn no_multiplexer_anywhere_is_the_none_detected_text() {
             let proc = FakeProc::new();
@@ -3948,8 +3408,6 @@ mod tests {
             );
             assert!(calls.is_empty());
         }
-
-        // ---- which terminal a tmux focus moves, and what it reports -----------
 
         /// The TUI in pane `%1` of session `main`, the target in pane `%2` of `my proj`.
         const TWO_SESSIONS: &str = "/dev/pts/8 main:0.1\n/dev/pts/21 my proj:1.2\n";

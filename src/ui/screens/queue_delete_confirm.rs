@@ -64,8 +64,6 @@ impl Screen for QueueDeleteConfirmScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // Render the detail view content in the background, dimmed, with the
-        // confirmation as a modal popup over it.
         let detail = super::detail::DetailScreen::new(self.alias.clone());
         detail.render_main_only(frame, area, ctx);
         confirm_popup::dim_background(frame, area);
@@ -94,34 +92,9 @@ impl Screen for QueueDeleteConfirmScreen {
     }
 }
 
-/// The exact string the destructive confirm footer draws.
-///
-/// **Extracted so the two-direction conversion pin can drive it** (WR-05), in
-/// the same shape `driver_confirm::prompt_text` already has: a `Screen::render`
-/// needs a `Frame` and an `AppContext`, and the tree's only `AppContext` fixture
-/// is `pub(super)` inside `ui::screens::tests`, so a prompt built inline in
-/// `render` is not reachable from `crate::ui`'s census module. Nothing about the
-/// behaviour changed in the extraction; the escape, the cap and the truncation
-/// are carried across verbatim.
-///
-/// The split: this rendering of `command_text` is only ever READ. The removal in
-/// `handle_key` compares the raw string with the queue file, so escaping it here
-/// changes nothing about what is deleted. It is read from the project's
-/// `.planning/queue.md`, which is third-party text under SAFE-07, and it is the
-/// name in a destructive [y/n] prompt.
-///
-/// Escape BEFORE truncating, and truncate by `char` rather than by byte:
-/// `&s[..47]` panics when byte 47 is not a char boundary, and this string comes
-/// off disk. That was a reachable panic — a denial of service driven by a file
-/// the tool does not own — for as long as the slice was written that way.
-///
-/// Both halves, through the ONE composition (WR-05). This site is NOT an
-/// `Into<Cow>` sink — it measures and truncates the escaped form by `char`
-/// before it becomes a prompt — so the `Rendered` is taken into a `String`
-/// through the `From<Rendered> for String` that `text.rs` provides for exactly
-/// this. That is the carrier's documented trait surface, not a `.to_string()`
-/// workaround. The census in `crate::ui::tests` is what keeps the composition
-/// true of this file.
+/// The destructive confirm footer, separate so `crate::ui`'s tests can drive it. `command_text` is
+/// untrusted `.planning/queue.md` text: escape before truncating, truncate by `char` (a byte slice
+/// panics inside one). The removal compares the raw string, so escaping changes nothing deleted.
 pub(crate) fn prompt_text(command_text: &str) -> String {
     const CAP: usize = 50;
     const KEEP: usize = 47;

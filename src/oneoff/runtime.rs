@@ -1,12 +1,7 @@
-//! The agent runtime seam (C-10): the ONLY one-off module that names the agent.
-//!
-//! `AgentRuntime` has one variant, Claude Code. Every agent-specific fact a one-off
-//! needs is a method here: the argv, the environment, the config-dir seeding, the
-//! sandbox posture decision (the version check), the credential, the egress token and
-//! upstream, the stream-json reading into the common [`AgentOutcome`], the capability
-//! flags and the models. Runtime-neutral code obtains the runtime only through
-//! [`AgentRuntime::default`] and never spells a variant name or a Claude path;
-//! `tests/oneoff_runtime_seam_guard.rs` enforces that. There is no config surface.
+//! The agent runtime seam: the ONLY one-off module that names the agent.
+//! Runtime-neutral code obtains the runtime only through [`AgentRuntime::default`] and never spells
+//! a variant name or a Claude path; `tests/oneoff_runtime_seam_guard.rs` enforces that. There is no
+//! config surface.
 
 use std::ffi::OsString;
 
@@ -24,7 +19,6 @@ pub enum AgentRuntime {
     Claude,
 }
 
-/// What a runtime supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeCaps {
     /// It enforces a spend ceiling itself (`--max-budget-usd`).
@@ -36,18 +30,17 @@ pub struct RuntimeCaps {
 /// How the host ended the session, which outranks whatever the stream says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEnd {
-    /// The session exited by itself.
     Exited,
-    /// The user stopped it.
     UserStop,
-    /// The host's wall clock stopped it.
     WallClock,
     /// The soft spend cap's grace ran out while the session was still alive.
     SoftCap,
-    /// The user's pause was honoured: a pause request, then a clean exit (klf, C-06).
+    /// A pause request, then a clean exit.
     Paused,
-    /// The session was killed, immediately or by an escalation (klf, C-05).
-    Killed { escalated: bool },
+    /// The session was killed, immediately or by an escalation.
+    Killed {
+        escalated: bool,
+    },
 }
 
 /// The models the TUI cycles through, first is the default.
@@ -70,33 +63,30 @@ impl AgentRuntime {
         }
     }
 
-    /// The agent's per-project config directory, relative to the project root, with a
-    /// trailing `/`. A merge that changes anything under it is called out (I-10).
+    /// Relative to the project root, with a trailing `/`. A merge that changes anything under it is
+    /// called out.
     pub fn project_config_dir(self) -> &'static str {
         match self {
             AgentRuntime::Claude => ".claude/",
         }
     }
 
-    /// The file name of the agent's own instruction file, which steers every session in the
-    /// directory it lies in. A merge that changes one is called out (I-10).
+    /// The instruction file steers every session in its directory. A merge that changes one is
+    /// called out.
     pub fn project_instruction_file(self) -> &'static str {
         match self {
             AgentRuntime::Claude => "CLAUDE.md",
         }
     }
 
-    /// The models a user may pick, the default first.
     pub fn models(self) -> &'static [&'static str] {
         match self {
             AgentRuntime::Claude => CLAUDE_MODELS,
         }
     }
 
-    /// The agent's command line: headless, stream-json on both ends, replaying the
-    /// user messages it reads. There is NO positional prompt and no `--`: the prompt
-    /// is the first message on stdin ([`user_message_line`](Self::user_message_line)).
-    /// The driver keeps `launcher::sandbox::claude_argv`, untouched (C-03).
+    /// Headless, stream-json both ways, user messages replayed. NO positional prompt and no `--`:
+    /// the prompt is the first message on stdin ([`user_message_line`](Self::user_message_line)).
     pub fn argv(self, model: &str, max_budget_usd: f64) -> Vec<OsString> {
         match self {
             AgentRuntime::Claude => {
@@ -129,8 +119,8 @@ impl AgentRuntime {
         }
     }
 
-    /// One user message as the agent reads it on stdin: a single JSON line ending in
-    /// a newline (C-04). Serialized from typed structs so the key order is pinned.
+    /// A single JSON line ending in a newline. Serialized from typed structs so the key order is
+    /// pinned.
     pub fn user_message_line(self, text: &str) -> String {
         #[derive(Serialize)]
         struct Block<'a> {
@@ -164,15 +154,14 @@ impl AgentRuntime {
         rendered
     }
 
-    /// The one message the launcher injects when the user pauses a run (klf, L-2, C-06):
-    /// stop at a safe point, commit the work in progress, report `partial`, end.
+    /// Injected when the user pauses a run: stop at a safe point, commit the work in progress,
+    /// report `partial`, end.
     pub fn pause_message(self) -> &'static str {
         match self {
             AgentRuntime::Claude => PAUSE_MESSAGE,
         }
     }
 
-    /// The wrap-up message the launcher injects when a soft spend cap is reached.
     pub fn wrap_up_message(self) -> &'static str {
         match self {
             AgentRuntime::Claude => WRAP_UP_MESSAGE,
@@ -198,17 +187,15 @@ const fn prices(input: f64, output: f64, cache_write: f64, cache_read: f64) -> P
     }
 }
 
-/// What a 1-hour cache write costs, as a multiple of the input price. The table's
-/// `cache_write` column is the 5-minute rate (1.25 x input); a write the stream reports
-/// as 1-hour is 2.0 x input (verified against a recorded run's reported cost).
+/// 1-hour cache write as a multiple of the input price; the table's `cache_write` column is the
+/// 5-minute rate (1.25 x input). Verified against a recorded run's reported cost.
 const CACHE_WRITE_1H_FACTOR: f64 = 2.0;
 
-/// Notional first-party list prices in USD per MTok, from Anthropic's pricing page as of
-/// 2026-12-23. Cache write is 1.25 x input for the 5-minute (and the unsplit) rate and
-/// 2.0 x input for 1-hour writes ([`CACHE_WRITE_1H_FACTOR`]). Subscription tokens are not
-/// billed per token, so every figure derived from this table is notional. A row prices
-/// its own model id, also with a date or the long-context suffix behind it
-/// ([`names_model`]); any other id takes the newest row of its family.
+/// Notional list prices in USD per MTok from Anthropic's pricing page as of 2026-12-23. Cache write
+/// is the 5-minute (and unsplit) rate, 1.25 x input; 1-hour writes are 2.0 x
+/// ([`CACHE_WRITE_1H_FACTOR`]).
+/// A row prices its id, also with a date or long-context suffix ([`names_model`]); any other id
+/// takes the newest row of its family.
 const PRICES: &[(&str, Prices)] = &[
     ("claude-fable-5-2", prices(8.0, 40.0, 10.0, 0.20)),
     ("claude-fable-5-1", prices(10.0, 50.0, 12.5, 0.25)),
@@ -235,7 +222,6 @@ const FAMILY_FALLBACK: &[(&str, &str)] = &[
     ("haiku", "claude-haiku-5-5"),
 ];
 
-/// The price of the unknown.
 const DEFAULT_PRICES: Prices = prices(5.0, 25.0, 6.25, 0.50);
 
 /// Whether `model` is the row id `id`: the id itself, optionally followed by a release
@@ -267,7 +253,6 @@ fn prices_for(model: &str) -> Prices {
 }
 
 impl AgentRuntime {
-    /// The notional dollar cost of `tokens` on `model` (C-15, I-8).
     #[allow(clippy::cast_precision_loss)]
     pub fn notional_usd(self, model: &str, tokens: &UsageTokens) -> f64 {
         match self {
@@ -286,10 +271,8 @@ impl AgentRuntime {
     }
 }
 
-/// The one message the launcher injects at the soft spend cap (C-18).
 const WRAP_UP_MESSAGE: &str = "Budget reached: commit your work now, call `gsd-meta-manager taskctl report` with your status, then stop.";
 
-/// The message the launcher injects when the user pauses a run (klf).
 const PAUSE_MESSAGE: &str = "Pause requested: stop at a safe point, commit your work in progress on your branch, then call `gsd-meta-manager taskctl report --status partial` with a headline and one `--followup` per thing still left to do, then stop.";
 
 /// The longest text a classified event keeps (characters).
@@ -329,7 +312,7 @@ fn lower_word(value: Option<&Value>) -> Option<String> {
     )
 }
 
-/// The tool's argument that says what it is doing, on one line (C-08).
+/// The tool's argument that says what it is doing, on one line.
 fn summarize_tool(name: &str, input: &Value) -> String {
     let key = match name {
         "Bash" => Some("command"),
@@ -369,10 +352,8 @@ fn content_text(content: &Value) -> Option<String> {
 }
 
 impl AgentRuntime {
-    /// Read one `stream.jsonl` line into runtime-neutral events (C-08, I-1, I-2).
-    /// One line can carry several content blocks plus a `usage`. A line that is not
-    /// JSON, or that this reader does not know, is `[Other]`. Thinking blocks are not
-    /// kept.
+    /// One line can carry several content blocks plus a `usage`. A line that is not JSON or not
+    /// known is `[Other]`. Thinking blocks are not kept.
     pub fn classify(self, line: &str) -> Vec<StreamEvent> {
         match self {
             AgentRuntime::Claude => classify_claude(line),
@@ -380,9 +361,8 @@ impl AgentRuntime {
     }
 }
 
-/// The rate-limit window the event is about: the `unifiedWindows` entry named by
-/// `rateLimitType`, else the one with the highest utilization (its sanitized name is
-/// returned so it can stand in for a missing `rateLimitType`).
+/// The `unifiedWindows` entry named by `rateLimitType`, else the one with the highest utilization,
+/// whose sanitized name can stand in for a missing `rateLimitType`.
 fn rate_window<'a>(info: &'a Value, kind: Option<&str>) -> (Option<String>, Option<&'a Value>) {
     let Some(windows) = info.get("unifiedWindows").and_then(Value::as_object) else {
         return (None, None);
@@ -405,7 +385,6 @@ fn rate_window<'a>(info: &'a Value, kind: Option<&str>) -> (Option<String>, Opti
     }
 }
 
-/// A `u64` count as a `u32`, saturating.
 fn saturate_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -418,9 +397,8 @@ fn terminal_task_status(status: Option<&str>) -> bool {
     )
 }
 
-/// The background subagents a result's `subagent_stats` still counts as running:
-/// spawned minus completed, failed and killed (by parent, system or user). Every field
-/// is optional; absent means 0, and the difference saturates at 0.
+/// In `subagent_stats`: spawned minus completed, failed and killed (by parent, system or user).
+/// Every field is optional, absent is 0, saturating at 0.
 fn subagents_outstanding(stats: Option<&Value>) -> u32 {
     let Some(stats) = stats.filter(|s| s.is_object()) else {
         return 0;
@@ -738,7 +716,6 @@ mod host_side {
             host::decide(caps, unsandboxed)
         }
 
-        /// The credential for one run.
         pub fn credential(self, now: DateTime<Utc>) -> Result<LaunchToken, LauncherError> {
             resolve_launch_token(now).map_err(|e| LauncherError::Auth {
                 detail: e.to_string(),
@@ -764,7 +741,6 @@ mod host_side {
             }
         }
 
-        /// The per-run config dir inside `run_dir`.
         pub fn config_dir_in(self, run_dir: &Path) -> PathBuf {
             run_dir.join("claude-config")
         }
@@ -1285,7 +1261,7 @@ mod tests {
             panic!("not a rate limit");
         };
         assert_eq!(utilization, Some(0.7));
-        // The old top-level shape still works (see the sanitised test below).
+        // The top-level shape is accepted too (see the sanitized test below).
     }
 
     #[test]

@@ -1,74 +1,7 @@
-//! The pure command-line builders of the launcher (Phase 28; D-08, D-16, D-19, D-20).
-//!
-//! The argv builders touch neither the file system, the clock nor the environment:
-//! every host fact is a parameter. That is what lets the `systemd-run`, `bwrap` and
-//! `claude` command lines be golden-tested on a runner with no bwrap and no user
-//! systemd (D-20, the router-conformance / git-witness lesson). Three functions read the
-//! file system for them: [`SandboxSpec::from_host_with`] (and with it
-//! [`SandboxSpec::from_host`]), [`guard_binds_for`] and [`etc_entries_in`].
-//!
-//! The profile is the spike-002/003 one (`launcher_s003.py`), validated live in
-//! L1 step 0:
-//!
-//! * host root read-only, a private `/dev`, `/proc` and `/tmp`;
-//! * the project checkout read-write (the driver commits), every sibling run
-//!   directory hidden by an empty tmpfs over the drivers dir, the run directory
-//!   re-bound read-only on top of that, and the two lock files inside it masked
-//!   with `/dev/null` (Phase 27 hand-off 2: a sandboxed process must not take
-//!   either `flock`);
-//! * `$HOME` replaced by a size-capped tmpfs with only the derived allowlist re-bound
-//!   (28.1-08, D-16; see [`super::home`]), a per-run gitconfig at `~/.gitconfig`, and
-//!   the credential files inside an allowlisted bind masked as a second layer (D-20);
-//! * the per-run config directory read-write;
-//! * `--unshare-pid --new-session --die-with-parent` (28.1 adds the network, IPC and UTS
-//!   namespaces, see below).
-//!
-//! 28-03 hardened this profile without changing a signature in this file:
-//!
-//! * `$XDG_RUNTIME_DIR` is replaced by an empty tmpfs and only the run's own
-//!   driverctl socket is re-bound into it, so the SSH agent, the D-Bus session
-//!   bus and the user systemd manager are unreachable (RESEARCH §1, D-19);
-//! * the per-run `settings.json` (the gate hooks) and `bin/` (the shim they call)
-//!   are read-only inside the writable config dir;
-//! * git's other credential stores are masked as well as `~/.ssh` (D-27);
-//! * `claude` reads user settings only (`--setting-sources user`), and
-//!   `ANTHROPIC_AUTH_TOKEN`, which outranks the run token, is stripped.
-//!
-//! 28.1 (D-12) moves the gate into Claude Code's managed tier: `/etc` is replaced
-//! by a tmpfs, every host `/etc` entry is re-bound read-only (the host's own
-//! `/etc/claude-code` skipped), the per-run `<cfg>/managed` is bound read-only at
-//! `/etc/claude-code`, and `/etc` is remounted read-only. That works on every bwrap
-//! version (overlay mounts need 0.11; Ubuntu 24.04 ships 0.9), RESEARCH Q2
-//! `[inferred — audit]`. `<cfg>/managed` is also re-bound read-only at its own path
-//! after the writable config-dir bind, so the driver cannot rewrite the file
-//! through the config dir.
-//!
-//! 28.1 (D-03) also replaces `/run` with an empty tmpfs, right after the `/etc` block, so no
-//! host filesystem socket under `/run` or `/var/run` is reachable; the runtime-dir
-//! tmpfs and the two sockets are mounted inside it afterwards.
-//!
-//! 28.1 (D-02, D-04) cuts the profile off the host network: `--unshare-net` leaves
-//! a fresh namespace with only `lo`, `--unshare-ipc` and `--unshare-uts` drop the
-//! host's SysV IPC and hostname (the hostname is fixed to [`SANDBOX_HOSTNAME`]). The only
-//! way out is the run's egress socket, re-bound next to the driverctl socket inside
-//! the runtime-dir tmpfs and reached through `gsd-meta-manager bridge` (see
-//! [`bridged_command`]), which listens on `127.0.0.1:`[`BRIDGE_PORT`]. Claude Code
-//! is pointed at that port by [`egress_env_sets`] and holds only
-//! [`DUMMY_OAUTH_TOKEN`]; the real token lives in the launcher-side egress server.
-//!
-//! Quick task 261103-f5y adds a second run-dir profile, [`RunDirMode::ReportWritable`],
-//! for one-off runs (`crate::oneoff`): the "run dir" bound there is the run's `report/`
-//! directory, bound read-write, with no lock masks and no driverctl socket. Everything
-//! else is the driver profile, in the same order ([`bwrap_argv_with`]).
-//!
-//! Quick task 261103-hx7 (D-09) adds [`bwrap_argv_masking`]: the app's data and config
-//! roots (`dirs::data_local_dir()` and `dirs::config_dir()` joined with
-//! `gsd-meta-manager`) are masked with an empty tmpfs when they live outside `$HOME` and
-//! `/tmp`, which the read-only root would otherwise leave readable (one-off inboxes, the
-//! stored run token). [`masks_outside`] is the pure filter; the host-reading half is
-//! `config_dir::sandbox_dir_masks`, which also names the credential stores of a
-//! relocated `XDG_CONFIG_HOME` / `XDG_DATA_HOME` (quick 261113-dck). With no masks the
-//! argv is unchanged.
+//! Pure argv builders for `systemd-run`, `bwrap` and `claude`: host facts are parameters, so they
+//! are golden-tested without bwrap or user systemd.
+//! Profile: read-only host root, writable project and per-run config dir, tmpfs `$HOME`, `/etc` and
+//! `/run`, no host network but the egress socket, sibling runs hidden, lock files masked.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -79,25 +12,20 @@ use crate::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
 use super::home::{HomeBind, HomeSetup, HOME_TMPFS_SIZE};
 use super::host_dirs::{placement, HostDirs, Placement};
 
-/// The first word of every scope unit name (D-08).
 pub const SCOPE_PREFIX: &str = "gsdmm-driver";
 
-/// The loopback port of the in-sandbox bridge (D-08). Fixed: the sandbox's network
-/// namespace is private and empty, so nothing else can hold the port
-/// `[inferred — audit]`.
+/// Fixed: the sandbox's network namespace is private, so nothing else can hold the port.
 pub const BRIDGE_PORT: u16 = 3128;
 
-/// The token the driver holds (D-04): well-formed enough for Claude Code to accept,
-/// worth nothing upstream. The egress server replaces whatever credential arrives.
+/// Accepted by Claude Code, worth nothing upstream; the egress server replaces whatever credential
+/// arrives.
 pub const DUMMY_OAUTH_TOKEN: &str = "sk-ant-oat01-DUMMY-placeholder-not-a-real-token";
 
-/// The hostname inside the sandbox's UTS namespace (D-02): the host's name is not
-/// leaked `[inferred — audit]`.
+/// Keeps the host's name from leaking.
 pub const SANDBOX_HOSTNAME: &str = "gsdmm-sandbox";
 
-/// The environment variables removed from the child before the launcher sets its
-/// own (D-19): the spike list verbatim. Session identity of the launching
-/// Claude Code, and every credential channel the host exposes.
+/// Removed from the child before the launcher sets its own: the launching Claude Code's session
+/// identity and every credential channel the host exposes.
 pub const STRIP_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -115,13 +43,11 @@ pub const STRIP_ENV: &[&str] = &[
     "CLAUDE_ENV_FILE",
 ];
 
-/// Environment variables stripped in addition to [`STRIP_ENV`] (RESEARCH §3):
-/// `ANTHROPIC_AUTH_TOKEN` outranks `CLAUDE_CODE_OAUTH_TOKEN`, so a host value
-/// would silently replace the run token.
+/// `ANTHROPIC_AUTH_TOKEN` outranks `CLAUDE_CODE_OAUTH_TOKEN`, so a host value would silently
+/// replace the run token.
 pub const EXTRA_STRIP_ENV: &[&str] = &["ANTHROPIC_AUTH_TOKEN"];
 
-/// Further credential channels stripped by exact name (WR-02): cloud, registry
-/// and git/ssh helper variables that name a credential or a program that fetches one.
+/// Variables that name a credential or a program that fetches one.
 pub const MORE_STRIP_ENV: &[&str] = &[
     "GIT_ASKPASS",
     "SSH_ASKPASS",
@@ -138,7 +64,6 @@ pub const MORE_STRIP_ENV: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
 ];
 
-/// Variable-name prefixes stripped (WR-02): the cloud and forge families.
 pub const STRIP_ENV_PREFIXES: &[&str] = &[
     "AWS_",
     "AZURE_",
@@ -154,7 +79,7 @@ pub const STRIP_ENV_PREFIXES: &[&str] = &[
     "CI_JOB_",
 ];
 
-/// Variable-name suffixes stripped (WR-02): anything named like a secret.
+/// Anything named like a secret.
 pub const STRIP_ENV_SUFFIXES: &[&str] = &[
     "_TOKEN",
     "_SECRET",
@@ -170,20 +95,9 @@ pub const STRIP_ENV_SUFFIXES: &[&str] = &[
     "_CREDS",
 ];
 
-/// True when the launcher removes `key` from the driver's environment: the exact
-/// lists [`STRIP_ENV`], [`EXTRA_STRIP_ENV`], [`MORE_STRIP_ENV`] and
-/// [`ROUTING_STRIP_ENV`] plus the [`STRIP_ENV_PREFIXES`] and [`STRIP_ENV_SUFFIXES`]
-/// families.
-///
-/// This stays a denylist because the driver legitimately needs a long tail of
-/// ordinary variables (`PATH`, toolchain homes, `HTTPS_PROXY` for a degraded
-/// run, ...) that an allowlist would have to guess `[inferred — audit]`.
-/// `ANTHROPIC_BASE_URL` and the catch-all proxy variable are no longer among them:
-/// the bwrap posture sets its own base URL and proxy values
-/// ([`egress_env_sets`]) and the host's must not survive in either posture, while
-/// the host's ordinary `HTTP(S)_PROXY` still passes for degraded runs. The
-/// launcher's own values (`CLAUDE_CODE_OAUTH_TOKEN`, ...) are applied AFTER this
-/// filter by [`child_env`], so a family match never removes what the launcher sets.
+/// Deliberately a denylist: the driver needs a long tail of ordinary variables (host
+/// `HTTP(S)_PROXY` included, for degraded runs). [`child_env`] applies the launcher's own values
+/// after it.
 pub fn is_stripped_env(key: &std::ffi::OsStr) -> bool {
     let Some(name) = key.to_str() else {
         // A non-UTF-8 name matches no family; it is not a credential convention.
@@ -200,12 +114,8 @@ pub fn is_stripped_env(key: &std::ffi::OsStr) -> bool {
         || STRIP_ENV_SUFFIXES.iter().any(|x| upper.ends_with(x))
 }
 
-/// Routing and session variables stripped in BOTH postures (D-09a, RESEARCH
-/// Pitfall 14) `[inferred — audit]`: the launching shell's `TMUX` session, a
-/// catch-all `ALL_PROXY` that would bypass the bridge, the Bedrock/Vertex/Foundry
-/// switches that send inference to another provider, extra request headers, and a
-/// host `ANTHROPIC_BASE_URL`. The bwrap posture then sets its own base URL and
-/// proxy values ([`egress_env_sets`]); the degraded posture sets none.
+/// Stripped in both postures: the launching `TMUX`, an `ALL_PROXY` that would bypass the bridge,
+/// provider switches, extra headers and a host `ANTHROPIC_BASE_URL`.
 pub const ROUTING_STRIP_ENV: &[&str] = &[
     "TMUX",
     "TMUX_PANE",
@@ -218,10 +128,8 @@ pub const ROUTING_STRIP_ENV: &[&str] = &[
     "ANTHROPIC_BASE_URL",
 ];
 
-/// The variables set in both postures (D-09a, RESEARCH Pitfall 14): no telemetry,
-/// error reporting, auto-update or other non-essential traffic from the driver,
-/// and the claude.ai MCP connectors off. In the bwrap posture they also keep the
-/// driver quiet on a network that has only the egress allowlist.
+/// Set in both postures: no telemetry, auto-update or other non-essential traffic, claude.ai MCP
+/// connectors off.
 pub fn common_env_sets() -> Vec<(&'static str, OsString)> {
     vec![
         ("DISABLE_TELEMETRY", os("1")),
@@ -232,10 +140,8 @@ pub fn common_env_sets() -> Vec<(&'static str, OsString)> {
     ]
 }
 
-/// Credential directories under `$HOME`. **No longer in the argv** (28.1-08, D-20): the
-/// `$HOME` tmpfs hides them with every other unlisted path. The list survives as a test
-/// invariant, `no_allowlist_entry_overlaps_a_mask_dir`: no allowlist entry may equal,
-/// contain or lie inside one of these.
+/// Not in the argv (the `$HOME` tmpfs hides them): `no_allowlist_entry_overlaps_a_mask_dir` checks
+/// that no allowlist entry equals, contains or lies inside one.
 pub const TMPFS_MASK_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -250,12 +156,9 @@ pub const TMPFS_MASK_DIRS: &[&str] = &[
     ".terraform.d",
 ];
 
-/// Files under `$HOME` the sandbox masks with `/dev/null` when they exist inside an
-/// allowlisted read-only bind, as a second layer (D-20). The git entries close
-/// git's own credential stores for D-27 (a push from inside must find no
-/// credential) `[inferred — audit]`; the package-registry and launcher-token files
-/// close WR-02 (the only way out is the allowlisted egress, but an allowed host could
-/// still receive whatever the driver can read).
+/// Second layer over allowlisted read-only binds: git credential stores (a push from inside must
+/// find none), package-registry and launcher-token files (an allowed egress host could receive
+/// them).
 pub const NULL_MASK_FILES: &[&str] = &[
     ".claude/.credentials.json",
     ".claude.json",
@@ -270,15 +173,11 @@ pub const NULL_MASK_FILES: &[&str] = &[
     ".config/gsd-meta-manager/driver-oauth-token",
 ];
 
-/// Project directories bound onto themselves when they exist (D-21), so the driver
-/// cannot rename them away (`rename(2)` on a mount point fails with `EBUSY`) and swap
-/// in a directory of its own.
+/// Bound onto themselves so the driver cannot rename them away (`EBUSY`) and swap in its own.
 pub const GUARD_SELF_DIRS: &[&str] = &[".git", ".claude"];
 
-/// The project-relative paths bound read-only inside the self-bound directories
-/// (D-21), with whether each is a directory. A path that is absent at launch gets no
-/// bind: placing a placeholder in the operator's project would leave junk behind
-/// (LNCH-11 prohibition), so detection alone (D-22) covers it.
+/// Bound read-only; the flag says directory. An absent path gets no bind (no placeholders in the
+/// operator's project): detection covers it.
 pub const GUARD_RO_REL: &[(&str, bool)] = &[
     (".git/config", false),
     (".git/hooks", true),
@@ -289,7 +188,6 @@ pub const GUARD_RO_REL: &[(&str, bool)] = &[
     (".claude/commands", true),
 ];
 
-/// One bind of the planted-file guard (D-21).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardBind {
     /// `--bind p p`: the directory stays writable but cannot be renamed or replaced.
@@ -298,10 +196,8 @@ pub enum GuardBind {
     Ro(PathBuf),
 }
 
-/// The guard binds for `project`, existing paths only, each self-bind before its
-/// children. A `.git` that is a file (a worktree checkout) gets no `.git` binds: its
-/// pointer is covered by detection only. A symlinked `.git` or `.claude` gets none
-/// either: binding through a link would bind the target, not the project's entry.
+/// Existing paths only, each self-bind before its children. A `.git` file (worktree) or a symlinked
+/// `.git` or `.claude` gets none: binding through a link binds the target.
 pub fn guard_binds_for(project: &Path) -> Vec<GuardBind> {
     let is_real_dir = |p: &Path| {
         std::fs::symlink_metadata(p)
@@ -333,18 +229,13 @@ pub fn guard_binds_for(project: &Path) -> Vec<GuardBind> {
     binds
 }
 
-/// The scope unit name of launch `launch_n` of a run (D-08):
-/// `gsdmm-driver-<run-id>-<hash8>-<n>`. systemd appends `.scope`; the name the
-/// store records carries the suffix.
-///
-/// `hash8` is the digest of the canonical run directory
-/// ([`crate::driverctl::serve::hash8`]), so two projects that use one run id get
-/// two units.
+/// `gsdmm-driver-<run-id>-<hash8>-<n>`; systemd appends `.scope`. `hash8` (of the canonical run
+/// dir) keeps two projects with one run id apart.
 pub fn scope_unit_name(run_id: &str, hash8: &str, launch_n: u32) -> String {
     format!("{SCOPE_PREFIX}-{run_id}-{hash8}-{launch_n}")
 }
 
-/// The paths of one launch, all canonical.
+/// All canonical.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPaths {
     /// The driven checkout: read-write inside.
@@ -370,33 +261,28 @@ pub enum EtcEntry {
     Symlink { target: PathBuf, path: PathBuf },
 }
 
-/// What [`bwrap_argv`] builds the sandbox from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxSpec {
     /// The user's home directory the masks are relative to.
     pub home: PathBuf,
     pub paths: LaunchPaths,
-    /// The planted-file guard (D-21): self-binds and read-only binds of the project's
-    /// existing `.git` and `.claude` paths, emitted right after the project bind.
+    /// Emitted right after the project bind.
     pub guard_binds: Vec<GuardBind>,
-    /// The `$HOME` entries re-bound over the tmpfs `$HOME` (D-16), parents first.
+    /// Re-bound over the tmpfs `$HOME`, parents first.
     pub home_binds: Vec<HomeBind>,
-    /// The per-run gitconfig, bound read-only at `<home>/.gitconfig` (D-17).
+    /// Bound read-only at `<home>/.gitconfig`.
     pub gitconfig: Option<PathBuf>,
-    /// Files masked with `/dev/null` (every one exists on the host and lies inside
-    /// a read-only entry of [`home_binds`](Self::home_binds)).
+    /// Each exists on the host inside a read-only entry of [`home_binds`](Self::home_binds).
     pub null_masks: Vec<PathBuf>,
-    /// The host's `$XDG_RUNTIME_DIR`, replaced by an empty tmpfs inside with only
-    /// [`LaunchPaths::socket`] re-bound. `None` leaves it unmasked (no such dir).
+    /// Replaced by an empty tmpfs with only [`LaunchPaths::socket`] re-bound; `None` leaves it
+    /// unmasked.
     pub runtime_dir: Option<PathBuf>,
-    /// The host's `/etc` entries (the host `claude-code` skipped), sorted by name.
-    /// Re-created read-only under the tmpfs `/etc` that carries the managed bind.
+    /// Sorted by name, without the host's `claude-code`.
     pub etc_entries: Vec<EtcEntry>,
 }
 
-/// The entries of `/etc` as [`EtcEntry`] values, sorted by file name, without
-/// `claude-code` (the per-run managed dir takes its place). An unreadable `/etc`
-/// yields an empty list.
+/// Sorted by name, without `claude-code` (the managed dir takes its place); empty when `/etc` is
+/// unreadable.
 pub fn etc_entries_in(etc: &Path) -> Vec<EtcEntry> {
     let Ok(entries) = std::fs::read_dir(etc) else {
         return Vec::new();
@@ -421,23 +307,13 @@ pub fn etc_entries_in(etc: &Path) -> Vec<EtcEntry> {
 }
 
 impl SandboxSpec {
-    /// The spec for this host: [`from_host_with`](Self::from_host_with) for the
-    /// directories the process environment resolves to. **The impure entry.**
+    /// The impure entry: resolves the directories from the process environment.
     pub fn from_host(paths: LaunchPaths, home: &Path, setup: &HomeSetup) -> Self {
         SandboxSpec::from_host_with(paths, &HostDirs::from_host(home), setup)
     }
 
-    /// The spec for `dirs`: the `$HOME` setup of this launch, the null-mask
-    /// candidates that exist inside one of its read-only entries (plus a relocated
-    /// Claude root's credential files, which exist outside `$HOME` and `/tmp`), and
-    /// the runtime directory when it is an absolute path. **Reads the file system.**
-    ///
-    /// The candidates are [`HostDirs::credential_files`]: the `$HOME`-relative
-    /// defaults, the Claude root's, the relocated git credentials and the stored run
-    /// token wherever `auth::token_path()` puts it (WR-02, T-261113-dck-02). A Claude
-    /// root's `.credentials.json` and `.claude.json` outside `$HOME` and `/tmp` are
-    /// masked even though no bind covers them: the read-only `/` would show them
-    /// (T-261113-dck-01).
+    /// Reads the file system. Also masks a Claude root's credential files outside `$HOME` and
+    /// `/tmp`: no bind covers them, but the read-only `/` would show them.
     pub fn from_host_with(paths: LaunchPaths, dirs: &HostDirs, setup: &HomeSetup) -> Self {
         let ro_entries: Vec<&Path> = setup
             .binds
@@ -481,11 +357,8 @@ fn os(s: &str) -> OsString {
     OsString::from(s)
 }
 
-/// The entries of the `$HOME` phase whose path `select` accepts: the allowlist binds,
-/// the per-run gitconfig at `~/.gitconfig` and the `/dev/null` credential masks, in that
-/// order. [`bwrap_argv`] calls it twice, so an entry under the project path follows the
-/// project bind (WR-05). A symlink entry under the project path is left out: the project
-/// bind shows the link already, and bwrap aborts on a link that exists.
+/// Allowlist binds, gitconfig, then credential masks. A symlink under the project is left out: the
+/// project bind shows it, and bwrap aborts on an existing link.
 fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl Fn(&Path) -> bool) {
     for entry in spec.home_binds.iter().filter(|entry| select(entry.path())) {
         match entry {
@@ -494,8 +367,7 @@ fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl 
                 argv.push(path.as_os_str().to_owned());
                 argv.push(path.as_os_str().to_owned());
             }
-            // The upper layer lives in RAM and vanishes with the sandbox: a crate
-            // planted here is never seen by the host (D-15, T-28.1-34).
+            // The upper layer is in RAM: what is planted here never reaches the host.
             HomeBind::Overlay(path) => {
                 argv.push(os("--overlay-src"));
                 argv.push(path.as_os_str().to_owned());
@@ -517,7 +389,7 @@ fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl 
             }
         }
     }
-    // D-17: the per-run gitconfig, never the host's.
+    // Never the host's.
     if let Some(gitconfig) = &spec.gitconfig {
         let target = spec.home.join(".gitconfig");
         if select(&target) {
@@ -533,25 +405,18 @@ fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl 
     }
 }
 
-/// The `bwrap` command line that runs `command` in the sandbox, in a fixed
-/// order (the order is the contract: a later bind covers an earlier one).
-///
-/// The drivers dir is covered by an empty tmpfs right after the project bind, so
-/// sibling runs are hidden; the run's own ro-bind and lock masks follow it and are
-/// re-established on top.
+/// The order is the contract (a later bind covers an earlier one): the drivers tmpfs hides sibling
+/// runs, and this run's binds go on top.
 pub fn bwrap_argv(spec: &SandboxSpec, command: &[OsString]) -> Vec<OsString> {
     bwrap_argv_with(spec, RunDirMode::DriverReadOnly, command)
 }
 
-/// How [`bwrap_argv_with`] binds [`LaunchPaths::run_dir`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunDirMode {
-    /// The driver profile: the run dir read-only, its two lock files masked with
-    /// `/dev/null`, the driverctl socket re-bound into the runtime-dir tmpfs.
+    /// The run dir read-only, its lock files masked, the driverctl socket re-bound.
     DriverReadOnly,
-    /// The one-off profile (quick 261103-f5y): the run dir (the run's `report/`
-    /// directory) read-write, no lock masks, no driverctl socket. The egress socket
-    /// is still re-bound.
+    /// One-off runs: the run dir (`report/`) read-write, no lock masks, no driverctl socket; the
+    /// egress socket is still re-bound.
     ReportWritable,
 }
 
@@ -565,13 +430,8 @@ pub fn bwrap_argv_with(
     bwrap_argv_masking(spec, mode, &[], command)
 }
 
-/// The directories among `candidates` that the sandbox must mask with an empty tmpfs
-/// because `$HOME` and `/tmp` (already masked) do not cover them (quick 261103-hx7,
-/// D-09, C-32). Pure and lexical: only a [`Placement::Maskable`] candidate is kept, so
-/// a candidate under `home` or under `/tmp` is dropped, and so are `/`, a relative path
-/// and any ancestor of `home` or `/tmp` (a tmpfs there would hide the sandbox's own
-/// footing, quick 261113-dck I-7), and so is a duplicate. The order of `candidates` is
-/// kept.
+/// Pure and lexical: keeps only dirs outside `$HOME` and `/tmp`; drops `/`, relative paths,
+/// duplicates and ancestors of either (a tmpfs there would hide the sandbox's footing).
 pub fn masks_outside(home: &Path, candidates: &[PathBuf]) -> Vec<PathBuf> {
     let mut kept: Vec<PathBuf> = Vec::new();
     for candidate in candidates {
@@ -583,17 +443,9 @@ pub fn masks_outside(home: &Path, candidates: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
-/// [`bwrap_argv_with`] plus an empty `--tmpfs` for every directory in `masks` (quick
-/// 261103-hx7, D-09).
-///
-/// The root is mounted read-only and only `/tmp` and `$HOME` are masked, so the host's
-/// application data and config roots stay readable inside the sandbox when
-/// `XDG_DATA_HOME` or `XDG_CONFIG_HOME` points outside `$HOME`: the one-off run dirs
-/// with their host-only inbox, the driver's config dirs, and the stored run token. Each
-/// mask follows the non-project `$HOME` entries and precedes the project bind, so the
-/// binds that re-establish this run's own paths (clone, report dir, config dir,
-/// sockets) land on top of it. With `masks` empty the argv is byte-identical to
-/// [`bwrap_argv_with`]'s historical output.
+/// [`bwrap_argv_with`] plus a tmpfs per mask: app data and config roots outside `$HOME` (relocated
+/// `XDG_*`) would stay readable under the read-only root. Masks precede the binds that restore this
+/// run's paths.
 pub fn bwrap_argv_masking(
     spec: &SandboxSpec,
     mode: RunDirMode,
@@ -606,16 +458,13 @@ pub fn bwrap_argv_masking(
         .map(|s| os(s))
         .collect();
     argv.extend(["/proc", "--tmpfs", "/tmp"].iter().map(|s| os(s)));
-    // D-12: managed settings reach the driver at `/etc/claude-code`. A plain bind
-    // onto an absent path fails on a read-only root, so `/etc` becomes a tmpfs, the
-    // host entries are re-bound read-only, the managed dir takes the place of the
-    // host's `claude-code`, and the whole of `/etc` is remounted read-only.
+    // A bind onto an absent path fails on a read-only root, so `/etc` is a tmpfs with the host
+    // entries re-bound, the managed dir as `claude-code`, then remounted read-only.
     argv.push(os("--tmpfs"));
     argv.push(os("/etc"));
     for entry in &spec.etc_entries {
         match entry {
-            // `-try`: an entry removed between the listing and the exec must not
-            // abort the launch `[inferred — audit]`.
+            // `-try`: an entry removed between the listing and the exec must not abort the launch.
             EtcEntry::Bind(path) => {
                 argv.push(os("--ro-bind-try"));
                 argv.push(path.as_os_str().to_owned());
@@ -633,23 +482,19 @@ pub fn bwrap_argv_masking(
     argv.push(os("/etc/claude-code"));
     argv.push(os("--remount-ro"));
     argv.push(os("/etc"));
-    // D-03: `/run` (and `/var/run`, its symlink) holds the host's root-equivalent
-    // sockets (`docker.sock`, the system bus, snapd, ssh-unix-local). It is an empty
-    // tmpfs here; the runtime dir below is then a tmpfs inside it, so `/run` lists
-    // only the mount point `user`.
+    // `/run` holds root-equivalent sockets (`docker.sock`, the system bus): it is an empty tmpfs,
+    // with the runtime dir mounted inside afterwards.
     argv.push(os("--tmpfs"));
     argv.push(os("/run"));
-    // D-16: `$HOME` is a size-capped tmpfs and only the derived allowlist is re-bound
-    // over it. All of this precedes the project, run-dir, config-dir and socket binds:
-    // they live under `$HOME`.
+    // Precedes the project, run-dir, config-dir and socket binds, which live under `$HOME`.
     argv.push(os("--size"));
     argv.push(OsString::from(HOME_TMPFS_SIZE.to_string()));
     argv.push(os("--tmpfs"));
     argv.push(spec.home.as_os_str().to_owned());
-    // WR-05: an entry that lies under the project is emitted after the project bind
-    // (below), because a later bind covers an earlier one.
+    // An entry under the project is emitted after the project bind (below), as a later bind covers
+    // an earlier one.
     push_home_entries(&mut argv, spec, |path| !path.starts_with(&paths.project));
-    // D-09: host roots outside `$HOME` and `/tmp` that hold this app's own state.
+    // Host roots outside `$HOME` and `/tmp` that hold this app's own state.
     for mask in masks {
         argv.push(os("--tmpfs"));
         argv.push(mask.as_os_str().to_owned());
@@ -660,26 +505,19 @@ pub fn bwrap_argv_masking(
         argv.push(path.as_os_str().to_owned());
     };
     bind(&mut argv, "--bind", &paths.project);
-    // WR-05: the `$HOME` entries inside the project are re-established on top of the
-    // writable project bind, so they are not silently covered by it. A binary of the
-    // launcher is never one of them (it is snapshotted out of the project,
-    // `config_dir::snapshot_exe`): a read-only bind of the file `cargo build` replaces
-    // would make that build fail with `EBUSY`.
+    // `$HOME` entries inside the project go on top of its writable bind. Never a launcher binary: a
+    // read-only bind of the file `cargo build` replaces fails the build with `EBUSY`.
     push_home_entries(&mut argv, spec, |path| path.starts_with(&paths.project));
-    // D-21: the planted-file guard follows the project bind (a later bind covers an
-    // earlier one) and precedes the drivers tmpfs; each self-bind precedes its children.
+    // After the project bind, before the drivers tmpfs; each self-bind precedes its children.
     for guard in &spec.guard_binds {
         match guard {
             GuardBind::SelfBind(path) => bind(&mut argv, "--bind", path),
             GuardBind::Ro(path) => bind(&mut argv, "--ro-bind", path),
         }
     }
-    // Sibling runs vanish: an empty tmpfs over the drivers dir, then this run's own
-    // directory is re-bound on top. The tmpfs must follow the project bind (which
-    // would otherwise re-mount the host drivers dir over it) and precede the run-dir
-    // bind and lock masks (which a later tmpfs would hide). Only emitted when the run
-    // dir sits directly under the project's drivers dir; `validate_run_dir` guarantees
-    // that in production.
+    // Hides sibling runs. Must follow the project bind (which would re-mount the drivers dir) and
+    // precede the run-dir bind and lock masks. Emitted only when the run dir sits under the drivers
+    // dir (`validate_run_dir`).
     let drivers = paths.project.join(DRIVER_RUNS_REL);
     if paths.run_dir.parent() == Some(drivers.as_path()) {
         argv.push(os("--tmpfs"));
@@ -704,9 +542,8 @@ pub fn bwrap_argv_masking(
         &paths.config_dir.join("settings.json"),
     );
     bind(&mut argv, "--ro-bind", &paths.config_dir.join("bin"));
-    // D-12: the managed file is also reachable through the writable config dir; it
-    // is re-bound read-only here so the driver cannot rewrite what `/etc/claude-code`
-    // shows.
+    // The managed file is also reachable through the writable config dir; the driver must not
+    // rewrite it there.
     bind(&mut argv, "--ro-bind", &paths.config_dir.join("managed"));
     if let Some(runtime) = &spec.runtime_dir {
         argv.push(os("--tmpfs"));
@@ -718,8 +555,7 @@ pub fn bwrap_argv_masking(
             bind(&mut argv, "--bind", &paths.egress_socket);
         }
     }
-    // D-02: a fresh network namespace (only `lo`), SysV IPC and UTS; the bridge is the
-    // sandbox's one way out.
+    // Fresh network (only `lo`), SysV IPC and UTS namespaces; the bridge is the one way out.
     for flag in [
         "--unshare-pid",
         "--unshare-net",
@@ -730,8 +566,8 @@ pub fn bwrap_argv_masking(
     }
     argv.push(os("--hostname"));
     argv.push(os(SANDBOX_HOSTNAME));
-    // A new session drops the operator's controlling terminal, so the model cannot
-    // `ioctl(TIOCSTI)` keystrokes into the shell that launched it (WR-01).
+    // A new session drops the controlling terminal, so the model cannot `ioctl(TIOCSTI)` keystrokes
+    // into the launching shell.
     argv.push(os("--new-session"));
     argv.push(os("--die-with-parent"));
     argv.push(os("--chdir"));
@@ -741,11 +577,8 @@ pub fn bwrap_argv_masking(
     argv
 }
 
-/// The command bwrap runs: the bridge, then the driver as its child (D-08).
-///
-/// `<exe> bridge --port <port> --sock <sock> -- <inner...>` (the 28.1-05
-/// subcommand). `exe` is this binary, readable inside because the root is bound
-/// read-only.
+/// `<exe> bridge --port <port> --sock <sock> -- <inner...>`; `exe` is readable inside through the
+/// read-only root.
 pub fn bridged_command(exe: &Path, port: u16, sock: &Path, inner: &[OsString]) -> Vec<OsString> {
     let mut argv = vec![
         exe.as_os_str().to_owned(),
@@ -760,10 +593,8 @@ pub fn bridged_command(exe: &Path, port: u16, sock: &Path, inner: &[OsString]) -
     argv
 }
 
-/// The environment that sends every Claude Code request to the bridge (D-04):
-/// the base URL and both proxy spellings at `http://127.0.0.1:<port>`, loopback
-/// exempt from the proxy, no gzip request bodies (the egress server reads the body
-/// to judge it), and the dummy token. Applied after the scrub by [`child_env`].
+/// Points Claude Code at the bridge (both proxy spellings, loopback exempt), with no gzip bodies
+/// (the egress server reads them) and the dummy token. Applied after the scrub.
 pub fn egress_env_sets(port: u16) -> Vec<(&'static str, OsString)> {
     let url = OsString::from(format!("http://127.0.0.1:{port}"));
     vec![
@@ -779,11 +610,8 @@ pub fn egress_env_sets(port: u16) -> Vec<(&'static str, OsString)> {
     ]
 }
 
-/// The `systemd-run` command line that runs `inner` in a transient user scope.
-///
-/// `--collect` so a failed scope does not stay loaded (RESEARCH §2). The `--`
-/// before `inner` is what the fake shims of the integration tests key on.
-/// `runtime_max_sec` is the wall-clock backstop (28-05 supplies it).
+/// `--collect` so a failed scope does not stay loaded. The fake shims of the integration tests key
+/// on the `--`.
 pub fn systemd_run_argv(
     unit: &str,
     runtime_max_sec: Option<u64>,
@@ -807,22 +635,16 @@ pub fn systemd_run_argv(
     argv
 }
 
-/// The most bytes the rendered master prompt may have. Linux caps ONE argv string
-/// at `MAX_ARG_STRLEN` (128 KiB); a larger prompt makes `execve` fail with `E2BIG`
-/// after the launch was already recorded (WR-03), so it is refused up front.
+/// Linux caps one argv string at 128 KiB (`MAX_ARG_STRLEN`); over it `execve` fails with `E2BIG`
+/// after the launch was recorded.
 pub const MAX_PROMPT_BYTES: usize = 120 * 1024;
 
-/// The headless driver's own command line (spike `claude` list).
-///
-/// The prompt is the LAST argument, after a `--`, so a template that starts with
-/// `-` (a `---` front-matter fence, a `- ` bullet) is never read as an option
-/// (WR-03). Verified against the real `claude` 2.1.304 (commit 6ffda4c, Phase 28
-/// `28-REVIEW-FIX.md` WR-03): a `---`-leading prompt after `--` succeeds, and the same
-/// prompt without `--` is rejected as an unknown option.
+/// The prompt is LAST, after a `--`, so one starting with `-` (a `---` fence) is not read as an
+/// option (verified with `claude` 2.1.304).
 pub fn claude_argv(prompt: &str, model: &str, max_budget_usd: f64) -> Vec<OsString> {
     let mut driver_argv: Vec<OsString> = vec![os("claude"), os("-p")];
-    // Project settings are reloaded mid-session; only the per-run user settings
-    // (the gate hooks) may apply (RESEARCH §3, T-28-11).
+    // Project settings are reloaded mid-session; only the per-run user settings (the gate hooks)
+    // may apply.
     driver_argv.extend(["--setting-sources", "user"].iter().map(|s| os(s)));
     driver_argv.extend(["--model", model].iter().map(|s| os(s)));
     driver_argv.extend(
@@ -843,9 +665,7 @@ pub fn claude_argv(prompt: &str, model: &str, max_budget_usd: f64) -> Vec<OsStri
     driver_argv
 }
 
-/// The master prompt for one launch: `template` with `{RUN_DIR}`,
-/// `{PROJECT_ROOT}` and `{MODE}` substituted, then the spike's `Begin now:` line
-/// (`launcher_s003.py` L317-320).
+/// Substitutes `{RUN_DIR}`, `{PROJECT_ROOT}` and `{MODE}`, then appends the `Begin now:` line.
 pub fn render_prompt(template: &str, run_dir: &Path, project: &Path, mode: &str) -> String {
     let run_dir = run_dir.display().to_string();
     let mut prompt = template
@@ -858,14 +678,8 @@ pub fn render_prompt(template: &str, run_dir: &Path, project: &Path, mode: &str)
     prompt
 }
 
-/// The child's whole environment: `host` minus [`is_stripped_env`] (the
-/// [`STRIP_ENV`] lists and the secret-name families), then `GIT_TERMINAL_PROMPT=0` (a push from inside must
-/// fail, not wait on a prompt, D-27), then each of `sets` applied in order (a
-/// later set of the same key wins).
-///
-/// The child is started with `env_clear()` and exactly this map
-/// ([`super::process::spawn_launch_child`]), so the scrub is decided here, by a
-/// pure function, and not by a loop around a command builder.
+/// `host` minus [`is_stripped_env`], then `GIT_TERMINAL_PROMPT=0` (a push must fail, not wait),
+/// then `sets` (later wins). The child gets exactly this map after `env_clear()`.
 pub fn child_env(
     host: impl IntoIterator<Item = (OsString, OsString)>,
     sets: &[(&str, OsString)],
@@ -1245,9 +1059,8 @@ mod tests {
 
     #[test]
     fn home_entries_under_the_project_follow_the_project_bind() {
-        // WR-05: a later bind covers an earlier one, so a read-only, overlay or tmpfs
-        // entry (and the gitconfig and the credential masks) that lies under the
-        // project must be emitted after `--bind project project`.
+        // A later bind covers an earlier one, so entries, gitconfig and masks under the project
+        // must follow its bind.
         let mut s = spec();
         s.home = PathBuf::from("/work");
         s.home_binds = vec![
@@ -1340,7 +1153,7 @@ mod tests {
                     );
                 }
             }
-            // Exactly the pre-change profile: the golden minus the pair.
+            // The golden minus the pair.
             let base = strings(&bwrap_argv(&spec(), &[OsString::from("claude")]));
             let mut want: Vec<String> = base.clone();
             let t = pos(&base, "--tmpfs", DRIVERS);

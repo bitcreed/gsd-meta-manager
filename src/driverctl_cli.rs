@@ -1,48 +1,9 @@
-//! The sandbox side of `driverctl`: `driverctl log|show|hook` (Phase 27, DCTL-01).
-//!
-//! The driver's unchanged prompt calls `driverctl log ...` and the Claude hooks call
-//! `driverctl hook`; both re-enter this binary, which speaks spike 002's wire
-//! protocol to the launcher-side server over a unix socket.
-//!
-//! # Numbered facts
-//!
-//! 1. **This is the sandbox side, and it writes no file.** It validates nothing a
-//!    server would not, sends exactly ONE JSON request per connection and reads ONE
-//!    reply line. The run directory is mounted read-only for the driver; the only
-//!    writer of the log and of the run state is the launcher-side store (DCTL-01,
-//!    single writer). Nothing here touches the filesystem except the socket.
-//! 2. **It runs before tracing init** (D-25). `main` dispatches
-//!    `Commands::Driverctl` before `init_tracing`, `color_eyre::install`, config
-//!    loading and the tokio runtime, because the sandbox's data dir may be
-//!    unwritable and a panic here (rc 101) is, for a hook, a non-blocking error
-//!    that lets the dispatch through (T-27-11).
-//! 3. **Exit codes follow the spike, with one split** (27-RESEARCH A6): `0` ok, `2`
-//!    for a server `REJECTED` reply and for a usage error (argparse parity), `1`
-//!    for a transport failure or an unset `DRIVERCTL_SOCK`. A caller can tell "fix
-//!    your arguments" (2) from "the launcher is not there" (1).
-//! 4. **The dispatch gate fails closed** (T-27-12). For a PreToolUse `Agent|Task`
-//!    payload with no `agent_id`, `driverctl hook` prints the deny JSON on a
-//!    transport error, an unset socket AND a server reply whose `ok` is not true.
-//!    The last two are deviations from the spike, which failed closed only on an
-//!    `OSError` (`[inferred — audit]` 27-RESEARCH A8): launcher caps must not be
-//!    bypassable by breaking the transport or by a server-side internal error.
-//!    A server `deny` is relayed. Unreadable or non-object stdin ALSO prints the deny
-//!    JSON (SEC-01 `[inferred — audit]`): without a parsed payload the client cannot
-//!    tell a gate from any other hook, and "silent exit 0" would let a mangled
-//!    dispatch through. Non-gate hooks with a parsed payload exit `0` silently, and
-//!    the exit code is `0` in every case: the decision is the JSON.
-//! 5. **Phase 28 hand-off.** Phase 28's launcher seeds the PreToolUse `Agent|Task`
-//!    hook with `"onFailure": "block"`, so even a non-zero exit of this binary (a
-//!    crash this module could not prevent: a missing binary, a killed process)
-//!    cannot open the gate. This module closes the failures it can see; that
-//!    setting closes the ones it cannot (D-25, T-27-11).
-//!
-//! # Wire format
-//!
-//! Request: one JSON object and `\n`. Reply: one JSON object and `\n`.
-//! `{"op":"log","event":E,"args":{...}}` carries the spike's underscored argparse
-//! keys (`done_when`, `loop_mode`) with string values; `{"op":"show"}` and
-//! `{"op":"hook","payload":{...}}` are the other two verbs.
+//! The sandbox side of `driverctl log|show|hook`: one JSON request line and one reply line per unix
+//! socket connection; it writes no file (the launcher-side store is the single writer).
+//! Runs before tracing init, because a panic in a hook lets the dispatch through. Exit: `0` ok, `2`
+//! rejected or usage, `1` transport or unset `DRIVERCTL_SOCK`; `hook` is always `0`.
+//! The dispatch gate fails closed, and the launcher's `"onFailure": "block"` covers what this
+//! binary cannot.
 
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
@@ -51,21 +12,15 @@ use crate::cli_targets::err_line;
 use gsd_meta_manager::cli::{DriverctlAction, DriverctlLog};
 use serde_json::{json, Map, Value};
 
-/// How long a connect, a write or the wait for a reply may take, in total (the
-/// connect is bounded by [`connect_within`], WR-08).
-///
-/// Matches the spike client's `settimeout(15)`. It is a TOTAL deadline for the
-/// reply here rather than a per-`recv` timeout: a server trickling one byte every
-/// 14 s would otherwise hold the client (and a hook) open indefinitely (T-27-14).
+/// A total deadline, not per `recv`: a server trickling one byte every 14 s would otherwise hold a
+/// hook open indefinitely.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The largest reply the client reads. A reply is a status block or one error
-/// line; a megabyte is far beyond either and bounds a hostile or runaway server.
+/// Bounds a hostile or runaway server; a reply is a status block or one error line.
 #[cfg_attr(not(unix), allow(dead_code))]
 const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 
-/// Why a request did not produce a reply object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
     /// `DRIVERCTL_SOCK` is unset or empty.
@@ -101,16 +56,13 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-/// Write to stdout, ignoring failure. `print!` PANICS on a closed pipe, and a
-/// panic is rc 101 (see fact 2); a client that cannot print has nothing better
-/// to do than exit with the code it already computed.
+/// Not `print!`: it panics on a closed pipe, and rc 101 from a hook lets the dispatch through.
 fn out(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
 }
 
-/// Run one `driverctl` verb and return the process exit code.
 pub fn run(action: DriverctlAction) -> i32 {
     match action {
         DriverctlAction::Log(log) => log_main(&log),
@@ -128,14 +80,8 @@ pub fn run(action: DriverctlAction) -> i32 {
 /// The most of a Stop payload that is read (it carries the last assistant message).
 const MAX_STOP_PAYLOAD_BYTES: u64 = 1024 * 1024;
 
-/// `driverctl stop-guard --run-dir <rd>` (D-17): the Stop hook that keeps a
-/// driver alive while a dispatched worker is unreported.
-///
-/// Unlike the other verbs this one reads the run directory and writes under
-/// `CLAUDE_CONFIG_DIR` (the module docs of `driverctl::stop_guard` say why that
-/// is safe). **It returns 0 on every path**, a panic and an unreadable stdin
-/// included: a broken guard must never wedge the driver. It runs before tracing
-/// init like the rest of this module (fact 2).
+/// The Stop hook that keeps a driver alive while a dispatched worker is unreported. Returns 0 on
+/// every path: a broken guard must never wedge the driver.
 fn stop_guard_main(run_dir: Option<&std::path::Path>) -> i32 {
     use gsd_meta_manager::driverctl::stop_guard::{append_log, guard};
 
@@ -163,7 +109,7 @@ fn stop_guard_main(run_dir: Option<&std::path::Path>) -> i32 {
     0
 }
 
-/// `driverctl serve`: run the launcher-side server until a signal (D-03).
+/// Runs the launcher-side server until a signal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn serve_main(
     run_dir: std::path::PathBuf,
@@ -184,8 +130,7 @@ fn serve_main(
     }
 }
 
-/// `driverctl serve` needs an atomic directory-entry exchange and `flock`: Linux and
-/// macOS only; this stub is every other platform.
+/// `serve` needs an atomic directory-entry exchange and `flock`: Linux and macOS only.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn serve_main(
     _run_dir: std::path::PathBuf,
@@ -196,12 +141,8 @@ fn serve_main(
     1
 }
 
-/// `connect(2)` bounded by `limit` (WR-08).
-///
-/// `UnixStream::connect` has no timeout, and it blocks for good when the listener's
-/// backlog is full (a stopped or wedged server). The connect therefore runs on a
-/// helper thread and the caller waits with `recv_timeout`; on a timeout the helper
-/// is abandoned (the process exits right after, which ends it).
+/// `UnixStream::connect` has no timeout and blocks for good on a full backlog, so it runs on a
+/// helper thread that is abandoned after `limit`.
 #[cfg(unix)]
 fn connect_within(
     path: &std::ffi::OsStr,
@@ -228,7 +169,6 @@ fn connect_within(
     }
 }
 
-/// Send one request and return the reply object.
 #[cfg(unix)]
 fn request(req: &Value) -> Result<Value, ClientError> {
     use std::time::Instant;
@@ -247,8 +187,6 @@ fn request(req: &Value) -> Result<Value, ClientError> {
     send_and_read(&mut stream, &line, deadline)
 }
 
-/// Send one request line on a connected stream, then read the reply object, all
-/// under `deadline`.
 #[cfg(unix)]
 fn send_and_read(
     stream: &mut std::os::unix::net::UnixStream,
@@ -268,11 +206,8 @@ fn send_and_read(
         ))
         .map_err(|e| transport("set write timeout", e))?;
     if let Err(sent) = stream.write_all(line) {
-        // A server may answer without reading the request: the `busy` refusal
-        // (serve.rs `refuse_busy`) writes its reply and closes. A send that then
-        // fails because the peer is gone can still have that whole reply queued
-        // here, so relay it; the send failure stands only when there is none
-        // (quick 261023-v1s).
+        // A server may reply without reading the request (`refuse_busy`) and close; a failed send
+        // can still have that reply queued, so relay it.
         if matches!(
             sent.kind(),
             std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
@@ -286,8 +221,7 @@ fn send_and_read(
     read_reply(stream, deadline)
 }
 
-/// Read one reply line (until a newline or EOF, under `deadline` and a size cap)
-/// and parse it as a JSON object.
+/// Until a newline or EOF, under `deadline` and a size cap.
 #[cfg(unix)]
 fn read_reply(
     stream: &mut std::os::unix::net::UnixStream,
@@ -344,18 +278,17 @@ fn read_reply(
     }
 }
 
-/// No unix domain sockets: every request is a typed refusal (D-05's posture).
+/// No unix domain sockets: every request is a typed refusal.
 #[cfg(not(unix))]
 fn request(_req: &Value) -> Result<Value, ClientError> {
     Err(ClientError::UnsupportedPlatform)
 }
 
-/// Whether a reply carries `"ok": true`.
 fn reply_ok(reply: &Value) -> bool {
     reply.get("ok") == Some(&Value::Bool(true))
 }
 
-/// The `error` of a reply as text (a string as itself, anything else as JSON).
+/// A string as itself, anything else as JSON.
 fn reply_error(reply: &Value) -> String {
     match reply.get("error") {
         Some(Value::String(text)) => text.clone(),
@@ -364,8 +297,7 @@ fn reply_error(reply: &Value) -> String {
     }
 }
 
-/// The `args` object of a `log` request: every `Some` flag, keyed by its
-/// underscored field name.
+/// Every `Some` flag, keyed by its underscored field name.
 fn log_args(log: &DriverctlLog) -> Map<String, Value> {
     let fields: [(&str, &Option<String>); 17] = [
         ("item", &log.item),
@@ -396,13 +328,12 @@ fn log_args(log: &DriverctlLog) -> Map<String, Value> {
         .collect()
 }
 
-/// `driverctl log <event> [flags]`.
 fn log_main(log: &DriverctlLog) -> i32 {
     let mut args = log_args(log);
 
     if log.event == "report" {
-        // The worker's report arrives on stdin, verbatim. A terminal stdin means
-        // nobody piped it, and waiting on a keyboard in a headless run is a hang.
+        // A terminal stdin means nobody piped the report, and waiting on a keyboard in a headless
+        // run is a hang.
         if std::io::stdin().is_terminal() {
             err_line("driverctl: pipe the worker report on stdin");
             return 2;
@@ -421,8 +352,7 @@ fn log_main(log: &DriverctlLog) -> i32 {
     }
 
     if log.event == "start" && !args.contains_key("session") {
-        // The spike's `args.setdefault("session", os.environ.get(...))`: the key
-        // is present either way, null when the variable is absent.
+        // The key is present either way, null when the variable is absent.
         let session = std::env::var("CLAUDE_CODE_SESSION_ID")
             .map(Value::String)
             .unwrap_or(Value::Null);
@@ -446,8 +376,7 @@ fn log_main(log: &DriverctlLog) -> i32 {
     }
 }
 
-/// `driverctl show`: print the run's current status block, exactly as the server
-/// rendered it (no added newline: the block already ends with its own).
+/// Printed exactly as the server rendered it: the block ends with its own newline.
 fn show_main() -> i32 {
     match request(&json!({"op": "show"})) {
         Ok(reply) if reply_ok(&reply) => match reply.get("frontmatter").and_then(Value::as_str) {
@@ -471,10 +400,7 @@ fn show_main() -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------- hook
-
-/// The seven payload keys forwarded to the server, copied as-is (null when
-/// absent). Everything else in a Claude hook payload stays in the sandbox.
+/// Copied as-is (null when absent); everything else in a hook payload stays in the sandbox.
 pub const HOOK_FIELDS: [&str; 7] = [
     "hook_event_name",
     "session_id",
@@ -485,9 +411,7 @@ pub const HOOK_FIELDS: [&str; 7] = [
     "reason",
 ];
 
-/// The dispatch prompt is cut to this many CHARACTERS (not bytes) before it is
-/// forwarded, so a multi-byte prompt is never split mid-codepoint and the cap
-/// means the same thing as the spike's Python `[:4000]`.
+/// Characters, not bytes, so a multi-byte prompt is never split mid-codepoint.
 pub const HOOK_PROMPT_CHARS: usize = 4000;
 
 /// The deny decision Claude Code reads from a PreToolUse hook's stdout: one line.
@@ -500,7 +424,6 @@ fn deny_json(reason: &str) -> String {
     .to_string()
 }
 
-/// The payload forwarded to the server: the seven fields plus a cut prompt.
 fn hook_payload(p: &Map<String, Value>) -> Value {
     let mut payload = Map::new();
     for key in HOOK_FIELDS {
@@ -518,28 +441,10 @@ fn hook_payload(p: &Map<String, Value>) -> Value {
     Value::Object(payload)
 }
 
-/// `driverctl hook`: the PreToolUse / lifecycle hook entry point.
-///
-/// A port of spike 002's `hook_main` with ONE deviation, and it is the point of
-/// this function (D-25, `[inferred — audit]` 27-RESEARCH A8): the spike failed
-/// closed only on an `OSError`. Here the dispatch gate (a PreToolUse `Agent` or
-/// `Task` call with no `agent_id`, i.e. made by the top-level driver) is denied on
-/// EVERY failure to get an affirmative answer: an unreachable server, an unset
-/// `DRIVERCTL_SOCK` (the spike exited through `SystemExit`, which is not an
-/// `OSError`, so it failed open), and a server reply that is not `ok: true`. Any
-/// other hook (nested agents, PostToolUse, SessionStart, ...) stays silent when
-/// the server cannot be reached: denying those would brick the driver for a
-/// transport blip, and they gate nothing.
-///
-/// SEC-01 `[inferred — audit]`: stdin that cannot be read, or that is not a JSON
-/// object, is denied as well. The gate predicate needs the parsed payload, so with
-/// none the only fail-closed answer is the deny JSON (exit code still `0`: the
-/// channel Claude Code reads is stdout, and the `onFailure: block` hand-off does not
-/// cover an exit-0 hook). Claude Code always sends an object, so this costs nothing
-/// in a healthy run.
-///
-/// The exit code is always `0`: the decision travels as JSON on stdout, which is
-/// the channel Claude Code reads a `deny` from.
+/// The dispatch gate (PreToolUse `Agent`/`Task`, no `agent_id`) is denied on every failure to get
+/// an affirmative answer, unreadable or non-object stdin included. Other hooks stay silent, so a
+/// transport blip does not brick the driver.
+/// Exit is always `0`: Claude Code reads the decision from stdout.
 fn hook_main() -> i32 {
     let mut raw = Vec::new();
     if std::io::stdin().read_to_end(&mut raw).is_err() {
@@ -606,17 +511,10 @@ mod tests {
     fn wr08_connect_to_a_full_backlog_times_out_instead_of_blocking() {
         let td = tempfile::TempDir::new().unwrap();
         let sock = td.path().join("full.sock");
-        // Bound, listening, never accepting: the backlog fills and a further
-        // blocking connect(2) would wait forever.
+        // Listening, never accepting: once the backlog fills, a blocking connect(2) waits forever.
         let listener = UnixListener::bind(&sock).unwrap();
-        // The backlog is chosen HERE, not inherited. `bind` listens with the
-        // kernel's cap (`net.core.somaxconn`, 4096 on current kernels), and filling
-        // that takes one held client fd per queued connection, so the test needed
-        // `RLIMIT_NOFILE` above `somaxconn`: it failed with EMFILE under a default
-        // container's soft limit of 1024 while passing on a host with 524288, and
-        // would fail the other way on a host whose `somaxconn` outgrows the loop
-        // bound. Calling `listen` again with 1 shrinks the queue to two connections
-        // (Linux admits backlog + 1), whatever either limit is.
+        // Shrinks the backlog to two (Linux admits backlog + 1): filling the default `somaxconn`
+        // would depend on the host's `RLIMIT_NOFILE`.
         rustix::net::listen(&listener, 1).unwrap();
         let mut held = Vec::new();
         let mut timed_out = false;
@@ -638,11 +536,8 @@ mod tests {
         );
     }
 
-    /// Quick 261023-v1s: the server's `busy` refusal (serve.rs `refuse_busy`)
-    /// answers WITHOUT reading the request and closes, so the client's send can
-    /// fail with EPIPE although the answer is already queued for it. The answer
-    /// must be relayed; reporting "send request: Broken pipe" instead turned a
-    /// `busy` deny into an "unreachable" deny under load.
+    /// The `busy` refusal answers without reading, so the send can fail with EPIPE although the
+    /// reply is queued; it must be relayed.
     #[test]
     fn a_reply_queued_before_the_peer_closed_is_read_even_though_the_send_fails() {
         use std::io::Write as _;

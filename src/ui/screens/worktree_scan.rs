@@ -1,14 +1,7 @@
-//! What the phase lists say until a project's first worktree scan has answered.
-//!
-//! A phase that only a linked worktree holds is listed when a scan has found it. A scan
-//! answers project by project, and takes one that was opened without an answer right after
-//! the project it is at ([`AppContext::scan_next`]). Until the first answer, the Phases
-//! and the Roadmap list draw one dim line below their entries ([`AppContext::scan_line`]).
-//!
-//! "No agent view" does not mean "not scanned", because a project with nothing to show
-//! has none. So [`AgentsScans`] keeps the projects that had an answer in a set of its own.
-//!
-//! The line holds fixed words only, never a name from a project.
+//! What the phase lists say until a project's first worktree scan answers: one dim line of fixed
+//! words, never a name from a project.
+//! A project with nothing to show has no agent view, so [`AgentsScans`] records the answered ones
+//! separately.
 
 use super::settle_pending::spinner;
 use super::AppContext;
@@ -20,30 +13,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// The running agents scan, the projects a scan has answered for, and the answers that came
-/// before their project's state.
-///
-/// At most one scan runs: while [`Self::is_running`] says so none is started, so a slow
-/// scan (a cold page cache, a fleet of worktrees) cannot stack up behind itself. It begins
-/// **with** the start of its thread (`App::start_agents_scan`) and ends with
-/// `Action::AgentsScanEnded`, which the thread always sends, also after a panic, so a scan
-/// cannot stay running. The end marks no project as answered: each one does that with a
-/// result of its own.
+/// At most one scan runs, so a slow one cannot stack up. `Action::AgentsScanEnded` is always sent,
+/// also after a panic; it marks no project answered.
 #[derive(Debug, Default)]
 pub struct AgentsScans {
     running: Option<RunningScan>,
     /// Aliases whose first result is in, also when it was empty.
     answered: HashSet<String>,
-    /// The newest answer for each alias whose state is not loaded yet. An agent view needs
-    /// the state for its waves and workstreams, so it is derived again from this answer when
-    /// the state arrives, and does not wait for the next scan.
+    /// Answers for aliases whose state is not loaded: an agent view needs the state, so it is
+    /// derived again when that arrives.
     early: HashMap<String, ProjectAgents>,
 }
 
 #[derive(Debug)]
 struct RunningScan {
-    /// The projects the scan covers, with the paths they had when it started. The
-    /// cursor's indexes point into this list.
+    /// With the paths they had when the scan started; the cursor's indexes point into this list.
     projects: Vec<(String, PathBuf)>,
     /// Shared with the scan's thread.
     cursor: Arc<ScanCursor>,
@@ -54,12 +38,10 @@ impl AgentsScans {
         self.running.is_some()
     }
 
-    /// A scan of `projects` was started, which shares `cursor`.
     pub(crate) fn begin(&mut self, projects: Vec<(String, PathBuf)>, cursor: Arc<ScanCursor>) {
         self.running = Some(RunningScan { projects, cursor });
     }
 
-    /// The running scan has ended.
     pub(crate) fn finish(&mut self) {
         self.running = None;
     }
@@ -73,12 +55,10 @@ impl AgentsScans {
         self.answered.contains(alias)
     }
 
-    /// Keep `agents`, the newest answer for `alias`, until its state arrives.
     pub(crate) fn keep_early(&mut self, alias: &str, agents: ProjectAgents) {
         self.early.insert(alias.to_owned(), agents);
     }
 
-    /// The answer kept for `alias`, whose state is there now.
     pub(crate) fn take_early(&mut self, alias: &str) -> Option<ProjectAgents> {
         self.early.remove(alias)
     }
@@ -142,9 +122,8 @@ impl AppContext {
         })
     }
 
-    /// The running scan's cursor and the index of `alias` in that scan. `None` when no scan
-    /// runs or the running one does not cover the project: a scan of a folder the alias had
-    /// before is not one of this project.
+    /// `None` also when the running scan doesn't cover it: a scan of the alias's earlier folder is
+    /// not one of this project.
     fn place_in_scan(&self, alias: &str) -> Option<(&ScanCursor, usize)> {
         let path = &self.config.projects.get(alias)?.path;
         let scan = self.agents_scans.running.as_ref()?;

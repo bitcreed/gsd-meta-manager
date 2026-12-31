@@ -45,23 +45,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    // The positional launch target (quick 260930-vvk, D-01). Not an
-    // argv-to-identity declaration: it is a raw membership lookup against the
-    // registry that creates nothing (the same class as `Remove`'s D-17-3), and
-    // it is echoed back only through `text::render_for_terminal` inside
-    // `launch_target::LaunchTargetError`'s `Display`.
-    //
-    // **Why `#[command(args_conflicts_with_subcommands = true)]` is NOT on
-    // `Cli`.** It was the operator's named mechanism, and it breaks the very
-    // "subcommands keep priority" rule it was meant to enforce. clap_builder
-    // 4.6.7 sets `valid_arg_found` for ANY long flag, the global `--config`
-    // included (parser.rs:821), and once that is set `possible_subcommand`
-    // stops matching subcommand names (parser.rs:592). With the attribute,
-    // `--config X list` parses as target "list" and `--config X add p` is an
-    // error — and a leading `--config X` before a subcommand is exactly how
-    // the binary re-enters itself, so that would break invisibly. clap's
-    // default already gives subcommands priority; the one gap (`<target> list`) is closed by `Cli::try_parse_checked_from`'s
-    // post-parse conflict check instead.
+    // A raw registry lookup that creates nothing. Deliberately no `args_conflicts_with_subcommands
+    // = true`: in clap_builder 4.6.7 a long flag such as `--config` then stops subcommand matching.
+    // `Cli::try_parse_checked_from` checks instead.
     /// Alias or path of a registered project to open directly
     ///
     /// An alias that shares its name with a subcommand (e.g. `list`) must be
@@ -74,11 +60,8 @@ pub struct Cli {
     pub skill: bool,
 }
 
-// The post-parse conflict check below is what replaces
-// `args_conflicts_with_subcommands = true` (see the comment on `Cli::target`).
-// clap's default already gives subcommands priority over the positional; the
-// only combination it accepts that the attribute would have refused is
-// `<target> <subcommand>`, and that is refused here as a usage error instead.
+// Refuses `<target> <subcommand>` as a usage error, instead of `args_conflicts_with_subcommands =
+// true` (see `Cli::target`).
 impl Cli {
     /// Parse `argv`, refusing a launch target combined with a subcommand.
     pub fn try_parse_checked_from<I, T>(argv: I) -> Result<Self, clap::Error>
@@ -128,68 +111,34 @@ pub enum Commands {
     },
     /// List all registered projects
     List,
-    // The envelope's evidence-gate scan (Phase 31 kept only `envelope scan`).
-    //
-    // **`hide = true` alone is the right treatment here, and
-    // `#[cfg(debug_assertions)]` would be wrong.** A subcommand that exists only
-    // in a debug build is an entry point that exits 2 with "unrecognized
-    // subcommand" in every shipped configuration; hiding it only keeps `--help`
-    // honest about what a user is meant to type.
+    // Hidden, not `#[cfg(debug_assertions)]`: that would make it an "unrecognized subcommand" in
+    // shipped builds.
     /// Internal: scan a tree for credential shapes (the acceptance scripts' evidence gate)
     #[command(hide = true)]
     Envelope {
         #[command(subcommand)]
         action: EnvelopeAction,
     },
-    // The sandbox-side half of the driver's control channel (Phase 27, D-01,
-    // D-02). The driver's unchanged prompt calls `driverctl log|show` and the
-    // Claude hooks call `driverctl hook`, so the binary re-enters itself.
-    //
-    // **Hidden, because users never type it** (D-02): `hide = true` removes the
-    // entry from `--help` and from nothing else, the general rule the
-    // `Commands::Envelope` block above states at length.
-    //
-    // **Deliberately NOT `#[cfg]`-gated.** The sandboxed driver and the hook
-    // settings reach this through the released binary on every platform, and a
-    // refusal must be a typed error from the handler, not "unknown subcommand"
-    // from the parser. One build, one version (Phase 17 D-01).
-    //
-    // `serve` (27-06) is the launcher-side server; the sandbox never runs it.
+    // The sandboxed driver and Claude hooks re-enter the binary here. Hidden, and deliberately not
+    // `#[cfg]`-gated, so a refusal is a typed error, not "unknown subcommand". The sandbox never
+    // runs `serve`.
     /// Internal: the driver's control channel (log events, show status, hook gate)
     #[command(hide = true)]
     Driverctl {
         #[command(subcommand)]
         action: DriverctlAction,
     },
-    // The sandbox-side half of a one-off run (quick 261103-f5y, C-12): the agent
-    // calls `taskctl report` once it is finished, and the shim in the run's config
-    // dir pins the report directory.
-    //
-    // **Hidden, because users never type it**, for the reason `Driverctl` is, and
-    // **deliberately NOT `#[cfg]`-gated** for the same reason: a refusal is a typed
-    // error from the handler, never "unknown subcommand". `main` dispatches it
-    // before `init_tracing`: it runs inside the sandbox and creates no log file.
+    // Called by the one-off agent in the sandbox. Hidden and not `#[cfg]`-gated, as `Driverctl`;
+    // `main` dispatches it before `init_tracing`, so it creates no log file.
     /// Internal: the one-off agent's strict report CLI
     #[command(hide = true)]
     Taskctl {
         #[command(subcommand)]
         action: TaskctlAction,
     },
-    // The sandbox's one way out (Phase 28.1, D-08). bwrap runs this as its
-    // command inside the network-isolated profile: it binds `127.0.0.1:<port>`,
-    // relays every connection to the bound-in egress socket, runs the driver
-    // after `--` as its child and hands the child's exit code back to bwrap.
-    //
-    // **Hidden, because users never type it**: the launcher builds the bwrap
-    // argv that names it, the general rule the `Commands::Envelope` block above
-    // states at length.
-    //
-    // **Deliberately NOT `#[cfg]`-gated**, for the reason `Driverctl` is not: the
-    // sandbox re-enters the released binary, so a platform without the launcher
-    // gets a typed refusal from the handler, not "unknown subcommand".
-    //
-    // `main` dispatches it before `init_tracing`: it creates no file and writes
-    // nothing to stdout (claude's stream-json shares it).
+    // bwrap runs this in the network-isolated profile to relay `127.0.0.1:<port>` to the egress
+    // socket and run the driver. Hidden, not `#[cfg]`-gated. It creates no file and writes nothing
+    // to stdout (claude's stream-json shares it).
     /// Internal: the in-sandbox TCP-to-unix-socket bridge that runs the driver
     #[command(hide = true)]
     Bridge {
@@ -203,27 +152,21 @@ pub enum Commands {
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<OsString>,
     },
-    // The launcher half of the autonomous driver (Phase 28, D-01): the host-side
-    // owner of the run lock, the embedded store, the per-run Claude config, auth
-    // and the sandbox. Unlike `driverctl`, users type this one, so it is NOT
-    // hidden. It is not `#[cfg]`-gated either: on a platform without the launcher
-    // the handler returns a typed `UnsupportedPlatform`, not "unknown subcommand".
+    // Users type this one, so it is not hidden; not `#[cfg]`-gated: other platforms get a typed
+    // `UnsupportedPlatform`.
     /// Launch and control sandboxed driver runs
     Driver {
         #[command(subcommand)]
         action: DriverAction,
     },
-    // One-off sandboxed task dispatch (quick 261103-f5y): the host verbs. Users type
-    // these, so they are NOT hidden (I-12); not `#[cfg]`-gated either: off Linux and
-    // macOS the handler returns a typed refusal. Not flag-gated: the experimental flag
-    // is a discovery gate for the TUI, as it is for `driver`.
+    // Not hidden and not `#[cfg]`-gated (a typed refusal off Linux and macOS); not flag-gated,
+    // since the experimental flag only gates discovery in the TUI.
     /// Run one sandboxed /gsd-quick or /gsd-fast session on a project, and land its work
     Task {
         #[command(subcommand)]
         action: TaskAction,
     },
-    // One GSD config value for many projects. The projects are named `projects`, not
-    // `alias`, for the `tests/spawn_seam_guard.rs` reason given at `Status`.
+    // Named `projects`, not `alias`, because of `tests/spawn_seam_guard.rs`.
     /// Set or unset one GSD setting in every registered project, or the named ones
     ///
     /// `gsd-tools config-set` changes each project's .planning/config.json. Nothing is
@@ -232,14 +175,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    // The read-only half of the master prompt's "what next" citation (Phase 29,
-    // D-20, D-21). The Phase 20 router answers from the state reader and nothing
-    // else, so the hint needs no registry write, no lock, no journal and no log
-    // file; `main` therefore dispatches it before `init_tracing`, like
-    // `driverctl`, and the sandbox shim exposes exactly this verb.
-    //
-    // `--json` is required (not defaulted) so the output contract is chosen
-    // explicitly and a future human-readable form has room to exist.
+    // Read-only, so `main` dispatches it before `init_tracing`; the sandbox shim exposes exactly
+    // this verb. `--json` is required, leaving room for a human-readable form.
     /// Advisory next GSD command from the Phase 20 router (read-only)
     Next {
         /// Alias of a registered project, or a path to a directory containing .planning/
@@ -251,14 +188,9 @@ pub enum Commands {
         #[arg(long, required = true)]
         json: bool,
     },
-    // The query half for scripts and agents (quick 261110-qap). Read-only like
-    // `next`: it needs no registry write, no lock, no journal and no log file, so
-    // `main` dispatches it before `init_tracing`. The positional is NOT named
-    // `alias`: `tests/spawn_seam_guard.rs` counts argv fields that read exactly
-    // `alias: String,`.
-    //
-    // `--json` is required (not defaulted) so a human-readable form can be added
-    // later without a breaking change (D10).
+    // Read-only, dispatched before `init_tracing`. Not named `alias`: `tests/spawn_seam_guard.rs`
+    // counts argv fields reading exactly `alias: String,`. `--json` is required so a human-readable
+    // form can be added later.
     /// Status of every registered project, or the named ones, as one JSON document (read-only)
     Status {
         /// Aliases of registered projects, or paths to directories containing .planning/
@@ -268,10 +200,8 @@ pub enum Commands {
         #[arg(long, required = true)]
         json: bool,
     },
-    // The owner's open items across projects (Phase 34, D-18). Read-only like
-    // `status`: no registry write, no lock, no journal and no log file, so `main`
-    // dispatches it before `init_tracing`. The positional is `projects`, not
-    // `alias`, for the same `tests/spawn_seam_guard.rs` reason as `Status`.
+    // Read-only, dispatched before `init_tracing`. `projects`, not `alias`, for the same
+    // `tests/spawn_seam_guard.rs` reason as `Status`.
     /// What waits on you across every registered project or the named ones: a short digest by default (read-only)
     Inbox {
         /// Aliases of registered projects, or paths to directories containing .planning/
@@ -532,8 +462,8 @@ pub enum DriverctlAction {
     /// Claude hook entry point: read one hook payload on stdin
     Hook,
     /// Stop hook entry point: keep the driver alive while a dispatch is unreported
-    // Hidden: only the seeded settings.json calls it (D-17), with the run dir it
-    // was built for. It always exits 0.
+    // Hidden: only the seeded settings.json calls it, with the run dir it was built for. It always
+    // exits 0.
     #[command(hide = true)]
     StopGuard {
         /// The run directory whose LOG.md is read
@@ -556,12 +486,8 @@ pub enum DriverctlAction {
     },
 }
 
-// The 17 flags below are spike 002's argparse surface verbatim, and every value
-// stays a string. The client validates nothing a server would not: the one
-// parser that judges a value is the store (D-01), so adding a `value_parser`
-// here would be a second judge of the same property. The wire keys are the
-// underscored field names (`done_when`, `loop_mode`); clap derives the dashed
-// long flags (`--done-when`, `--loop-mode`) from the same names.
+// Values stay strings: only the store judges them, so no `value_parser` here. Wire keys are the
+// underscored field names.
 /// Arguments of `driverctl log <event>`
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriverctlLog {
@@ -888,14 +814,8 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    // Is this rendered help line the SUBCOMMAND ENTRY for `name`?
-    //
-    // The entry shape is matched rather than a bare `contains`, which would also
-    // fire on the word appearing inside an unrelated description. Both the
-    // positive control and the absence assertion call this one predicate, so the
-    // control certifies the same code path the assertion runs — two matchers
-    // could disagree and the control would then prove nothing about the
-    // assertion.
+    // Matches the entry shape, not a bare `contains`, which a word in another description would
+    // satisfy; control and assertion share it.
     fn is_subcommand_entry(line: &str, name: &str) -> bool {
         let trimmed = line.trim();
         match trimmed.strip_prefix(name) {
@@ -903,8 +823,6 @@ mod tests {
             None => false,
         }
     }
-
-    // ── The positional project target (quick 260930-vvk) ───────────────
 
     fn checked(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_checked_from(std::iter::once("gsd-meta-manager").chain(args.iter().copied()))
@@ -990,8 +908,6 @@ mod tests {
         );
     }
 
-    // ── The hidden in-sandbox `bridge` (Phase 28.1, D-08) ────────────────
-
     #[test]
     fn bridge_takes_a_port_a_socket_and_the_driver_command_after_the_separator() {
         let cli = checked(&[
@@ -1028,8 +944,6 @@ mod tests {
     fn bridge_without_a_driver_command_is_a_usage_error() {
         assert!(checked(&["bridge", "--port", "1", "--sock", "/s"]).is_err());
     }
-
-    // ── The hidden `driverctl` client (Phase 27, D-01, D-02) ─────────────
 
     fn driverctl(args: &[&str]) -> Result<DriverctlAction, clap::Error> {
         let argv: Vec<&str> = ["driverctl"].iter().chain(args.iter()).copied().collect();
@@ -1161,8 +1075,6 @@ mod tests {
         );
     }
 
-    // ── The read-only `next` hint (Phase 29, D-20) ───────────────────────
-
     #[test]
     fn next_parses_a_project_target_phase_and_json() {
         let cli = checked(&["next", "p", "--target-phase", "3", "--json"]).expect("parses");
@@ -1201,8 +1113,6 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         assert_eq!(err.exit_code(), 2, "argparse parity: usage errors exit 2");
     }
-
-    // ── The read-only `status` query (quick 261110-qap) ──────────────────
 
     #[test]
     fn skill_alone_parses_with_the_flag_set() {
@@ -1392,8 +1302,7 @@ mod tests {
 
     #[test]
     fn the_default_gap_cap_is_two() {
-        // D-14: the shipped launcher cap L. The DIRECTION lint warns against it, so
-        // a change here must change that rule too.
+        // The shipped launcher cap L. The DIRECTION lint warns against it, so change that rule too.
         let DriverAction::Launch(args) = driver_action(&["launch", "p", "r1"]).expect("parses")
         else {
             panic!("not a launch");

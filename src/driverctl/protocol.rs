@@ -1,32 +1,5 @@
-//! The driverctl wire protocol: request and response types and the pure
-//! validation that runs before the store touches anything (D-01, D-04).
-//!
-//! The grammar is spike 002's, byte for byte on the wire:
-//!
-//! * a request is one JSON object `{"op": "log" | "hook" | "show", ...}`;
-//! * `log` carries `event` and an `args` object keyed by the underscored argparse
-//!   dests (`done_when`, `loop_mode`, ...), every value a string or `null`;
-//! * a reply is `{"ok": true}`, `{"ok": true, "deny": reason}`,
-//!   `{"ok": true, "frontmatter": text}` or `{"ok": false, "error": message}`.
-//!
-//! Everything here is pure and platform independent: [`parse_request`],
-//! [`validate_log`] and [`validate_hook`] only look at their arguments, so a
-//! rejection can be proven without a run directory. The store validates a whole
-//! request first and applies it afterwards, which is why a refused request writes
-//! nothing (D-04).
-//!
-//! # Tightenings over the spike `[inferred - audit]`
-//!
-//! None of these affects an invocation the MASTER-PROMPT makes (27-RESEARCH,
-//! "Tightenings"): `RUN` is not an item on item-level events; `rule` is checked
-//! whenever it is given; `phase`, `loop-mode` and `session` go through
-//! [`one_line`]; a report body may not carry a control character other than tab;
-//! unknown argument keys and non-string argument values are refused instead of
-//! ignored or coerced.
-//!
-//! There is deliberately **no** op, event or argument here that can set a run
-//! status of `crashed` or `stalled`, or write a counter: those are launcher-side
-//! methods on the store (D-06, D-17), unreachable from the sandboxed driver.
+//! Wire protocol (spike 002's grammar, tightened) and pure validation, so a refused request writes
+//! nothing. No op can set `crashed` or `stalled` or write a counter: the sandboxed driver must not.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -35,8 +8,7 @@ use serde_json::Value;
 use super::log::one_line;
 use crate::state_reader::driver_frontmatter::{ItemState, RunStatus};
 
-/// The longest request the store will parse (the 27-06 server enforces it on the
-/// socket too, before it has read the whole line).
+/// The longest request parsed; the server enforces it before reading the whole line.
 pub const MAX_REQUEST_BYTES: usize = 1 << 20;
 
 /// A `report` keeps this many body lines; the rest are dropped and flagged.
@@ -96,17 +68,9 @@ impl From<String> for Invalid {
     }
 }
 
-// ---------------------------------------------------------------- wire types
-
-/// The `args` of a `log` request: the 17 argparse dests plus the report `body`.
-///
-/// Every value is `Option<String>`: the spike client sent strings only, so a JSON
-/// number, bool or array is refused at the parse. An unknown key is refused too,
-/// by [`strict_object_or_null`] against [`LOG_ARG_KEYS`] and not by serde's
-/// `deny_unknown_fields`: the repository-wide guard
-/// `spawn_seam_guard::no_executable_line_in_src_opts_into_strict_unknown_field_rejection`
-/// (D-30) forbids that attribute anywhere under `src/`, and an explicit key list
-/// gives the same refusal without carving an exception into the guard.
+/// Strings only; unknown keys are refused by [`strict_object_or_null`], not `deny_unknown_fields`,
+/// which `spawn_seam_guard::no_executable_line_in_src_opts_into_strict_unknown_field_rejection`
+/// forbids under `src/`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LogArgs {
@@ -131,10 +95,8 @@ pub struct LogArgs {
     pub body: Option<String>,
 }
 
-/// The fields the spike's hook client forwards from a Claude Code hook payload:
-/// seven scalars plus the (truncated) dispatch prompt. Any other key is refused
-/// ([`HOOK_PAYLOAD_KEYS`]); the real payload's remaining fields are dropped by the
-/// hook client before they reach the socket.
+/// Seven scalars plus the truncated dispatch prompt; any other key is refused
+/// ([`HOOK_PAYLOAD_KEYS`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HookPayload {
@@ -149,9 +111,8 @@ pub struct HookPayload {
 }
 
 impl HookPayload {
-    /// Whether this payload is a driver-level dispatch the Gate must decide:
-    /// `PreToolUse` of the `Agent` or `Task` tool with **no** `agent_id`. A payload
-    /// with an `agent_id` comes from inside a subagent and is never counted (D-10).
+    /// `PreToolUse` of `Agent` or `Task` without `agent_id`; a dispatch from inside a subagent is
+    /// never counted.
     pub fn is_gate(&self) -> bool {
         self.hook_event_name.as_deref() == Some("PreToolUse")
             && matches!(self.tool_name.as_deref(), Some("Agent" | "Task"))
@@ -159,7 +120,6 @@ impl HookPayload {
     }
 }
 
-/// The keys `args` may carry: the argparse dests plus the report `body`.
 pub const LOG_ARG_KEYS: &[&str] = &[
     "item",
     "step",
@@ -181,7 +141,6 @@ pub const LOG_ARG_KEYS: &[&str] = &[
     "body",
 ];
 
-/// The keys a hook `payload` may carry.
 pub const HOOK_PAYLOAD_KEYS: &[&str] = &[
     "hook_event_name",
     "session_id",
@@ -193,9 +152,8 @@ pub const HOOK_PAYLOAD_KEYS: &[&str] = &[
     "prompt",
 ];
 
-/// `null` or an object whose keys are all in `allowed`, else an error; `null` is
-/// the type's default (the spike's `r.get("args") or {}`). A bare array would
-/// otherwise deserialize as a tuple struct, which this protocol does not allow.
+/// `null` is the type's default. A bare array, which would deserialize as a tuple struct, is
+/// refused.
 fn strict_object_or_null<'de, D, T>(deserializer: D, allowed: &[&str]) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -228,12 +186,8 @@ fn hook_payload_or_null<'de, D: Deserializer<'de>>(
     strict_object_or_null(deserializer, HOOK_PAYLOAD_KEYS)
 }
 
-/// One request. An unknown `op` is a serde error, so it is refused like any other
-/// malformed request.
-///
-/// A request is parsed, handled and dropped on the same call, so the size gap
-/// between `Log` and `Show` costs nothing; boxing `LogArgs` would only make the
-/// public variant shape harder to match on.
+/// `LogArgs` is deliberately not boxed: a request is dropped on the same call, and boxing would
+/// complicate the public variant.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 #[allow(clippy::large_enum_variant)]
@@ -316,12 +270,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, Invalid> {
     serde_json::from_slice(trimmed).map_err(|e| Invalid(format!("malformed request: {e}")))
 }
 
-// ---------------------------------------------------------------- validation
-
-/// A `log` request that passed every check, with typed fields.
-///
-/// Holding one means the store can apply it without a further failure path of
-/// its own (apart from I/O).
+/// Passed every check: applying it can fail only on I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatedEvent {
     Start {
@@ -392,8 +341,7 @@ fn one_of(name: &str, value: Option<&String>, allowed: &[&str]) -> Result<String
     }
 }
 
-/// An item id that is in DIRECTION.md. `RUN` is the run-level pseudo item and is
-/// not valid on an item-level event (the A7 tightening).
+/// An item id that is in DIRECTION.md. The `RUN` pseudo item is not valid on an item-level event.
 fn known_item(item: Option<&String>, items: &[String]) -> Result<String, Invalid> {
     match item {
         None => Err(Invalid("--item is required".to_owned())),
@@ -405,7 +353,7 @@ fn known_item(item: Option<&String>, items: &[String]) -> Result<String, Invalid
     }
 }
 
-/// An integer argument; absent counts as 0 (the spike's `int(a.get(k, 0))`).
+/// Absent counts as 0, as in the spike.
 fn integer(name: &str, value: Option<&String>) -> Result<i64, Invalid> {
     match value {
         None => Ok(0),
@@ -453,10 +401,7 @@ fn report_body(body: Option<&String>) -> Result<(Vec<String>, bool, Option<i64>)
     Ok((lines, truncated, findings))
 }
 
-/// Validate the whole `log` request against the current DIRECTION item ids.
-///
-/// Pure: the caller applies the returned event only after this returns `Ok`.
-/// A port of the spike's `op_log` checks with the module's tightenings.
+/// Pure: the caller applies the event only on `Ok`.
 pub fn validate_log(
     event: &str,
     args: &LogArgs,
@@ -579,11 +524,8 @@ pub fn validate_log(
     }
 }
 
-/// Validate a hook payload. Only the values that reach a LOG header are checked:
-/// `session_id` and `source` on `SessionStart`, `session_id` and `reason` on
-/// `SessionEnd`. Gate and heartbeat payloads write no payload-derived text, so
-/// they are never refused here (a refused gate payload would let a dispatch
-/// through uncounted).
+/// Only values that reach a LOG header are checked. A gate payload is never refused: that would let
+/// a dispatch through uncounted.
 pub fn validate_hook(payload: &HookPayload) -> Result<(), Invalid> {
     match payload.hook_event_name.as_deref() {
         Some("SessionStart") => {
@@ -643,7 +585,7 @@ mod tests {
             "--mode must be interactive|headless"
         );
         rejected("start", &[]);
-        // The A7 tightening: loop-mode and session reach a LOG header.
+        // `loop-mode` and `session` reach a LOG header.
         rejected("start", &[("mode", "headless"), ("loop_mode", "a|b")]);
         rejected("start", &[("mode", "headless"), ("session", "a\nb")]);
         // A blank optional value is absent, not an error.
@@ -874,7 +816,7 @@ mod tests {
                 ("outcome", "x"),
             ],
         );
-        // The tightening: a rule that is given is checked even when not parked.
+        // A rule that is given is checked even when not parked.
         rejected(
             "status",
             &[("item", "I-01"), ("state", "running"), ("rule", "bogus")],

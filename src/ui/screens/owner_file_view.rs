@@ -1,14 +1,6 @@
-//! The read-only file viewer behind `o` (37-05, D-08).
-//!
-//! `o` on an inbox row or an Owner block row shows the group's source file inside
-//! the app, from the top. Enter on a check or a `file PATH` line opens it at a
-//! line instead (quick 261118-u4e, [`OwnerFileViewScreen::at_line`]): the target
-//! line carries a gutter marker and REVERSED+BOLD, and sits two rows below the
-//! top. It never starts `$EDITOR` or any other program (T-37-16): this screen
-//! hands no file to an editor and nothing is spawned. The file is read
-//! once, on the key press, by [`super::owner_actions::read_owner_file`] (contained
-//! to the project's `.planning/`, at most 1 MiB); this screen only holds the
-//! lines computed at push time, so `render` does no I/O (OWN-12).
+//! The read-only file viewer behind `o` and Enter. Never starts `$EDITOR` or any program. The file
+//! is read once on the key press (contained to `.planning/`, at most 1 MiB), so `render` does no
+//! I/O.
 
 use super::detail::{clamp_scroll, shown, ViewportMetrics};
 use super::owner_block::cells;
@@ -21,17 +13,14 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 use std::cell::Cell;
 
-/// The title: the alias and the project-relative path, both escaped.
 fn title_for(alias: &str, path: &str) -> String {
     format!(" {} \u{b7} {} ", shown(alias), shown(path))
 }
 
-/// The most lines the viewer holds: the scroll offset and `Paragraph::scroll` are
-/// `u16`, so a line past this could never be reached (WR-06).
+/// `Paragraph::scroll` is `u16`: a line past this could never be reached.
 const MAX_LINES: usize = u16::MAX as usize;
 
-/// The key hint for a footer `width` cells wide that also holds `position_w`
-/// cells of scroll position: the longest hint that fits.
+/// The longest hint that fits beside `position_w` cells of scroll position.
 fn footer_keys(width: usize, position_w: usize) -> String {
     let room = width.saturating_sub(position_w + 2);
     for hint in [
@@ -47,11 +36,8 @@ fn footer_keys(width: usize, position_w: usize) -> String {
     String::new()
 }
 
-/// `line` cut into rows of at most `width` cells, each span's style kept. A row
-/// ends where a word ends exactly at the edge, else at the last space after a word
-/// in the row, else at the cell boundary: indentation is no place to break, so an
-/// indented long token starts on the row of its indentation. The space a row ends
-/// at is dropped. An empty line stays one empty row.
+/// Breaks at word ends; an indented long token stays on its indentation's row; the space a row ends
+/// at is dropped.
 pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let chars: Vec<(char, Style)> = line
@@ -132,12 +118,9 @@ pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>
 /// The rows between the top of the viewer and a freshly opened target line.
 const TARGET_ROWS_FROM_TOP: usize = 2;
 
-/// Cells the target gutter takes: the marker and a space.
 const GUTTER_CELLS: u16 = 2;
 
-/// `row` with the target gutter in front: the marker and a space on the target's
-/// first row, two blanks elsewhere. The target's rows are REVERSED+BOLD, never
-/// color alone. The marker is a registry glyph, never file text (T-u4e-04).
+/// REVERSED+BOLD, never color alone. The marker is a registry glyph, never file text.
 fn with_gutter(row: Line<'static>, is_target: bool, first: bool) -> Line<'static> {
     let mark = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
     let gutter = if is_target && first {
@@ -157,24 +140,21 @@ fn with_gutter(row: Line<'static>, is_target: bool, first: bool) -> Line<'static
 
 pub struct OwnerFileViewScreen {
     title: String,
-    /// The file as lines, escaped once at push time.
+    /// Escaped once at push time.
     lines: Vec<Line<'static>>,
     /// The last line is the "more lines not shown" notice, not file text.
     notice: bool,
-    /// Written by `render` (the opening jump depends on the wrapped width) and by
-    /// the keys, so a `Cell`.
+    /// A `Cell`: `render` writes it too, since the opening jump depends on the wrapped width.
     scroll_offset: Cell<u16>,
     /// The line [`at_line`](Self::at_line) marks, an index into `lines`.
     target: Option<usize>,
-    /// The first `render` still has to scroll to the target.
     jump_pending: Cell<bool>,
     /// Written by `render`, read by the key handler (the help.rs idiom).
     viewport: Cell<ViewportMetrics>,
 }
 
 impl OwnerFileViewScreen {
-    /// A viewer over `text`: markdown files through the Docs renderer, anything
-    /// else (`HANDOFF.json`) as one escaped line per text line.
+    /// Markdown through the Docs renderer, anything else (`HANDOFF.json`) as escaped lines.
     pub fn new(alias: &str, path: &str, text: &str) -> Self {
         let mut lines = if path.to_ascii_lowercase().ends_with(".md") {
             crate::archive::render_markdown_lines(text)
@@ -204,10 +184,7 @@ impl OwnerFileViewScreen {
         }
     }
 
-    /// Open at `line` (a zero-based index into the file's `str::lines`): the line
-    /// gets a gutter marker plus REVERSED+BOLD, and the first render scrolls it to
-    /// two rows below the top. A line past the end, or the truncation notice, is
-    /// dropped: the viewer then opens exactly as [`new`](Self::new) does.
+    /// `line` indexes `str::lines`. A line past the end, or the truncation notice, is ignored.
     pub fn at_line(mut self, line: Option<usize>) -> Self {
         let held = self.lines.len() - usize::from(self.notice);
         self.target = line.filter(|at| *at < held);
@@ -234,7 +211,7 @@ impl OwnerFileViewScreen {
         self.viewport.get().visible_height.saturating_sub(1).max(1)
     }
 
-    /// Down: add, then clamp. Up: clamp, then subtract (UIFIX-04, as help.rs).
+    /// Down: add, then clamp. Up: clamp, then subtract.
     fn down(&mut self, by: u16) {
         let vp = self.viewport.get();
         self.scroll_offset.set(clamp_scroll(
@@ -314,9 +291,7 @@ impl Screen for OwnerFileViewScreen {
         // frame has a row to spare for it.
         let footer = inner.height >= 3;
         let body_h = inner.height.saturating_sub(u16::from(footer));
-        // Long lines wrap at the inner width instead of being cut by the border.
-        // With a target every line gets a gutter, so the wrap is two cells
-        // narrower.
+        // With a target every line gets a gutter, so the wrap is two cells narrower.
         let gutter = if self.target.is_some() {
             GUTTER_CELLS
         } else {
@@ -429,7 +404,6 @@ mod tests {
         assert!(out.contains("[Esc]back  [j/k]scroll"), "{out}");
         assert!(out.contains("1-11 of "), "{out}");
         assert!(!out.contains('\u{2026}'), "nothing is cut: {out}");
-        // The tail of the long line is on screen, wrapped, not lost at the border.
         assert!(out.contains("tail-marker"), "{out}");
         let rows: Vec<&str> = out.lines().collect();
         for row in &rows[1..rows.len() - 1] {
@@ -438,7 +412,6 @@ mod tests {
                 "{row:?}"
             );
         }
-        // At 100 columns the same file wraps less and the total changes.
         let wide = draw(&screen, &ctx, 100, 14);
         assert!(wide.contains("[PgUp/PgDn]page"), "{wide}");
         assert!(wide.contains("tail-marker"), "{wide}");
@@ -550,7 +523,6 @@ mod tests {
         ));
     }
 
-    /// WR-06: a file with more lines than a `u16` scroll can reach says so.
     #[test]
     fn a_file_past_the_scroll_range_ends_with_a_notice() {
         let ctx = ctx_with_aliases(&["alder-api"]);
@@ -566,13 +538,10 @@ mod tests {
             shown.contains(&format!("\u{2026} {hidden} more lines not shown")),
             "{shown}"
         );
-        // A file that fits gets no notice.
         let fits = OwnerFileViewScreen::new("alder-api", ".planning/a.json", &many_lines(10));
         assert_eq!(fits.line_count(), 10);
     }
 
-    /// Quick 261118-u4e (I-5): the target gutter, the REVERSED+BOLD row and the
-    /// two-rows-below-the-top jump, inside the borders at 80 columns.
     #[test]
     fn at_line_marks_the_target_and_scrolls_it_two_rows_below_the_top() {
         let mut ctx = ctx_with_aliases(&["alder-api"]);
@@ -611,7 +580,6 @@ mod tests {
                 assert!(!line.contains(marker), "{line}");
             }
         }
-        // j moves on from the jumped offset.
         screen.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut ctx);
         assert_eq!(screen.scroll_offset(), 49);
         // A later frame keeps the owner's scroll: the jump happens once.
@@ -633,7 +601,6 @@ mod tests {
             assert_eq!(draw(&screen, &ctx, 80, 24), want, "{at:?}");
             assert_eq!(screen.scroll_offset(), 0);
         }
-        // The truncation notice is not a target.
         let long = many_lines(70_000);
         let screen = OwnerFileViewScreen::new("alder-api", ".planning/HANDOFF.json", &long)
             .at_line(Some(usize::from(u16::MAX) - 1));

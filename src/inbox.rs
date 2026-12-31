@@ -1,14 +1,6 @@
-//! The `inbox` document: the owner's open items across projects as one
-//! schema-versioned JSON value (Phase 34, D-18, D-19).
-//!
-//! Pure: the entries are built by the caller (`inbox_cli`), so a test builds them by
-//! hand. Every key of schema v1 is present on every project, group and item,
-//! error entries included; Phase 35 keys that have no data yet carry zero values.
-//! No timestamp appears anywhere, so two runs over one tree are byte-identical.
-//!
-//! Every project-authored string goes through [`terminal_capped`] (escaped for a
-//! terminal, then capped). Filesystem paths are emitted raw: they are identifiers a
-//! script will `cd` into, and JSON encoding still escapes C0 controls.
+//! The `inbox` JSON document. Schema v1 keys are present on every entry and there is no timestamp,
+//! so runs over one tree are byte-identical.
+//! Project-authored strings go through [`terminal_capped`]; paths stay raw for scripts.
 
 use std::path::PathBuf;
 
@@ -25,11 +17,9 @@ use crate::state_reader::phase_identity;
 use crate::state_reader::phase_num::PhaseIdConvention;
 use crate::text::terminal_capped;
 
-/// The `schema` field.
 pub const SCHEMA: &str = "gsd-meta-manager/inbox";
 
-/// The `schema_version` field. Bumped on any rename, removal or type change; new
-/// keys may be added without a bump.
+/// Bumped on a rename, removal or type change; new keys need no bump.
 pub const SCHEMA_VERSION: u64 = 1;
 
 /// Why a project could not be read: the `status` kinds `unresolved`,
@@ -51,12 +41,11 @@ pub struct ProjectEntry {
     pub phases_done: u32,
     pub phases_total: u32,
     pub digest: OwnerDigest,
-    /// The pending todos to list (empty unless `--include todos`). The count lives in
-    /// `digest.hidden.todos`.
+    /// Empty unless `--include todos`; the count is in `digest.hidden.todos`.
     pub todos: Vec<PendingTodo>,
 }
 
-/// Which groups are listed. `summary` and `hidden` always report the full counts.
+/// `summary` and `hidden` always report the full counts.
 #[derive(Debug, Clone, Default)]
 pub struct Filters {
     /// Empty means all four owner lanes.
@@ -68,9 +57,8 @@ pub struct Filters {
 }
 
 impl Filters {
-    /// Whether `group` is listed: the lane filter applies to the four owner lanes,
-    /// and archived, deferred and acknowledged work is listed only on request.
-    /// `summary` and `hidden` never depend on this.
+    /// The lane filter covers the four owner lanes; archived, deferred and acknowledged work is
+    /// listed only on request.
     pub fn lists_group(&self, group: &OwnerGroup) -> bool {
         let lane_ok = match group.lane {
             Lane::Deferred => self.deferred,
@@ -86,8 +74,7 @@ fn opt_text(value: Option<&str>) -> Value {
     value.map_or(Value::Null, |text| json!(terminal_capped(text)))
 }
 
-/// The R8 gate as JSON: four lane totals and the two phase lists, every phase string
-/// escaped and capped. Shared by `inbox` and `status`.
+/// Shared by `inbox` and `status`; every phase string is escaped and capped.
 pub fn closes_after_json(gate: &ClosesAfter) -> Value {
     let phases = |list: &[String]| {
         list.iter()
@@ -124,7 +111,7 @@ fn item_json(item: &OwnerItem, lane: Lane) -> Value {
     })
 }
 
-/// The basenames of an entry's files, sorted, each escaped and capped.
+/// Sorted basenames, escaped and capped.
 fn entry_files_json(entry: &TriageEntry) -> Vec<String> {
     let mut names: Vec<String> = entry
         .files()
@@ -174,7 +161,7 @@ fn group_json(
         },
         "items": group.items.iter().map(|item| item_json(item, group.lane)).collect::<Vec<_>>(),
     });
-    // D-18: additive, bracket groups only, never `null`.
+    // Additive, bracket groups only, never `null`.
     if let (Some(display), Some(object)) = (display_id, value.as_object_mut()) {
         object.insert("display_id".to_string(), json!(terminal_capped(&display)));
     }
@@ -248,7 +235,6 @@ fn project_json(entry: &ProjectEntry, filters: &Filters, triage: &[TriageEntry])
     })
 }
 
-/// The whole document: schema, summary over every entry, then the projects.
 pub fn build_document(entries: &[ProjectEntry], filters: &Filters, fold_days: u32) -> Value {
     let triaged: Vec<Vec<TriageEntry>> = entries
         .iter()
@@ -319,10 +305,6 @@ pub fn build_document(entries: &[ProjectEntry], filters: &Filters, fold_days: u3
             .collect::<Vec<_>>(),
     })
 }
-
-// ---------------------------------------------------------------------------
-// Plain checklist (D-21)
-// ---------------------------------------------------------------------------
 
 /// A phase number as a sort key: numeric first, then the raw text.
 pub(crate) fn phase_key(phase: &str) -> (u64, String) {
@@ -400,8 +382,7 @@ pub(crate) fn detail(group: &OwnerGroup) -> String {
         }
         let count = |result: &str| group.items.iter().filter(|i| i.result == result).count();
         let mut parts = Vec::new();
-        // First, so the end-cut of a long row never drops it (quick task
-        // 261201-nhe, I-nhe-3).
+        // First, so the end-cut of a long row never drops it.
         if let Some(reason) = handoff_no_command_reason(group) {
             parts.push(reason.to_owned());
         }
@@ -470,15 +451,13 @@ pub(crate) fn group_line(alias: &str, convention: PhaseIdConvention, group: &Own
     group_line_ext(alias, convention, group, "")
 }
 
-/// A phase id as the project writes it: the bracket display form (`[GSD.02] 05`)
-/// for a canonical key under the bracket convention, the id itself for every other
-/// id. Display only (T-40-06): sort keys, commands and JSON keep the canonical key.
+/// The bracket display form (`[GSD.02] 05`) under that convention. Display only: sort keys,
+/// commands and JSON keep the canonical key.
 fn shown_phase(convention: PhaseIdConvention, phase: &str) -> String {
     phase_identity::display_for(convention, phase).unwrap_or_else(|| phase.to_owned())
 }
 
-/// [`group_line`] with `tail` appended to the detail part (the merged-entry file
-/// count and the label tally of [`entry_line`]).
+/// [`group_line`] with `tail` appended to the detail part.
 fn group_line_ext(
     alias: &str,
     convention: PhaseIdConvention,
@@ -577,9 +556,7 @@ fn push_section(out: &mut Vec<String>, heading: &str, rows: &[&Row]) {
     }
 }
 
-/// The lines the CLI prints for one group: the group line, then each item and its
-/// gaps. Shared by `inbox` (`push_section`) and the TUI's `y`, so the copied text
-/// and the printed text cannot disagree (37-07, D-09).
+/// Shared by `inbox` and the TUI's `y`, so copied and printed text cannot disagree.
 pub(crate) fn group_checklist(
     alias: &str,
     convention: PhaseIdConvention,
@@ -595,10 +572,7 @@ pub(crate) fn group_checklist(
     out
 }
 
-/// The `OLD DEBT` section as `inbox --include archived` prints it, over `groups`
-/// (alias, convention, group) triples: the heading, then each admitted archived
-/// group in the CLI's alias, phase, file order (by canonical key). Empty when no
-/// group qualifies.
+/// The `OLD DEBT` section of `inbox --include archived`; empty when no group qualifies.
 pub(crate) fn old_debt_checklist(
     groups: &[(String, PhaseIdConvention, &OwnerGroup)],
 ) -> Vec<String> {
@@ -632,7 +606,7 @@ fn by_location(a: &Row, b: &Row) -> std::cmp::Ordering {
     ))
 }
 
-/// Project-derived phase numbers, each escaped and capped on its own, space-joined.
+/// Each phase escaped and capped on its own, space-joined.
 fn phase_list(phases: &[String]) -> String {
     phases
         .iter()
@@ -641,32 +615,23 @@ fn phase_list(phases: &[String]) -> String {
         .join(" ")
 }
 
-/// How much of a `closes after` clause list to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClauseForm {
-    /// Every phase listed.
     Full,
     /// At most this many phases per list, then ` …`.
     PhasesCapped(usize),
-    /// Counts only, no phase lists.
     CountsOnly,
 }
 
-/// The `closes after` clauses of one project: the lane clauses (`test 12 (ph 21 22)`)
-/// and the separate not-built clause (`not built ph 26`).
+/// The lane clauses (`test 12 (ph 21 22)`) and the not-built clause (`not built ph 26`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ClosesAfterClauses {
     pub lanes: Vec<String>,
     pub not_built: Option<String>,
 }
 
-/// The shared wording of the R8 gate (CLI line and the Owner block header): lanes in
-/// the order test, decide, unblock, fix, zero lanes omitted; `no owner work` when all
-/// four are zero and phases are open; `not built ph …` for unbuilt phases. Each phase
-/// string is escaped and capped on its own.
-///
-/// The numbers have the units of the totals line: fix counts phases, the other lanes
-/// count checks and decisions. `gate.fix`, the failed checks, is for the JSON.
+/// Lanes in order test, decide, unblock, fix, zero ones omitted. Fix counts phases here, the other
+/// lanes checks and decisions; `gate.fix` (failed checks) is for the JSON.
 pub(crate) fn closes_after_clauses(gate: &ClosesAfter, form: ClauseForm) -> ClosesAfterClauses {
     let phases = |list: &[String]| -> String {
         match form {
@@ -698,8 +663,8 @@ pub(crate) fn closes_after_clauses(gate: &ClosesAfter, form: ClauseForm) -> Clos
     if out.is_empty() && !gate.phases_open.is_empty() {
         out.push(with_phases("no owner work".to_owned(), &gate.phases_open));
     }
-    // Under `CountsOnly` the not-built clause is counted like the lanes, so each rung
-    // of the Owner block header ladder is never wider than the one before it.
+    // Counted like the lanes under `CountsOnly`, so no header ladder rung is wider than the one
+    // before.
     let not_built = (!gate.not_built.is_empty()).then(|| match form {
         ClauseForm::CountsOnly => format!("not built {}", gate.not_built.len()),
         ClauseForm::Full | ClauseForm::PhasesCapped(_) => {
@@ -712,12 +677,8 @@ pub(crate) fn closes_after_clauses(gate: &ClosesAfter, form: ClauseForm) -> Clos
     }
 }
 
-/// One `closes after:` line per project with open or not-built current-milestone
-/// phases (D-13, §3.2): the lanes that hold work, each with its phases.
-///
-/// Only the project-derived pieces (alias, version, each phase) are escaped and
-/// capped; the generated structure is not, so a long line keeps its `fix` and
-/// `not built` tail (WR-03).
+/// Only the project-derived pieces are escaped and capped, so a long line keeps its `fix` and `not
+/// built` tail.
 fn push_closes_after(out: &mut Vec<String>, read: &[&ProjectEntry]) {
     let lines: Vec<String> = read
         .iter()
@@ -748,9 +709,7 @@ fn push_closes_after(out: &mut Vec<String>, read: &[&ProjectEntry]) {
     }
 }
 
-/// The plain checklist for a terminal or a note: no color, no TUI chrome. The
-/// summary line and the folds count everything; the sections list what `filters`
-/// admits.
+/// The summary line and folds count everything; the sections list what `filters` admits.
 pub fn render_text(entries: &[ProjectEntry], filters: &Filters) -> String {
     let read: Vec<&ProjectEntry> = entries.iter().filter(|e| e.error.is_none()).collect();
     let mut out = vec![totals_line(entries)];
@@ -853,9 +812,8 @@ pub fn render_text(entries: &[ProjectEntry], filters: &Filters) -> String {
     text
 }
 
-/// The lane sections of one project's owner entries, in `render_text` order: TEST
-/// that closes a phase, TEST that leaves it open, DECIDE, FIX, BLOCKED. Each list
-/// carries the same sort as the matching `render_text` section.
+/// TEST that closes a phase, TEST that leaves it open, DECIDE, FIX, BLOCKED, sorted as in
+/// `render_text`.
 fn entry_sections<'a>(entries: &[&'a TriageEntry]) -> Vec<(&'static str, Vec<&'a TriageEntry>)> {
     let location = |a: &TriageEntry, b: &TriageEntry| {
         (phase_key(&a.group.phase), &a.group.file).cmp(&(phase_key(&b.group.phase), &b.group.file))
@@ -892,14 +850,8 @@ fn entry_sections<'a>(entries: &[&'a TriageEntry]) -> Vec<(&'static str, Vec<&'a
     ]
 }
 
-/// `inbox ALIAS` (D-04): one project's full checklist. The totals line, its
-/// `closes after` line, the lane sections over its unfolded entries (a same-phase
-/// pair is one entry whose items sit under a `file NAME` line each), the entries
-/// folded for age in a trailing `STALE (> N d)` section in the same order, then the
-/// `--include` sections and fold lines. Nothing is hidden for a single project, so
-/// no `Stale:` fold line is printed: the STALE section lists the work itself.
-/// `--lane` narrows the sections as it does for [`render_text`]. An entry that could
-/// not be read prints its totals line and its error line.
+/// One project's full checklist. Entries folded for age go in a trailing `STALE` section, since
+/// nothing is hidden for a single project; `--lane` narrows as in [`render_text`].
 pub fn render_project(entry: &ProjectEntry, filters: &Filters, fold_days: u32) -> String {
     let all = std::slice::from_ref(entry);
     let mut out = vec![totals_line(all)];
@@ -996,18 +948,14 @@ pub fn render_project(entry: &ProjectEntry, filters: &Filters, fold_days: u32) -
     text
 }
 
-/// One entry of the lane view with the project it belongs to.
 struct LaneRow<'a> {
     project: &'a ProjectEntry,
     alias: String,
     entry: TriageEntry,
 }
 
-/// `inbox --lane L` over several projects (Phase 38, D-05, D-06): the totals line,
-/// the legacy sections of the selected lanes with one collapsed line per phase, the
-/// `--include` sections as collapsed lines, then the fold lines (`Stale:` counting
-/// the selected lanes only) and the failed projects. No checklist item and no
-/// `closes after` block is printed.
+/// `inbox --lane` over several projects: totals, one collapsed line per phase, folds and failed
+/// projects; no checklist items.
 pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32) -> String {
     let read: Vec<&ProjectEntry> = entries.iter().filter(|e| e.error.is_none()).collect();
     let mut out = vec![totals_line(entries)];
@@ -1041,7 +989,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
                 &b.entry.group.file,
             ))
     };
-    // Every section is collected first, so the whole view shares one column grid.
+    // Collected first so the whole view shares one column grid.
     let mut sections: Vec<(&str, Vec<Collapsed>)> = Vec::new();
     let push_rows =
         |sections: &mut Vec<(&str, Vec<Collapsed>)>, heading: &'static str, rows: &[&LaneRow]| {
@@ -1165,7 +1113,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
     text
 }
 
-/// The totals line: the same numbers `summary` and `status --json` `owner` carry.
+/// The same numbers `summary` and `status --json` `owner` carry.
 fn totals_line(entries: &[ProjectEntry]) -> String {
     let read: Vec<&ProjectEntry> = entries.iter().filter(|e| e.error.is_none()).collect();
     let sum =
@@ -1186,9 +1134,8 @@ fn totals_line(entries: &[ProjectEntry]) -> String {
     )
 }
 
-/// `Stale: 3 checks in 2 phases older than 90 d`: what the fold hides (D-09). The
-/// unit reads `items` and the noun `entries` once a folded entry is not a check
-/// (a debug session, handoff or checkpoint is not a phase).
+/// `Stale: 3 checks in 2 phases older than 90 d`; says `items` and `entries` once a folded entry is
+/// not a check.
 pub(crate) fn stale_fold_text(totals: &StaleTotals, fold_days: u32) -> String {
     let (items, entries) = if totals.non_check {
         (
@@ -1204,8 +1151,7 @@ pub(crate) fn stale_fold_text(totals: &StaleTotals, fold_days: u32) -> String {
     format!("Stale: {items} in {entries} older than {fold_days} d")
 }
 
-/// The fold lines below the sections: what is counted but not listed. `stale` adds
-/// the `Stale:` line right after `Old debt:` when its entries are non-zero.
+/// `stale` adds the `Stale:` line right after `Old debt:` when non-zero.
 fn fold_lines(
     read: &[&ProjectEntry],
     filters: &Filters,
@@ -1220,8 +1166,7 @@ fn fold_lines(
         .filter(|e| e.digest.archived.total() > 0)
         .count();
     if !filters.archived && old_total > 0 {
-        // Archived open questions are not checks: the fold says "items" once any are
-        // in the total, and keeps the "checks" wording of a checks-only total.
+        // Archived open questions are not checks: say "items" once any are counted.
         let unit = if sum(|d| d.archived.decide) > 0 {
             "items"
         } else {
@@ -1257,8 +1202,8 @@ fn fold_lines(
             plural(todo_projects, "project", "projects")
         ));
     }
-    // A pending folder that could not be listed counts 0; say so, since nothing is
-    // listed for it even with `--include todos`.
+    // An unlistable pending folder counts 0; say so, since nothing is listed for it even with
+    // `--include todos`.
     let todos_unreadable = read
         .iter()
         .filter(|e| e.digest.hidden.todos_unreadable)
@@ -1272,7 +1217,6 @@ fn fold_lines(
     folds
 }
 
-/// One `alias: message` line per project that could not be read.
 fn failed_lines(entries: &[ProjectEntry]) -> Vec<String> {
     entries
         .iter()
@@ -1288,18 +1232,13 @@ fn failed_lines(entries: &[ProjectEntry]) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Entries, collapsed lines and the digest (Phase 38)
-// ---------------------------------------------------------------------------
-
-/// The width of `text` in terminal cells, the measure the TUI uses. Library code
-/// keeps its own copy instead of importing the TUI's helper.
+/// Library code keeps its own copy instead of importing the TUI's helper.
 fn cell_width(text: &str) -> usize {
     ratatui::text::Span::raw(text).width()
 }
 
-/// `text` cut to at most `w` cells (the cut marked with `…`, a wide character never
-/// split), then padded with blanks to exactly `w`, in front when `right`.
+/// Cut to `w` cells with `…` (never splitting a wide character), padded to exactly `w`, in front
+/// when `right`.
 fn pad_cells(text: &str, w: usize, right: bool) -> String {
     let cut = if cell_width(text) <= w {
         text.to_owned()
@@ -1328,24 +1267,21 @@ fn pad_cells(text: &str, w: usize, right: bool) -> String {
     }
 }
 
-/// How many digits a count column needs: at least 2, more from 100 on.
+/// At least 2, more from 100 on.
 pub(crate) fn count_digits(max: usize) -> usize {
     max.to_string().len().max(2)
 }
 
-/// A checks count as an aligned cell: the number right-aligned in `digits`
-/// columns, a space, the unit left-aligned in 6 (` 1 check `, ` 2 checks`).
+/// ` 1 check `, ` 2 checks`: number right-aligned in `digits`, unit left-aligned in 6.
 pub(crate) fn checks_cell(n: usize, digits: usize) -> String {
     let unit = if n == 1 { "check " } else { "checks" };
     format!("{n:>digits$} {unit}")
 }
 
-/// The cells of one collapsed line (D-06).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Collapsed {
     pub alias: String,
-    /// The short lane name (`test`, `decide`, `fix`), set only where rows of
-    /// several lanes share a block (the digest's NEXT rows).
+    /// Short lane name, set only where rows of several lanes share a block.
     pub lane: String,
     pub phase: String,
     pub name: String,
@@ -1355,7 +1291,6 @@ pub(crate) struct Collapsed {
     pub command: String,
 }
 
-/// The phase cell of a group as [`group_line`] writes it.
 fn phase_cell(convention: PhaseIdConvention, group: &OwnerGroup) -> String {
     let phase = shown_phase(convention, &group.phase);
     let mut cell = match (group.kind, &group.workstream) {
@@ -1374,7 +1309,7 @@ fn phase_cell(convention: PhaseIdConvention, group: &OwnerGroup) -> String {
     cell
 }
 
-/// The collapsed cells of one entry: one line per phase (D-06).
+/// One line per phase.
 pub(crate) fn collapsed_of(
     alias: &str,
     convention: PhaseIdConvention,
@@ -1383,8 +1318,8 @@ pub(crate) fn collapsed_of(
     collapsed_of_in(alias, convention, entry, true)
 }
 
-/// [`collapsed_of`], leaving `→ closes phase` out of the phrase unless `closes_shown`
-/// (the lane view's `TEST — closes a phase` heading already says it).
+/// [`collapsed_of`], leaving `→ closes phase` out unless `closes_shown` (the lane view's heading
+/// already says it).
 fn collapsed_of_in(
     alias: &str,
     convention: PhaseIdConvention,
@@ -1436,15 +1371,11 @@ fn collapsed_of_in(
     }
 }
 
-/// The widest collapsed line (digest NEXT rows and the lane view) the layout aims
-/// for: the trailing phrase is cut to stay within it. 80 cells cannot hold a row's
-/// required cells (alias, phase, name, checks, age and the whole, copyable command)
-/// once a workstream command such as `/gsd-verify-work 43 --ws market` is in the
-/// block, so the target is 100 (UI review 38, fix 1).
+/// The width the layout aims for by cutting the trailing phrase. 80 cells cannot hold a row's
+/// required cells once a workstream command (`/gsd-verify-work 43 --ws market`) is in the block.
 pub(crate) const COLLAPSED_MAX_CELLS: usize = 100;
 
-/// The column widths of a block of collapsed lines, computed once per view so every
-/// section of it shares one grid.
+/// Computed once per view so every section shares one grid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CollapsedGrid {
     alias: usize,
@@ -1456,8 +1387,7 @@ pub(crate) struct CollapsedGrid {
     age: usize,
 }
 
-/// The grid of `rows`: every column takes the width of its widest cell (the name at
-/// most 20 cells); a column no row fills is left out.
+/// Each column takes its widest cell (name at most 20); an empty column is left out.
 pub(crate) fn collapsed_grid<'a>(rows: impl IntoIterator<Item = &'a Collapsed>) -> CollapsedGrid {
     const NAME_CAP: usize = 20;
     let mut grid = CollapsedGrid::default();
@@ -1477,9 +1407,7 @@ pub(crate) fn collapsed_grid<'a>(rows: impl IntoIterator<Item = &'a Collapsed>) 
     grid
 }
 
-/// Collapsed lines on `grid`: alias, lane (when any row has one), phase, name, checks (the number right-aligned)
-/// and age as padded columns, then the command, then the phrase as an unpadded
-/// trailing cell, cut with `…` so the line stays within [`COLLAPSED_MAX_CELLS`].
+/// Padded columns, then the command, then the unpadded phrase cut to fit [`COLLAPSED_MAX_CELLS`].
 pub(crate) fn collapsed_lines(rows: &[Collapsed], grid: &CollapsedGrid) -> Vec<String> {
     rows.iter()
         .map(|row| {
@@ -1514,9 +1442,8 @@ pub(crate) fn collapsed_lines(rows: &[Collapsed], grid: &CollapsedGrid) -> Vec<S
         .collect()
 }
 
-/// `phrase` within `room` cells: whole ` · ` parts while they fit, then ` · …`; a
-/// first part that does not fit is cut with `…` when at least 8 cells are left,
-/// else the phrase is a lone `…` (the full text is in `inbox ALIAS`).
+/// Whole ` · ` parts while they fit, then ` · …`; a first part that does not fit is cut if 8 cells
+/// or more are left, else it is a lone `…`.
 fn fit_phrase(phrase: &str, room: usize) -> String {
     if cell_width(phrase) <= room {
         return phrase.to_owned();
@@ -1543,13 +1470,11 @@ fn fit_phrase(phrase: &str, room: usize) -> String {
     }
 }
 
-/// Collapsed lines on the grid of their own rows.
 pub(crate) fn collapsed_block(rows: &[Collapsed]) -> Vec<String> {
     collapsed_lines(rows, &collapsed_grid(rows))
 }
 
-/// The group line of one entry: a merged entry adds `N files`, and the label tally
-/// follows (D-08, D-11).
+/// A merged entry adds `N files`; the label tally follows.
 pub(crate) fn entry_line(
     alias: &str,
     convention: PhaseIdConvention,
@@ -1569,11 +1494,8 @@ pub(crate) fn entry_line(
     group_line_ext(alias, convention, &entry.group, &tail)
 }
 
-/// The lines `inbox` prints for one entry: the entry line, then each item and its
-/// gaps; a merged entry puts a `file NAME` line before each part's items, and an
-/// item the matcher labels ends in `  (decision?)` or `  (looks resolved)`. Shared
-/// with `inbox ALIAS` and the TUI's `y`, so the printed and the copied text cannot
-/// disagree (37 D-09). For one unlabeled group it equals [`group_checklist`].
+/// The entry line, then items and gaps. Shared by `inbox ALIAS` and the TUI's `y`, so printed and
+/// copied text cannot disagree.
 pub(crate) fn entry_checklist(
     alias: &str,
     convention: PhaseIdConvention,
@@ -1602,19 +1524,15 @@ pub(crate) fn entry_checklist(
     out
 }
 
-/// The most lines the digest prints:
-/// 22, so the digest fits an 80x24 terminal with a prompt line (UI review 38, fix 1).
+/// 22 lines fit an 80x24 terminal with a prompt line.
 const DIGEST_MAX_LINES: usize = 22;
-/// The widest project line of the digest: it fits an 80-column terminal.
+/// Fits an 80-column terminal.
 const DIGEST_PROJECT_MAX_CELLS: usize = 80;
-/// The most lines the project block holds.
 const DIGEST_MAX_PROJECT_LINES: usize = 10;
-/// The last line of the digest.
 const DIGEST_HINT: &str =
     "inbox <alias> \u{b7} inbox --lane test|decide|fix|blocked \u{b7} inbox --all";
 
-/// `test 2, decide 1`: the owner work the gate does not count, in the units of the
-/// totals line (fix is phases plus debug sessions).
+/// `test 2, decide 1`: the owner work the gate does not count (fix is phases plus debug sessions).
 fn lane_count_text(counts: &LaneCounts) -> String {
     [
         ("test", counts.test),
@@ -1629,9 +1547,8 @@ fn lane_count_text(counts: &LaneCounts) -> String {
     .join(", ")
 }
 
-/// One project line of the digest (D-03), or `None` for a project without owner
-/// work. A line wider than [`DIGEST_PROJECT_MAX_CELLS`] drops phase lists (four
-/// phases per lane, then two, then counts only) and is cut with `…` as a last resort.
+/// `None` for a project without owner work. A too-wide line drops phase lists (four per lane, then
+/// two, then counts), then is cut.
 fn project_line(entry: &ProjectEntry) -> Option<String> {
     if !entry.digest.groups.iter().any(is_owner_row) {
         return None;
@@ -1681,10 +1598,8 @@ fn project_line(entry: &ProjectEntry) -> Option<String> {
     )
 }
 
-/// The digest `inbox` prints by default (Phase 38, D-01, D-03): the totals line, one
-/// line per project with owner work, the top next actions, the fold lines and a hint,
-/// within [`DIGEST_MAX_LINES`] lines. Everything it leaves out is announced by a
-/// count line; every total still counts all work.
+/// The default `inbox` view, within [`DIGEST_MAX_LINES`] lines. What it leaves out is announced by
+/// a count line, and totals count all work.
 pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
     let read: Vec<&ProjectEntry> = entries.iter().filter(|e| e.error.is_none()).collect();
     let triaged: Vec<(String, Vec<TriageEntry>)> = read
@@ -1710,9 +1625,8 @@ pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
         let rows: Vec<Collapsed> = next
             .iter()
             .map(|action| {
-                // The action's alias is the `&str` of its project's `triaged` slot
-                // (`next_actions` hands it back unchanged), so pointer identity names
-                // the project even when two projects share alias text.
+                // `next_actions` hands the `&str` back unchanged, so pointer identity names the
+                // project even when two share alias text.
                 let convention = triaged
                     .iter()
                     .position(|(alias, _)| std::ptr::eq(alias.as_str(), action.alias))
@@ -1948,8 +1862,8 @@ mod tests {
         assert_eq!(counts.lanes, ["test 12", "unblock 5", "fix 1"]);
         assert_eq!(counts.not_built.as_deref(), Some("not built 1"));
 
-        // Counts only lists no phases, however many are not built: the header ladder
-        // stays monotonic (rung 3 is never wider than rung 2).
+        // Counts only lists no phases, however many are unbuilt, so a later header rung is never
+        // wider.
         let many_unbuilt = ClosesAfter {
             not_built: (26..40).map(|n| n.to_string()).collect(),
             ..gate.clone()
@@ -2144,8 +2058,6 @@ mod tests {
             "{line:?}"
         );
     }
-
-    // --- Phase 38: cells, entries, digest -----------------------------------
 
     fn fresh(mut g: OwnerGroup, phase: &str, age: Option<i64>) -> OwnerGroup {
         g.phase = phase.into();

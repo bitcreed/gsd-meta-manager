@@ -1,26 +1,8 @@
-//! What a row shows after Yes in the settle popup (quick 261118-v6l).
-//!
-//! The settle launches `/gsd-verify-work` in a session the app does not own, so
-//! until the checks leave the list there is no sign that anything happens. This
-//! module keeps the in-memory half of that sign: one [`PendingSettle`] per Yes, the
-//! `settling…` badge it draws on the row, and the stage it steps through as the
-//! source file changes on disk (`launched` -> `recorded` -> a `✓` line for about
-//! two seconds -> gone). A check that comes back in another open lane, as an issue or as
-//! blocked, was not settled: the badge goes without the `✓` line.
-//!
-//! **The state is memory only.** It survives refreshes, screen switches and the
-//! inbox's `i` reset, is pruned with removed projects and is gone after a restart.
-//! **Nothing here writes a file or starts a process, and the render path reads no
-//! file**: the only filesystem call is [`fingerprint`], a `stat` of a source file
-//! taken when a reparse lands (and once before the launch). Like the other settle
-//! modules it is covered by `tests/owner_settle_guard.rs`.
-//!
-//! **There is no timeout and no stall state, and an entry is never dropped by
-//! itself** (the owner's decision in quick 261118-v6l, kept by quick 261125-khh
-//! D-05): a source file that never changes leaves the badge counting. The escape is
-//! `x` on the row: `stop waiting` asks first (default No) and drops the entry from
-//! memory only ([`PendingSettles::stop_waiting`]), so the row is normal again and
-//! `x` settles it again; a launched session, if any, keeps running.
+//! The badge a row shows after Yes in the settle popup, stepping `launched`, `recorded`, a `✓`
+//! line, gone as the source file changes. Memory only: nothing here writes a file or starts a
+//! process, and rendering reads no file.
+//! No timeout: an entry whose file never changes stays until `stop waiting` (`x`). A check that
+//! returns in another open lane gets no `✓`.
 
 use super::detail::{fit_cells, fit_spans, shown};
 use super::owner::OWNER_SEP;
@@ -35,14 +17,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where a settle stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// Yes was pressed; no source file has changed since.
     Launched,
     /// A source file changed: GSD wrote.
     Recorded,
-    /// The settled checks are no longer open; the `✓` line shows from `since`.
+    /// The settled checks left the open lanes; the `✓` line shows from `since`.
     Done { since: Instant },
 }
 
@@ -58,21 +39,18 @@ impl Stage {
 /// A source file's modified time and length.
 pub(crate) type Fingerprint = Option<(SystemTime, u64)>;
 
-/// One settle after Yes.
 #[derive(Clone)]
 pub(crate) struct PendingSettle {
     pub(crate) alias: String,
-    /// The project path the settle ran in.
     pub(crate) root: PathBuf,
     /// The row's lane word (`test`, `blocked`), its scope label, workstream and phase.
     pub(crate) lane: &'static str,
     pub(crate) scope_label: Option<String>,
     pub(crate) workstream: Option<String>,
     pub(crate) phase: String,
-    /// The project-relative source files of the settled checks.
     pub(crate) files: Vec<String>,
-    /// The settled checks as `(item id, item name)`: unnumbered items carry
-    /// positional ids a refresh can reuse, so the name pairs with the id.
+    /// `(item id, name)`: unnumbered items carry positional ids a refresh can reuse, so the name
+    /// pairs with the id.
     pub(crate) checks: Vec<(String, String)>,
     /// What the badge says the settle is: `won't do`, `test 2 move to phase 02`.
     pub(crate) words: String,
@@ -80,16 +58,14 @@ pub(crate) struct PendingSettle {
     pub(crate) done_words: String,
     pub(crate) started: Instant,
     pub(crate) stage: Stage,
-    /// The files' fingerprints taken before the launch, parallel to `files`.
+    /// Taken before the launch, parallel to `files`.
     pub(crate) fingerprints: Vec<Fingerprint>,
-    /// The inbox and Owner block rows the settle covered at Yes, kept to draw a
-    /// lingering `✓` row after the digest has dropped them.
+    /// Kept to draw a lingering `✓` row after the digest has dropped them.
     pub(crate) inbox_rows: Vec<RowSrc>,
     pub(crate) block_rows: Vec<RowSrc>,
 }
 
 impl PendingSettle {
-    /// Remember what the source files look like now, right before the launch.
     pub(crate) fn take_fingerprints(&mut self) {
         self.fingerprints = self
             .files
@@ -98,9 +74,8 @@ impl PendingSettle {
             .collect();
     }
 
-    /// Whether this settle speaks for `row` of `alias`: the same facts (alias, lane,
-    /// scope, workstream, phase) and at least one source file in common, never an
-    /// index or a whole [`GroupKey`].
+    /// Same alias, lane, scope, workstream and phase and a file in common; never an index or a
+    /// whole [`GroupKey`].
     fn covers(&self, alias: &str, row: &RowSrc) -> bool {
         self.alias == alias
             && row.key.lane == self.lane
@@ -110,8 +85,7 @@ impl PendingSettle {
             && row.files.iter().any(|file| self.files.contains(file))
     }
 
-    /// Keep the rows of `inbox` and `block` this settle covers: the snapshots a
-    /// lingering done row is drawn from once the digest has dropped them.
+    /// The snapshots a lingering done row is drawn from.
     pub(crate) fn snapshot_rows(&mut self, inbox: Vec<RowSrc>, block: Vec<RowSrc>) {
         let keep = |rows: Vec<RowSrc>| -> Vec<RowSrc> {
             rows.into_iter()
@@ -139,13 +113,11 @@ impl PendingSettle {
         })
     }
 
-    /// Whether `digest` still lists one of the settled checks where it was settled.
     fn still_listed(&self, digest: &OwnerDigest) -> bool {
         self.listed_in(digest, |lane| lane.as_str() == self.lane)
     }
 
-    /// Whether one of the settled checks is open in `digest`, in whatever lane. The
-    /// deferred lane is not open: a recorded follow-up can be there.
+    /// The deferred lane is not open: a recorded follow-up can be there.
     fn still_open(&self, digest: &OwnerDigest) -> bool {
         self.listed_in(digest, |lane| match lane {
             Lane::Test | Lane::Decide | Lane::Fix | Lane::Blocked => true,
@@ -186,8 +158,7 @@ pub struct PendingSettles {
 }
 
 impl PendingSettles {
-    /// Register `entry`; an older entry of the same alias that settles any of the
-    /// same `(id, name)` checks is replaced (a new Yes on the same target).
+    /// Replaces an older entry of the alias that shares a check.
     pub(crate) fn insert(&mut self, entry: PendingSettle) {
         self.entries.retain(|old| {
             old.alias != entry.alias || !old.checks.iter().any(|c| entry.checks.contains(c))
@@ -212,9 +183,8 @@ impl PendingSettles {
             .find(|entry| entry.covers(alias, row))
     }
 
-    /// Stop waiting (quick 261125-khh, D-04): drop every not-done settle covering
-    /// `row` of `alias`, from memory only. Done entries (the lingering `✓` line) and
-    /// the entries of other rows and aliases stay. Whether anything was dropped.
+    /// From memory only; done entries and other rows and aliases stay. Returns whether anything was
+    /// dropped.
     pub(crate) fn stop_waiting(&mut self, alias: &str, row: &RowSrc) -> bool {
         let before = self.entries.len();
         self.entries
@@ -222,28 +192,19 @@ impl PendingSettles {
         self.entries.len() != before
     }
 
-    /// Drop every settle of `alias`.
     pub(crate) fn forget(&mut self, alias: &str) {
         self.entries.retain(|entry| entry.alias != alias);
     }
 
-    /// Drop the settles of aliases that are no longer registered.
     pub(crate) fn retain_registered<V>(&mut self, registered: &HashMap<String, V>) {
         self.entries
             .retain(|entry| registered.contains_key(&entry.alias));
     }
 
-    /// A reparse of `alias` landed with `digest` (I-1). For every settle of the
-    /// alias that is not done: `Launched` becomes `Recorded` when a source file's
-    /// fingerprint differs from the one taken before the launch (a file that was
-    /// readable and no longer is counts as changed); when the settled `(id, name)`
-    /// checks are no longer listed in their lane, a `Recorded` settle becomes `Done`.
-    /// One that never saw a file change is dropped without claiming anything, and so is
-    /// one with a check that is open in another lane, because GSD recorded something else
-    /// than the settle. Returns whether anything changed.
-    ///
-    /// `seen` holds what the source files of the `Launched` settles looked like at `now`.
-    /// A settle that is newer than that is left for the next reparse.
+    /// `Launched` becomes `Recorded` on a fingerprint change (unreadable counts). Once the checks
+    /// are not listed, `Recorded` becomes `Done`; one with no file change, or a check open in
+    /// another lane, is dropped without claiming anything. A settle newer than `seen` (taken at
+    /// `now`) waits.
     fn refresh(&mut self, alias: &str, digest: &OwnerDigest, now: Instant, seen: &Seen) -> bool {
         let mut changed = false;
         self.entries.retain_mut(|entry| {
@@ -274,7 +235,6 @@ impl PendingSettles {
         changed
     }
 
-    /// The source files of the `Launched` settles of `alias`.
     fn watched_files(&self, alias: &str) -> Vec<(PathBuf, String)> {
         self.entries
             .iter()
@@ -296,9 +256,7 @@ impl PendingSettles {
         self.entries.len() != before
     }
 
-    /// The inbox rows of `alias` that are done and no longer in `live`, each with
-    /// the settle that finished it: the lingering done rows, newest first, one
-    /// per row identity (I-8).
+    /// Done rows not in `live`, each with its settle: newest first, one per row identity.
     pub(crate) fn lingering_inbox(
         &self,
         alias: &str,
@@ -337,15 +295,13 @@ impl PendingSettles {
         out
     }
 
-    /// Whether a reparse of `alias` can change anything here.
     fn waits_for(&self, alias: &str) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.alias == alias && !entry.is_done())
     }
 
-    /// Whether any settle of `alias` is done: the cheap gate before a lingering
-    /// row's live keys are computed.
+    /// The cheap gate before a lingering row's live keys are computed.
     pub(crate) fn has_done(&self, alias: &str) -> bool {
         self.entries
             .iter()
@@ -363,14 +319,11 @@ impl PendingSettles {
     }
 }
 
-/// How long the `done` line shows before the row goes (I-2). The tick that drops it
-/// runs every 250 ms, so the line is visible for 2.0 to 2.25 s.
+/// The tick that drops it runs every 250 ms, so the line shows for 2.0 to 2.25 s.
 pub(crate) const LINGER: Duration = Duration::from_secs(2);
 
-/// A reparse of `alias` landed: step its settles (see [`PendingSettles::refresh`]).
-/// Only evaluated while the alias holds a digest, so an unreadable one keeps every
-/// entry. The files are looked at in the background, and the answer asks for a redraw
-/// when something changed.
+/// Only while the alias holds a digest, so an unreadable one keeps every entry. Files are looked at
+/// in the background.
 pub(crate) fn on_refresh(ctx: &mut AppContext, alias: &str, now: Instant) {
     const LOOK: Job = Job::read("look at settled files");
     let digest = ctx.owner_digest(alias);
@@ -378,7 +331,7 @@ pub(crate) fn on_refresh(ctx: &mut AppContext, alias: &str, now: Instant) {
     let Some(digest) = digest.filter(|_| ctx.settle_pending.waits_for(alias)) else {
         return;
     };
-    // The digest of this reparse, so that a later one is not matched with older files.
+    // This reparse's digest, so a later one is not matched with older files.
     let digest = digest.clone();
     let alias = alias.to_owned();
     let _ = ctx.run_in_background(LOOK, move || {
@@ -399,10 +352,7 @@ pub(crate) fn on_refresh(ctx: &mut AppContext, alias: &str, now: Instant) {
 /// What source files looked like, by project root and relative path.
 type Seen = HashMap<(PathBuf, String), Fingerprint>;
 
-/// The modified time and length of the source file `rel` of the project at
-/// `project_root`, or `None` when it cannot be seen. `rel` comes from a project
-/// file, so it is untrusted: both `.planning/` and the target are canonicalized and
-/// the target must lie inside the first and be a regular file (the containment of
+/// `rel` is untrusted: the target must canonicalize to a regular file inside `.planning/` (as
 /// `owner_actions::read_owner_file`). A `stat` only; the file is never opened.
 pub(crate) fn fingerprint(project_root: &Path, rel: &str) -> Fingerprint {
     let planning = project_root.join(".planning").canonicalize().ok()?;
@@ -417,13 +367,8 @@ pub(crate) fn fingerprint(project_root: &Path, rel: &str) -> Fingerprint {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-// ---------------------------------------------------------------------------
-// Badge
-// ---------------------------------------------------------------------------
-
 /// The spinner frames: ASCII, so no glyph fallback is ever needed.
 const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-/// How long a frame shows.
 const FRAME_MS: u128 = 250;
 
 /// Whole minutes, a colon and two-digit seconds: `0:12`, `75:03`.
@@ -432,7 +377,6 @@ fn elapsed_text(elapsed: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// The frame for `elapsed`: one step every [`FRAME_MS`].
 pub(crate) fn spinner(elapsed: Duration) -> &'static str {
     let step = usize::try_from(elapsed.as_millis() / FRAME_MS % 4).unwrap_or(0);
     FRAMES[step]
@@ -457,7 +401,6 @@ fn settling_rungs(entry: &PendingSettle, now: Instant) -> [String; 3] {
     ]
 }
 
-/// The `✓` line of a finished settle.
 fn done_text(entry: &PendingSettle) -> String {
     shown(&format!("{} {}", glyphs::CHECK, entry.done_words))
 }
@@ -493,10 +436,8 @@ fn badge_floor(entry: &PendingSettle, now: Instant) -> usize {
     }
 }
 
-/// `row` with the badge from column `at` to the row end (`width` cells): the
-/// row's own phrase, age and command cells were cleared by the caller, so the row
-/// is cut two cells before the badge and padded to it. If even the shortest badge
-/// does not fit there, `at` moves left until it does. One line, never wraps.
+/// The caller has cleared the row's phrase, age and command; `at` moves left until the shortest
+/// badge fits. Never wraps.
 pub(crate) fn badged_row(
     row: Line<'static>,
     at: usize,
@@ -534,7 +475,6 @@ mod tests {
     const ALIAS: &str = "alder-api";
     const UAT: &str = ".planning/phases/01-alpha/01-UAT.md";
 
-    /// Re-read the project's state and digest exactly as `fixture_ctx` does.
     fn reread(ctx: &mut AppContext, root: &Path) {
         let planning = root.join(".planning");
         let state = parse_project_state_with(&planning, &InstallRoots::default());
@@ -555,7 +495,6 @@ mod tests {
         }
     }
 
-    /// Replace the result line of one test of the fixture's UAT file.
     fn record_as(root: &Path, test: &str, result: &str) {
         let path = root.join(UAT);
         let mut text = std::fs::read_to_string(&path).unwrap();
@@ -573,7 +512,6 @@ mod tests {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// The ladder at a synthetic `now` twelve seconds after Yes.
     #[test]
     fn the_badge_ladder_shortens_with_the_room() {
         let entry = PendingSettle::for_alias_test(ALIAS);
@@ -585,7 +523,6 @@ mod tests {
         let cut = rung(10);
         assert_eq!(cells(&cut), 10, "{cut}");
         assert!(cut.starts_with("| settli"), "{cut}");
-        // The stage word follows the stage.
         let mut recorded = entry.clone();
         recorded.stage = Stage::Recorded;
         assert_eq!(
@@ -685,7 +622,6 @@ mod tests {
             }
         }
 
-        /// The style of the first cell of `needle` on the first line that has it.
         fn style_of(&self, ctx: &AppContext, needle: &str) -> Style {
             let (width, height) = (100, 30);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -716,7 +652,6 @@ mod tests {
         }
     }
 
-    /// The phase row of `uat-pending` settled as Won't do from the inbox.
     fn settled_in_inbox(root: &Path) -> (AppContext, Stack) {
         take_settle_launches();
         let mut ctx = fixture_ctx(root, ALIAS);
@@ -739,8 +674,8 @@ mod tests {
         ctx.needs_redraw
     }
 
-    /// The files are looked at off the UI thread. A settle that was started meanwhile was
-    /// not looked at, so the answer leaves it alone.
+    /// A settle started while the files are looked at was not looked at, so the answer leaves it
+    /// alone.
     #[tokio::test]
     async fn the_answer_of_a_refresh_leaves_a_newer_settle_alone() {
         use crate::background::testing::{connect, next_done};
@@ -761,7 +696,6 @@ mod tests {
         assert!(matches!(stage(&ctx), Stage::Done { .. }));
         assert_eq!(ctx.settle_pending.entries()[1].stage, Stage::Launched);
 
-        // Nothing waits: nothing is looked at.
         ctx.settle_pending.entries_mut()[1].stage = stage(&ctx);
         assert!(!refresh_at(&mut ctx, ALIAS, 11));
         assert!(!ctx
@@ -805,21 +739,17 @@ mod tests {
         reread(&mut ctx, &root);
         assert!(!refresh_at(&mut ctx, ALIAS, 5));
         assert_eq!(stage(&ctx), Stage::Launched);
-        // An hour later the badge still counts: no timeout, no stall state.
         assert!(!refresh_at(&mut ctx, ALIAS, 3600));
         assert_eq!(stage(&ctx), Stage::Launched);
         assert!(!ctx.settle_pending.expire(at(&ctx, 3600)));
         let text = stack.text(&ctx, 100);
         assert!(text.contains("won't do \u{b7} launched"), "{text}");
-        // D-05: no stall wording either, however long it waits.
+        // No stall wording either, however long it waits.
         for word in ["stall", "stuck", "timed out", "timeout"] {
             assert!(!text.contains(word), "{word:?} in\n{text}");
         }
     }
 
-    /// Quick 261125-khh, D-04: stop waiting drops every not-done entry covering the
-    /// row, from memory only, and keeps done entries and the entries of other rows
-    /// and aliases.
     #[test]
     fn drops_only_the_rows_not_done_entries_on_stop_waiting() {
         let (_dir, root) = temp_fixture("uat-pending");
@@ -827,8 +757,6 @@ mod tests {
         let (mut ctx, _stack) = settled_in_inbox(&root);
         let row = crate::ui::screens::inbox::stop_rows(&ctx).remove(0).src;
         let pending = ctx.settle_pending.entries()[0].clone();
-        // A second not-done entry on the same row (other checks), a done one, one
-        // of another phase and one of another alias.
         let mut second = pending.clone();
         second.checks = vec![("7".to_owned(), "another check".to_owned())];
         let mut done = pending.clone();
@@ -860,7 +788,6 @@ mod tests {
                 ("birch-cli".to_owned(), "01".to_owned(), false),
             ]
         );
-        // Nothing not-done is left on the row: false, nothing changes.
         assert!(!ctx.settle_pending.stop_waiting(ALIAS, &row));
         assert_eq!(ctx.settle_pending.len(), 3);
         assert_eq!(
@@ -885,8 +812,7 @@ mod tests {
         );
     }
 
-    /// Both checks recorded: the row leaves the digest; the done line lingers, is
-    /// drawn only, and the cursor never rests on it.
+    /// The done line is drawn only; the cursor never rests on it.
     #[test]
     fn a_finished_settle_lingers_as_a_draw_only_row() {
         let (_dir, root) = temp_fixture("uat-pending");
@@ -915,7 +841,6 @@ mod tests {
             lines.iter().any(|line| line.contains("TEST")),
             "the section title comes with the lone lingering row"
         );
-        // The row is DIM; the check mark is Green and its words are not DIM.
         assert!(stack
             .style_of(&ctx, "ph 01")
             .add_modifier
@@ -936,7 +861,6 @@ mod tests {
         }
         stack.key(&mut ctx, KeyCode::Char('x'));
         assert_eq!(stack.0.len(), 1, "x on a lingering row opens nothing");
-        // It lingers 2 s and then it is gone.
         let since = match stage(&ctx) {
             Stage::Done { since } => since,
             other => panic!("{other:?}"),
@@ -1053,7 +977,6 @@ mod tests {
             text.contains("settling\u{2026} test 2 won't do \u{b7} launched"),
             "{text}"
         );
-        // Test 2 is recorded, test 3 stays open: the row stays and says so.
         record(&root, &["2"]);
         reread(&mut ctx, &root);
         assert!(refresh_at(&mut ctx, ALIAS, 4));
@@ -1106,10 +1029,8 @@ mod tests {
         assert!(stack.text(&ctx, 100).contains("\u{2713} moved to phase 02"));
     }
 
-    /// I-10: an entry registers exactly when the launch started (the launched line
-    /// or a GUI-terminal line), with or without a live session in the project
-    /// (quick 261125-khh: Yes always starts a new session); a failed launch
-    /// registers nothing.
+    /// An entry registers exactly when the launch started, with or without a live session; a failed
+    /// launch registers nothing.
     #[test]
     fn a_started_launch_registers_and_a_failed_one_does_not() {
         take_settle_launches();
@@ -1165,7 +1086,6 @@ mod tests {
         }
     }
 
-    /// A new Yes on the same checks replaces the old entry.
     #[test]
     fn a_second_yes_on_the_same_checks_replaces_the_entry() {
         let (_dir, root) = temp_fixture("uat-pending");
@@ -1175,7 +1095,6 @@ mod tests {
         assert_eq!(ctx.settle_pending.len(), 1);
     }
 
-    /// The detail view on the Owner block, rendered at `width` x `height`.
     fn detail_stack(ctx: &mut AppContext, key: &GroupKey) -> Stack {
         let screen =
             crate::ui::screens::detail::DetailScreen::opened_on_owner(ALIAS.to_owned(), key, ctx);
@@ -1189,7 +1108,6 @@ mod tests {
         crate::ui::screens::inbox::stop_rows(ctx).remove(0).src.key
     }
 
-    /// The line of `stack` that carries `needle`, panicking with the screen.
     fn line_with(stack: &Stack, ctx: &AppContext, w: u16, h: u16, needle: &str) -> String {
         let lines = stack.render(ctx, w, h);
         lines
@@ -1199,8 +1117,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no line with {needle:?}:\n{}", lines.join("\n")))
     }
 
-    /// Yes from the Owner block: the row keeps its place, shows the badge in place
-    /// of its phrase, age and command, and the cursor marking still covers it.
+    /// The row keeps its place and cursor marking, with the badge in place of phrase, age and
+    /// command.
     #[test]
     fn yes_in_the_owner_block_badges_the_row_and_both_hosts_share_the_entry() {
         take_settle_launches();
@@ -1220,11 +1138,9 @@ mod tests {
         );
         assert!(row.contains("TEST") && row.contains("ph 01"), "{row}");
         assert!(row.trim_start().starts_with('>'), "the cursor mark: {row}");
-        // The same entry shows on the inbox row of the same phase.
         let inbox = Stack(vec![Box::new(InboxScreen::new())]);
         let row = line_with(&inbox, &ctx, 100, 30, "settling");
         assert!(row.contains(ALIAS) && row.contains("won't do"), "{row}");
-        // And an entry registered from the inbox shows in the Owner block.
         let (_dir2, root2) = temp_fixture("uat-pending");
         let (mut ctx2, _inbox) = settled_in_inbox(&root2);
         let key2 = uat_key(&ctx2);
@@ -1233,8 +1149,7 @@ mod tests {
         assert!(row.contains("won't do \u{b7} launched"), "{row}");
     }
 
-    /// The done row of the Owner block: drawn only, outside the stops and the
-    /// grid, the block keeps its height while it lingers and is as before after.
+    /// Drawn only, outside the stops and the grid; the block keeps its height while it lingers.
     #[test]
     fn a_finished_settle_lingers_in_the_owner_block_without_a_stop() {
         use crate::ui::screens::owner_block::{block_height, block_model, block_model_with};
@@ -1288,7 +1203,6 @@ mod tests {
                 .all(|line| !line.spans.iter().any(|s| s.content.contains(">"))),
             "no cursor mark on it"
         );
-        // After the linger the block is exactly what it is without pending state.
         let since = match stage(&ctx) {
             Stage::Done { since } => since,
             other => panic!("{other:?}"),
@@ -1299,8 +1213,7 @@ mod tests {
         assert_eq!(block_height(&after, 30), block_height(&bare, 30));
     }
 
-    /// 80x24: the pending row is one line with `settling...`, the stage and the
-    /// timer, in the inbox and in the detail view; the done line fits as well.
+    /// At 80x24 the pending and done lines each fit on one row.
     #[test]
     fn the_badge_fits_80_columns_in_both_hosts() {
         take_settle_launches();

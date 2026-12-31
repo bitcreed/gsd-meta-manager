@@ -1,22 +1,6 @@
-//! Layer A's file selection and read path: which UAT, VERIFICATION and
-//! `deferred-items.md` files of the phase directories are read, and how they are read
-//! safely.
-//!
-//! # The read path (D-17, OWN-11)
-//!
-//! A project may be a clone of somebody else's repository, so every name under
-//! `phases/` is untrusted:
-//!
-//! - a file is read only when its canonical path stays inside its canonical phase
-//!   directory and that directory stays inside the canonical planning tree (upstream's
-//!   `isReportContained`, bounded to the tree so a symlinked `phases/` or
-//!   `workstreams/` cannot lead out): a symlink that stays inside is followed, one
-//!   that escapes makes the file absent. The `deferred-items.md` of an active phase may
-//!   resolve anywhere inside the planning tree (gsd-core #7419), an archived one stays
-//!   in its phase directory like every report;
-//! - the open is non-blocking (a FIFO cannot park the reader), the handle must be a
-//!   regular file, and at most [`READ_CAP`] bytes are read, so a larger file is
-//!   marked unreadable instead of being parsed or reported clean.
+//! A project may be somebody else's clone: a file is read only if it resolves inside its phase
+//! directory (`deferred-items.md` of an active phase: the planning tree), opened non-blocking,
+//! regular and within [`READ_CAP`], else it is absent or unreadable.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -43,14 +27,8 @@ pub(crate) fn dir_token(name: &str) -> String {
     legacy_dir_token(name).unwrap_or_else(|| name.to_owned())
 }
 
-/// The phase a directory of `scope`'s `phases/` (or archive) belongs to: **the one
-/// owner-side directory-to-phase helper** (40 D-15). It asks the scope's identity
-/// context ([`crate::state_reader::phase_identity::IdentityContext::dir_phase_id`]) and
-/// falls back to today's [`dir_token`] when the name carries no phase id, so a numeric
-/// directory reads exactly as before (`dir_token("notoken") == "notoken"` stays),
-/// a milestone-prefixed `03-01-alpha` reads `03-01` (it used to read `03`), a custom
-/// `CCM-AUTH-login` reads `AUTH` and a bracket `GSD.02-05-real-work` reads
-/// `GSD.02-05`.
+/// The one owner-side directory-to-phase helper: the identity context's id (`AUTH`, `03-01`,
+/// `GSD.02-05`), else [`dir_token`].
 pub(super) fn phase_of_dir(scope: &ProjectState, dir_name: &str) -> String {
     scope
         .identity
@@ -58,10 +36,7 @@ pub(super) fn phase_of_dir(scope: &ProjectState, dir_name: &str) -> String {
         .unwrap_or_else(|| dir_token(dir_name))
 }
 
-// `is_phase_artifact`: whether a file belongs to a phase directory. It is the one shared
-// port of gsd-core v1.24.0's non-bracket `isPhaseArtifact` (`disk_status.rs`), which
-// `cmdAuditUat` routes its UAT/VERIFICATION selection through (`uat.cts:125-127`,
-// `scopeToPhase`). Quick task 261201-89i.
+// The shared port of gsd-core v1.24.0's non-bracket `isPhaseArtifact`.
 use crate::state_reader::disk_status::upstream_is_phase_artifact as is_phase_artifact;
 
 /// Whether `file` is a UAT document name: contains `-UAT` and ends in `.md`.
@@ -69,20 +44,16 @@ fn is_uat_name(file: &str) -> bool {
     file.contains("-UAT") && file.ends_with(".md")
 }
 
-/// Whether the canonical `file` stays in the canonical `phase_dir`, which stays in
-/// the canonical planning tree `root_real`. Bounding the directory to the tree (not to
-/// its own parent, which resolves through the same symlinked ancestor) is what rejects
-/// a symlinked `phases/` or `workstreams/`. Anything unresolvable is not contained.
+/// Bounding the directory to the tree, not its parent, rejects a symlinked `phases/` or
+/// `workstreams/`.
 pub(super) fn contained(root_real: &Path, phase_dir: &Path, file: &Path) -> Option<PathBuf> {
     let real_dir = phase_dir.canonicalize().ok()?;
     let real_file = file.canonicalize().ok()?;
     (real_dir.starts_with(root_real) && real_file.starts_with(&real_dir)).then_some(real_file)
 }
 
-/// The canonical path of a file of `scope` that `audit-open` reads by its wider rule
-/// (`deferred-items.md`, CONTEXT documents): in an active phase it may be a link to
-/// another file of the planning tree `root_real`, while the phase directory itself stays
-/// in the tree. An archived one is [`contained`] in its phase directory.
+/// For `audit-open`'s wider rule: in an active phase a file may link elsewhere in the planning
+/// tree; an archived one stays [`contained`] in its phase directory.
 pub(super) fn contained_by_scope(
     root_real: &Path,
     scope: &Scope,
@@ -97,16 +68,14 @@ pub(super) fn contained_by_scope(
     (real_dir.starts_with(root_real) && real_file.starts_with(root_real)).then_some(real_file)
 }
 
-/// A regular file opened for reading, its size within the cap.
 pub(super) struct Opened {
     pub(super) file: std::fs::File,
     pub(super) modified: Option<DateTime<Utc>>,
     pub(super) key: CacheKey,
 }
 
-/// Open `path` without blocking and without following a final symlink, and require a
-/// regular file of at most [`READ_CAP`] bytes. Everything the cache must not
-/// short-circuit happens here, on the open handle.
+/// Non-blocking, no final symlink, regular file of at most [`READ_CAP`] bytes, checked on the open
+/// handle so no cache short-circuits it.
 pub(super) fn open_checked(path: &Path) -> Result<Opened, Unreadable> {
     #[cfg(unix)]
     let opened = {
@@ -163,12 +132,8 @@ pub(super) fn posix_relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// The current milestone's phase directories: real directories (a symlinked one is
-/// skipped) whose phase ([`phase_of_dir`]) names a roadmap phase of the current
-/// milestone. A custom directory enters through its declared owner id, so an
-/// undeclared custom directory stays out, as in gsd-core's `audit-uat` (custom
-/// membership is the directory owner's declaration, `roadmap-parser.cts:3034-3041`).
-/// A bracket directory enters through its qualified key.
+/// Real directories only. A custom one enters only as a declared owner id, as in gsd-core's
+/// `audit-uat`.
 pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(phases_dir) else {
         return Vec::new();
@@ -188,28 +153,10 @@ pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec
     names
 }
 
-/// The phase directories the audit scan reads.
-///
-/// A project that is not bracket reads [`current_phase_dirs`]. When its current
-/// milestone names no phase (between two milestones, or without a ROADMAP.md) it
-/// reads **every real directory**, as gsd-core does, so that open work left in
-/// `phases/` is never dropped. A custom project stays with its declared phases in
-/// that case too: there a directory belongs to a phase only by declaration.
-///
-/// Under the bracket convention it is gsd-core's convention-less membership
-/// [inferred].
-///
-/// `cmdAuditUat` lists directories through `listMilestonePhaseDirs` with no
-/// convention, so `getMilestonePhaseFilter` scans the current milestone's section
-/// for legacy `Phase N:` headings only (`phase-locator.cts:757-795`,
-/// `roadmap-parser.cts:2874-2960`): bracket headings are invisible to it. A
-/// section with no such heading admits **every real directory** (another
-/// milestone's `GSD.01-05-old`, the malformed `GSD.2-07-bad`, the icebox
-/// `GSD.999-01-ice`); a section with legacy headings admits only the directories
-/// whose leading token names one of them. The window ids are the numeric phases of
-/// the current milestone (the migration window), and a symlinked directory is
-/// never admitted (T-40-10). File scoping inside a directory stays
-/// convention-less (D-11).
+/// Like gsd-core, a milestone that names no phase reads every real directory, so open work is never
+/// dropped (custom projects excepted).
+/// Bracket projects: only legacy `Phase N:` headings restrict the set, as in `cmdAuditUat`;
+/// symlinked directories never enter.
 pub(super) fn audit_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
     if !state.identity.is_bracket() {
         let listed = state.identity.is_custom()
@@ -248,7 +195,6 @@ fn is_verification_name(file: &str) -> bool {
     file.contains("-VERIFICATION") && file.ends_with(".md")
 }
 
-/// The one deferred-items document name.
 const DEFERRED_NAME: &str = "deferred-items.md";
 
 /// Parse one document's text. `None` when the file contributes nothing: a
@@ -277,10 +223,7 @@ pub(super) fn parse_document(kind: AuditKind, text: &str) -> Option<ParsedFile> 
             })
         }
         AuditKind::Verification => {
-            // A damaged frontmatter block (unterminated, not a mapping, or YAML that
-            // does not parse) is not "no status": the file may be hiding a pending
-            // check, so it is unreadable, never clean. Only a file with no fence at
-            // all contributes nothing.
+            // A damaged frontmatter may hide a pending check: unreadable, never clean.
             let Ok(map) = frontmatter::extract_strict(text) else {
                 return Some(ParsedFile {
                     status: "unknown".to_owned(),
@@ -315,8 +258,7 @@ pub(super) fn parse_document(kind: AuditKind, text: &str) -> Option<ParsedFile> 
             }
         }
         AuditKind::Deferred => {
-            // A pathological file spends its fence-scan budget (CR-01): it is
-            // unreadable, never clean.
+            // A spent fence-scan budget means unreadable, never clean.
             let items = deferred::parse_deferred_items(&lines);
             Some(ParsedFile {
                 status: "unresolved".to_owned(),
@@ -402,7 +344,6 @@ fn read_audit(
 
 /// One phase directory to read, with where it came from.
 pub(super) struct Target {
-    /// The directory's name.
     pub(super) dir: String,
     pub(super) path: PathBuf,
     pub(super) scope: Scope,
@@ -424,10 +365,7 @@ pub(crate) fn subdirectories(path: &Path) -> Vec<String> {
     names
 }
 
-/// The version of a `v<digit>...-phases` directory name, as the numeric segments of
-/// `^v([\d.]+)` (`compareArchiveVersionDesc`); `None` for any other name. A suffixed
-/// version (`v1.0-rc1-phases`) is an archive too and sorts with the version it suffixes
-/// (gsd-core #7253).
+/// The numeric segments of `^v([\d.]+)`; a suffixed version (`v1.0-rc1-phases`) is an archive too.
 fn archive_version(name: &str) -> Option<Vec<f64>> {
     let version = name.strip_prefix('v')?.strip_suffix("-phases")?;
     if !version.starts_with(|c: char| c.is_ascii_digit()) || version.contains(uat::line_terminator)
@@ -980,12 +918,8 @@ mod tests {
             &dir.path().join(".planning/phases/01-alpha/01-UAT.md"),
             &head,
         );
-        // No clock: a loaded machine must not fail this (quick 261201-bw9). That the
-        // refusal comes before `serde_yml` is proven deterministically, without
-        // timing, by `frontmatter::tests::an_anchor_or_alias_refuses_the_whole_block`
-        // (a parsed anchor reads as non-empty there, so removing the refusal fails it
-        // at once). This test keeps the end-to-end shape: the block reads as unknown
-        // and the rows are still read.
+        // No clock, so load cannot fail it; the frontmatter anchor test proves the refusal comes
+        // before `serde_yml`.
         let files = scan_of(dir.path());
         assert_eq!(files[0].status, "unknown", "the block was refused");
         assert_eq!(files[0].items.len(), 1, "the rows are still read");
@@ -1481,7 +1415,7 @@ mod tests {
     fn the_directory_phase_is_dir_token_for_numeric_names_and_the_identity_otherwise() {
         use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext};
         use crate::state_reader::phase_num::PhaseIdConvention;
-        // Legacy: exactly today's `dir_token`, for every name that test pins.
+        // Legacy: exactly `dir_token`.
         let legacy = ProjectState::default();
         for name in [
             "12A.1-x",
@@ -1504,7 +1438,7 @@ mod tests {
         ] {
             assert_eq!(dir_token(name), token, "{name:?}");
         }
-        // Milestone-prefixed: the whole `M-NN` token (the pre-existing misread).
+        // Milestone-prefixed: the whole `M-NN` token.
         let prefixed = ProjectState {
             identity: IdentityContext {
                 config: IdentityConfig {

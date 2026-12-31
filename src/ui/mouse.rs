@@ -1,40 +1,25 @@
-//! Mouse support (quick 260926-dyf).
-//!
-//! **Everything here is a pure function over rects recorded at render time
-//! (D-04).** Screens record their clickable regions while they draw; the event
-//! handler maps a click or a wheel event onto those rects with the functions
-//! below. Nothing in this module reads a file, touches the terminal or looks at
-//! the clock on its own — the caller hands in `Instant`s — which is what makes
-//! the whole click -> target mapping unit-testable.
+//! Mouse support: pure functions over rects recorded at render time, with `Instant`s passed in, so
+//! click-to-target mapping is unit-testable.
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::time::{Duration, Instant};
 
-/// One mouse input as a screen sees it.
-///
-/// `double` is decided by [`ClickTracker`] in `App`, never by a screen, so every
-/// screen agrees on what a double-click is (I-6).
+/// `double` is decided by [`ClickTracker`], never by a screen, so all screens agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseInput {
     Click { column: u16, row: u16, double: bool },
     Wheel { column: u16, row: u16, down: bool },
 }
 
-/// A mouse event that survived the reader filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Routed {
     Click { column: u16, row: u16 },
     Wheel { column: u16, row: u16, down: bool },
 }
 
-/// The reader filter (I-5, threat T-dyf-01).
-///
-/// `EnableMouseCapture` also turns on any-motion tracking, so an idle pointer
-/// crossing the window is a continuous event producer. Only a left press and
-/// vertical wheel steps may enter the input channel, which is served first; motion, drag,
-/// release, the other buttons and horizontal scroll give `None` and are dropped
-/// in the reader. Key modifiers are ignored.
+/// `EnableMouseCapture` also tracks any motion, so only left press and vertical wheel may enter the
+/// priority input channel. Key modifiers are ignored.
 pub fn routed(event: &MouseEvent) -> Option<Routed> {
     let (column, row) = (event.column, event.row);
     match event.kind {
@@ -53,15 +38,10 @@ pub fn routed(event: &MouseEvent) -> Option<Routed> {
     }
 }
 
-/// Two presses closer together than this are a double-click (I-6).
 pub const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 
-/// Double-click detection (I-6).
-///
-/// A second left press is a double when it arrives within
-/// [`DOUBLE_CLICK_WINDOW`], on the same row and within one column of the first.
-/// After a double the tracker forgets the click, so a third press starts over.
-/// `App` resets it on every key press.
+/// A double is within [`DOUBLE_CLICK_WINDOW`], same row, within one column; the tracker then
+/// forgets the click. `App` resets it on every key press.
 #[derive(Debug, Default, Clone)]
 pub struct ClickTracker {
     last: Option<(Instant, u16, u16)>,
@@ -84,16 +64,12 @@ impl ClickTracker {
         double
     }
 
-    /// Forget the previous press, so the next one is a single click.
     pub fn reset(&mut self) {
         self.last = None;
     }
 }
 
-/// A scrolled list's visible rows, recorded at render time.
-///
-/// `rect` covers the list's item rows (no border, no header), `offset` is the
-/// index drawn in the first row and `len` the item count.
+/// `rect` covers the item rows only (no border or header); `offset` is the first row's index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListRegion {
     pub rect: Rect,
@@ -102,8 +78,6 @@ pub struct ListRegion {
 }
 
 impl ListRegion {
-    /// The item index under (`column`, `row`), or `None` outside the rect or
-    /// past the last item.
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
         if !self.rect.contains(Position::new(column, row)) {
             return None;
@@ -113,14 +87,8 @@ impl ListRegion {
     }
 }
 
-/// The rects ratatui 0.30's `Tabs` gives each title in `area` (its first row).
-///
-/// It mirrors `Tabs::render_tabs`: x starts at `area.x`; entry i occupies
-/// `entry_widths[i]` cells clipped at `area.right()`; x then advances past the
-/// entry and past `divider_cells` between entries (not after the last). An entry
-/// that starts at or past the right edge gets width 0. The detail view's
-/// `mouse_tab_rects_match_the_rendered_tab_bar` test pins this against the real
-/// widget's buffer.
+/// Mirrors ratatui 0.30's `Tabs::render_tabs`; an entry past the right edge gets width 0. Pinned by
+/// `mouse_tab_rects_match_the_rendered_tab_bar`.
 pub fn tab_entry_rects(area: Rect, entry_widths: &[u16], divider_cells: u16) -> Vec<Rect> {
     let right = area.right();
     let mut x = area.x;
@@ -136,7 +104,6 @@ pub fn tab_entry_rects(area: Rect, entry_widths: &[u16], divider_cells: u16) -> 
     rects
 }
 
-/// The status message `M` shows (I-3). One function owns both strings.
 pub fn mouse_status_text(on: bool) -> &'static str {
     if on {
         "Mouse on (M toggles) — Shift+drag selects text"

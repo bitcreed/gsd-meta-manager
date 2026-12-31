@@ -1,56 +1,8 @@
-//! The sandbox's `$HOME`: an allowlist derived from the running host
-//! (28.1-08; D-16, D-17, D-18, D-20).
-//!
-//! Phase 28 masked a list of known credential locations and left the rest of `$HOME`
-//! readable. That is a denylist: any credential file the list did not name
-//! (`~/.pgpass`, `~/.password-store`, `~/.claudear/env`, a token under `~/.config/*`)
-//! was readable inside, and with the network gone it is still usable through every
-//! allowlisted host and every file the operator reads later (AUDIT B2). The profile
-//! now replaces `$HOME` with a size-capped tmpfs and re-binds only what a run needs:
-//!
-//! * the toolchain: the `PATH` hit and the install root of each of [`HOME_TOOLS`]
-//!   that lives under `$HOME`, `$CARGO_HOME/{bin,env,config.toml,config}` and
-//!   `$RUSTUP_HOME`, so `~/.cargo/credentials.toml` is out by construction;
-//! * GSD and rtk: [`CLAUDE_RO_REL`] under every Claude root, [`GSD_RO_REL`] under every GSD home and
-//!   `<config home>/rtk`;
-//! * this binary (the `driverctl` shim and the bridge run it): its tool root when it has
-//!   a `bin/` or `versions/` layout, else only the file;
-//! * `$CARGO_HOME/{registry,git}` as a throw-away overlay when bwrap can build one,
-//!   else read-only, never read-write: a crate planted there would be compiled later
-//!   on the host (T-28.1-34);
-//! * a per-run tmpfs at `~/.cache` and `~/.local/share/rtk` (and at the relocated
-//!   `$XDG_CACHE_HOME` / `$XDG_DATA_HOME/rtk`).
-//!
-//! Every path comes from the running host (`PATH`, `CARGO_HOME`, `RUSTUP_HOME`, the
-//! binary's own location), never from one user's layout. The derivation is a pure
-//! function ([`home_allowlist`]) of a [`HostFacts`] value, so the rules are
-//! golden-tested on any runner; [`HostFacts::from_host`] and [`HomeSetup::for_host`]
-//! are the impure entries (their `_with` variants take the [`HostDirs`] they resolve
-//! the host environment into). The rules are `[inferred — audit]` (CONTEXT D-16).
-//!
-//! # Relocated host directories (quick 261113-dck)
-//!
-//! `CLAUDE_CONFIG_DIR` and the `XDG_*` variables move the Claude root and the credential
-//! stores. The binds and masks here are the **union** of the default and the relocated
-//! location (I-4), so no default is ever dropped. A Claude root under `$HOME` is bound
-//! like any `$HOME` entry; one under `/tmp` is re-bound without an extra tmpfs; one
-//! outside both becomes an empty tmpfs with only its GSD entries re-bound read-only (its
-//! credential files are `/dev/null`-masked in `sandbox`); a root that is `/` or an
-//! ancestor of `$HOME`, `/tmp` or a tool gets no tmpfs at all (I-5, `host_dirs::placement`).
-//!
-//! `GSD_HOME` (quick 261113-epo) follows gsd-core's own rule instead: empty or unset
-//! means `$HOME`, anything else is used as given. The `.gsd` and `.gsd-capabilities.json`
-//! of both `$HOME` and an absolute `$GSD_HOME` are bound (the union, I-3). Under `$HOME`
-//! they are bound like any `$HOME` entry; elsewhere they are re-bound read-only when
-//! they exist, so the `/tmp`, `/run` or Claude-root tmpfs cannot hide them (I-4). A GSD
-//! home never gets a tmpfs, because it may hold the project; a relative value adds
-//! nothing; an entry inside a credential directory is never named (I-6); and it is never
-//! bound as a whole install root (I-5).
-//!
-//! The git configuration is not bound either: [`HomeSetup`] writes a three-key
-//! per-run gitconfig and the sandbox binds that at `~/.gitconfig` (D-17), so no
-//! alias, include, `credential.helper` or other config-executed program of the host
-//! reaches the driver (T-28.1-33).
+//! The sandbox's `$HOME`: an allowlist, since a denylist leaves every unlisted credential file
+//! readable. A size-capped tmpfs with only what a run needs re-bound, derived from the running host
+//! by the pure [`home_allowlist`].
+//! Binds and masks are the union of default and relocated locations. The git config is not bound: a
+//! per-run gitconfig keeps host aliases and helpers from the driver.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -58,15 +10,13 @@ use std::path::{Path, PathBuf};
 
 use super::host_dirs::{placement, HostDirs, Placement};
 
-/// The programs the driver runs, resolved on the host `PATH`. Those found under
-/// `$HOME` are re-bound (D-16).
+/// Resolved on the host `PATH`; those under `$HOME` are re-bound.
 pub const HOME_TOOLS: &[&str] = &[
     "claude", "node", "npm", "npx", "rtk", "cargo", "rustc", "rustup", "git",
 ];
 
-/// Entries of a Claude root re-bound read-only when they exist (D-16): the GSD files
-/// the hooks and `gsd-tools` read and the GSD profile. Relative to each Claude root
-/// (`$CLAUDE_CONFIG_DIR` and `~/.claude`, quick 261113-dck).
+/// GSD files the hooks and `gsd-tools` read, relative to each Claude root; re-bound read-only when
+/// they exist.
 pub const CLAUDE_RO_REL: &[&str] = &[
     "agents",
     "commands",
@@ -78,51 +28,37 @@ pub const CLAUDE_RO_REL: &[&str] = &[
     ".gsd-profile",
 ];
 
-/// Entries of each GSD home (`$HOME` and an absolute `$GSD_HOME`, gsd-core's
-/// `resolveGsdHome`) re-bound read-only when they exist (D-16): GSD's store and its
-/// global capability ledger. Both sit directly in the GSD home; the ledger is not
-/// inside `.gsd` (quick 261113-epo).
+/// GSD's store and capability ledger, both directly in each GSD home; re-bound read-only when they
+/// exist.
 pub const GSD_RO_REL: &[&str] = &[".gsd", ".gsd-capabilities.json"];
 
-/// The size of the empty tmpfs over a Claude root outside `$HOME` and `/tmp`: 1 MiB
-/// `[inferred — audit]` (the driver never writes there; it exists to hide the root's
-/// other contents and to give the read-only re-binds a mount point).
+/// 1 MiB: this tmpfs only hides the root's other contents and gives the re-binds a mount point.
 pub const CLAUDE_ROOT_TMPFS_SIZE: u64 = 1_048_576;
 
-/// The entries of `$CARGO_HOME` re-bound read-only (D-16). Not the whole directory:
-/// `credentials.toml` stays out by construction.
+/// Not all of `$CARGO_HOME`: `credentials.toml` stays out by construction.
 pub const CARGO_RO_REL: &[&str] = &["bin", "env", "config.toml", "config"];
 
-/// The entries of `$CARGO_HOME` that a build writes into: an overlay when bwrap can
-/// build one, else read-only (D-15, D-16). Never read-write.
+/// A build writes into these: an overlay if bwrap can, else read-only. Never read-write.
 pub const CARGO_OVERLAY_REL: &[&str] = &["registry", "git"];
 
-/// The size of the tmpfs over `$HOME`: 256 MiB `[inferred — audit]` (RESEARCH Pitfall 7;
-/// tmpfs pages count against the scope's `MemoryMax=6G`).
+/// 256 MiB; tmpfs pages count against the scope's `MemoryMax=6G`.
 pub const HOME_TMPFS_SIZE: u64 = 268_435_456;
 
-/// The size of the per-run `~/.cache` tmpfs: 1 GiB `[inferred — audit]`.
 pub const CACHE_TMPFS_SIZE: u64 = 1_073_741_824;
 
-/// The size of the per-run `~/.local/share/rtk` tmpfs: 64 MiB `[inferred — audit]`.
 pub const RTK_TMPFS_SIZE: u64 = 67_108_864;
 
-/// The per-run gitconfig's file name inside the run's state directory.
 pub const GITCONFIG_FILE: &str = "gitconfig";
 
-/// `~/.cache`, relative to `$HOME`.
 const CACHE_REL: &str = ".cache";
 
-/// `~/.local/share/rtk`, relative to `$HOME`.
 const RTK_REL: &str = ".local/share/rtk";
 
-/// `rtk`, relative to a data home (`$XDG_DATA_HOME/rtk`).
+/// Relative to a data home (`$XDG_DATA_HOME/rtk`).
 const RTK_DATA_REL: &str = "rtk";
 
-/// Directories no install root may be: they hold far more than one tool. `.local/bin`
-/// and `bin` are shared bin directories, where users keep pipx entry points and
-/// personal scripts, so a binary installed there is bound as a single file and its
-/// siblings stay invisible inside the sandbox.
+/// Never an install root: shared directories. A binary in `.local/bin` or `bin` is bound as a
+/// single file, so its siblings stay invisible.
 const REFUSED_ROOT_REL: &[&str] = &[
     ".local",
     ".local/share",
@@ -132,10 +68,8 @@ const REFUSED_ROOT_REL: &[&str] = &[
     "bin",
 ];
 
-/// The most dangling names [`HomeSetup::dangling_notice`] prints.
 const NOTICE_NAMES: usize = 10;
 
-/// One thing the sandbox does to a path under `$HOME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeBind {
     /// `--ro-bind p p`.
@@ -144,13 +78,12 @@ pub enum HomeBind {
     Overlay(PathBuf),
     /// `--size <size> --tmpfs p`: an empty, size-capped tmpfs.
     Tmpfs { path: PathBuf, size: u64 },
-    /// `--symlink target path`: a tool that is a symlink on the host stays one, so it
-    /// still finds the files beside its target. The target is visible by other means.
+    /// `--symlink target path`: a host symlink stays one, so the tool still finds the files beside
+    /// its target.
     Symlink { target: PathBuf, path: PathBuf },
 }
 
 impl HomeBind {
-    /// The path this entry acts on.
     pub fn path(&self) -> &Path {
         match self {
             HomeBind::Ro(path) | HomeBind::Overlay(path) => path,
@@ -158,14 +91,12 @@ impl HomeBind {
         }
     }
 
-    /// True for the entries that show host content: not a tmpfs, and not a symlink,
-    /// whose target another entry shows.
+    /// Not a tmpfs, nor a symlink, whose target another entry shows.
     fn shows_host(&self) -> bool {
         matches!(self, HomeBind::Ro(_) | HomeBind::Overlay(_))
     }
 }
 
-/// One program of [`HOME_TOOLS`] found on the host `PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolHit {
     pub name: String,
@@ -173,16 +104,14 @@ pub struct ToolHit {
     pub hit: PathBuf,
     /// Its fully resolved path.
     pub real: PathBuf,
-    /// The directory of `hit`, fully resolved. Not the directory of `real`: npm resolves
-    /// to a script in its package.
+    /// Of `hit`, not of `real`: npm resolves to a script in its package.
     pub dir: PathBuf,
 }
 
-/// The host facts [`home_allowlist`] derives from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFacts {
     pub home: PathBuf,
-    /// The relocatable host directories (`dirs.home == home`).
+    /// `dirs.home == home`.
     pub dirs: HostDirs,
     pub cargo_home: PathBuf,
     pub rustup_home: PathBuf,
@@ -193,14 +122,11 @@ pub struct HostFacts {
     pub existing: BTreeSet<PathBuf>,
 }
 
-/// True when `path` lies strictly under `home`.
 fn strictly_under(path: &Path, home: &Path) -> bool {
     path != home && path.starts_with(home)
 }
 
-/// True when `path` is, contains or lies inside one of the credential directories of
-/// [`HostDirs::credential_dirs`] (the `$HOME`-relative defaults and the relocated XDG
-/// ones).
+/// True when `path` is, contains or lies inside a credential directory.
 fn touches_mask_dir(path: &Path, facts: &HostFacts) -> bool {
     facts
         .dirs
@@ -209,8 +135,7 @@ fn touches_mask_dir(path: &Path, facts: &HostFacts) -> bool {
         .any(|mask| path.starts_with(mask) || mask.starts_with(path))
 }
 
-/// The paths a mask must never cover: every tool hit and resolved path, this binary,
-/// `$CARGO_HOME` and `$RUSTUP_HOME`.
+/// Paths a mask must never cover.
 fn protected_paths(facts: &HostFacts) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = facts
         .tools
@@ -223,9 +148,7 @@ fn protected_paths(facts: &HostFacts) -> Vec<PathBuf> {
     out
 }
 
-/// The per-run tmpfs entries: `~/.cache` and `~/.local/share/rtk` always, then the
-/// relocated `$XDG_CACHE_HOME` and `$XDG_DATA_HOME/rtk` when they differ and lie under
-/// `$HOME` or where a tmpfs is safe (I-5).
+/// `~/.cache` and `~/.local/share/rtk` always; the relocated ones when different and safe to cover.
 fn per_run_tmpfs(facts: &HostFacts) -> Vec<(PathBuf, u64)> {
     let home = &facts.home;
     let protected = protected_paths(facts);
@@ -249,10 +172,8 @@ fn per_run_tmpfs(facts: &HostFacts) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// True when `root` may not be bound as a whole: it is `$HOME` or outside it, one of
-/// the shared directories [`REFUSED_ROOT_REL`], a relocated XDG home, a Claude root or a
-/// GSD home, `$CARGO_HOME`, or it would expose a credential directory, a masked credential file
-/// or one of the per-run tmpfs paths.
+/// Refused as a whole bind: `$HOME` or outside it, shared directories, XDG, Claude, GSD and cargo
+/// homes, or anything that would expose a credential or per-run tmpfs path.
 fn root_refused(root: &Path, facts: &HostFacts) -> bool {
     let home = &facts.home;
     let dirs = &facts.dirs;
@@ -276,16 +197,8 @@ fn root_refused(root: &Path, facts: &HostFacts) -> bool {
             .any(|(path, _)| path.starts_with(root))
 }
 
-/// The directory to bind for a tool whose resolved binary is `real`: the grandparent
-/// when the parent is `bin` or `versions` (a tool directory with a layout of its own),
-/// else `None`. `None` also when that root is refused ([`root_refused`]); the caller
-/// then binds only the binary file.
-///
-/// A binary whose parent is any other directory (`~/Downloads/node`, `~/tools/x/node`)
-/// gets no directory bind: the parent is not known to hold only this product, and its
-/// siblings (scripts, wrappers with embedded tokens, other installers' state) must stay
-/// invisible inside the sandbox (WR-04). A tool that needs siblings next to its binary
-/// has to be installed under a `bin/` or `versions/` layout `[inferred — audit]`.
+/// The grandparent of `real` when its parent is `bin` or `versions`, unless refused. Any other
+/// parent may hold unrelated files or tokens, so then only the binary is bound.
 pub fn install_root(real: &Path, facts: &HostFacts) -> Option<PathBuf> {
     let parent = real.parent()?;
     let root = match parent.file_name().and_then(|n| n.to_str()) {
@@ -295,14 +208,13 @@ pub fn install_root(real: &Path, facts: &HostFacts) -> Option<PathBuf> {
     (!root_refused(root, facts)).then(|| root.to_owned())
 }
 
-/// A path the allowlist may name at all: strictly under `$HOME` and clear of every
-/// credential directory.
+/// Strictly under `$HOME` and clear of every credential directory.
 fn admissible(path: &Path, facts: &HostFacts) -> bool {
     strictly_under(path, &facts.home) && !touches_mask_dir(path, facts)
 }
 
-/// Every path the allowlist could name, before the existence check, the ordering and
-/// the nested-entry pruning. `overlay` picks the kind of the two build caches.
+/// Before the existence check, ordering and pruning. `overlay` picks the kind of the two build
+/// caches.
 fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     let home = &facts.home;
     let mut out: Vec<HomeBind> = Vec::new();
@@ -331,10 +243,8 @@ fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
         }
     }
     ro(facts.rustup_home.clone(), &mut out);
-    // Every GSD home: `$HOME` and an absolute `$GSD_HOME` (quick 261113-epo, I-3,
-    // I-4, I-6). Under `$HOME` an entry is bound like any other; elsewhere it is
-    // re-bound read-only so a `/tmp`, `/run` or Claude-root tmpfs cannot hide it. A
-    // GSD home never gets a tmpfs: it may hold the project.
+    // Under `$HOME` bound like any entry, elsewhere re-bound read-only so a tmpfs cannot hide it.
+    // Never a tmpfs: a GSD home may hold the project.
     for gsd_home in facts.dirs.gsd_homes() {
         for rel in GSD_RO_REL {
             let path = gsd_home.join(rel);
@@ -348,7 +258,7 @@ fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     for config_home in facts.dirs.config_homes() {
         ro(config_home.join("rtk"), &mut out);
     }
-    // Every Claude root, the configured one and `~/.claude` (I-4, I-5).
+    // Every Claude root, the configured one and `~/.claude`.
     let protected = protected_paths(facts);
     for root in facts.dirs.claude_roots() {
         match placement(&root, home, &protected) {
@@ -374,8 +284,7 @@ fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
             Placement::Unmaskable => {}
         }
     }
-    // The shim and the bridge execute one file: bind its tool root when it has a
-    // `bin/` or `versions/` layout, else only the file (WR-04).
+    // The shim and bridge run one file: bind its tool root if it has one, else only the file.
     ro(
         install_root(&facts.exe, facts).unwrap_or_else(|| facts.exe.clone()),
         &mut out,
@@ -386,8 +295,8 @@ fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     out
 }
 
-/// True when one of the sandbox's own tmpfs mounts hides the host path: it lies below
-/// the runtime directory, or outside `$HOME` below `/run` or `/tmp`.
+/// Under the runtime directory, or outside `$HOME` under `/run` or `/tmp`: the sandbox's tmpfs
+/// mounts hide it.
 fn hidden(path: &Path, facts: &HostFacts) -> bool {
     let below_runtime = facts
         .dirs
@@ -401,8 +310,7 @@ fn hidden(path: &Path, facts: &HostFacts) -> bool {
                 .any(|dir| path.starts_with(dir)))
 }
 
-/// True when the sandbox shows the host path: an entry of `kept` with host content
-/// covers it, or it lies outside `$HOME` where nothing hides it.
+/// Covered by a `kept` entry with host content, or outside `$HOME` and not hidden.
 fn visible(path: &Path, kept: &[HomeBind], facts: &HostFacts) -> bool {
     if hidden(path, facts) || touches_mask_dir(path, facts) {
         return false;
@@ -415,7 +323,6 @@ fn visible(path: &Path, kept: &[HomeBind], facts: &HostFacts) -> bool {
     covered(true) || (!path.starts_with(&facts.home) && !covered(false))
 }
 
-/// The tools found on `PATH` in a place the sandbox hides ([`hidden`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HiddenTools {
     /// The hidden `PATH` entry and the directory it resolves to, where the sandbox
@@ -443,17 +350,9 @@ pub fn hidden_tools(facts: &HostFacts, binds: &[HomeBind]) -> HiddenTools {
     out
 }
 
-/// The `$HOME` entries of the sandbox, derived from `facts`.
-///
-/// Only paths in `facts.existing` are named (a bind of a missing path aborts bwrap);
-/// a tmpfs under `$HOME` is always present, one elsewhere only when its path exists.
-/// Parents come before children (by depth, then name), an entry nested in another
-/// read-only or overlay entry is dropped, a tool that is a symlink stays one when the
-/// sandbox shows its target, and a tool or tree outside `$HOME` is skipped:
-/// it is visible through the read-only `/`. The exceptions are a Claude root outside both
-/// `$HOME` and `/tmp`, which is an empty tmpfs with its GSD entries re-bound (I-5), and
-/// the `.gsd` and `.gsd-capabilities.json` of an absolute `$GSD_HOME` outside `$HOME`,
-/// which are re-bound read-only when they exist and never put under a tmpfs.
+/// Only existing paths are named (a missing bind aborts bwrap), parents first, nested entries
+/// dropped. Outside `$HOME` the read-only `/` shows things already, except a separate Claude root
+/// (tmpfs plus GSD entries) and an absolute `$GSD_HOME`.
 pub fn home_allowlist(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     let mut picked: Vec<HomeBind> = candidates(facts, overlay)
         .into_iter()
@@ -497,10 +396,8 @@ pub fn home_allowlist(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     kept
 }
 
-/// The text of the per-run gitconfig (D-17): `user.name`, `user.email` and
-/// `init.defaultBranch`, each only when given. A value is quoted with `\` and `"`
-/// escaped; one holding a line break or a NUL is dropped, so a hostile host value
-/// cannot inject a second key.
+/// `user.name`, `user.email`, `init.defaultBranch`, quoted; a value with a line break or NUL is
+/// dropped, so it cannot inject a key.
 pub fn render_gitconfig(
     name: Option<&str>,
     email: Option<&str>,
@@ -532,18 +429,13 @@ pub fn render_gitconfig(
     out
 }
 
-/// The symlinks inside the read-only binds whose target lies outside every bind
-/// (D-18): the top level of each read-only or overlay directory, plus one level below
-/// `~/.claude/skills`. A link is never followed by the sandbox, so it dangles there.
-/// A link that is broken on the host too is not reported.
+/// Symlinks in the read-only binds (top level, plus one level into `~/.claude/skills`) whose target
+/// no bind shows. Links broken on the host are not reported.
 pub fn dangling_symlinks(binds: &[HomeBind]) -> Vec<PathBuf> {
     dangling_within(binds, None, &[])
 }
 
-/// [`dangling_symlinks`], ignoring targets outside `home` when given: those are
-/// visible through the read-only `/` and do not dangle. The one-level `skills` scan
-/// applies to `<claude root>/skills` for every one of `claude_roots` as well as to a
-/// `skills` directory whose parent is named `.claude`.
+/// With `home`, targets outside it are ignored: the read-only `/` shows them.
 fn dangling_within(
     binds: &[HomeBind],
     home: Option<&Path>,
@@ -602,25 +494,20 @@ fn dangling_within(
     out
 }
 
-/// What one launch needs from `$HOME` besides the host's own environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HomeSetup {
-    /// The `$HOME` entries of the sandbox ([`home_allowlist`]).
     pub binds: Vec<HomeBind>,
-    /// The per-run gitconfig, bound at `~/.gitconfig`.
+    /// Bound at `~/.gitconfig`.
     pub gitconfig: Option<PathBuf>,
-    /// The entries that are not a tmpfs: the roots a kept user hook may name (D-19).
+    /// Non-tmpfs entries: the roots a kept user hook may name.
     pub keep_roots: Vec<PathBuf>,
-    /// The symlinks that dangle inside (D-18).
     pub dangling: Vec<PathBuf>,
-    /// The tools `PATH` finds where the sandbox shows nothing.
     pub hidden: HiddenTools,
 }
 
 impl HomeSetup {
-    /// The `PATH` of the sandboxed agent: `bin`, then the host's `PATH` with the real
-    /// directory of each reachable hidden tool right after the entry that hides it, so
-    /// the host's order of precedence stays.
+    /// `bin`, then the host `PATH` with each reachable hidden tool's real directory right after the
+    /// entry hiding it, so precedence stays.
     pub fn child_path(&self, bin: &Path, host_path: Option<&OsStr>) -> OsString {
         let mut path = bin.as_os_str().to_owned();
         let Some(host_path) = host_path else {
@@ -645,8 +532,7 @@ impl HomeSetup {
         path
     }
 
-    /// What a launch says about the tools that are not available inside. `None` when
-    /// there are none.
+    /// `None` when every tool is available.
     pub fn hidden_notice(&self) -> Option<String> {
         (!self.hidden.lost.is_empty()).then(|| {
             format!(
@@ -657,8 +543,7 @@ impl HomeSetup {
         })
     }
 
-    /// The line printed once at launch for the dangling links (D-18): the count and
-    /// at most ten names, relative to `home`. `None` when nothing dangles.
+    /// Count and at most ten names relative to `home`; `None` when nothing dangles.
     pub fn dangling_notice(&self, home: &Path) -> Option<String> {
         if self.dangling.is_empty() {
             return None;
@@ -702,10 +587,8 @@ mod imp {
     use crate::launcher::host_dirs::HostDirs;
     use crate::launcher::process::run_bounded;
 
-    /// The budget of one `git config --get`.
     const GIT_BUDGET: Duration = Duration::from_secs(5);
 
-    /// The first executable file called `name` on `PATH`.
     fn which(name: &str) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
@@ -726,17 +609,13 @@ mod imp {
     }
 
     impl HostFacts {
-        /// The facts of this host, its relocatable directories resolved from the
-        /// process environment. **The impure entry**; see [`HostFacts::from_host_with`].
+        /// Impure: resolves the directories from the process environment.
         pub fn from_host(home: &Path, exe: &Path) -> HostFacts {
             HostFacts::from_host_with(&HostDirs::from_host(home), exe)
         }
 
-        /// The facts of this host for the given `dirs`. **Reads the file system and
-        /// `PATH`, `CARGO_HOME` and `RUSTUP_HOME`.**
-        ///
-        /// A `$HOME` that is itself a symlink is handled: resolved paths are
-        /// re-expressed under the name the launcher knows `$HOME` by.
+        /// Reads the file system, `PATH`, `CARGO_HOME` and `RUSTUP_HOME`. A symlinked `$HOME` is
+        /// handled: resolved paths are re-expressed under its known name.
         pub fn from_host_with(dirs: &HostDirs, exe: &Path) -> HostFacts {
             let home = dirs.home.as_path();
             let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
@@ -776,8 +655,7 @@ mod imp {
         }
     }
 
-    /// `git config --get key` on the host, run from `/` so no repository's own
-    /// configuration applies. `None` when unset, unreadable or empty.
+    /// Run from `/`, so no repository's configuration applies.
     fn git_config_value(key: &str) -> Option<String> {
         let args: Vec<OsString> = vec!["config".into(), "--get".into(), key.into()];
         let out = run_bounded("git", &args, Some(Path::new("/")), &[], GIT_BUDGET)?;
@@ -790,12 +668,8 @@ mod imp {
     }
 
     impl HomeSetup {
-        /// Derive the `$HOME` setup of one launch and write its gitconfig into
-        /// `state_dir` (0600, through a temp file and a rename, so two launches never
-        /// see a half-written file). **The one impure entry; tests call it too.**
-        ///
-        /// `overlay` is the host's measured overlay capability
-        /// ([`crate::launcher::host::HostCaps::overlay`]).
+        /// Writes the per-run gitconfig into `state_dir` (0600, temp file and rename). `overlay` is
+        /// [`crate::launcher::host::HostCaps::overlay`].
         pub fn for_host(
             home: &Path,
             exe: &Path,
@@ -805,8 +679,7 @@ mod imp {
             HomeSetup::for_host_with(&HostDirs::from_host(home), exe, overlay, state_dir)
         }
 
-        /// [`for_host`](Self::for_host) for the given `dirs`: production and every
-        /// hermetic test resolve a [`HostDirs`] once and pass it here.
+        /// Production and hermetic tests resolve a [`HostDirs`] once and pass it here.
         pub fn for_host_with(
             dirs: &HostDirs,
             exe: &Path,
@@ -1002,7 +875,7 @@ mod tests {
         f
     }
 
-    /// A host like the one the plan describes, every candidate existing.
+    /// A typical host, every candidate existing.
     fn facts() -> HostFacts {
         let node = "/home/u/.nvm/versions/node/v24";
         let mut facts = HostFacts {
@@ -1062,8 +935,7 @@ mod tests {
     #[test]
     fn the_golden_allowlist_with_overlay() {
         let got = paths(&home_allowlist(&facts(), true));
-        // Parents before children: by depth, then name. Pinned literally so a change
-        // to a derivation rule shows up as a diff of this list.
+        // Pinned literally so a rule change shows as a diff of this list.
         let want = [
             "tmpfs /home/u/.cache",
             "ro /home/u/.gsd",
@@ -1250,7 +1122,7 @@ mod tests {
             install_root(Path::new("/home/u/.nvm/versions/node/v24/bin/node"), &f),
             Some(PathBuf::from("/home/u/.nvm/versions/node/v24"))
         );
-        // WR-04: any other parent is not known to hold only this product.
+        // Any other parent is not known to hold only this product.
         assert_eq!(
             install_root(Path::new("/home/u/tools/x/launcher"), &f),
             None
@@ -1259,7 +1131,7 @@ mod tests {
 
     #[test]
     fn a_binary_in_an_arbitrary_directory_binds_only_the_file() {
-        // WR-04: `~/Downloads/node` must not expose the rest of `~/Downloads`.
+        // `~/Downloads/node` must not expose the rest of `~/Downloads`.
         let mut f = facts();
         f.tools = vec![tool(
             "node",

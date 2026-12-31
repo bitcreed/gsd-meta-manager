@@ -1,14 +1,8 @@
-//! Whether somebody still works in a run's clone: a scope of the run, or a process.
-//!
-//! [`super::removal::judge`] asks before it sets a clone aside and again afterwards. The
-//! look only reads: no process is signaled. An answer that is not whole is no answer, and
-//! then the clone stays. To know that a look at the processes sees anything at all, this
-//! process holds the clones open meanwhile and has to find itself.
-//!
-//! A process that cannot be looked at counts as one that may work there. The owner can say
-//! that it has nothing to do with the run, by the text that [`shown`] gives it. That covers
-//! nothing else: not a scope, not a process that certainly works in a clone, not a look that
-//! is not whole.
+//! Whether a scope or process still works in a run's clone. Only reads, signals nothing; an
+//! incomplete answer keeps the clone. This process holds the clones open and must find itself, or
+//! the look sees nothing.
+//! A process that cannot be looked at counts; the owner's word, by its [`shown`] text, covers only
+//! that.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -30,14 +24,12 @@ use super::merge::clean_text;
 use super::store::{started_at_of, RunRecord};
 use super::{LAND_DIR, REPORT_SUBDIR};
 
-/// How long `lsof` may take.
 const LSOF_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long a process may take to leave before it counts: one that only reads for a moment
 /// (an indexer, a backup, a `git status` of the owner) is in nobody's way.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// The pause between two looks.
 const LOOK_POLL: Duration = Duration::from_millis(50);
 
 /// How many processes that cannot be looked at a reason names.
@@ -46,7 +38,6 @@ const NAMED: usize = 3;
 /// Why the clones of a run cannot go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InUse {
-    /// The reason, for the user.
     pub(crate) why: String,
     /// When nothing but processes that cannot be looked at is in the way: all of them, as
     /// [`shown`], those the owner has already named too. Empty for every other reason.
@@ -62,7 +53,6 @@ impl From<String> for InUse {
     }
 }
 
-/// The run whose clones are asked about.
 #[derive(Clone, Copy)]
 pub(crate) struct Run<'a> {
     pub id: &'a str,
@@ -70,10 +60,7 @@ pub(crate) struct Run<'a> {
     pub record: Option<&'a RunRecord>,
 }
 
-// ------------------------------------------------------------------------------ scopes
-
-/// Probe the scope the record names. Only a unit equal to the one rebuilt from the run
-/// id and the project hash is passed to `systemctl` (I-09, T-o2r-08).
+/// Only a unit equal to the one rebuilt from run id and project hash is passed to `systemctl`.
 pub(crate) fn probe_scope(project: &Path, record: &RunRecord) -> ScopeState {
     let Some(unit) = &record.scope_unit else {
         return ScopeState::NoScope;
@@ -84,7 +71,6 @@ pub(crate) fn probe_scope(project: &Path, record: &RunRecord) -> ScopeState {
     ask(unit)
 }
 
-/// The scope unit a session of `unit_id` has in this project.
 fn unit_of(project: &Path, unit_id: &str) -> String {
     let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     format!("{}.scope", scope_unit(unit_id, &hash8(&project)))
@@ -146,8 +132,6 @@ fn attempt_with_a_session(holder: &Path) -> Result<Option<u32>, String> {
         Err(e) => Err(format!("could not look at {}: {e}", report.display())),
     }
 }
-
-// --------------------------------------------------------------------------- processes
 
 /// A process that has something of a clone open, works in it or was started from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +204,6 @@ fn refuse_processes(run: Run<'_>, clones: &[PathBuf], unrelated: &[String]) -> R
     wait_until_nobody_is_there(look, unrelated, PATIENCE)
 }
 
-/// Ask `look` until nobody is there who counts, for as long as `patience`.
 fn wait_until_nobody_is_there(
     mut look: impl FnMut() -> Looked,
     unrelated: &[String],
@@ -264,7 +247,6 @@ fn shown(person: &Person) -> String {
     format!("{} (pid {})", render_for_terminal(&name), person.pid)
 }
 
-/// Why `people` are in the way.
 fn reason(people: &[&Person]) -> String {
     let certain: Vec<&Person> = people.iter().copied().filter(|p| p.is_certain).collect();
     match certain.as_slice() {
@@ -281,7 +263,6 @@ fn reason(people: &[&Person]) -> String {
     }
 }
 
-/// The reason that names processes nobody can look at, each as [`shown`].
 fn cannot_tell_about(names: &[String]) -> String {
     let (named, more) = names.split_at(names.len().min(NAMED));
     match (named, more.len()) {
@@ -325,12 +306,10 @@ fn if_whole(seen: &HashSet<&Path>, folders: &[PathBuf], people: Vec<Person>) -> 
 
 type Looked = Result<Vec<Person>, String>;
 
-/// Whether `path` is one of the `folders` or in one.
 fn is_in(path: &Path, folders: &[PathBuf]) -> bool {
     folders.iter().any(|folder| path.starts_with(folder))
 }
 
-/// The processes of the user `uid` in `folders`, from the process table at `proc`.
 fn people_in_proc(
     proc: &Path,
     folders: &[PathBuf],
@@ -428,7 +407,6 @@ fn links_of(dir: &Path) -> Result<Vec<PathBuf>, ()> {
     Ok(links)
 }
 
-/// Whether the error says that the process, or what it had open, is gone.
 fn is_gone(e: &io::Error) -> bool {
     const ESRCH: i32 = 3;
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH)
@@ -479,12 +457,9 @@ fn people_in_lsof(text: &str, folders: &[PathBuf], me: u32) -> Looked {
     if_whole(&seen, folders, people)
 }
 
-// ------------------------------------------------------------------------ the question
-
-/// `Err` with the reason when a scope or a process of `run` may still work in its clones.
-/// Each comes with the folder it is in. The run's clones need not have their own names.
-/// `unrelated` are the processes, as a refusal named them, that have nothing to do with the
-/// run by the owner's word.
+/// `Err` with the reason when a scope or process of `run` may still work in its clones, which need
+/// not have their own names. `unrelated` are processes, as a refusal named them, that by the
+/// owner's word have nothing to do with the run.
 pub(crate) fn refuse_occupants(
     project: &Path,
     run: Run<'_>,
@@ -505,9 +480,8 @@ pub(crate) fn refuse_occupants(
     refuse_processes(run, &folders, unrelated)
 }
 
-/// What a test makes [`refuse_occupants`] answer. Nobody works in the clones of a test
-/// unless it says so: a test that does not ask about this does not depend on what else runs
-/// on the machine.
+/// What a test makes [`refuse_occupants`] answer: nobody unless it says so, so tests don't depend
+/// on what else runs on the machine.
 #[cfg(test)]
 pub(crate) mod stand_in {
     use super::{cannot_tell_about, InUse};
@@ -565,7 +539,6 @@ pub(crate) mod stand_in {
         with(Mode::Real, work)
     }
 
-    /// Run `work` with `answer` to every question.
     pub(crate) fn says<T>(
         answer: impl FnMut() -> Result<(), String> + 'static,
         work: impl FnOnce() -> T,
@@ -600,7 +573,6 @@ mod tests {
     /// The run was started 1000 seconds after the boot, 9000 seconds ago.
     const UPTIME: &str = "10000.00 5000.00\n";
 
-    /// A process table of a test's making.
     struct Table {
         root: tempfile::TempDir,
     }

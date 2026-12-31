@@ -1,30 +1,7 @@
-//! The DIRECTION lint behind `driver check` (Phase 29; D-11, DRIVE-03).
-//!
-//! `driver check <project> <run-id>` turns the human-written DIRECTION body into a
-//! machine-checkable plan: it reports, with file line numbers, everything that
-//! keeps the file from being a plan the driver can follow, before any launch (the
-//! launch preflight reuses [`lint_direction`]).
-//!
-//! # One reader with the store (WR-01)
-//!
-//! [`parse_direction`](crate::driver::direction::parse_direction) is what the store
-//! reads (the gate's control word, the items `driverctl log` accepts, the
-//! frontmatter counts). This lint is a separate, pure, strict reader that does no
-//! I/O, but the two share the comment reader ([`blank_comments`]) and the section
-//! reader ([`section_heading`]): a commented-out item is invisible to both, and a
-//! `### I-n` heading or a `- control:` line outside its section, or a second
-//! `- control:` line, is reported here instead of being silently honored or ignored.
-//! The store reads a control line in looser spellings than this lint accepts
-//! (indented, any letter case), so the lint also asks the store's own matcher
-//! ([`control_re`]) and reports such a line.
-//!
-//! # Placeholders (Pitfall 16)
-//!
-//! A placeholder is one of the exact brace spans in the shipped template body
-//! outside HTML comments ([`template_placeholders`]), never "anything in braces":
-//! `${HOME}`, `{"a":1}` and `{a,b}` are legitimate text in a `done-when`. HTML
-//! comments are blanked (byte for byte, newlines kept) before any matching, so a
-//! placeholder inside a comment is never a problem and line numbers stay true.
+//! Lint behind `driver check` and the launch preflight. It shares [`blank_comments`] and
+//! [`section_heading`] with the store's parser, so both see the same items.
+//! A placeholder is only an exact brace span of the template: `${HOME}` or `{a,b}` are legitimate
+//! text.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -39,22 +16,18 @@ use crate::driver::direction::{
 };
 use crate::text::render_for_terminal;
 
-/// The launcher's default gap-round cap (`driver launch --cap-gap-rounds`). An item
-/// budget above it only holds if the human relaunches with a higher cap.
+/// The launcher's default `--cap-gap-rounds`; a higher item budget only holds if the human
+/// relaunches with a higher cap.
 const DEFAULT_GAP_CAP: u64 = DEFAULT_CAP_GAP_ROUNDS as u64;
 
-/// The keys an item `budget` may carry.
 const BUDGET_KEYS: [&str; 3] = ["dispatches", "minutes", "gap-rounds"];
 
-/// The keys a `run-budget` may carry.
 const RUN_BUDGET_KEYS: [&str; 2] = ["dispatches", "hours"];
 
-/// The item keys that mean something to the driver. An item may carry each of them
-/// once; any other key is free text.
+/// Each may appear once per item; any other key is free text.
 const ITEM_KEYS: [&str; 6] = ["intent", "done-when", "budget", "after", "hold", "answer"];
 
-/// How many items the cycle search takes. It recurses once per chained item, and it
-/// also runs on threads with a small stack.
+/// The cycle search recurses once per chained item, also on threads with a small stack.
 const MAX_CYCLE_ITEMS: usize = 1_000;
 
 static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
@@ -73,14 +46,11 @@ static BRACE_SPAN: LazyLock<Regex> =
 pub struct Finding {
     /// 1-based line in DIRECTION.md.
     pub line: usize,
-    /// What is wrong.
     pub message: String,
 }
 
-/// Both printed forms go through [`render_for_terminal`] (WR-03): a message quotes
-/// text from DIRECTION.md (a value, a heading, a piece of a list), and that file can
-/// arrive with a cloned repository carrying escape sequences, C1 controls or bidi
-/// overrides. `message` itself stays the raw text so callers and tests can compare it.
+/// Escaped with [`render_for_terminal`]: a message quotes a file that can come from a cloned
+/// repository. `message` stays raw.
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -103,7 +73,7 @@ impl Finding {
     }
 }
 
-/// The result of [`lint_direction`]; both lists are sorted by (line, message).
+/// Both lists are sorted by (line, message).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LintReport {
     /// Findings that make DIRECTION.md an invalid plan.
@@ -119,9 +89,7 @@ impl LintReport {
     }
 }
 
-/// The brace spans of the shipped template body outside HTML comments, in order,
-/// without repeats: the unfilled placeholders (`{run-id}` is the one `driver new`
-/// fills itself).
+/// Without repeats; `{run-id}` is filled by `driver new`.
 pub fn template_placeholders() -> Vec<&'static str> {
     static SPANS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         let blanked = blank_comments(DIRECTION_TEMPLATE);
@@ -204,8 +172,7 @@ fn pair_hint(allowed: &[&str]) -> String {
     format!("comma-separated integer pairs of {}", allowed.join("|"))
 }
 
-/// Lint a whole DIRECTION.md (frontmatter optional, split off with
-/// [`split_frontmatter`]); every finding carries its file line number.
+/// Frontmatter is optional; every finding carries its file line number.
 pub fn lint_direction(text: &str) -> LintReport {
     let (_, body) = split_frontmatter(text);
     let skipped = &text[..text.len() - body.len()];
@@ -346,7 +313,6 @@ pub fn lint_direction(text: &str) -> LintReport {
         }
     }
 
-    // Sections.
     if direction_line.is_none() {
         problems.push(Finding {
             line: 1,
@@ -395,7 +361,6 @@ pub fn lint_direction(text: &str) -> LintReport {
         }
     }
 
-    // Items.
     let known: BTreeSet<&str> = seen_ids.keys().map(String::as_str).collect();
     let mut edges: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
     for item in items.iter().filter(|i| !i.id.is_empty()) {
@@ -477,7 +442,6 @@ pub fn lint_direction(text: &str) -> LintReport {
     }
     problems.extend(cycle_problems(&items, &edges));
 
-    // Unfilled placeholders, anywhere in the body outside comments.
     let placeholders = template_placeholders();
     for &(n, line) in &lines {
         for span in &placeholders {
@@ -497,12 +461,8 @@ pub fn lint_direction(text: &str) -> LintReport {
     LintReport { problems, warnings }
 }
 
-/// The first `- control: <word>` line under `## Direction`: its 1-based file line and
-/// its value, read the way [`lint_direction`] reads it (comments blanked, frontmatter
-/// lines counted). `None` when there is no such line.
-///
-/// The launch preflight uses it to point its "control is pause" refusal at the line
-/// the human has to change (RESEARCH Open Question 2).
+/// 1-based file line and value of the first `- control:` under `## Direction`; the launch preflight
+/// points its "control is pause" refusal there.
 pub fn control_line(text: &str) -> Option<(usize, String)> {
     let (_, body) = split_frontmatter(text);
     let skipped = &text[..text.len() - body.len()];
@@ -527,9 +487,8 @@ pub fn control_line(text: &str) -> Option<(usize, String)> {
     None
 }
 
-/// One problem per dependency cycle in the `after` graph (a self-edge is a cycle),
-/// reported on the `after` line of the cycle's first member in file order. With more
-/// than [`MAX_CYCLE_ITEMS`] items the one problem is that nothing was searched.
+/// One problem per `after` cycle (self-edges too), on its first member in file order; over
+/// [`MAX_CYCLE_ITEMS`] items, one problem says nothing was searched.
 fn cycle_problems(items: &[Item], edges: &BTreeMap<&str, (usize, Vec<&str>)>) -> Vec<Finding> {
     let mut named = items.iter().filter(|i| !i.id.is_empty());
     if let Some(over) = named.nth(MAX_CYCLE_ITEMS) {
@@ -625,7 +584,6 @@ mod tests {
         text
     }
 
-    /// The 1-based line of the first line containing `needle`.
     fn line_of(text: &str, needle: &str) -> usize {
         text.lines()
             .position(|l| l.contains(needle))
@@ -957,8 +915,6 @@ mod tests {
         assert!(p.line > 4);
     }
 
-    // -- WR-01: the lint and the store's parser read one plan
-
     /// The ids the store would accept (`parse_direction`) and the ids the lint saw.
     fn store_ids(text: &str) -> Vec<String> {
         let (_, body) = split_frontmatter(text);
@@ -1003,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_finding_quoting_hostile_direction_text_prints_no_control_or_bidi_character() {
-        // WR-03: ESC, a C1 CSI, a bell and a right-to-left override in a DIRECTION value.
+        // ESC, a C1 CSI, a bell and a right-to-left override in a DIRECTION value.
         let hostile = "\u{1b}[31mred\u{9b}2J\u{7}x\u{202e}gnp.exe";
         let text = filled().replacen("- control: run", &format!("- control: {hostile}"), 1);
         let report = lint_direction(&text);

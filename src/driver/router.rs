@@ -1,198 +1,79 @@
-//! The deterministic decision router: observed project state → next GSD command.
-//!
-//! **This module performs no I/O of its own, and that property is the whole
-//! design (D-11).** The caller reads the project with
-//! [`state_reader::parse_project_state`](crate::state_reader::parse_project_state)
-//! — the one reader the dashboard and the driver already share — and hands the
-//! resulting value in. Nothing here opens a file, shells out, or contacts a
-//! model. That is what makes DRIVE-02's *"the same project state always yields
-//! the same choice"* testable as a **value property** rather than as a
-//! filesystem experiment: two `ProjectState` values that compare equal produce
-//! [`Decision`] values that compare equal, and a test proves it in microseconds
-//! with no fixture on disk.
-//!
-//! It is also what keeps determinism honest against a hazard that no single test
-//! run would reveal. `ProjectState::phase_disk_statuses` is a `HashMap` with no
-//! defined iteration order, so a router that *iterated* it would return
-//! different answers on different runs of the same binary over the same bytes.
-//! [`decide`] indexes that map by the target key and never iterates it; the
-//! dependency predicates below walk `ProjectState::phases`, which is a `Vec` in
-//! roadmap order, and index the map for each entry they need.
-//!
-//! **The reason vocabulary is closed and greppable.** Each [`RouterReason`] arm
-//! maps through [`RouterReason::as_str`] to one `pub const REASON_*`, in the
-//! shape `src/envelope/policy.rs` established for `ParkReason`. Those seven
-//! safety arms are untouched: these are a **sibling** taxonomy, and both flow
-//! through the one `parked:` terminal label (and, until Phase 31, the legacy
-//! `JournalEvent::Parked` record), so a reader greps one place for *why did this run end*.
-//!
-//! Two prefixes ride this one enum on purpose. `router_` marks a refusal about
-//! the *table* — no rule, unverified state, an unsatisfied dependency — and
-//! `gate_` marks a human-judgement gate the run reached and refused to answer
-//! (DRIVE-05). Splitting them is what makes "how often does the always-park
-//! posture actually stop a run, and at which gate?" answerable by grepping the
-//! journals rather than by remembering.
-//!
-//! **A state the rules do not cover parks, naming what was observed.** It never
-//! falls back to a model call (that is Phase 21's goal layer, deliberately not
-//! this), never defaults to `/gsd-progress` (a router selecting a router is how a
-//! run re-selects the same command forever), and never guesses. An uncovered
-//! state is a gap in the rule table, and [`Decision::NoRule`] is how that gap
-//! becomes visible on disk instead of becoming a plausible-looking command.
-//!
-//! ## Two things this module deliberately does not model
-//!
-//! **The waiting-signal contract (`WAITING.json`) is a written non-goal, not an
-//! omission.** GSD 1.10.0 still ships `state signal-waiting` / `signal-resume`
-//! and `init.manager` still reads the file back — but nothing in the whole
-//! runtime *writes* it (a grep across every workflow, reference and skill
-//! returns zero call sites), and the writer and the reader disagree about its
-//! location: the writer prefers `.gsd/WAITING.json` when a `.gsd/` directory
-//! exists, while the reader hardcodes `.planning/WAITING.json`. A rule that read
-//! an always-absent file to decide nothing is a rule with no state behind it,
-//! and [`RouterReason::NoRule`] already covers the day the runtime revives it.
-//! Recorded here so a later reader finds a decision rather than a gap.
-//!
-//! **`--research-phase` is excluded from the command alphabet on purpose.** The
-//! roadmap's own phase entries say *"Research: yes — `/gsd-plan-phase
-//! --research-phase`"*, which reads like a selectable command and is not one: it
-//! is research-**only** mode, exiting before the planner runs and producing no
-//! plans. A rule that selected it would satisfy no artifact postcondition, would
-//! leave the phase in the same observed state, and would therefore be re-selected
-//! on the next iteration — tripping the command-repeat detector for a reason that
-//! is a bug rather than a stall. The alphabet holds bare verbs and every emitted
-//! command is `"{verb} {phase}"`, so no flag is constructible.
+//! Observed project state to next GSD command. Pure (no I/O, model or clock), and
+//! `ProjectState::phase_disk_statuses` is indexed, never iterated, so the same state gives the same
+//! choice.
+//! An uncovered state parks, never guesses. `WAITING.json` is deliberately unread: nothing writes
+//! it. `--research-phase` is never emitted: it plans nothing, so it would be re-selected forever.
 
 use crate::state_reader::disk_status::{DiskInference, DiskStatus};
 use crate::state_reader::state_md;
 use crate::state_reader::ProjectState;
 
-/// The rules do not cover the observed state.
 pub const REASON_NO_RULE: &str = "router_no_rule";
-/// The roadmap does not corroborate the target phase, so its disk inference is
-/// inferred-only state and the router refuses to act on it.
+/// The roadmap does not corroborate the target phase, so the router will not act on its disk
+/// inference.
 pub const REASON_STATE_UNVERIFIED: &str = "router_state_unverified";
-/// A dependency the target phase declares is not satisfied.
 pub const REASON_DEPENDENCY_UNSATISFIED: &str = "router_dependency_unsatisfied";
 
-/// G0: a pause the launched session would own is recorded (STATE.md `paused_at`,
-/// or a legacy `HANDOFF.json` object naming no role).
-///
-/// Mirrors gsd-core's `next.md` Gate 0 (#6431 / PR #6477, v1.23.0), which routes
-/// to `/gsd-resume-work` before every other gate and route. Since v1.24.0 that
-/// gate pauses only the calling session's OWN handoff (#6797 / PR #6819,
-/// ADR-4962); the session this driver launches is new and role-less, so a keyed
-/// `HANDOFF.<session_id>.json` or `HANDOFF.latest.<role_id>.json` does not park
-/// it. That verb is not in this router's command alphabet, so the run parks
-/// instead.
+/// A recorded pause (STATE.md `paused_at`, or a role-less legacy `HANDOFF.json`), as gsd-core
+/// `next.md` Gate 0. It parks because `/gsd-resume-work` is never emitted.
 pub const REASON_GATE_PAUSED: &str = "gate_paused";
-/// G1: the target's verification concluded a human is needed.
 pub const REASON_GATE_VERIFICATION_HUMAN_NEEDED: &str = "gate_verification_human_needed";
-/// G2: the target's verification found gaps.
-///
-/// **Its own reason rather than a fold into a generic gate reason, and that is
-/// the point of it.** CONTEXT.md's always-park resolution accepts, in as many
-/// words, that a fully autonomous run may park at nearly every phase boundary;
-/// upstream GSD routes this state to a concrete next command
-/// (`/gsd-plan-phase <N> --gaps`) and this router deliberately does not. A
-/// separately-greppable reason is what turns "is the always-park posture making
-/// the driver useless?" into a count over the journals instead of a memory.
+/// Upstream routes this to `/gsd-plan-phase <N> --gaps`; deliberately parked here, under its own
+/// reason so those parks can be counted.
 pub const REASON_GATE_VERIFICATION_GAPS_FOUND: &str = "gate_verification_gaps_found";
-/// G3: the target's verification artifact is older than its summaries.
+/// The verification artifact is older than the summaries.
 pub const REASON_GATE_VERIFICATION_STALE: &str = "gate_verification_stale";
-/// G4: the target has no verification artifact at all.
 pub const REASON_GATE_VERIFICATION_MISSING: &str = "gate_verification_missing";
-/// G5: the target's verification status is outside the routing table.
 pub const REASON_GATE_VERIFICATION_UNKNOWN: &str = "gate_verification_unknown";
-/// G5-adjacent: the target's verification report has a closed frontmatter block
-/// that is not YAML.
-///
-/// Mirrors gsd-core 1.15.0's own `unparseable` routing-table key (#4806,
-/// `verification.cts:131-139`) 1:1, the way G1-G5 mirror theirs. Named rather
-/// than folded into G6 because upstream keys it separately from `missing`, and
-/// a journal reader should see which one fired: this one means "fix the YAML",
-/// which re-running execute-phase cannot do.
+/// gsd-core 1.15.0's `unparseable` key: the frontmatter block is not YAML, which re-running
+/// execute-phase cannot fix.
 pub const REASON_GATE_VERIFICATION_UNPARSEABLE: &str = "gate_verification_unparseable";
-/// G6: the staleness check could not be run, which is not the same as running
-/// it and finding nothing stale.
+/// The staleness check could not run, which is not the same as finding nothing stale.
 pub const REASON_GATE_STALE_CHECK_INDETERMINATE: &str = "gate_stale_check_indeterminate";
-/// G7: the target's UAT status is one of the outstanding set.
 pub const REASON_GATE_UAT_OUTSTANDING: &str = "gate_uat_outstanding";
-/// G10: a non-empty `.planning/.continue-here.md` at the project root.
+/// A non-empty `.planning/.continue-here.md`.
 pub const REASON_GATE_CONTINUE_HERE_PROJECT: &str = "gate_continue_here_project";
-/// G13: the target's phase directory carries a blocking-severity
-/// `.continue-here.md` row.
+/// A blocking-severity `.continue-here.md` row in the phase directory.
 pub const REASON_GATE_CONTINUE_HERE_PHASE_BLOCKING: &str = "gate_continue_here_phase_blocking";
-/// G11: STATE.md declares the project itself to be in `error` or `failed`.
+/// STATE.md declares the project `error` or `failed`.
 pub const REASON_GATE_STATE_ERROR: &str = "gate_state_error";
-/// G15: STATE.md's Deferred Verification table names the target phase.
+/// STATE.md's Deferred Verification table names the phase.
 pub const REASON_GATE_DEFERRED_VERIFICATION: &str = "gate_deferred_verification";
-/// G14-adjacent: the target has summaries but fewer than its plan count.
+/// Summaries exist, but fewer than the plan count.
 pub const REASON_GATE_PHASE_PARTIAL: &str = "gate_phase_partial";
-/// The target's discussion was set aside undecided (`*-CONTEXT-DRAFT.md`, no
-/// CONTEXT.md). gsd-core's `next.md`, `manager.md` and `autonomous.md` (v1.26.0)
-/// send such a phase back to an interactive discussion, also when research or plans
-/// are on disk, and end an unattended chain there (`DISCUSS STOPPED`).
+/// `*-CONTEXT-DRAFT.md` without CONTEXT.md: gsd-core (v1.26.0) sends it back to an interactive
+/// discussion and ends an unattended chain there.
 pub const REASON_GATE_CONTEXT_DRAFT: &str = "gate_context_draft";
 
-/// Why the router refused to choose a command.
-///
-/// A sibling of `crate::envelope::policy::ParkReason`, never an extension of it:
-/// that enum's seven arms are the safety envelope's taxonomy and are closed.
-/// Both reach a reader through the same `parked:` terminal label.
-///
-/// **The gate arms are a closed set, and an un-named case does not get an
-/// improvised thirteenth.** A human-judgement gate this build cannot observe
-/// leaves the target in some state the rule table either covers or does not; if
-/// it does not, the run parks under [`RouterReason::NoRule`] naming the observed
-/// state. Minting a reason at a call site is how a taxonomy stops being one, and
-/// it is why every arm below returns a `REASON_*` constant rather than a fresh
-/// literal.
+/// A closed set, separate from `crate::envelope::policy::ParkReason`. An uncovered case parks as
+/// [`RouterReason::NoRule`], never under a new string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterReason {
-    /// No rule covers the observed state.
     NoRule,
-    /// The target phase is not corroborated by the roadmap.
     StateUnverified,
-    /// A declared dependency of the target phase is not satisfied.
     DependencyUnsatisfied,
-    /// G0.
     GatePaused,
-    /// G1. The definitional DRIVE-05 gate.
     GateVerificationHumanNeeded,
-    /// G2. Its own arm, so the cost of always-parking is measurable.
+    /// Its own arm, so the cost of always-parking is measurable.
     GateVerificationGapsFound,
-    /// G3.
     GateVerificationStale,
-    /// G4.
     GateVerificationMissing,
-    /// G5.
     GateVerificationUnknown,
-    /// G5-adjacent. Upstream 1.15.0's `unparseable`, 1:1.
+    /// Upstream 1.15.0's `unparseable`, 1:1.
     GateVerificationUnparseable,
-    /// G6. "Could not check" is not "checked, nothing is stale".
+    /// "Could not check" is not "checked, nothing is stale".
     GateStaleCheckIndeterminate,
-    /// G7.
     GateUatOutstanding,
-    /// G10.
     GateContinueHereProject,
-    /// G13.
     GateContinueHerePhaseBlocking,
-    /// G11.
     GateStateError,
-    /// G15.
     GateDeferredVerification,
-    /// G14-adjacent.
     GatePhasePartial,
-    /// An undecided discussion.
     GateContextDraft,
 }
 
 impl RouterReason {
-    /// The stable snake_case identifier a later reader greps for.
-    ///
-    /// One arm per variant with no wildcard, so a new reason is a compile error
-    /// here rather than a silent fallthrough onto somebody else's string.
+    /// No wildcard, so a new reason is a compile error here.
     pub fn as_str(&self) -> &'static str {
         match self {
             RouterReason::NoRule => REASON_NO_RULE,
@@ -216,12 +97,7 @@ impl RouterReason {
         }
     }
 
-    /// Every arm, in declaration order.
-    ///
-    /// Declared as data so a test can enumerate the taxonomy rather than sample
-    /// it. A new arm that nobody adds here is caught by
-    /// `every_router_reason_is_listed_in_the_declared_set`, which compares this
-    /// list against the arm count [`RouterReason::as_str`] can produce.
+    /// Declared as data so a test can enumerate the taxonomy.
     pub const ALL: &'static [RouterReason] = &[
         RouterReason::NoRule,
         RouterReason::StateUnverified,
@@ -244,147 +120,66 @@ impl RouterReason {
     ];
 }
 
-/// What the router decided to do next.
-///
-/// Four arms and **no wildcard anywhere it is matched**, following the
-/// compile-time-gate discipline the wildcard-free classifiers elsewhere in the
-/// tree use: an arm added later is a compile error at every site that has to
-/// classify it, rather than a state that quietly takes somebody else's branch.
-///
-/// **Every payload is one token derived from typed state** — a phase number, a
-/// status name — and never free text read out of an artifact. That is the same
-/// constraint the Phase 19 guard's refusal `detail` carried (that guard is deleted),
-/// and here it is what keeps agent-authored content out of a command choice
-/// (D-10, T-20-01). Phase 21 owns prompt-injection hardening; this phase's
-/// contribution is that no prose reaches a routing arm at all.
+/// No wildcard where it is matched. Every payload is one token from typed state, never artifact
+/// text, so no agent prose reaches a command choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Run this GSD command next.
     Run {
         /// The command, e.g. `/gsd-plan-phase 20`.
         command: String,
-        /// Why this command, in one line. A `&'static str` from a closed set,
-        /// never composed from anything the agent wrote (SAFE-04, T-20-05).
+        /// From a closed set, never composed from anything the agent wrote.
         rationale: &'static str,
     },
-    /// Stop, and name the reason from the closed taxonomy.
     Park {
-        /// The taxonomy member.
         reason: RouterReason,
-        /// One token naming what was observed — a phase number or a status
-        /// name. Never a sentence and never artifact content.
+        /// A phase number or status name, never a sentence or artifact content.
         detail: String,
     },
-    /// The declared target has been reached.
-    ///
-    /// **Goal-met is the target phase's verification status being `passed`**
-    /// (CONTEXT.md OQ4), which is a fact about bytes the verifier wrote into
-    /// frontmatter — read by the one shared reader, handed here as a typed
-    /// value. Nothing the agent *says* can produce it: the result envelope's
-    /// prose field is read by no branch of the outcome derivation and by no
-    /// branch here (D-10, T-20-20).
-    ///
-    /// It is deliberately checked **after** every gate. A target whose
-    /// verification passed while a human-judgement gate is still open is a
-    /// contradiction on disk, and reporting victory over an open gate is the
-    /// precise failure DRIVE-05 exists to prevent — so the gate wins and the run
-    /// parks naming it.
+    /// The target's verification status is `passed`. Checked after every gate, so an open gate is
+    /// never reported as victory.
     GoalMet,
-    /// No rule covers the observed state.
-    ///
-    /// Distinct from [`Decision::Park`] with [`RouterReason::NoRule`] at the
-    /// call site only in that this arm carries the observed status verbatim as
-    /// its own field; both land on the same reason string.
+    /// Like [`Decision::Park`] with [`RouterReason::NoRule`], but carries the observed status.
     NoRule {
         /// The observed disk status, as its stable identifier.
         observed: String,
     },
 }
 
-/// The rationale carried by the discuss row.
 pub const RATIONALE_READY_TO_DISCUSS: &str =
     "the phase has no artifacts yet and its declared dependencies are satisfied, \
      so gathering context is the next step";
 
-/// The rationale carried by the plan rows.
-///
-/// A named constant rather than an inline literal because it is journalled onto
-/// the (since deleted) `JournalEvent::Decided.rationale`, which was a durable record a later reader
-/// greps — and because a `&'static str` from a closed set is what keeps agent
-/// output out of that field by construction.
+/// A closed set keeps agent output out of the rationale by construction.
 pub const RATIONALE_READY_TO_PLAN: &str =
     "the phase has context or research on disk and no plans, so planning is the next step";
 
-/// The rationale carried by the execute row.
 pub const RATIONALE_READY_TO_EXECUTE: &str =
     "the phase has plans and no summaries and its declared dependencies are \
      satisfied, so executing is the next step";
 
-/// The bare command verb for gathering context.
 pub const COMMAND_DISCUSS_PHASE: &str = "/gsd-discuss-phase";
-/// The bare command verb for planning.
 pub const COMMAND_PLAN_PHASE: &str = "/gsd-plan-phase";
-/// The bare command verb for executing.
 pub const COMMAND_EXECUTE_PHASE: &str = "/gsd-execute-phase";
 
-/// Every command this router may ever emit, declared as data.
-///
-/// **Membership is taken from GSD's own router** (`init.cjs:2022-2079`), not
-/// from prose: these are the three forward-motion commands its table emits for a
-/// phase that is not yet complete. The fourth command that table can emit —
-/// `/gsd-verify-work <N>` for an `executed` phase — is **deliberately absent**,
-/// and its absence is a decision rather than an oversight. CONTEXT.md's OQ7
-/// resolution is that reaching a human-judgement gate parks the run; the
-/// verification statuses that put a phase in the `executed` state are exactly
-/// that gate set, and `verify-work` is the command a *human* runs to unpark it.
-/// Auto-selecting it would be the router answering the question the gate exists
-/// to ask.
-///
-/// **The forbidden half of the alphabet is enforced structurally rather than by
-/// enumeration.** Nothing outside this list is constructible as an emitted
-/// command: [`RouterAction`] has three arms, each returns one member below, and
-/// every emitted command is `format!("{verb} {phase}")`. So
-/// `/gsd-complete-milestone` (ends in an interactive merge-strategy prompt and
-/// rewrites ROADMAP.md by judgement), `/gsd-cleanup` (archives and prunes behind
-/// a confirmation), `/gsd-audit-milestone` (its outcomes are themselves gates),
-/// `/gsd-autonomous` (the driver driving a driver), `/gsd-progress` and
-/// `/gsd-next` (routers — a router selecting a router is how a run re-selects
-/// the same command forever) and `/gsd-ship` (push and PR side effects that
-/// belong to the envelope's explicit paths) are unreachable by construction, not
-/// by a denylist somebody has to maintain.
-///
-/// `tests/driver_router_table.rs` proves the list is *exactly* what the router
-/// can emit, failing in **both** directions: a command-shaped literal in this
-/// module that is not listed is a violation, and a listed command no reachable
-/// rule row emits is equally one — an allowlist wider than the truth it
-/// describes is the failure that shape exists to catch (T-20-17).
+/// Everything the router may emit. `/gsd-verify-work` is deliberately absent: a human runs it to
+/// unpark. Ship, autonomous, progress and the like are unreachable by construction;
+/// `tests/driver_router_table.rs` proves the list exact.
 pub const SAFE_COMMAND_ALPHABET: &[&str] = &[
     COMMAND_DISCUSS_PHASE,
     COMMAND_PLAN_PHASE,
     COMMAND_EXECUTE_PHASE,
 ];
 
-/// A forward-motion action, and the one command verb it builds.
-///
-/// The indirection is what makes the alphabet a *constructive* guarantee rather
-/// than a documented intention: a rule row names an action, an action names a
-/// verb from [`SAFE_COMMAND_ALPHABET`], and there is no path from a row to a
-/// string that does not pass through here.
+/// Every emitted verb passes through here, so none is outside [`SAFE_COMMAND_ALPHABET`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterAction {
-    /// Gather context for a phase with no artifacts.
     Discuss,
-    /// Plan a phase whose context or research is on disk.
     Plan,
-    /// Execute a phase whose plans are on disk.
     Execute,
 }
 
 impl RouterAction {
-    /// The bare verb, always a member of [`SAFE_COMMAND_ALPHABET`].
-    ///
-    /// Exhaustive with no wildcard, so a fourth action is a compile error here
-    /// and therefore a deliberate widening of the alphabet.
+    /// Exhaustive, so a fourth action is a deliberate widening of the alphabet.
     pub fn verb(self) -> &'static str {
         match self {
             RouterAction::Discuss => COMMAND_DISCUSS_PHASE,
@@ -393,37 +188,13 @@ impl RouterAction {
         }
     }
 
-    /// The full command for `phase`.
-    ///
-    /// `phase` arrived on argv and was validated at the seam as a single plain
-    /// path component (`driver::mod`'s `--target-phase` refusal), so this
-    /// interpolation cannot smuggle a flag, a second command or a path.
-    ///
-    /// **On every path that reaches here, including the dry-run preview.** That
-    /// refusal used to sit *below* the preview branch, so the sentence above was
-    /// false for `--dry-run --target-phase '../../../escaped'`, which rendered
-    /// the unvalidated token into something that reads as a pasteable command
-    /// line (WR-09).
-    ///
-    /// **`pub(crate)` since Phase 21, and the widening is the point rather than
-    /// a concession.** The ambiguity seam at [`Decision::NoRule`] produces a
-    /// [`RouterAction`] that survived the (since retired) goal layer's SAFE-08
-    /// re-parse and has to turn it into the iteration's command. Keeping this
-    /// private would have meant a second `format!("{verb} {phase}")` written at
-    /// that call site, and a second composition site is exactly how "there is one
-    /// path from an action to a string" stops being true.
-    ///
-    /// Neither input can carry model bytes: `self` is a typed variant of a
-    /// three-arm enum, and `phase` is the run's own `--target-phase`, validated
-    /// at the seam. **This is not a widening of what may be built, only of where
-    /// the one builder may be called from**, and `tests/driver_router_table.rs`
-    /// still proves the emitted set is exactly [`SAFE_COMMAND_ALPHABET`].
+    /// `phase` is validated as one plain path component (dry runs too), so no flag, second command
+    /// or path gets in. The one place a command is composed.
     pub(crate) fn command_for(self, phase: &str) -> String {
         format!("{} {phase}", self.verb())
     }
 
-    /// Every arm, in declaration order — the enumeration the both-directions
-    /// guard walks.
+    /// Walked by the both-directions guard.
     pub const ALL: &'static [RouterAction] = &[
         RouterAction::Discuss,
         RouterAction::Plan,
@@ -431,56 +202,22 @@ impl RouterAction {
     ];
 }
 
-/// One row of the declared rule table.
-///
-/// **Data, not a match arm, and that is the whole reason the table is shaped
-/// this way.** CONTEXT.md requires that a rule with no test row *and* a test row
-/// with no rule both fail the build. A table a test can enumerate makes that a
-/// property of one list; match arms a test can only sample make it a property of
-/// whoever remembered to add both.
+/// Data, not match arms, so a test can enumerate it: a rule without a test row, or the reverse,
+/// fails the build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleRow {
-    /// The observed disk status this row matches. Exactly one row per status:
-    /// `no_two_rows_accept_the_same_observed_state` proves it, which is what
-    /// makes "the same state always yields the same choice" a property of the
-    /// table rather than a consequence of arm ordering.
+    /// Exactly one row per status, so row order never matters.
     pub observed: DiskStatus,
-    /// The forward action this row selects.
     pub action: RouterAction,
-    /// Whether the action is withheld when the target's declared dependencies
-    /// are not all complete.
-    ///
-    /// Taken from upstream verbatim: `init.cjs:2037` gates `execute` on
-    /// `deps_satisfied` and `:2056-2064` gates `discuss` on `is_next_to_discuss`
-    /// (which is `deps_satisfied` plus the empty/no-directory test this row
-    /// already applies). The `plan` rows carry **no** dependency condition
-    /// upstream and carry none here — planning a phase whose dependency is
-    /// unfinished is not the same hazard as executing one.
+    /// Withhold the action while a declared dependency is incomplete. As upstream, `plan` rows have
+    /// no such condition.
     pub requires_dependencies: bool,
-    /// Why this command, in one line, journalled onto `Decided.rationale`.
     pub rationale: &'static str,
 }
 
-/// The complete forward-motion rule table.
-///
-/// Every row's condition and command is GSD's own (`init.cjs:2022-2079`),
-/// transcribed rather than derived from prose, because a hand-written table
-/// drifts from the runtime the driver is actually driving.
-/// `tests/driver_router_conformance.rs` proves the agreement against that
-/// runtime over fixture trees rather than trusting this comment.
-///
-/// | Observed | Action | Dependency-gated |
-/// |---|---|---|
-/// | `no_directory` | discuss | yes |
-/// | `empty` | discuss | yes |
-/// | `discussed` | plan | no |
-/// | `researched` | plan | no |
-/// | `planned` | execute | yes |
-///
-/// The three statuses with no row here are not gaps: `partial` and `executed`
-/// are resolved by [`gate_for`] before this table is consulted (upstream emits
-/// no action for `partial` and routes `executed` to a verification command this
-/// router will not auto-select), and `complete` is the goal-met state.
+/// GSD's own forward-motion table, checked against the runtime by
+/// `tests/driver_router_conformance.rs`. `partial` and `executed` are resolved by [`gate_for`];
+/// `complete` is goal-met.
 pub const RULE_TABLE: &[RuleRow] = &[
     RuleRow {
         observed: DiskStatus::NoDirectory,
@@ -514,15 +251,7 @@ pub const RULE_TABLE: &[RuleRow] = &[
     },
 ];
 
-/// The stable identifier for a disk status.
-///
-/// Exhaustive with no wildcard, so a new `DiskStatus` variant is a compile error
-/// here rather than an unnamed state in a park record. That is not hypothetical:
-/// `Executed` below arrived exactly that way, as a compile error at every site
-/// that had to classify it.
-///
-/// Every token is GSD's own spelling (`init.cjs:1875-1888`), so a park record
-/// naming `executed` names the state the runtime names.
+/// GSD's own spelling, so a park record names the state the runtime names.
 pub fn status_token(status: DiskStatus) -> &'static str {
     match status {
         DiskStatus::NoDirectory => "no_directory",
@@ -536,104 +265,33 @@ pub fn status_token(status: DiskStatus) -> &'static str {
     }
 }
 
-/// The observed token for a target the roadmap declares but the reader recorded
-/// no inference for.
-///
-/// **Deliberately distinct from `no_directory`.** The two are easy to conflate —
-/// the old code did, with an `unwrap_or_default()` — and they are opposite
-/// facts. `no_directory` is an *observation*: the reader looked and there is no
-/// phase directory, which is a state GSD's own table routes forward from. An
-/// absent map entry is the *absence of an observation*: `parse_project_state`
-/// inserts one inference per roadmap phase, so a missing key means the value did
-/// not come from that reader at all. Routing forward from it would be acting on
-/// state nothing observed, which is the one thing CONTEXT.md's
-/// refuse-to-act-on-inferred-only-state rule forbids outright.
+/// A roadmap phase with no disk inference. Not `no_directory`, which is an observation GSD routes
+/// forward from: this is no observation, so it parks.
 pub const OBSERVED_NO_INFERENCE: &str = "no_disk_inference";
 
-/// Whether the target phase's verification passed — the goal-met predicate.
-///
-/// **Deterministic, machine-checkable, and derived from project state alone**
-/// (CONTEXT.md OQ4, DRIVE-06, T-20-20). The input is
-/// [`VerificationStatus`](crate::state_reader::disk_status::VerificationStatus),
-/// parsed by the one shared reader from the leading frontmatter of the phase's
-/// `*-VERIFICATION.md` — bytes GSD's verifier wrote. Nothing the driven agent
-/// *asserts* reaches this function, because the only thing it takes is a typed
-/// enum.
-///
-/// Spelled as a named predicate rather than an inline comparison so that
-/// "what does goal-met mean?" has exactly one answer in the tree, and so a test
-/// can assert the negative arms against the same definition the router uses.
+/// Reads only the typed status from the verification frontmatter, so nothing the agent asserts
+/// reaches it.
 pub fn is_goal_met(inference: &DiskInference) -> bool {
     inference.verification_status.is_passed()
 }
 
-/// The human-judgement gate observed on `target_phase`, if any.
-///
-/// # The order is fixed, documented, and the first hit wins
-///
-/// Every arm below parks, so precedence decides only **which reason lands on the
-/// terminal record** — never whether the run stops. That is worth stating
-/// plainly, because it is what makes the ordering a legibility decision rather
-/// than a safety one, and it is why the most *specific* statement about the
-/// target outranks the more general ones:
-///
-/// 0. **G0 recorded pause** — gsd-core `next.md` Gate 0 (#6431, v1.23.0; owned
-///    by the calling session since v1.24.0, #6797), checked before every other
-///    gate and route, so it precedes G11. The launched session is new and
-///    role-less, so only STATE.md `paused_at` or a legacy `HANDOFF.json` naming
-///    no role counts. Upstream routes it to `/gsd-resume-work`, which this
-///    router cannot emit; it parks.
-/// 1. **G11 project status `error`/`failed`** — `next.md:60-69`'s hard stop. A
-///    project that declares itself broken is not a project to route inside.
-/// 2. **G10 root `.continue-here.md`** — `next.md:46-58`'s hard stop, whose only
-///    bypass upstream is `--force`, which this router does not have and must not
-///    invent.
-/// 3. **The verification gates on the target**, in upstream's own precedence
-///    (`verification.cjs:333-351`): `gaps_found` first, because the source is
-///    explicit that it *"takes priority over stale"* and checks it before a
-///    merely-newer SUMMARY; then staleness; then ordinary table routing over
-///    the remaining statuses. Since gsd-core v1.23.0 (#6078 / PR #6381) a
-///    `gaps_found` report with a well-formed covered-input fingerprint whose
-///    files moved reads `stale` upstream; this build does not derive
-///    fingerprint staleness, and both statuses park, so only the journal reason
-///    can differ. These are consulted **only for an `executed` target**,
-///    which is the state in which GSD itself consults its verification routing
-///    table. For every earlier state a missing verification artifact means
-///    *"not yet"*, not *"gate"* — reading it as a gate would park every phase in
-///    the project forever, before a single plan was ever written.
-/// 4. **G14-adjacent `partial`** — upstream emits no action for it, and
-///    `next.md`'s resume prompt for an incomplete phase defaults to **Stop**.
-/// 5. **G13 phase-directory blocking `.continue-here.md`.**
-/// 6. **G7 outstanding UAT on the target.**
-/// 7. **G15 the target named in STATE.md's Deferred Verification table.**
-/// 8. **An undecided discussion**, for a target this table would otherwise move
-///    forward. `init.manager` says nothing about the draft, but the workflows that
-///    act on its answer (`next.md` Route 2, `manager.md`, `autonomous.md`) ask the
-///    user first, and an unattended run has nobody to ask.
-///
-/// # What the detail carries, and what it never carries
-///
-/// A phase number that arrived on argv and was validated at the seam, or a
-/// closed-vocabulary token chosen by an explicit comparison. Never the raw
-/// STATE.md status string, never a line out of a `.continue-here.md`, never any
-/// bytes the driven agent wrote (SAFE-04, T-20-18) — the journal this reason
-/// lands in is a file users commit.
+/// The first gate on the target. All park, so the order only picks the reason. Verification gates
+/// apply to `executed` only: earlier, a missing report means "not yet".
+/// The detail is a validated phase number or fixed token, never STATE.md or agent text: the journal
+/// gets committed.
 fn gate_for(
     state: &ProjectState,
     target_phase: &str,
     inference: &DiskInference,
 ) -> Option<(RouterReason, String)> {
-    // 0. G0. Upstream checks a pause the calling session owns before everything
-    //    else (#6797, v1.24.0: the launched session is new and role-less), even a
-    //    handoff this build's dashboard reads as stale. The detail is a fixed
-    //    token, never any handoff content.
+    // A pause precedes everything, even a handoff the dashboard reads as stale. The detail is a
+    // fixed token.
     if state.pause_recorded {
         return Some((RouterReason::GatePaused, "recorded_pause".to_string()));
     }
 
-    // 1. G11. `is_error_status` matches `error` or `failed` exactly, so the
-    //    detail below is one of two known tokens chosen here rather than the
-    //    project's raw status text echoed back.
+    // `is_error_status` matches exactly `error` or `failed`, so the detail is one of two known
+    // tokens.
     if state_md::is_error_status(&state.status) {
         let token = if state.status.trim().eq_ignore_ascii_case("failed") {
             "failed"
@@ -643,7 +301,6 @@ fn gate_for(
         return Some((RouterReason::GateStateError, token.to_string()));
     }
 
-    // 2. G10.
     if state.continue_here_present {
         return Some((
             RouterReason::GateContinueHereProject,
@@ -652,22 +309,18 @@ fn gate_for(
         ));
     }
 
-    // 3. The verification gates, for an `executed` target only.
     if inference.status == DiskStatus::Executed {
         if let Some(reason) = verification_gate(inference) {
             return Some((reason, target_phase.to_string()));
         }
     }
 
-    // 4. G14-adjacent.
     if inference.status == DiskStatus::Partial {
         return Some((RouterReason::GatePhasePartial, target_phase.to_string()));
     }
 
-    // 5. G13. A blocking-severity ROW, never the file's existence: this
-    //    repository's own phase-19 directory carries a stale marker whose every
-    //    severity reads `advisory`, and an existence check would park every run
-    //    against this project forever. The reader owns that distinction.
+    // A blocking-severity ROW, never the file's existence: a stale marker with only `advisory` rows
+    // would park every run forever.
     if inference.continue_here_blocking {
         return Some((
             RouterReason::GateContinueHerePhaseBlocking,
@@ -675,22 +328,12 @@ fn gate_for(
         ));
     }
 
-    // 6. G7.
     if inference.uat_status.is_upstream_blocking() {
         return Some((RouterReason::GateUatOutstanding, target_phase.to_string()));
     }
 
-    // 7. G15.
-    //
-    // **Both sides normalised through the roadmap parser's own identifier
-    // extraction** (WR-06). The cell is whatever STATE.md's table author wrote —
-    // `19`, `Phase 19`, `**19**`, `19-gitsafe-git-blast-radius-envelope` — and
-    // `target_phase` is whatever arrived on argv. Raw equality matched this
-    // repository's own spelling (bare numbers, which is why every test passed)
-    // and silently never fired on any other, routing a run straight past a phase
-    // that explicitly owes a verification. A gate that never fires is worse than
-    // an absent one: it also answers "how often did this stop a run?" with a
-    // zero that has nothing to do with the posture.
+    // Both sides are reduced to the phase id: the cell may say `19`, `Phase 19` or `**19**`, and a
+    // raw match would silently never fire.
     let convention = state.phase_id_convention;
     let target_id = phase_identity(target_phase, &state.identity, convention);
     if state
@@ -704,8 +347,7 @@ fn gate_for(
         ));
     }
 
-    // 8. The undecided discussion. A phase past planning keeps its own answer: its
-    //    draft is a leftover, and no row below would move it.
+    // A phase past planning keeps its own answer: its draft is a leftover.
     if inference.has_context_draft
         && RULE_TABLE
             .iter()
@@ -717,32 +359,9 @@ fn gate_for(
     None
 }
 
-/// One written phase reference reduced to the identifier it names, for
-/// comparison against another (WR-06).
-///
-/// The extraction is [`crate::state_reader::roadmap_md::extract_phase_id`] — the
-/// same one the roadmap parser's dependency line uses, rather than a second set
-/// of accepted spellings maintained here. Text that names no identifier at all
-/// keeps its own bytes, so two unparseable cells still compare as themselves and
-/// nothing is silently equated with a guess.
-///
-/// The extracted id is then reduced to its pad-insensitive
-/// [`phase_key`](crate::state_reader::phase_num::phase_key), so a table cell
-/// `07.1` gates a `7.1` target (and `05` a `5`) — GSD pads the phase directory
-/// and details heading, so a padded cell is the ordinary case, not a typo.
-///
-/// Under milestone-prefixed the id is the whole `M-NN`: upstream's
-/// `autonomous.md:172-176` drops only the phase whose number a Deferred
-/// Verification row names, and those numbers are `init.manager`'s whole `M-NN`
-/// ids, so a row for `3-02` must not gate target `3-01`.
-///
-/// **A custom or bracket project reduces the text through its identity context**
-/// (D-09, D-13): [`phase_from_prose`](crate::state_reader::phase_identity::IdentityContext::phase_from_prose)
-/// finds the declared id (`Phase AUTH`, `auth`) or the qualified bracket key
-/// (`[GSD.02] 05: Real work`, a bare `05` of the active milestone), and
-/// [`key`](crate::state_reader::phase_identity::IdentityContext::key) folds it, so
-/// a Deferred Verification row gates the target however either side spells the
-/// phase. Every other project keeps the path above byte for byte.
+/// The id a written phase reference names; unrecognized text keeps its bytes. Pad-insensitive
+/// (`07.1` is `7.1`); a milestone-prefixed id stays whole (`3-02` must not gate `3-01`); custom and
+/// bracket use the identity context.
 fn phase_identity(
     text: &str,
     identity: &crate::state_reader::phase_identity::IdentityContext,
@@ -764,48 +383,14 @@ fn phase_identity(
     }
 }
 
-/// The verification gate for an `executed` target, or `None` when its status is
-/// `passed`.
-///
-/// Exhaustive over
-/// [`VerificationStatus`](crate::state_reader::disk_status::VerificationStatus)
-/// with no wildcard, so a seventh status is a compile error here rather than a
-/// state that quietly takes the `passed` branch.
-///
-/// **The `missing` split is the one piece of judgement in this function, and it
-/// is where G6 lives.** Upstream distinguishes *"checked; nothing is stale"*
-/// from *"could not check"* with its own `staleCheckIndeterminate` flag
-/// (`verification.cjs:343-357`), raised when the staleness scan itself fails on
-/// an fs, scan or clock error. This repository's reader has no such flag: a
-/// verification artifact it cannot open, or whose leading frontmatter carries no
-/// `status`, degrades to
-/// [`VerificationStatus::Missing`](crate::state_reader::disk_status::VerificationStatus::Missing).
-/// So the two cases are recovered from a fact the reader *does* record —
-/// `has_verification`:
-///
-/// - **no artifact at all** → G4 `missing`. Nothing was checked because there
-///   was nothing to check.
-/// - **an artifact exists but yielded no status** → G6 *could not check*. The
-///   scan ran and produced no conclusion, which is precisely the case the
-///   upstream source insists is not the same as a clean result. Since gsd-core
-///   1.15.0 this means a readable (or unterminated) block with no `status` —
-///   upstream's `missing`.
-/// - **an artifact whose closed block is not YAML** is NOT in this split: the
-///   reader classifies it [`Unparseable`](crate::state_reader::disk_status::VerificationStatus::Unparseable),
-///   upstream's own distinct key (#4806), and it parks under
-///   [`RouterReason::GateVerificationUnparseable`].
-///
-/// Both park, so nothing turns on getting the split wrong; the split exists so
-/// a reader of the journal can tell an unwritten verification from an unreadable
-/// one without opening the tree.
+/// No artifact is `missing`; one that yielded no status is "could not check". Both park; the split
+/// only informs the journal.
 fn verification_gate(inference: &DiskInference) -> Option<RouterReason> {
     use crate::state_reader::disk_status::VerificationStatus;
 
     match &inference.verification_status {
-        // Upstream checks `gaps_found` before a merely-newer SUMMARY; since
-        // v1.23.0 (#6078) a fingerprint-moved report reads `stale` instead. That
-        // derivation is not modelled here and both statuses park (quick task
-        // 261124-fox, I-fox-9).
+        // Upstream checks `gaps_found` before a newer SUMMARY. Its fingerprint staleness is not
+        // derived here; both statuses park.
         VerificationStatus::GapsFound => Some(RouterReason::GateVerificationGapsFound),
         VerificationStatus::Stale => Some(RouterReason::GateVerificationStale),
         VerificationStatus::HumanNeeded => Some(RouterReason::GateVerificationHumanNeeded),
@@ -816,30 +401,14 @@ fn verification_gate(inference: &DiskInference) -> Option<RouterReason> {
         }),
         VerificationStatus::Unknown(_) => Some(RouterReason::GateVerificationUnknown),
         VerificationStatus::Unparseable => Some(RouterReason::GateVerificationUnparseable),
-        // The only status that is not a gate. It is also the goal-met predicate,
-        // and an `executed` phase cannot carry it — the reader's own derivation
-        // promotes such a phase to `complete` — so this arm is the reader's
-        // invariant restated where a router rule can rely on it.
+        // The only status that is not a gate. An `executed` phase cannot carry it: the reader
+        // promotes it to `complete`.
         VerificationStatus::Passed => None,
     }
 }
 
-/// Whether `number` names a phase the project has finished, by the rule of
-/// gsd-core's `init.manager`.
-///
-/// A phase whose disk status is [`DiskStatus::Complete`] is. A ROADMAP tick
-/// counts only for a phase outside the current milestone: an archived phase has
-/// no artifacts left to infer completion from, and treating it as unfinished
-/// would make every dependent phase permanently unroutable. A current phase has
-/// its artifacts, and a tick there is not a verification. A phase in no
-/// milestone counts as current ([`ProjectState::in_current_milestone`]).
-///
-/// When a shipped and a live phase share a number, the live one decides.
-///
-/// Pad-insensitive: a `Depends on: Phase 07.1` reference finds the roadmap's
-/// `7.1` row and its disk inference ([`ProjectState::roadmap_phase`]). Raw `==`
-/// left such a dependency permanently unsatisfied — fail-closed, but a phase
-/// that could never be routed.
+/// gsd-core `init.manager`'s rule: disk `Complete`, or a ROADMAP tick outside the current milestone
+/// (archived phases have no artifacts). A live phase beats a shipped one of the same number.
 fn phase_is_complete(state: &ProjectState, number: &str) -> bool {
     if state
         .disk_status_for(number)
@@ -859,22 +428,8 @@ fn phase_is_complete(state: &ProjectState, number: &str) -> bool {
     }
 }
 
-/// The first declared dependency of `target_phase` that is not complete.
-///
-/// **Declared, never inferred.** The dependencies come from the roadmap entry's
-/// own `**Depends on**:` line, parsed by the reader; deriving them from phase
-/// numbering ("20 depends on 19") is the kind of guess that drifts from the
-/// runtime the driver is driving. An absent line means *no declared
-/// dependencies*, not *unknown*, and yields `None` — which is upstream's rule
-/// verbatim (`init.cjs:1988-1992`).
-///
-/// A dependency naming a phase the roadmap does not declare is treated as
-/// **unsatisfied**, not as absent. A dependency on something nobody can point
-/// at is not a satisfied dependency, and fail-closed is the only defensible
-/// reading when the alternative is spawning an agent.
-///
-/// Walks `phases` (a `Vec`, in roadmap order) and indexes the status map, so the
-/// answer does not depend on `HashMap` iteration order.
+/// Declared by the `**Depends on**:` line, never inferred from numbering. A dependency the roadmap
+/// does not declare counts as unsatisfied (fail-closed).
 fn unsatisfied_dependency(state: &ProjectState, target_phase: &str) -> Option<String> {
     let target = state.roadmap_phase(target_phase)?;
 
@@ -885,12 +440,7 @@ fn unsatisfied_dependency(state: &ProjectState, target_phase: &str) -> Option<St
         .cloned()
 }
 
-/// Whether a dependency path runs from `from` to `to`, following declared
-/// `depends_on` edges transitively.
-///
-/// `visited` is the cycle guard, and it is not decoration: a roadmap is
-/// hand-written prose and two phases naming each other is a typo away. Upstream
-/// carries the identical guard (`init.cjs:1971-1985`).
+/// `visited` guards against cycles in the hand-written roadmap.
 fn reaches(state: &ProjectState, from: &str, to: &str, visited: &mut Vec<String>) -> bool {
     if visited.iter().any(|seen| state.identity.same(seen, from)) {
         return false;
@@ -913,43 +463,13 @@ fn reaches(state: &ProjectState, from: &str, to: &str, visited: &mut Vec<String>
         .any(|dependency| reaches(state, dependency, to, visited))
 }
 
-/// Whether `a` and `b` are related by a declared dependency path in **either**
-/// direction.
-///
-/// Both directions, because upstream checks both (`init.cjs:1986-1988`) and the
-/// reverse direction is the one that is easy to miss: a phase that *depends on*
-/// the target and is itself half-executed is exactly as much of a collision as a
-/// dependency of the target being half-executed.
+/// Either direction, as upstream: a half-executed dependent of the target collides too.
 fn has_dependency_relationship(state: &ProjectState, a: &str, b: &str) -> bool {
     reaches(state, a, b, &mut Vec::new()) || reaches(state, b, a, &mut Vec::new())
 }
 
-/// The first partially-executed phase that collides with `target_phase`.
-///
-/// # What this models, and the half it deliberately does not
-///
-/// Upstream's collision filter (`init.cjs:2067-2079`) withholds an `execute`
-/// action while any phase related to the target is `partial` **or** is `planned`
-/// *and active*, and withholds a `plan` action while any related phase is
-/// *active* and `discussed`/`researched`. `is_active` there means *"a file in
-/// that phase's directory was modified in the last five minutes"*
-/// (`init.cjs:1901-1903`).
-///
-/// **The recency half is not modelled, and that is a decision with a reason.**
-/// [`decide`] is a pure function with no clock, by design — the property that
-/// makes DRIVE-02's determinism claim a value property rather than a filesystem
-/// experiment. Worse, the recency signal would be *self-referential* here: the
-/// driven agent is the thing writing into those phase directories, so a driver
-/// that withheld actions on five-minute mtimes would be reacting to its own
-/// output. The `partial` half needs no clock, catches the collision that
-/// actually matters (an interrupted execution), and is what is implemented.
-///
-/// The narrowing errs toward emitting an action upstream would withhold. That is
-/// bounded by everything around it: the target's own `partial` state is already
-/// a gate, its declared dependencies must be complete, and
-/// `tests/driver_router_conformance.rs` compares against the real runtime over
-/// fixture trees, so a divergence that matters shows up as a failing build
-/// rather than as this paragraph.
+/// Upstream also withholds for phases modified in the last five minutes. Deliberately not modeled:
+/// [`decide`] has no clock, and the driven agent writes those files.
 fn colliding_partial_phase(state: &ProjectState, target_phase: &str) -> Option<String> {
     state
         .phases
@@ -965,76 +485,40 @@ fn colliding_partial_phase(state: &ProjectState, target_phase: &str) -> Option<S
         .map(|phase| phase.number.clone())
 }
 
-/// Choose the next GSD command for `target_phase`, or refuse.
-///
-/// **Pure: no I/O, no model call, no clock.** `state` is the value the caller
-/// already read, and every answer below is a function of it.
-///
-/// The evaluation order is fixed and is itself part of the contract:
-///
-/// 1. **Roadmap corroboration.** A phase the roadmap does not declare parks as
-///    [`RouterReason::StateUnverified`]. CONTEXT.md's *"refuse to act on
-///    inferred-only state"* made mechanical: a disk inference nothing declared
-///    is a directory somebody made, not a phase the project committed to.
-/// 2. **An observation exists at all.** An absent map entry parks under
-///    [`OBSERVED_NO_INFERENCE`] rather than defaulting to `no_directory` and
-///    routing forward from it.
-/// 3. **Human-judgement gates** ([`gate_for`]), before any forward-motion rule
-///    is consulted, in the documented precedence.
-/// 4. **Goal-met** ([`is_goal_met`]) — after the gates, so a passing status can
-///    never route past an open one.
-/// 5. **The rule table** ([`RULE_TABLE`]), with the dependency conditions the
-///    matched row declares.
-/// 6. **No rule.** An observed state with no row parks naming itself. There is
-///    no default arm anywhere in this function: not a model call, not
-///    `/gsd-progress`, not a guess.
-///
-/// `phase_disk_statuses` is indexed by key and **never iterated** — it is a
-/// `HashMap` with undefined iteration order, and a routing decision that read it
-/// in map order would falsify DRIVE-02's determinism claim in a way no single
-/// test run reveals.
-/// `decide_is_insensitive_to_the_insertion_order_of_the_phase_status_map`
-/// asserts that rather than this sentence claiming it.
+/// Pure. Order: roadmap corroboration, an observation exists, gates ([`gate_for`]), goal-met,
+/// [`RULE_TABLE`], else park. There is no default arm.
 pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
-    // 1. The roadmap is the corroborating source.
-    // Pad-insensitive (`07.1` on argv names the roadmap's `7.1`); the detail
-    // and the command below keep the argv spelling.
+    // Pad-insensitive (`07.1` names `7.1`); detail and command keep the argv spelling.
     let Some(roadmap_phase) = state.roadmap_phase(target_phase) else {
         return Decision::Park {
             reason: RouterReason::StateUnverified,
-            // The phase number, which arrived on argv and was validated as a
-            // single plain path component at the seam. One token, not prose.
+            // The argv phase number, validated as a plain path component: one token, not prose.
             detail: target_phase.to_string(),
         };
     };
 
-    // 2. Indexed, never iterated — and an absent entry is the absence of an
-    //    observation rather than an observation of absence.
+    // An absent entry is no observation, not an observation of absence.
     let Some(inference) = state.disk_status_for(target_phase) else {
         return Decision::NoRule {
             observed: OBSERVED_NO_INFERENCE.to_string(),
         };
     };
 
-    // 3. Gates first. Answering one, or routing past it, is the failure DRIVE-05
-    //    exists to prevent.
+    // Gates before any forward motion.
     if let Some((reason, detail)) = gate_for(state, target_phase, inference) {
         return Decision::Park { reason, detail };
     }
 
-    // 4. Goal-met is a fact about the verification frontmatter, never a claim.
+    // Goal-met is read from the verification frontmatter, never from a claim.
     if is_goal_met(inference) {
         return Decision::GoalMet;
     }
 
-    // 5. The declared table. Exactly one row can match (proved by
-    //    `no_two_rows_accept_the_same_observed_state`), so `find` and a
-    //    hypothetical "best match" are the same answer.
+    // Exactly one row can match, so `find` is enough.
     let Some(row) = RULE_TABLE
         .iter()
         .find(|row| row.observed == inference.status)
     else {
-        // 6. No row. Park naming what was seen.
         return Decision::NoRule {
             observed: status_token(inference.status).to_string(),
         };
@@ -1058,16 +542,9 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
         }
     }
 
-    // The spelling the command carries. A numeric target keeps its argv
-    // spelling, byte for byte. A custom id is spelled through the identity
-    // context (D-12, D-13): the declared id, verbatim, when it is command-safe;
-    // an id outside `[A-Za-z0-9._-]` (or led by `-`) is never launched, and no
-    // shell quoting is invented (T-40-04).
-    //
-    // **A bracket project always spells the command from the resolved phase**
-    // (D-12), whatever the argv spelling: `5`, `05` and `GSD.02-05` all run
-    // `/gsd-execute-phase 05`, a phase of another milestone `GSD.01-05`. The
-    // display form `[GSD.02] 05` never reaches a command (T-40-06).
+    // Numeric keeps its argv spelling. A custom id is spelled as declared and never launched
+    // outside `[A-Za-z0-9._-]` or with a leading `-`. Bracket spells the resolved phase; `[GSD.02]
+    // 05` never reaches a command.
     let spelled = if state.identity.is_bracket()
         || (state.identity.is_custom()
             && crate::state_reader::phase_num::PhaseNum::parse(&roadmap_phase.number).is_none())
@@ -1098,11 +575,7 @@ mod tests {
     use crate::state_reader::phase_num::PhaseIdConvention;
     use crate::state_reader::roadmap_md::{roadmap_milestones, RoadmapPhase};
 
-    /// A `ProjectState` whose roadmap declares `numbers` and whose disk
-    /// inference map receives `statuses` in the order given.
-    ///
-    /// The insertion order is a parameter precisely so the determinism test can
-    /// vary it; every other test passes one order and never looks at it.
+    /// The order of `statuses` is a parameter so the determinism test can vary it.
     fn state_with(numbers: &[&str], statuses: &[(&str, DiskStatus)]) -> ProjectState {
         let mut state = ProjectState {
             phases: numbers.iter().map(|number| phase(number, &[])).collect(),
@@ -1120,7 +593,6 @@ mod tests {
         state
     }
 
-    /// A roadmap entry for `number` declaring `depends_on`.
     fn phase(number: &str, depends_on: &[&str]) -> RoadmapPhase {
         RoadmapPhase {
             number: number.to_string(),
@@ -1148,16 +620,12 @@ mod tests {
         state
     }
 
-    /// The park reason `decide` returned, or a panic naming what it returned
-    /// instead — every gate test wants the same unwrap.
     fn park_reason(decision: &Decision) -> RouterReason {
         match decision {
             Decision::Park { reason, .. } => *reason,
             other => panic!("expected a park, got {other:?}"),
         }
     }
-
-    // ---------------------------------------------------------------- the table
 
     #[test]
     fn every_covered_state_routes_to_the_command_gsd_s_own_router_emits() {
@@ -1274,8 +742,6 @@ mod tests {
         }
     }
 
-    // --------------------------------------------------------- fail-closed arms
-
     #[test]
     fn a_target_phase_the_roadmap_does_not_declare_parks_as_unverified() {
         // Present on disk, absent from the roadmap: inferred-only state.
@@ -1331,10 +797,8 @@ mod tests {
 
     #[test]
     fn a_state_the_table_does_not_cover_parks_as_no_rule_naming_it() {
-        // `Complete` with a non-passing verification violates the reader's own
-        // invariant (`Complete` MEANS verification passed). It is expressible,
-        // so a hand-edited or foreign tree can produce it, and there is no rule
-        // for it.
+        // `Complete` means verification passed, so only a hand-edited tree gets here; no rule
+        // covers it.
         let mut state = state_with(&["20"], &[]);
         state.phase_disk_statuses.insert(
             "20".to_string(),
@@ -1351,20 +815,13 @@ mod tests {
             Decision::NoRule {
                 observed: "complete".to_string(),
             },
-            // The progress command is named in prose rather than spelled as a
-            // literal on purpose: `tests/driver_router_table.rs` scans every
-            // executable line of this module for command-shaped tokens and
-            // compares the set against the declared alphabet. A forbidden
-            // command written into an assertion MESSAGE is still a forbidden
-            // command on an executable line, and weakening the scan to spare it
-            // would weaken it for the arm that mattered.
+            // The progress command is deliberately not spelled: `tests/driver_router_table.rs`
+            // scans every executable line for command tokens, messages included.
             "an uncovered state must park NAMING itself. A router that guessed here — or \
              defaulted to the progress command, which is itself a router — would hide the \
              gap in the rule table behind a plausible command that re-selects forever"
         );
     }
-
-    // ----------------------------------------------------------- dependencies
 
     #[test]
     fn an_unsatisfied_declared_dependency_parks_rather_than_routing_forward() {
@@ -1395,7 +852,7 @@ mod tests {
 
     #[test]
     fn a_satisfied_dependency_routes_forward_from_either_completion_source() {
-        // Source one: the dependency's own disk status is Complete.
+        // The dependency's own disk status is Complete.
         let mut inferred = state_with(&[], &[]);
         inferred.phases = vec![phase("19", &[]), phase("20", &["19"])];
         inferred.phase_disk_statuses.insert(
@@ -1442,8 +899,7 @@ mod tests {
             .insert("19".to_string(), DiskInference::default());
         parks("ticked in the current milestone, not complete", &ticked);
 
-        // Source two: the roadmap ticks it off in a shipped milestone, with no
-        // artifacts left to infer from.
+        // A tick in a shipped milestone, with no artifacts left to infer from.
         let mut shipped = ticked.clone();
         let archived = shipped.phases.remove(0);
         shipped.phase_disk_statuses.remove("19");
@@ -1471,11 +927,8 @@ mod tests {
         parks("the live phase of a reused number is not complete", &reused);
     }
 
-    /// Decimal and zero-padded spellings name one phase everywhere the router
-    /// looks a phase up: the argv target, a `Depends on` reference and the
-    /// roadmap row it resolves to. Raw `==` parked `07.1` on argv as
-    /// `StateUnverified` against a roadmap row `7.1`, and left
-    /// `Depends on: Phase 07` unsatisfied forever against a completed `7`.
+    /// Decimal and zero-padded spellings name one phase in the argv target, `Depends on` and the
+    /// roadmap row.
     #[test]
     fn decimal_and_padded_phase_ids_resolve_pad_insensitively() {
         let mut state = state_with(&[], &[]);
@@ -1504,8 +957,8 @@ mod tests {
             }
         }
 
-        // A padded `Depends on` that is NOT complete still parks, naming the
-        // dependency as written — normalising must not satisfy it for free.
+        // A padded `Depends on` that is NOT complete still parks, naming it as written: normalizing
+        // must not satisfy it.
         state
             .phase_disk_statuses
             .insert("7".to_string(), DiskInference::default());
@@ -1565,8 +1018,7 @@ mod tests {
     #[test]
     fn a_related_partial_phase_withholds_the_execute_action() {
         let mut state = state_with(&[], &[]);
-        // 21 depends on 20 — the REVERSE direction, which `deps_satisfied`
-        // alone never sees.
+        // 21 depends on 20: the reverse direction.
         state.phases = vec![phase("20", &[]), phase("21", &["20"])];
         state.phase_disk_statuses.insert(
             "20".to_string(),
@@ -1628,8 +1080,7 @@ mod tests {
     #[test]
     fn a_dependency_cycle_terminates_rather_than_recursing_forever() {
         let mut state = state_with(&[], &[]);
-        // A roadmap is hand-written prose and two phases naming each other is a
-        // typo away.
+        // Two phases naming each other is a typo away.
         state.phases = vec![phase("20", &["21"]), phase("21", &["20"])];
         state.phase_disk_statuses.insert(
             "20".to_string(),
@@ -1678,8 +1129,6 @@ mod tests {
             ),
         }
     }
-
-    // ----------------------------------------------------------------- gates
 
     #[test]
     fn every_verification_status_outside_passed_yields_its_own_gate_reason() {
@@ -1736,8 +1185,7 @@ mod tests {
         }
     }
 
-    /// G0 (gsd-core v1.23.0 `next` Gate 0, #6431): a recorded pause parks before
-    /// every other gate; with no pause each state keeps its own reason.
+    /// A recorded pause parks before every other gate; without it each state keeps its own reason.
     #[test]
     fn a_recorded_pause_parks_before_every_other_gate() {
         assert_eq!(RouterReason::GatePaused.as_str(), REASON_GATE_PAUSED);
@@ -1818,7 +1266,6 @@ mod tests {
 
     #[test]
     fn each_project_level_and_phase_level_gate_yields_its_own_reason() {
-        // G11.
         let mut error = state_with(&["20"], &[("20", DiskStatus::Discussed)]);
         error.status = "error".to_string();
         assert_eq!(
@@ -1841,7 +1288,6 @@ mod tests {
              raw status text echoed into a journal users commit (SAFE-04)"
         );
 
-        // G10.
         let mut root_marker = state_with(&["20"], &[("20", DiskStatus::Discussed)]);
         root_marker.continue_here_present = true;
         assert_eq!(
@@ -1852,7 +1298,6 @@ mod tests {
             }
         );
 
-        // G13.
         let mut phase_marker = state_with(&["20"], &[]);
         phase_marker.phase_disk_statuses.insert(
             "20".to_string(),
@@ -1867,7 +1312,6 @@ mod tests {
             RouterReason::GateContinueHerePhaseBlocking
         );
 
-        // G7.
         let mut uat = state_with(&["20"], &[]);
         uat.phase_disk_statuses.insert(
             "20".to_string(),
@@ -1882,7 +1326,6 @@ mod tests {
             RouterReason::GateUatOutstanding
         );
 
-        // G15.
         let mut deferred = state_with(&["20"], &[("20", DiskStatus::Discussed)]);
         deferred.deferred_verification_phases = vec!["20".to_string()];
         assert_eq!(
@@ -1946,8 +1389,7 @@ mod tests {
     #[test]
     fn a_uat_status_outside_the_outstanding_set_is_not_a_gate() {
         let mut state = state_with(&["20"], &[]);
-        // This repository's own phase 19 carries `status: deferred`, which is a
-        // human's explicit decision to proceed, not an unanswered question.
+        // `status: deferred` is a human's explicit decision to proceed, not an unanswered question.
         state.phase_disk_statuses.insert(
             "20".to_string(),
             DiskInference {
@@ -2008,11 +1450,8 @@ mod tests {
 
     #[test]
     fn the_deferred_verification_gate_fires_on_every_spelling_a_state_table_uses() {
-        // **WR-06.** The cell is whatever the table's author wrote and
-        // `target_phase` is whatever arrived on argv. Raw equality matched this
-        // repository's bare-number spelling — which is why every test passed —
-        // and silently never fired on any other, routing a run straight past a
-        // phase that explicitly owes a verification.
+        // The cell may be spelled any way; a raw match would route past a phase that owes a
+        // verification.
         for cell in [
             "19",
             "Phase 19",
@@ -2033,8 +1472,7 @@ mod tests {
             );
         }
 
-        // The negative half, unchanged: normalising must not start equating
-        // different phases.
+        // Normalizing must not equate different phases.
         let mut other = state_with(&["20"], &[("20", DiskStatus::Discussed)]);
         other.deferred_verification_phases = vec!["Phase 19".to_string()];
         assert!(
@@ -2065,8 +1503,8 @@ mod tests {
             "a project-wide hard stop outranks anything about one phase (next.md:46-58)"
         );
 
-        // With the project-level stop cleared, the target's verification gate
-        // outranks its UAT and deferred-verification gates.
+        // With the project-level stop cleared, the verification gate outranks UAT and deferred
+        // verification.
         both.continue_here_present = false;
         assert_eq!(
             park_reason(&decide(&both, "20")),
@@ -2076,11 +1514,8 @@ mod tests {
              record, never whether the run stops"
         );
 
-        // `gaps_found` is checked before the staleness arm, mirroring upstream's
-        // own short-circuit. The two cannot be observed at once in this build
-        // (both are values of ONE frontmatter field, where upstream derives
-        // staleness from mtimes), so the ordering is proved on the pair that CAN
-        // co-occur.
+        // `gaps_found` and stale are values of one field here, so the order is proved on a pair
+        // that can co-occur.
         let mut gaps = executed_with(VerificationStatus::GapsFound, true);
         gaps.deferred_verification_phases = vec!["20".to_string()];
         assert_eq!(
@@ -2088,8 +1523,6 @@ mod tests {
             RouterReason::GateVerificationGapsFound,
         );
     }
-
-    // -------------------------------------------------------------- goal-met
 
     #[test]
     fn a_target_phase_whose_verification_passed_is_goal_met() {
@@ -2176,13 +1609,10 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------ determinism
-
     #[test]
     fn decide_is_insensitive_to_the_insertion_order_of_the_phase_status_map() {
-        // The same four entries, inserted in two different orders. `HashMap`
-        // iteration order differs between these two values; a router that read
-        // the map in iteration order would disagree with itself.
+        // Two insertion orders: a router reading the `HashMap` in iteration order would disagree
+        // with itself.
         let forward = state_with(
             &["18", "19", "20", "21"],
             &[
@@ -2226,8 +1656,6 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------- the taxonomy
-
     #[test]
     fn every_router_reason_carries_its_own_stable_identifier() {
         let mut seen: Vec<&str> = RouterReason::ALL.iter().map(RouterReason::as_str).collect();
@@ -2253,9 +1681,7 @@ mod tests {
 
     #[test]
     fn every_gate_reason_is_reachable_from_some_observable_state() {
-        // Every arm this test does not reach through `decide` is an arm the
-        // taxonomy declares and nothing produces — the stub shape this phase
-        // exists to close.
+        // Every declared arm must be produced through `decide`.
         let mut produced: Vec<RouterReason> = Vec::new();
         let mut record = |decision: Decision| {
             if let Decision::Park { reason, .. } = decision {
@@ -2353,8 +1779,7 @@ mod tests {
         }
     }
 
-    /// A custom-naming state declaring `ids`, spelled the way a ROADMAP heading
-    /// would, with a `CCM` project code.
+    /// A custom-naming state declaring `ids`, spelled as ROADMAP headings would.
     fn custom_state(ids: &[&str], statuses: &[(&str, DiskStatus)]) -> ProjectState {
         use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext, PhaseNaming};
         let mut state = state_with(ids, statuses);
@@ -2426,9 +1851,8 @@ mod tests {
         }
     }
 
-    /// A bracket-convention state (ADR-612) for project code `GSD` and STATE
-    /// milestone `v2.0` (so `GSD.02` is active), whose roadmap holds `ids`
-    /// (qualified keys, as the reader stores them).
+    /// Bracket convention, project code `GSD`, STATE milestone `v2.0` (so `GSD.02` is active);
+    /// `ids` are qualified keys.
     fn bracket_state(ids: &[&str], statuses: &[(&str, DiskStatus)]) -> ProjectState {
         use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext};
         use crate::state_reader::phase_num::PhaseIdConvention;
@@ -2504,8 +1928,8 @@ mod tests {
 
     #[test]
     fn a_bracket_phase_waits_for_the_qualified_phase_it_depends_on() {
-        // `GSD.02-07` declares `**Depends on**: [GSD.02] 05`, which the reader
-        // stores as `GSD.02-05`; the router finds it through the identity context.
+        // The reader stores `[GSD.02] 05` as `GSD.02-05`; the router finds it through the identity
+        // context.
         let mut state = bracket_state(
             &["GSD.02-05", "GSD.02-07"],
             &[

@@ -1,34 +1,6 @@
-//! The one launcher spawn file (Phase 28; RESEARCH §6, LNCH-08).
-//!
-//! Every process the launcher starts is built here: `systemd-run` (which runs
-//! `bwrap`, which runs the agent), `systemctl`, the host probes, `git` for the push
-//! mirror and the landings, `gh`, and `claude setup-token`. That is why the spawn
-//! allowlist (`tests/spawn_seam_guard.rs`) carries ONE entry for the launcher: a
-//! spawn site nobody had to think about is how an agent comes to be launched
-//! outside its sandbox. The agent is reached only through `bwrap` (or, in 28-04,
-//! the explicit degraded spawn).
-//!
-//! Ten shapes, counting the piped sibling of the first ([`spawn_launch_child_piped`]):
-//!
-//! * [`spawn_launch_child`], the long-lived driver child: a process-group leader
-//!   with stdin `/dev/null` (no TTY, no `tmux`), stdout and stderr into ONE pipe
-//!   whose reader redacts each whole line on its way to a file (SAFE-04), and
-//!   EXACTLY the environment it is given.
-//! * [`run_bounded`], a short host command whose stdout is read within a budget
-//!   ([`crate::bounded_output::stdout_within`]).
-//! * [`respawn_detached`], this binary again as the detached launcher (D-04).
-//! * [`run_interactive`], a host command that talks to the user's terminal
-//!   (`claude setup-token`, 28-06).
-//! * [`run_bounded_with_stderr`], [`run_bounded`] that also keeps the last line of
-//!   the command's stderr (the push step's `git` and `gh`, 28-08).
-//! * [`spawn_bridged_child`], the driver as the in-sandbox bridge's child
-//!   (28.1-05): environment and stdio inherited, so it is bwrap's own.
-//! * [`run_capped`], a host command whose stdout is read only up to a byte and a
-//!   line cap, after which the child is killed and reaped (klf: the merge diff).
-//! * [`run_to_file`], a host command whose stdout goes straight into a file the
-//!   caller opened, never through this process's memory (klf: the full diff).
-//! * [`run_undisturbed`], a host command that must not be cut off half-way: neither the
-//!   terminal's signals nor a time limit end it (the fast-forward of the user's checkout).
+//! The launcher's one spawn file: `tests/spawn_seam_guard.rs` allows a single launcher entry,
+//! because an unconsidered spawn site is how an agent ends up outside its sandbox. The agent is
+//! reached only through `bwrap` or the explicit degraded spawn.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -47,31 +19,25 @@ use crate::bounded_output::{
 use crate::journal::redact::{redact, redact_value};
 use crate::state_reader::git_ops::GIT_REPO_ENV;
 
-/// A stream-json line longer than this is skipped when looking for the result, and is
-/// never copied into the capture file ([`pump_redacted`]). One constant for both
-/// sides, so the pump never writes a line the reader would have to skip.
+/// A longer line is never copied into the capture file; one constant, so the pump never writes a
+/// line the reader skips.
 pub(crate) const MAX_STREAM_LINE: u64 = 4 * 1024 * 1024;
 
-/// What replaces a master output line longer than [`MAX_STREAM_LINE`]: a fixed note,
-/// never a fragment of the line (the 31-08 / WR-05 rule, see [`last_line_of_tail`]).
+/// A fixed note, never a fragment of the line, which could be a half token.
 const OVERLONG_STREAM_NOTE: &str =
     "(a line of the master's output was too long to keep and is not shown)";
 
-/// How long the launcher waits, after the scope or group is stopped, for the capture
-/// pump to see EOF. `[inferred — 2026-10-29]`: a leftover process that still holds the
-/// pipe must not hang the launcher; on timeout it proceeds with what is on disk.
+/// A leftover process holding the pipe must not hang the launcher; on timeout it proceeds with what
+/// is on disk.
 pub(crate) const CAPTURE_FINISH_BUDGET: Duration = Duration::from_secs(5);
 
-/// The launch child's capture pump (SAFE-04): lets the launcher wait until every byte
-/// the child wrote has been redacted and written.
+/// Lets the launcher wait until every byte the child wrote is redacted and written.
 pub struct CaptureHandle {
     done: mpsc::Receiver<()>,
 }
 
 impl CaptureHandle {
-    /// Wait up to `budget` for the pump to reach EOF and flush. `true` when it did.
-    /// On `false` the pump is left to finish by itself and the caller reads what is on
-    /// disk.
+    /// `true` if the pump reached EOF and flushed within `budget`; else it is left to finish.
     pub fn finish(self, budget: Duration) -> bool {
         // A disconnect (the pump thread ended or panicked) is as final as a message.
         !matches!(
@@ -81,28 +47,10 @@ impl CaptureHandle {
     }
 }
 
-/// Start the driver command `argv` in `cwd`, headless.
-///
-/// * The environment is cleared and then set to `env`: the full child
-///   environment is decided by the pure [`super::sandbox::child_env`], so the
-///   scrub is golden-testable rather than a loop around a command builder.
-///   `[inferred — audit]`: this deviates from the `env_remove` approach of
-///   the retired in-process executor, which removed keys from an inherited
-///   environment.
-/// * `stdin` is `/dev/null` and `stdout`/`stderr` are the write end of one pipe
-///   (LNCH-08). A pump thread reads it a whole line at a time, redacts each line
-///   with the SAFE-04 table ([`pump_redacted`]) and appends it to `out`, so a
-///   credential-shaped token the master prints never reaches the file, even when it
-///   arrives split across two writes. Wait for the pump with
-///   [`CaptureHandle::finish`] before reading `out`.
-/// * `process_group(0)` makes the child a group leader, so the launcher can
-///   signal the whole group (and `die-with-parent` is not the only defence).
-///
-/// With `PATH` in `env`, the program lookup uses the child's `PATH`.
-///
-/// `[inferred — 2026-10-29]`: if the launcher dies, the pipe's reader goes with it and
-/// the (degraded) child's next write fails. That is acceptable: with no launcher no
-/// one enforces the caps, and the child is stopped by its group or scope.
+/// Headless: the environment is exactly `env`, stdin is `/dev/null`, stdout and stderr go through
+/// one redacting pipe into `out` (wait with [`CaptureHandle::finish`]), and the child leads its own
+/// process group.
+/// If the launcher dies, the child's next write fails.
 pub fn spawn_launch_child(
     argv: &[OsString],
     env: &BTreeMap<OsString, OsString>,
@@ -113,14 +61,8 @@ pub fn spawn_launch_child(
     Ok((child, capture))
 }
 
-/// [`spawn_launch_child`] with a PIPED stdin (quick 261103-gt1): the one-off agent
-/// reads its messages from it. Everything else is identical.
-///
-/// The pipe reaches the agent because `systemd-run --scope`, `bwrap` and the bridge's
-/// [`spawn_bridged_child`] all inherit stdin, and the bridge never reads it. The write
-/// end is owned by a `launch-input` thread fed through a channel ([`ChildInput`]), so a
-/// full pipe (a prompt larger than the 64 KiB pipe buffer) can never block the caller's
-/// wait loop or its wall clock.
+/// [`spawn_launch_child`] with a piped stdin, written by its own thread, so a prompt over the 64
+/// KiB pipe buffer cannot block the caller's wait loop or wall clock.
 pub fn spawn_launch_child_piped(
     argv: &[OsString],
     env: &BTreeMap<OsString, OsString>,
@@ -168,12 +110,11 @@ pub struct ChildInput {
     broken: Arc<AtomicBool>,
 }
 
-/// The agent's input is closed or broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputClosed;
 
 impl ChildInput {
-    /// Queue one whole line (the caller includes the newline).
+    /// The caller includes the newline.
     pub fn send(&self, line: Vec<u8>) -> Result<(), InputClosed> {
         if self.broken.load(Ordering::SeqCst) {
             return Err(InputClosed);
@@ -184,12 +125,11 @@ impl ChildInput {
         }
     }
 
-    /// Close the input: the writer thread drops the pipe (EOF) after the queued writes.
+    /// The writer drops the pipe (EOF) after the queued writes.
     pub fn close(&mut self) {
         self.tx = None;
     }
 
-    /// Still accepting lines.
     pub fn is_open(&self) -> bool {
         self.tx.is_some() && !self.broken.load(Ordering::SeqCst)
     }
@@ -217,8 +157,7 @@ fn spawn_with(
         .stderr(err)
         .process_group(0);
     let spawned = cmd.spawn();
-    // The command owns the parent's copies of the write end. Drop them now, or the
-    // pump never sees EOF.
+    // The command holds the parent's copies of the write end: drop it, or the pump never sees EOF.
     drop(cmd);
     let child = spawned?;
 
@@ -232,19 +171,9 @@ fn spawn_with(
     Ok((child, CaptureHandle { done }))
 }
 
-/// Copy `input` to `out` one whole line at a time, redacting each line (SAFE-04).
-///
-/// * Only COMPLETE lines (and the final unterminated one at EOF) reach the redactor,
-///   which is what reassembles a token the child split across two writes (the
-///   31-08 / WR-05 rule from [`last_line_of_tail`]).
-/// * A line that parses as JSON is redacted by tree walk ([`redact_value`], which
-///   cannot produce invalid JSON, so the outcome reader sees the same `result`,
-///   `rate_limit_event` and OAuth-revoked marker). No string leaf is truncated.
-/// * Any other line is redacted as text.
-/// * A line over [`MAX_STREAM_LINE`] is discarded through its next `\n` and
-///   [`OVERLONG_STREAM_NOTE`] is written in its place, never a fragment.
-/// * After a write error the pump keeps reading and discarding until EOF, so the
-///   child never blocks on a full pipe or gets `EPIPE` `[inferred — 2026-10-29]`.
+/// Only whole lines reach the redactor, so a token split across writes is caught. JSON is redacted
+/// by tree walk, an overlong line becomes a note, and after a write error it keeps draining so the
+/// child never blocks.
 fn pump_redacted<R: BufRead, W: Write>(mut input: R, mut out: W) {
     let mut line = Vec::new();
     let mut writable = true;
@@ -276,8 +205,6 @@ fn pump_redacted<R: BufRead, W: Write>(mut input: R, mut out: W) {
     }
 }
 
-/// One whole line, without its terminator, redacted: as a JSON tree if it parses as
-/// JSON, else as text.
 fn redact_line(body: &[u8]) -> String {
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(mut value) => {
@@ -293,7 +220,6 @@ fn write_line<W: Write>(out: &mut W, line: &str) -> std::io::Result<()> {
     out.write_all(b"\n")
 }
 
-/// Read and drop bytes up to and including the next `\n` (or EOF), in bounded steps.
 fn discard_through_newline<R: BufRead>(input: &mut R) {
     let mut scratch = Vec::new();
     loop {
@@ -310,15 +236,8 @@ fn discard_through_newline<R: BufRead>(input: &mut R) {
     }
 }
 
-/// Start `argv` as the in-sandbox bridge's child (28.1-05, D-08).
-///
-/// * The environment and all three stdio streams are inherited: the bridge is
-///   bwrap's command, and the driver it runs must see exactly the environment the
-///   launcher built for the sandbox, with `claude`'s stream-json on the stdout
-///   the launcher gave bwrap.
-/// * **No `env_clear`, no `process_group`, deliberately:** the bridge holds no
-///   policy and no secret, so there is nothing to scrub, and the child stays in the
-///   sandbox's own group so one signal to the group reaches both.
+/// Environment and stdio are inherited, deliberately with no `env_clear` or `process_group`: the
+/// bridge holds no secret, and one group signal reaches both.
 pub fn spawn_bridged_child(argv: &[OsString]) -> std::io::Result<Child> {
     let (program, args) = argv.split_first().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "an empty command line")
@@ -326,11 +245,8 @@ pub fn spawn_bridged_child(argv: &[OsString]) -> std::io::Result<Child> {
     Command::new(program).args(args).spawn()
 }
 
-/// Run a short host command and return its status and stdout, within `budget`.
-///
-/// The host environment is inherited, plus `extra_env`; a `git` loses the
-/// repository-selecting `GIT_*` variables. `None` when the command could not be started
-/// or did not finish in time (it is then killed).
+/// Inherits the host environment plus `extra_env`; `git` loses the repository-selecting `GIT_*`.
+/// `None` when not started or over `budget` (then killed).
 pub fn run_bounded(
     program: &str,
     args: &[OsString],
@@ -344,17 +260,8 @@ pub fn run_bounded(
     )
 }
 
-/// Start this binary again with `args` as the detached launcher (D-04).
-///
-/// * `stdin` is `/dev/null`, `stdout` and `stderr` are `log`, and the working
-///   directory is `/`, so nothing of the caller's terminal or directory is kept
-///   alive by the daemon.
-/// * **No `process_group(0)`, deliberately:** a process-group leader cannot call
-///   `setsid(2)` (`EPERM`), and the child's first act is `setsid` (the hidden
-///   `--daemon-child` flag of `driver launch`). A fresh child that stays in the
-///   caller's group is not a leader, so it can.
-/// * The environment is inherited: the daemon is the same launcher the caller
-///   would have run in the foreground.
+/// The detached launcher: stdin `/dev/null`, output to `log`, cwd `/`. No `process_group(0)`: a
+/// group leader cannot call `setsid(2)`, the child's first act.
 pub fn respawn_detached(args: &[OsString], log: File) -> std::io::Result<Child> {
     let program = std::env::current_exe()?;
     let err = log.try_clone()?;
@@ -367,33 +274,19 @@ pub fn respawn_detached(args: &[OsString], log: File) -> std::io::Result<Child> 
     cmd.spawn()
 }
 
-/// Run `program args` with the caller's own stdin, stdout and stderr, and wait
-/// for it (28-06: `claude setup-token` asks the user to open a browser and
-/// prints the token for them to copy).
-///
-/// Nothing is captured, so the launcher never holds what the program prints; the
-/// user pastes the token back themselves (D-21). The environment is inherited:
-/// this is the user's own login on the host, not a sandboxed run.
+/// Nothing is captured, so the launcher never holds what `claude setup-token` prints; the user
+/// pastes the token back.
 pub fn run_interactive(program: &str, args: &[&str]) -> std::io::Result<ExitStatus> {
     Command::new(program).args(args).status()
 }
 
-/// How much of the end of a command's stderr is read back.
 const STDERR_TAIL_BYTES: u64 = 4096;
 
-/// What [`run_bounded_with_stderr`] returns when the last stderr line is not wholly
-/// inside the read-back window (WR-05): a fixed note, never a fragment of the line.
+/// A fixed note, never a fragment of the line, which could be a half token.
 const OVERLONG_STDERR_NOTE: &str = "(the last stderr line was too long to keep and is not shown)";
 
-/// The last non-empty trimmed line of `tail`, the final bytes of a command's stderr.
-///
-/// `window_cut` says the read-back window began inside the stream. Its first line
-/// is then a fragment, so everything up to and including the first `\n` is
-/// discarded before the selection (WR-05): a token cut there has lost the prefix
-/// the SAFE-04 patterns anchor on, and a fragment handed to the redactor would be
-/// persisted half-redacted. If the cut window holds no complete line after that,
-/// the last line was the cut one, and [`OVERLONG_STDERR_NOTE`] is returned instead
-/// of any of its bytes.
+/// With `window_cut` the first line is a fragment and is discarded: a token cut there lost the
+/// prefix redaction anchors on. No whole line gives [`OVERLONG_STDERR_NOTE`].
 fn last_line_of_tail(tail: &[u8], window_cut: bool) -> String {
     let whole = if window_cut {
         match tail.iter().position(|b| *b == b'\n') {
@@ -416,17 +309,8 @@ fn last_line_of_tail(tail: &[u8], window_cut: bool) -> String {
     line
 }
 
-/// [`run_bounded`], plus the last non-empty line of the command's stderr.
-///
-/// stderr goes to a private temporary file (never a pipe, so it cannot fill and
-/// block the child), and only its final [`STDERR_TAIL_BYTES`] are read back. The
-/// partial first line of a cut window is never returned, because a token cut there
-/// has lost the prefix the SAFE-04 patterns anchor on; a final line longer than the
-/// window yields `OVERLONG_STDERR_NOTE` (see `last_line_of_tail`, WR-05). The
-/// caller decides what to do with the line: it can carry a URL with credentials in
-/// it, so it must be redacted before it is printed or logged. For `git`, the
-/// repository-selecting `GIT_*` variables are removed from the inherited
-/// environment first.
+/// stderr goes to a temporary file (a pipe could fill and block). The returned line can carry a URL
+/// with credentials: redact it before printing or logging.
 pub fn run_bounded_with_stderr(
     program: &str,
     args: &[OsString],
@@ -437,14 +321,8 @@ pub fn run_bounded_with_stderr(
     run_bounded_with_stderr_env(program, args, cwd, &[], extra_env, budget)
 }
 
-/// [`run_bounded_with_stderr`] with `remove_env`: every named variable is removed
-/// from the child's inherited environment **before** `extra_env` is applied, so an
-/// entry of `extra_env` still wins over a removal of the same name.
-///
-/// The owner inbox's acknowledge child uses it (37 D-15, T-37-18): gsd-core picks
-/// the workstream a write lands in from `GSD_WORKSTREAM` and from session-keyed
-/// pointers, and an inherited value could send the write to a file other than the
-/// one the owner confirmed.
+/// `remove_env` is applied before `extra_env`, which wins. The owner inbox's acknowledge child
+/// needs it: an inherited `GSD_WORKSTREAM` could send the write to another file.
 pub fn run_bounded_with_stderr_env(
     program: &str,
     args: &[OsString],
@@ -456,11 +334,8 @@ pub fn run_bounded_with_stderr_env(
     try_run_bounded_with_stderr_env(program, args, cwd, remove_env, extra_env, budget).ok()
 }
 
-/// [`run_bounded_with_stderr_env`] that says why there is no result (Phase 37
-/// WR-02): a spawn error, an unusable stderr sink and a budget overrun are three
-/// different things to tell the owner. A stderr file that cannot be read back
-/// after the child finished is **not** a failure: the output is returned with an
-/// empty last line, so a finished child's exit is never reported as a timeout.
+/// Says why there is no result. An unreadable stderr file after the child finished is not a
+/// failure, so its exit is never reported as a timeout.
 pub fn try_run_bounded_with_stderr_env(
     program: &str,
     args: &[OsString],
@@ -479,8 +354,6 @@ pub fn try_run_bounded_with_stderr_env(
     Ok((output, line))
 }
 
-/// What [`run_capped`] returns: the stdout read up to the caps, and whether the
-/// command had more to say.
 #[derive(Debug)]
 pub struct CappedOutput {
     /// `None` when the command was killed because a cap was reached.
@@ -488,14 +361,11 @@ pub struct CappedOutput {
     pub stdout: Vec<u8>,
     /// A cap was reached and the command had more output (it was killed).
     pub truncated: bool,
-    /// The last non-empty stderr line (see [`run_bounded_with_stderr`]).
     pub stderr_line: String,
 }
 
-/// The one builder of the short host commands. The environment is inherited; `git` loses
-/// the repository-selecting [`GIT_REPO_ENV`] (the push step names its repositories
-/// explicitly, with `--git-dir` or `-C`), then every name in `remove_env` is
-/// removed, then `extra_env` is set, so an entry there wins over a removal.
+/// `git` loses [`GIT_REPO_ENV`] (repositories are named with `--git-dir` or `-C`); `remove_env`
+/// applies before `extra_env`.
 fn host_command(
     program: &str,
     args: &[OsString],
@@ -522,7 +392,6 @@ fn host_command(
     cmd
 }
 
-/// The last stderr line of a temporary file the child wrote to.
 fn stderr_line_of(sink: &mut File) -> String {
     use std::io::{Seek, SeekFrom};
     let Ok(len) = sink.seek(SeekFrom::End(0)) else {
@@ -541,12 +410,7 @@ fn stderr_line_of(sink: &mut File) -> String {
     last_line_of_tail(&tail, len > STDERR_TAIL_BYTES)
 }
 
-/// Read `pipe` into memory until `max_bytes` or `max_lines` is reached or the stream
-/// ends. Returns the bytes kept and whether the stream had more after the cap.
-///
-/// At the byte cap the excess of the chunk is dropped; at the line cap the read stops
-/// right after the `max_lines`-th newline. One more `read` then says whether anything
-/// was left, so an output that is exactly at the cap is not called truncated.
+/// Returns the bytes kept and whether more followed; output exactly at the cap is not truncated.
 fn read_capped(mut pipe: impl Read, max_bytes: usize, max_lines: usize) -> (Vec<u8>, bool) {
     let mut kept: Vec<u8> = Vec::new();
     let mut lines = 0usize;
@@ -589,14 +453,8 @@ fn finish_capped(mut pipe: impl Read, kept: Vec<u8>, already: bool) -> (Vec<u8>,
     (kept, more)
 }
 
-/// Run a host command and read its stdout only up to `max_bytes` / `max_lines`,
-/// within `budget` (klf, L-6, T-klf-01).
-///
-/// A reader thread stops at either cap and drops the pipe. When the cap was hit with
-/// more output pending, the child is killed and reaped here (a diff of a million
-/// lines costs the host the cap, not the diff). `None` when the command could not be
-/// started or did not finish in `budget` (it is killed and reaped then too).
-/// stderr goes to a temporary file, like [`run_bounded_with_stderr`].
+/// A reader thread stops at either cap and drops the pipe; with more pending the child is killed
+/// and reaped. `None` when not started or over `budget`.
 pub fn run_capped(
     program: &str,
     args: &[OsString],
@@ -655,10 +513,8 @@ pub fn run_capped(
     })
 }
 
-/// Run a host command with its stdout going straight into `out` (klf, C-21): the
-/// bytes never pass through this process. `input` is the command's stdin; without it
-/// that is `/dev/null`. Returns the status and the last stderr line, or `None` when the command could not be started or did not finish in
-/// `budget` (it is killed and reaped).
+/// The bytes never pass through this process. Without `input` stdin is `/dev/null`. `None` when not
+/// started or over `budget`.
 pub fn run_to_file(
     program: &str,
     args: &[OsString],
@@ -685,11 +541,9 @@ pub fn run_to_file(
     Some((status, stderr_line_of(&mut sink)))
 }
 
-/// How [`run_undisturbed`] ended.
 #[derive(Debug)]
 pub enum Undisturbed {
-    /// The program ended. The line is the last one of its stderr
-    /// (see [`run_bounded_with_stderr`]).
+    /// With the last line of its stderr.
     Ended {
         status: ExitStatus,
         stderr_line: String,
@@ -700,15 +554,13 @@ pub enum Undisturbed {
     NotStarted(String),
 }
 
-/// What `sh` does for [`run_undisturbed`]: with TTIN and TTOU ignored, a program in a
-/// background process group that reads the terminal gets an error instead of being stopped
-/// for good. The program inherits that.
+/// With TTIN and TTOU ignored, a background-group program that reads the terminal gets an error
+/// instead of being stopped for good.
 const UNDISTURBED: &str = "trap '' TTIN TTOU; exec \"$@\"";
 
-/// The name `sh` has in its own messages, which tells them from the program's.
+/// `sh`'s own messages carry this name, which tells them from the program's.
 const UNDISTURBED_NAME: &str = "gsd-meta-manager-start";
 
-/// The command [`run_undisturbed`] starts.
 fn undisturbed_command(program: &str, args: &[OsString], extra_env: &[(&str, &str)]) -> Command {
     let mut full: Vec<OsString> = ["-c", UNDISTURBED, UNDISTURBED_NAME, program]
         .iter()
@@ -722,12 +574,8 @@ fn undisturbed_command(program: &str, args: &[OsString], extra_env: &[(&str, &st
     cmd
 }
 
-/// Run a host command to its end. It has a process group of its own, so Ctrl-C in the
-/// terminal does not reach it, and it is never killed.
-///
-/// Whenever it ran for another `span`, `may_leave` says whether to go on without it. It then
-/// runs on, and a thread collects its exit. Its stdin and stdout are the null device, its
-/// environment is the host's without the variables that select a repository.
+/// Never killed and in its own process group, so it is not cut off half-way (the fast-forward of
+/// the user's checkout). `may_leave`, asked after each `span`, may leave it running.
 pub fn run_undisturbed(
     program: &str,
     args: &[OsString],
@@ -909,9 +757,8 @@ mod tests {
 
     #[test]
     fn run_bounded_with_stderr_never_returns_a_token_cut_by_the_window() {
-        // WR-05: 100 'x', a space, a 36-byte token, then 4070 'y', no newline. The sink
-        // is 4207 bytes, so the 4096-byte window starts 10 bytes into the token: its
-        // `ghp_` prefix is gone and the SAFE-04 patterns could no longer anchor on it.
+        // The 4096-byte window starts 10 bytes into the token, so its `ghp_` prefix is gone and
+        // redaction could not anchor on it.
         let payload = format!("{} ghp_{SECRET}{}", "x".repeat(100), "y".repeat(4070));
         assert_eq!(payload.len(), 100 + 1 + 36 + 4070);
         let args = [
@@ -951,8 +798,7 @@ mod tests {
         assert_eq!(other.get_envs().count(), 0);
     }
 
-    /// 37 D-15: a name in `remove_env` is gone from the child, and an `extra_env`
-    /// entry of the same name is applied after the removal and wins.
+    /// A name in `remove_env` is gone from the child; the same name in `extra_env` wins.
     #[test]
     fn run_bounded_with_stderr_env_removes_names_before_extra_env() {
         let args = [
@@ -981,8 +827,6 @@ mod tests {
             std::env::var("HOME").unwrap_or_else(|_| "absent".to_owned())
         );
     }
-
-    // ---- SAFE-04: the capture pump between the master's stdio and launch-N.jsonl ----
 
     /// A reader that returns its chunks one `read` at a time, as a pipe does when the
     /// child splits a line across two writes.
@@ -1146,8 +990,6 @@ mod tests {
         assert!(text.contains("[REDACTED:anthropic-key]"), "{text}");
         assert!(text.contains("[REDACTED:github-token]"), "{text}");
     }
-
-    // ---- klf: the capped and file-bound reads ----
 
     fn sh(script: &str) -> Vec<OsString> {
         vec![OsString::from("-c"), OsString::from(script)]

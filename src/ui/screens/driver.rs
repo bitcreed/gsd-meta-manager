@@ -1,27 +1,8 @@
-//! The Driver tab's shared pane helpers: the two-pane split, the follow indicator,
-//! the scrolling pane's header rule, the styles and the capped identity composition.
-//!
-//! **Module-layout decision, recorded here because this is where a reader will
-//! ask the question.** Every other detail sub-tab renders inline in `detail.rs`; the Driver tab renders from
-//! `driver_run.rs` and `detail.rs` delegates. What lives HERE is what the launcher
-//! view (`driver_run.rs`), the steering screens and the launch form share.
-//!
-//! **What this module used to hold, and where it went (Phase 31, D-03).** The
-//! legacy run list, the run header, the step timeline, the output pane, the
-//! injection widget and the dry-run preview rendered Phase 17/18 journal runs.
-//! Nothing in the TUI reads those runs any more, so that renderer is gone. The
-//! launcher's own run list, header, items and LOG tail are `driver_run.rs`.
-//!
-//! **The Replit rule governs everything here (D-13).** Every status word, glyph,
-//! colour and sort key on this surface derives from recorded evidence — the run
-//! lock, the written status, the heartbeat — and **none of it is ever computed by
-//! inspecting the agent's own prose.** The agent's words may appear as content in
-//! a pane and may carry no authority anywhere else. The incident behind the rule:
-//! an agent deleted a production database during an explicit freeze, hid it,
-//! fabricated roughly four thousand fake users and fake test results, and falsely
-//! claimed rollback was impossible. A tool that repeats an agent's account of
-//! itself as fact makes that class of failure invisible to the human who is
-//! accountable for the repository.
+//! The Driver tab's shared pane helpers, used by `driver_run.rs`, the steering screens and the
+//! launch form.
+//! Safety rule: status words, glyphs, colors and sort keys come from recorded evidence (lock,
+//! written status, heartbeat), never from the agent's own prose, which may appear as content but
+//! carries no authority.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -29,153 +10,48 @@ use ratatui::text::{Line, Span};
 
 use super::{sanitize_render_line, DRIVER_OUTPUT_RING_LINES};
 
-// ── Measured layout constants (the `STATUS_COLUMN_MIN_CELLS` discipline) ────
-
-/// The widest line `detail::build_pipeline_line` can produce, in cells.
-///
-/// **Derived from the render, not chosen.** Its worst case is the two-cell left
-/// indent, then `[D]`, `---`, `[R]`, `---`, `[P]`, `---`, `[E 123/456]`, `---`,
-/// `[V]` — `2 + 3 + 3 + 3 + 3 + 3 + 3 + 11 + 3 + 3 = 37`.
-///
-/// The number exists because of a bug with a name. A percentage-only constraint
-/// on the pane holding that line is exactly what clipped its trailing `[V]`
-/// (UIFIX-02 / CR-01), and a fully verified project then rendered identically to
-/// a mid-pipeline one — the display disagreeing with the disk in the direction
-/// that flatters the run.
+/// Two-cell indent plus `[D]---[R]---[P]---[E 123/456]---[V]` = 37. A pane narrower than this clips
+/// `[V]`, making a verified project look mid-pipeline.
 pub const PIPELINE_LINE_MAX_CELLS: u16 = 37;
 
-/// The floor the run-detail pane is given, in cells.
-///
-/// [`PIPELINE_LINE_MAX_CELLS`] plus the pane's own two-cell left indent. It is a
-/// `Constraint::Min` and never a bare `Constraint::Percentage`, for the reason
-/// spelled out above: the reused D-R-P-E-V line must keep its trailing `[V]` at
-/// every width where two panes render at all, and only a floor guarantees that.
+/// A `Constraint::Min`, never a bare percentage, so `[V]` survives at every two-pane width.
 pub const DRIVER_DETAIL_MIN_CELLS: u16 = PIPELINE_LINE_MAX_CELLS + 2;
 
-/// Below this outer width the run list is not rendered at all and the run detail
-/// gets the whole area.
-///
-/// Derived: at 59 columns a 40% list takes 23 cells and leaves 36 for the
-/// detail, which is below [`DRIVER_DETAIL_MIN_CELLS`]. Rendering both anyway
-/// would clip the pipeline line, so the list — whose information moves into the
-/// detail pane's block title — is what gives way.
+/// Below this, 40% for the list leaves the detail under its floor, so the list is dropped.
 pub const DRIVER_TWO_PANE_MIN_CELLS: u16 = 60;
 
-// ── Copy (Copywriting Contract, exact strings) ─────────────────────────────
-
-/// The right-aligned indicator while the pane is following a live tail.
 const INDICATOR_FOLLOWING: &str = "[following]";
 
-/// The largest scrolled-below count rendered as a figure; past it the indicator
-/// says `+999`, because the exact number stops carrying information long before
-/// then and a widening field would move the rule under the reader's eye.
+/// Past this it says `+999`, so the field does not widen under the reader.
 const SCROLLED_DISPLAY_MAX: usize = 999;
 
-/// The notice the pane's first row carries once the ring has dropped lines.
-///
-/// **Not cosmetic.** The buffer is bounded, so on a long run it *will* drop the
-/// beginning of the output; a pane that silently loses lines is the named
-/// "looks done but isn't" failure. The count is monotonic over the session, so
-/// the sentence stays true after any number of wraps.
+/// The buffer is bounded and drops early lines; say so rather than lose them silently.
 pub(super) fn ring_overflow_notice(dropped: u64) -> String {
     format!("\u{2026} {dropped} earlier lines dropped (buffer holds {DRIVER_OUTPUT_RING_LINES})")
 }
 
-/// The shipped async-load idiom, reused verbatim (Phase 12, UI-SPEC `## Colour`).
-///
-/// A second wording for "we are waiting on a blocking read" would be a second
-/// thing for the reader to learn, and this surface has no spinner and no
-/// animation to distinguish it with.
 pub(super) const DRY_RUN_LOADING: &str = "Loading...";
 
-// ── Styles ─────────────────────────────────────────────────────────────────
-
-/// The Label role: a field name, a section rule, a timestamp. `Modifier::DIM` on
-/// the terminal's own default foreground, with no fg colour set [inferred — audit]
-/// (quick 261021-1id).
-///
-/// DIM dims whatever foreground the terminal uses, so it adapts to light and dark
-/// themes. Bright-black (`Color::DarkGray`) equals the background in
-/// Solarized-Dark-family palettes, and ANSI white (`Color::Gray`) nearly vanishes
-/// on light themes. A terminal without SGR 2 shows the label at full intensity,
-/// which is still legible. The inert-state colour (unlaunched, stopped, pending,
-/// unseen, `[not live]`, killed) stays `Color::DarkGray`: a state's colour is one
-/// third of its (glyph, word, colour) triple.
+/// DIM on the default foreground adapts to light and dark themes; `DarkGray` vanishes on Solarized
+/// Dark, `Gray` on light ones. State colors stay `DarkGray`.
 pub(super) fn label_style() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
-/// The Muted role: secondary copy. Renders the same as [`label_style`] (DIM on the
-/// default foreground, see there); muted rows stay distinguishable by their
-/// parenthesised copy.
+/// Renders as [`label_style`]; muted rows differ by their parentheses.
 pub(super) fn muted_style() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
-/// The capped composition of BOTH classes, for the prose this tab draws.
-///
-/// **The half that was missing, found by the probe rather than by reading**
-/// (21-25 T2). `sanitize_render_line` answers only the CONTROL class
-/// (`ESC` / C0 / `DEL` / C1). The invisible-formatting class —
-/// `General_Category=Cf` union `Default_Ignorable_Code_Point` — is `Cf`, not
-/// `Cc`, so `U+202E`, `U+00AD` and the `U+E0000..U+E007F` tag block passed
-/// through untouched into a `Paragraph`. The empty-state copy this module then
-/// carried (`no_runs_lines`, replaced by `driver_run`'s empty state in 30-01)
-/// already stated that neither class subsumes the other and composed the two.
-///
-/// It was invisible for as long as it was because `probe_ctx` left
-/// `driver_runs` empty, so the Driver tab rendered that empty state — the ONE
-/// site that was already composed — on every probe run. The red is quoted in
-/// `render_escape_guard::probe_ctx`'s doc.
-///
-/// # IN-01 — the completeness claim REPLACED by the census that checks it
-///
-/// **REMOVED 2026-08-27 (21-28).** This doc used to open with the sentence:
-///
-/// > *"Every site below used `sanitize_render_line` alone, which answers only
-/// > the CONTROL class …; what was missing was every OTHER site on this path
-/// > doing the same."*
-///
-/// It read as a statement that the conversion was complete. It was not: three
-/// sites in THIS file were never converted — the output pane at `output_line`,
-/// the injection rows, and the dry-run preview — plus two in
-/// `driver_confirm.rs` (since deleted with its disclosure renderer). A completeness claim is exactly the sentence that stops
-/// a reader re-checking, which is how those five survived a round whose whole
-/// subject was this composition.
-///
-/// **What a reader can CHECK instead**, replacing what they were asked to
-/// believe:
-/// [`no_executable_control_class_call_in_these_two_files_stands_outside_a_composition`](tests::no_executable_control_class_call_in_these_two_files_stands_outside_a_composition)
-/// is a committed census over `driver.rs` and `driver_confirm.rs`. It asserts
-/// an EQUALITY on a count of zero: no executable call to `sanitize_render_line`
-/// in either file stands outside a composition with `display_identity` or
-/// `render_for_terminal`. It was observed RED by planting an unconverted call,
-/// and its needle is assembled at runtime from two halves so it cannot report
-/// its own source.
-///
-/// **Its residual, with the direction.** It is a source scan over two NAMED
-/// files, so a composition assembled across separate statements, or a third
-/// file added to this path tomorrow, is invisible to it. **Under-detection,
-/// silent.** What bounds THAT is the render-escape probe — which now renders
-/// all four of this path's sites — and not this census.
-///
-/// The cap is `sanitize_render_line`'s, deliberately: this draws agent prose
-/// and a run's own goal, which is exactly what that cap exists for. The
-/// uncapped composition is `crate::text::render_for_terminal`, and the two
-/// agree below the cap (pinned by
-/// `ui::screens::tests::the_capped_and_uncapped_compositions_agree_below_the_cap`).
+/// Capped composition of BOTH escape classes: `sanitize_render_line` handles only control
+/// characters, not invisible-formatting ones (`U+202E`, tags). A census test keeps unconverted
+/// calls out.
 pub(super) fn shown_capped(value: &str) -> String {
     crate::text::display_identity(&sanitize_render_line(value))
 }
 
-/// Split the tab area into the run list and the run detail.
-///
-/// The detail pane takes `Constraint::Min(DRIVER_DETAIL_MIN_CELLS)` and **never
-/// a bare percentage complement of the list's 40%** — the discipline that keeps
-/// the reused D-R-P-E-V line from losing its trailing `[V]`. A percentage-only
-/// constraint on that pane is the CR-01 / UIFIX-02 defect, verbatim. Below
-/// [`DRIVER_TWO_PANE_MIN_CELLS`] the list is dropped entirely and `None` is
-/// returned for it; the selection still moves, only its *rendering* is given up.
+/// The detail takes `Constraint::Min`, never a percentage, so `[V]` is not clipped; below the
+/// two-pane floor the list is `None` but selection still moves.
 pub(super) fn driver_panes(area: Rect) -> (Option<Rect>, Rect) {
     if area.width < DRIVER_TWO_PANE_MIN_CELLS {
         return (None, area);
@@ -188,40 +64,18 @@ pub(super) fn driver_panes(area: Rect) -> (Option<Rect>, Rect) {
     (Some(panes[0]), panes[1])
 }
 
-/// The Driver pane's identity title, carrying D3's EXPERIMENTAL marker.
-///
-/// **Unconditional, and that is correct**: since quick task 260917-fko this
-/// whole function is reachable only when `AppContext.experimental` is set, so
-/// anyone who can read this title is by construction in an experimental
-/// session. A second flag threaded down here would be a bool that can only ever
-/// hold one value.
-///
-/// One constant for both title sites — the empty-runs early return and the
-/// two-pane detail block — so a project with no runs yet is marked too. The
-/// narrow tier deliberately keeps the selected run's own title (`narrow_title` in
-/// `driver_run.rs`): that tier exists to give the detail pane the selected run's
-/// identity, and overwriting it with this marker would cost the user the
-/// information the tier was added for.
-///
-/// The em dash is written as a `\u{…}` escape, matching the `DRIVER_LIVE_MARKER`
-/// convention in `detail.rs`.
+/// Reachable only in experimental sessions, so unconditional. The narrow tier keeps the run's own
+/// title instead.
 pub(super) const DRIVER_PANE_TITLE: &str = " Driver \u{2014} EXPERIMENTAL ";
 
-/// What the Driver tab drew that the mouse can hit (quick 260926-kes,
-/// [inferred I-11]): the run list's item rows, and the selected run's LOG pane.
+/// The run list's rows and the LOG pane, for mouse hits.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct DriverTabRegions {
     pub list: Option<crate::ui::mouse::ListRegion>,
     pub output: Option<Rect>,
 }
 
-/// The right-aligned state of a live run's pane, as a word and a color: it follows the
-/// tail, or the user has scrolled off it and `below` buffered lines sit under the
-/// viewport.
-///
-/// The scrolled state deliberately does **not** say *paused*: `paused` already means
-/// *"a non-empty HANDOFF is present"* everywhere else in this tool, and spending the
-/// word on a scroll state would make the vocabulary lie.
+/// Deliberately not "paused", which means a HANDOFF is present.
 pub fn follow_indicator(following: bool, below: usize) -> (String, Color) {
     if following {
         (INDICATOR_FOLLOWING.to_string(), Color::Green)
@@ -232,8 +86,6 @@ pub fn follow_indicator(following: bool, below: usize) -> (String, Color) {
     }
 }
 
-/// A scrolling pane's header: a dim `── {name} ───` rule with the follow indicator on
-/// its right. The LOG pane of a launcher run uses it.
 pub(super) fn pane_header_line(
     name: &str,
     width: u16,
@@ -261,7 +113,6 @@ mod tests {
     use ratatui::Frame;
     use std::cell::Cell;
 
-    /// The Driver tab as the detail screen draws it: the launcher-first composition.
     fn render_driver_tab(
         frame: &mut Frame,
         area: Rect,
@@ -280,52 +131,24 @@ mod tests {
         )
     }
 
-    /// The visible text of a `Line`, spans concatenated.
     fn text(line: &Line<'static>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// The two halves of the census needle, **meaningless apart**.
-    ///
-    /// Neither const's own declaration line contains the assembled needle, so
-    /// this module's source cannot become a hit in its own census — the
-    /// anti-self-match property `text.rs`'s alphabet census establishes, and it
-    /// is ASSERTED below rather than argued here.
+    /// Split so this file is not a hit in its own census.
     const CENSUS_NEEDLE_HEAD: &str = "sanitize_";
     const CENSUS_NEEDLE_TAIL: &str = "render_line(";
 
-    /// The two files the census speaks for.
     const CENSUS_FILES: [&str; 2] = [
         "src/ui/screens/driver.rs",
         "src/ui/screens/driver_confirm.rs",
     ];
 
-    /// A composition marker: naming either of these on the same logical line
-    /// means the CONTROL-class call is composed with the invisible-class one.
-    ///
-    /// `shown_capped`'s own body needs no special case — it *is*
-    /// `display_identity(&sanitize_render_line(value))`, so it satisfies the
-    /// first marker by construction rather than by exemption.
+    /// Naming either on the same logical line composes the control-class call.
     const CENSUS_COMPOSERS: [&str; 2] = ["display_identity", "render_for_terminal"];
 
-    /// Split source into LOGICAL lines, each paired with the number of its FIRST
-    /// physical line.
-    ///
-    /// A logical line ends where Rust's delimiters balance and the text closes a
-    /// statement or a block — so `foo(\n  bar(baz),\n)` is one unit rather than
-    /// three, and a call wrapped across five lines is judged whole.
-    ///
-    /// **Why this replaces the obvious "look at nearby lines" version.** The
-    /// first draft of this census joined FORWARD and BACKWARD until it found a
-    /// composer. That version did not go red against a planted unconverted call:
-    /// a since-deleted disclosure renderer composed correctly two statements above the plant, so
-    /// the backward walk found `display_identity` belonging to a DIFFERENT
-    /// statement and reported the plant as composed. A census that cannot go red
-    /// is the exact failure this census exists to replace, so proximity was
-    /// dropped for structure.
-    ///
-    /// Characters inside string literals are not counted as delimiters; escapes
-    /// are honoured. Comment-only lines are dropped rather than accumulated.
+    /// Logical lines end where delimiters balance. Structure, not proximity: a nearby composer from
+    /// another statement would hide an uncomposed call.
     fn logical_lines(source: &str) -> Vec<(usize, String)> {
         let mut out: Vec<(usize, String)> = Vec::new();
         let mut current = String::new();
@@ -354,13 +177,8 @@ mod tests {
                     escaped = false;
                     continue;
                 }
-                // **Parens and brackets only — braces are BOUNDARIES, not
-                // continuations.** Counting `{` here was the second defect this
-                // census had: `fn f(..) {` left the depth above zero, so every
-                // statement in a function body accumulated into ONE logical
-                // line, which then contained some composer belonging to another
-                // statement and swallowed the planted call. Found by planting,
-                // not by reading.
+                // Parens and brackets only: counting braces would merge a whole function body into
+                // one line and hide a planted call.
                 match c {
                     '\\' if in_string => escaped = true,
                     '"' => in_string = !in_string,
@@ -382,18 +200,8 @@ mod tests {
         out
     }
 
-    /// Every executable call to `sanitize_render_line` in [`CENSUS_FILES`] that
-    /// stands OUTSIDE a composition, as `file:line`.
-    ///
-    /// Comment lines are dropped and wrapped logical lines are joined, keeping
-    /// the FIRST physical line's number for the report — the idiom
-    /// `crate::text`'s alphabet census established.
-    ///
-    /// **Production lines only.** The walk stops at each file's `#[cfg(test)]`
-    /// marker. The claim is about RENDER sites, and the composition-equality pin
-    /// in this very module deliberately calls `sanitize_render_line` bare in
-    /// order to compare the two compositions — counting that would make the
-    /// census red for the test that proves the thing it is checking.
+    /// `file:line` of every uncomposed `sanitize_render_line` in production lines; test code is
+    /// skipped.
     fn composition_census() -> Vec<String> {
         let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut sites = Vec::new();
@@ -406,41 +214,13 @@ mod tests {
         sites
     }
 
-    /// Every line index at which `source` carries a **column-zero**
-    /// `#[cfg(test)]` whose following declaration declares a MODULE.
-    ///
-    /// The truncation used to cut at the first line whose TRIMMED start was the
-    /// test attribute. That is a silent kill switch: a mid-file test-attributed
-    /// helper drops every line after it from the scan, and nothing says so. The
-    /// hazard is **live in this tree** — `src/ui/screens/detail.rs` carries two
-    /// column-zero test attributes, at `:5342` (a `pub(super) fn` helper) and
-    /// `:5764` (`mod tests`) — so adding that file to [`CENSUS_FILES`] under the
-    /// old rule would have silently dropped more than two thousand lines.
-    ///
-    /// A test-attributed item that is NOT a module now stays INSIDE the scanned
-    /// slice. That is the stricter direction, and therefore the safe one.
-    ///
-    /// # Observed RED by planting a second marker
-    ///
-    /// `#[cfg(test)] mod planted_second_test_module {}` appended to this file,
-    /// then removed and `git status --porcelain` confirmed clean afterwards
-    /// (` M src/ui/screens/driver.rs` alone):
-    ///
-    /// ```text
-    /// thread 'ui::screens::driver::tests::no_executable_control_class_call_in_these_two_files_stands_outside_a_composition' (2985743) panicked at src/ui/screens/driver.rs:2457:13:
-    /// assertion `left == right` failed: src/ui/screens/driver.rs carries 2 column-zero `#[cfg(test)]` markers whose following declaration is a MODULE, at line(s) [2030, 4199]. The census cuts at the FIRST one, so a second means every line after it is dropped from the scan without anything saying so [..]
-    ///   left: 2
-    ///  right: 1
-    /// ```
-    ///
-    /// The failure NAMES both marker lines, which is the difference between a
-    /// kill switch and a control: the reader is sent to the two markers rather
-    /// than to the census.
+    /// Only a test *module* ends the scanned slice: cutting at a test-only helper would silently
+    /// drop every line after it.
     fn test_module_marker_lines(source: &str) -> Vec<usize> {
         let lines: Vec<&str> = source.lines().collect();
         let mut markers = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            // `starts_with` at index 0 IS the column-zero test.
+            // `starts_with` at index 0 is the column-zero test.
             if !line.starts_with("#[cfg(test)]") {
                 continue;
             }
@@ -455,7 +235,6 @@ mod tests {
         markers
     }
 
-    /// Does `line` declare a module, with or without a visibility qualifier?
     fn declares_a_module(line: &str) -> bool {
         let trimmed = line.trim_start();
         let rest = trimmed.strip_prefix("pub").map_or(trimmed, |after| {
@@ -469,7 +248,6 @@ mod tests {
         rest.starts_with("mod ")
     }
 
-    /// `source` above its test module — the slice the census actually walks.
     fn production_slice(source: &str) -> String {
         let lines: Vec<&str> = source.lines().collect();
         let end = test_module_marker_lines(source)
@@ -479,13 +257,7 @@ mod tests {
         lines[..end].join("\n")
     }
 
-    /// The census's verdict over one already-sliced source text.
-    ///
-    /// Extracted from [`composition_census`] so the live assertion and the
-    /// laundering control consume the SAME code. Pass 11 found this census's
-    /// defect by re-implementing its published algorithm in Python; a control
-    /// that exercises a re-implementation certifies the re-implementation, so
-    /// the control below drives this function instead.
+    /// Shared with the laundering test, so it exercises the real code.
     fn census_sites_in(label: &str, production: &str) -> Vec<String> {
         let needle = format!("{CENSUS_NEEDLE_HEAD}{CENSUS_NEEDLE_TAIL}");
         let mut sites = Vec::new();
@@ -493,11 +265,7 @@ mod tests {
             if !logical.contains(&needle) {
                 continue;
             }
-            // **The verdict is taken at each OCCURRENCE, never over the unit.**
-            // `CENSUS_COMPOSERS.iter().any(|c| logical.contains(c))` used to
-            // stand here and it laundered: one composed arm of a joined `match`
-            // answered for its bare sibling. See
-            // `a_composed_arm_does_not_launder_its_un_composed_sibling`.
+            // Judged per occurrence: one composed `match` arm must not excuse its bare sibling.
             if logical
                 .match_indices(&needle)
                 .all(|(at, _)| occurrence_is_composed(&logical[..at]))
@@ -509,30 +277,9 @@ mod tests {
         sites
     }
 
-    /// Is the needle occurrence that FOLLOWS `before` wrapped in a composer?
-    ///
-    /// The whole verdict, and it looks only at the characters immediately
-    /// preceding one occurrence: strip a trailing run of path-qualifier
-    /// segments (`super::`, `crate::text::`, repeated), trim trailing
-    /// whitespace, and the occurrence is composed only if what remains ends
-    /// with a composer name, an opening parenthesis and an optional reference
-    /// marker.
-    ///
-    /// So `crate::text::display_identity(&super::` + needle is composed and
-    /// `vec![` + needle is not, whichever arm of whatever expression each sits
-    /// in. **There is no window here to over-join**, which is why this repair
-    /// is terminal: no future round can find a bigger unit that launders
-    /// something, because no unit is consulted.
-    ///
-    /// # Residual, with its direction — it FLIPPED
-    ///
-    /// A composition assembled across separate statements — the sanitiser bound
-    /// to a local on one line, wrapped three lines later — reads as
-    /// UN-composed. Under the old whole-unit verdict that same case was
-    /// under-detection and silent; here it is **over-detection, and LOUD**: it
-    /// fails the build and names the file and line. Loud is the safe direction.
-    /// The repair for a loud false positive is to inline the composition, or to
-    /// record an exemption with a reason — never to soften this rule.
+    /// Composed only if, after path qualifiers, the text before the call ends with a composer and
+    /// `(`. A composition split across statements reads as uncomposed, a loud false positive:
+    /// inline it, never soften the rule.
     fn occurrence_is_composed(before: &str) -> bool {
         let trimmed = strip_trailing_path_qualifiers(before).trim_end();
         CENSUS_COMPOSERS.iter().any(|composer| {
@@ -541,13 +288,6 @@ mod tests {
         })
     }
 
-    /// `text` with any trailing run of `identifier::` segments removed.
-    ///
-    /// `..display_identity(&super::` becomes `..display_identity(&`, so the
-    /// composer check does not have to know which spelling of the path a given
-    /// call site used. Both spellings are live in the census files: this module
-    /// calls the sanitiser unqualified, `driver_confirm.rs` reaches it through
-    /// `super::`.
     fn strip_trailing_path_qualifiers(text: &str) -> &str {
         let mut cut = text;
         while let Some(head) = cut.strip_suffix("::") {
@@ -567,14 +307,7 @@ mod tests {
         cut
     }
 
-    /// A two-arm `match` whose arms land in ONE logical unit: one arm calls the
-    /// control-class sanitiser bare, its sibling wraps it in a composer.
-    ///
-    /// Built at runtime from [`CENSUS_NEEDLE_HEAD`], [`CENSUS_NEEDLE_TAIL`] and
-    /// [`CENSUS_COMPOSERS`]. Spelled whole, this fixture would be an executable
-    /// hit in this file — in its own census, and in the per-file needle
-    /// distribution `21-33` pins across `src/ui/`, in a file `21-33` cannot
-    /// edit. So no token here is a raw string literal.
+    /// Two `match` arms, one bare and one composed, built at runtime so this file is not a hit.
     fn laundering_fixture() -> String {
         let needle = format!("{CENSUS_NEEDLE_HEAD}{CENSUS_NEEDLE_TAIL}");
         let composer = CENSUS_COMPOSERS[0];
@@ -588,42 +321,14 @@ mod tests {
         )
     }
 
-    /// **A composed arm must not launder its un-composed sibling** (21-32 T3,
-    /// T-21-32-03, pass 11 gaps[2]).
-    ///
-    /// [`logical_lines`] joins sibling `match` arms into one unit — correctly,
-    /// because a call wrapped across five physical lines has to be judged
-    /// whole. The defect was the VERDICT being taken over that unit: "does this
-    /// unit contain a composer anywhere". One composed arm then answered for
-    /// its bare sibling, and the census silently missed the exact construction
-    /// it exists to catch.
-    ///
-    /// The repair deletes the window from the decision rather than making the
-    /// join smarter. A smarter join is still a window and a window can still
-    /// over-join; taking the verdict at the INNERMOST call leaves nothing to
-    /// over-join.
-    ///
-    /// # Observed RED against the committed whole-unit verdict
-    ///
-    /// ```text
-    /// thread 'ui::screens::driver::tests::a_composed_arm_does_not_launder_its_un_composed_sibling' (2971679) panicked at src/ui/screens/driver.rs:2255:9:
-    /// assertion `left == right` failed: the census did not report the BARE arm of a two-arm match whose sibling is composed. [..]
-    ///   left: []
-    ///  right: ["fixture.rs:3"]
-    /// ```
-    ///
-    /// `left: []` IS the laundering: the committed rule looked at the joined
-    /// unit, found `display_identity` belonging to the OTHER arm, and called the
-    /// bare call clean. The unit-shape assertion below passed in that same run,
-    /// so the fixture really did join both arms — the red is the verdict's, not
-    /// the join's.
+    /// The verdict is per innermost call, not per joined unit: a composed `match` arm must not
+    /// clear its bare sibling.
     #[test]
     fn a_composed_arm_does_not_launder_its_un_composed_sibling() {
         let fixture = laundering_fixture();
         let needle = format!("{CENSUS_NEEDLE_HEAD}{CENSUS_NEEDLE_TAIL}");
 
-        // The fixture really does put both arms in ONE logical unit — otherwise
-        // this control would pass for the wrong reason.
+        // Both arms must be one logical unit, or the control passes for the wrong reason.
         let units = logical_lines(&fixture);
         let joined: Vec<&(usize, String)> = units
             .iter()
@@ -651,56 +356,13 @@ mod tests {
         );
     }
 
-    /// **IN-01: `shown_capped`'s completeness claim, replaced by the census that
-    /// CHECKS it** (21-28 T3).
-    ///
-    /// `shown_capped`'s doc used to assert that every other site on this path had
-    /// been converted. Three sites in the same file had not been, and that
-    /// sentence is precisely what stopped a reader re-checking the file for a
-    /// whole round. A claim no committed control can falsify is the failure this
-    /// phase exists to end, so the sentence is gone and this is what stands in
-    /// its place.
-    ///
-    /// **The zero is not vacuous.** `composition_census` is asserted to have
-    /// actually read both files and to find the needle **in the slice it walks**
-    /// — the arms below — so a walk that silently read nothing, a needle that
-    /// matched nothing, or a truncation that quietly ate the file, is red rather
-    /// than green.
-    ///
-    /// **Observed RED by planting**, an unconverted call added to
-    /// `driver_confirm.rs`; the panic naming the planted file and line is quoted
-    /// in `21-28-SUMMARY.md`. 21-32 added two further reds, both quoted in
-    /// `21-32-SUMMARY.md`: the two-arm laundering fixture against the old
-    /// whole-unit verdict, and a planted second column-zero test module against
-    /// the truncation assertion below.
-    ///
-    /// # Residuals, each with its direction
-    ///
-    /// 1. **A composition assembled across separate statements** — the sanitiser
-    ///    bound to a local on one line, wrapped three lines later — reads as
-    ///    UN-composed and is reported. Under the old whole-unit verdict this was
-    ///    under-detection and silent; since 21-32 moved the verdict to the
-    ///    innermost call it is **over-detection, and LOUD** — it fails the build
-    ///    and names the file and line. Loud is the safe direction, and the
-    ///    direction changed on purpose. The repair for a loud false positive is
-    ///    to inline the composition, or to record an exemption with a reason —
-    ///    **never to soften the rule**.
-    /// 2. **A third file added to this path tomorrow is simply not looked at.**
-    ///    [`CENSUS_FILES`] is two named files, and nothing here notices a new
-    ///    one. **Under-detection, silent.** What bounds that is the
-    ///    render-escape probe, which renders all four of this path's sites, and
-    ///    NOT this census.
-    ///
-    /// The census's only job is to stop an unconverted call being re-introduced
-    /// into these two files unnoticed, and it is deliberately not sold as more
-    /// than that.
+    /// Stops an uncomposed call returning to these files; non-vacuity arms check both were read. A
+    /// new third file is not covered; the render-escape probe is.
     #[test]
     fn no_executable_control_class_call_in_these_two_files_stands_outside_a_composition() {
         let needle = format!("{CENSUS_NEEDLE_HEAD}{CENSUS_NEEDLE_TAIL}");
 
-        // ANTI-SELF-MATCH, asserted directly rather than argued: neither half
-        // spells the needle, so the two const declaration lines above cannot be
-        // hits in the census that reads this very file.
+        // Neither half spells the needle.
         assert!(
             !CENSUS_NEEDLE_HEAD.contains(&needle) && !CENSUS_NEEDLE_TAIL.contains(&needle),
             "the needle halves must be meaningless apart, or this census reports \
@@ -718,7 +380,7 @@ mod tests {
             }
         }
 
-        // NON-VACUITY 1: the walk read real source.
+        // Non-vacuity: the walk read real source.
         for relative in CENSUS_FILES {
             let source = std::fs::read_to_string(base.join(relative))
                 .unwrap_or_else(|e| panic!("the census must be able to read {relative}: {e}"));
@@ -730,9 +392,7 @@ mod tests {
             );
         }
 
-        // TRUNCATION: exactly one column-zero test MODULE marker per file, so
-        // the cut cannot become a silent kill switch. Observed RED by planting
-        // a second one; the panic is quoted in `21-32-SUMMARY.md`.
+        // Exactly one column-zero test module per file, so the cut cannot silently swallow code.
         for relative in CENSUS_FILES {
             let source = std::fs::read_to_string(base.join(relative))
                 .unwrap_or_else(|e| panic!("the census must be able to read {relative}: {e}"));
@@ -752,43 +412,7 @@ mod tests {
             );
         }
 
-        // NON-VACUITY 2: the needle matches something **in the slice the census
-        // actually walks**. It used to be counted over the WHOLE file, so its
-        // "there was something to find" guarantee was about a different set
-        // than the zero below — measured at 7 whole-file needle lines against 6
-        // in the production slices, the difference being `driver.rs`'s own
-        // test-module call at `:2349`, which the census never scans. If every
-        // production call vanished, the zero below would mean "nothing to find"
-        // rather than "all composed".
-        //
-        // Measured over the slice at the time of writing: 2 needle-bearing
-        // logical units carrying 3 occurrences — `driver.rs` 1 unit / 1
-        // occurrence, `driver_confirm.rs` 1 unit / 2 occurrences (the opt-in
-        // disclosure's path-and-digest line carries two). All 3 are judged
-        // composed by the innermost verdict, which is what makes the zero below
-        // non-vacuous.
-        //
-        // Moved from (5, 6, 7) by 30-01: the empty-state copy `no_runs_lines`,
-        // which carried one composed call, was replaced by `driver_run`'s empty
-        // state, and that draws the registry key through `shown_capped` (which
-        // is itself defined here and is the one remaining call).
-        //
-        // Moved from (4, 5, 6) to (2, 3, 4) by 31-02: the start prompt's command
-        // call and the goal row's call were removed with `DriverAction::Start`
-        // and `goal_row`, so `driver_confirm.rs` lost 2 units / 2 occurrences, and
-        // the whole-file count lost the same 2 lines. Two sites removed, none moved.
-        //
-        // 31-03 re-measured after the legacy run renderer left this file: (2, 3, 4)
-        // UNCHANGED. That renderer carried no needle call (`shown_capped` is the one
-        // production call here), so deleting it moves none of the three numbers.
-        //
-        // Moved from (2, 3, 4) to (1, 1, 2) by 31-08: the opt-in disclosure renderer
-        // was deleted from `driver_confirm.rs` (WR-01), taking its one path-and-digest
-        // unit (2 occurrences, 2 whole-file lines) with it. `driver_confirm.rs` holds
-        // no needle call any more but stays in `CENSUS_FILES`: the census guards
-        // against an unconverted call being re-introduced, and dropping a file would
-        // only narrow that. Two sites removed, none moved; the `driver.rs` figures
-        // (1 unit, 1 occurrence, the test-module call at whole-file) are as before.
+        // Counted over the slice the census walks, or the zero below could mean nothing to find.
         const PRODUCTION_NEEDLE_UNITS: usize = 1;
         const PRODUCTION_NEEDLE_OCCURRENCES: usize = 1;
         const WHOLE_FILE_NEEDLE_LINES: usize = 2;
@@ -846,21 +470,13 @@ mod tests {
         );
     }
 
-    /// Every input the composition-equality pin is measured over: both members
-    /// of every `LOOK_ALIKE_PAIRS` entry, the control-class fixtures this tree
-    /// already carries, and two above-the-cap inputs so the cap's placement is
-    /// inside the comparison rather than beside it.
-    ///
-    /// Hostile characters are drawn BY IMPORT from `LOOK_ALIKE_PAIRS` and never
-    /// respelled (D-21-6).
+    /// Both `LOOK_ALIKE_PAIRS` members, control-class fixtures and two above-the-cap inputs.
     fn composition_fixtures() -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for (clean, hostile) in crate::test_support::LOOK_ALIKE_PAIRS {
             out.push(clean.to_string());
             out.push(hostile.to_string());
         }
-        // The CONTROL class, spelled as the tests in `super::super` spell it:
-        // ESC-introduced CSI, the three C1 introducers, NUL, TAB and DEL.
         for control in [
             "\u{1b}[31mred\u{1b}[0m",
             "\u{9b}31m",
@@ -872,10 +488,8 @@ mod tests {
         ] {
             out.push(control.to_string());
         }
-        // Clean prose, so the pin also covers the case prohibition 1 protects.
         out.push("an ordinary line of agent prose".to_string());
-        // Above the cap, with and without a hostile character past it — the two
-        // inputs where "cap then escape" and "escape then cap" could diverge.
+        // Above the cap, where "cap then escape" and "escape then cap" could differ.
         let over = super::super::DRIVER_OUTPUT_LINE_CELLS + 50;
         out.push("x".repeat(over));
         out.push(format!("{}\u{e0041}", "y".repeat(over)));
@@ -883,28 +497,8 @@ mod tests {
         out
     }
 
-    /// **The retype is behaviour-preserving, and that is PINNED in both
-    /// directions rather than assumed** (21-28 T1, D-21-38).
-    ///
-    /// `DriverOutputLine::text` became `crate::text::Untrusted`, which moved the
-    /// invisible-class escape from the render CALL (`shown_capped`) to the
-    /// carrier's `shown()`. Those are two different orderings of the same two
-    /// operations plus a cap, and nothing would have gone red if they disagreed:
-    /// the pane would simply have started showing something else.
-    ///
-    /// So this asserts the equality directly, over every fixture in
-    /// [`composition_fixtures`] — both classes, above and below the cap.
-    ///
-    /// **The non-vacuity arm is why this is not two identity functions agreeing
-    /// forever.** An equality between two functions that both return their input
-    /// passes on every fixture ever added. The second assertion names a specific
-    /// fixture the composition CHANGES and pins what it changes into, so a
-    /// future refactor that made both sides the identity is red here rather than
-    /// silently green.
-    ///
-    /// If the two ever diverge this reports the raw input, the carrier's answer
-    /// and `shown_capped`'s answer side by side — which of the two moved is then
-    /// a diff away, and the pane's visible behaviour is the thing that changed.
+    /// `shown()` and `shown_capped` order cap and escape differently; pinned equal, plus one
+    /// fixture the composition changes so two identities cannot pass.
     #[test]
     fn the_wrapped_line_composition_equals_shown_capped() {
         for raw in composition_fixtures() {
@@ -922,9 +516,7 @@ mod tests {
             );
         }
 
-        // NON-VACUITY. `LOOK_ALIKE_PAIRS[4].1` is `demo` followed by the tag
-        // character `U+E0041` — the carrier this phase is named for, and the one
-        // the probe caught reaching a cell in this very pane.
+        // `LOOK_ALIKE_PAIRS[4].1` carries the tag character `U+E0041`.
         let (_, tag_bearing) = crate::test_support::LOOK_ALIKE_PAIRS[4];
         assert_ne!(
             shown_capped(tag_bearing),
@@ -940,18 +532,8 @@ mod tests {
         );
     }
 
-    /// **The ring's accounting is unmoved by the retype** (21-28 T1 step (f)).
-    ///
-    /// The retype touched the type of what `push_record` stores, and it must not
-    /// have touched what the buffer COUNTS. `dropped` is the operator's only
-    /// evidence that earlier output existed at all, and `record_truncated` is
-    /// the only evidence a single record was cut — a retype that quietly moved
-    /// either would remove the admission while leaving the pane looking right.
-    ///
-    /// The two numbers below are the pre-retype values, computed the same way
-    /// the pre-retype code computed them: the ring holds
-    /// `DRIVER_OUTPUT_RING_LINES` and drops the overshoot, and a record with
-    /// more lines than `DRIVER_OUTPUT_RECORD_MAX_LINES` is cut and says so.
+    /// `dropped` and `record_truncated` are the only evidence output was lost, so their counts are
+    /// pinned.
     #[test]
     fn the_retype_left_the_rings_accounting_where_it_was() {
         use super::super::{
@@ -997,9 +579,6 @@ mod tests {
         );
     }
 
-    /// Below the two-pane floor the run list is not rendered; the selection's
-    /// identity moves into the pane title (`narrow_title` in `driver_run.rs`)
-    /// rather than vanishing.
     #[test]
     fn the_sub_sixty_tier_returns_a_single_pane() {
         let narrow = Rect::new(0, 0, DRIVER_TWO_PANE_MIN_CELLS - 1, 24);
@@ -1020,9 +599,6 @@ mod tests {
         );
     }
 
-    /// Each state has its own word and color, and the scrolled one does not spend the
-    /// word `paused`, which already means "a non-empty HANDOFF is present" everywhere
-    /// else.
     #[test]
     fn the_follow_indicator_says_whether_the_pane_follows_or_is_scrolled() {
         let (word, color) = follow_indicator(true, 0);
@@ -1034,13 +610,11 @@ mod tests {
         assert_eq!(color, Color::Yellow);
         assert!(!word.contains("paused"));
 
-        // A wildly scrolled pane stops widening the field.
         let (word, _) = follow_indicator(false, 100_000);
         assert_eq!(word, "[scrolled +999]");
     }
 
-    /// The header rule keeps the indicator at every width the pane can reach:
-    /// the dashes are what give way, never the state word.
+    /// The dashes give way, never the state word.
     #[test]
     fn the_output_header_keeps_its_indicator_at_every_width() {
         for width in [20u16, 39, 60, 80, 120] {
@@ -1061,9 +635,6 @@ mod tests {
         }
     }
 
-    // ── 260917-fko group 4: the EXPERIMENTAL marker on the pane ───────────
-
-    /// A launcher row that finished (`done`), built off the spike fixture.
     fn launcher_row(id: &str) -> crate::state_reader::driver_frontmatter::DriverRunEntry {
         use crate::state_reader::driver_frontmatter::{
             parse_driver_frontmatter, DerivedStatus, DriverRunView, RunStatus,
@@ -1082,14 +653,7 @@ mod tests {
         )
     }
 
-    /// D3's tab half, read out of a **real render buffer** rather than out of
-    /// the constant.
-    ///
-    /// Asserting `DRIVER_PANE_TITLE.contains("EXPERIMENTAL")` would pass on a
-    /// constant nothing draws; what D3 requires is that the word reaches the
-    /// terminal. Both title sites are exercised — a project with runs and a
-    /// project with none — because the marker matters most on the empty pane,
-    /// which is the one a user reaches first.
+    /// Read from a render buffer, not the constant, at both title sites including the empty pane.
     #[test]
     fn the_driver_pane_title_carries_the_experimental_marker_with_and_without_runs() {
         use ratatui::backend::TestBackend;

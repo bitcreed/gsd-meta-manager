@@ -1,67 +1,11 @@
-//! Schema v1 of the tool-written frontmatter block of a driver run's `DIRECTION.md`
-//! (DCTL-03, D-15, D-24).
-//!
-//! # What this is
-//!
-//! [`DriverFrontmatter`] is the one typed description of the block between the two
-//! `---` lines at the top of `<run-dir>/DIRECTION.md`. The same type is **built and
-//! emitted** by the launcher-side store ([`DriverFrontmatter::emit`]) and **parsed**
-//! by every reader ([`parse_driver_frontmatter`], Phase 30's Driver tab included).
-//! One type for both halves means the writer cannot emit what the reader cannot
-//! read: "format-correct by construction".
-//!
-//! The block is a **derived view** of the run's `state.json`, regenerated on every
-//! run event. It is tool-written and never LLM-written; the body below the closing
-//! `---` is human-owned and is not this module's concern.
-//!
-//! # Key map (D-15, D-24)
-//!
-//! Keys are emitted in this order, which is the order spike 002's generator wrote:
-//! `generated_by`, `driver_frontmatter_version`, `run_id`, `status`,
-//! `status_reason`, `control`, `current_item`, `current_phase`, `current_step`,
-//! `items`, `item_states`, `caps`, `dispatch_audit`, `launches`, `connected`,
-//! `heartbeat_stale_after_s`, `last_event`, `updated_at`. `item_states` (D-19) is
-//! the one addition over the spike's generator; it sits right after `items`.
-//! `sandbox` (`bwrap-scope` | `degraded`) and `sandbox_missing` (D-30, Phase 28)
-//! are the second: emitted right after `launches`, **only when set**, so a block
-//! that predates the launcher keeps its bytes. `prompt_version` (Phase 29, D-03:
-//! `driver-prompt/1.0.0` or `custom:<sha8>`) is the third, right after the sandbox
-//! keys, under the same only-when-set rule. Phase 28.1 (D-26, D-27) adds five more,
-//! in this order right after `prompt_version`, each only when set: `auth`
-//! (`setup-token` | `host-token`), `protections_absent` (the protections the launch
-//! lacked; an empty list `[]` is a real answer, "lacked nothing", and differs from an
-//! absent key, "not recorded"), `egress_allow` (the CONNECT allowlist the launch ran
-//! with), `inference_requests` (a count) and `planted` (what the planted-file check
-//! found in the checkout after a launch).
-//!
-//! # Reading is tolerant, with one exception
-//!
-//! The reader ignores unknown keys (no `deny_unknown_fields`), maps an unknown
-//! `status` word to [`RunStatus::Unknown`], and defaults every field but
-//! `generated_by`, `driver_frontmatter_version`, `run_id` and `status`, so the 17
-//! spike-generated files (which have no `item_states`) parse. The exception is an
-//! unknown `driver_frontmatter_version` major, which is rejected with
-//! [`FrontmatterError::UnsupportedVersion`] rather than half-understood.
-//!
-//! # Schema evolution rule (D-19)
-//!
-//! **Adding a value is additive: a new key, a new `status` word or a new field in a
-//! nested map is not a version change, because readers tolerate it. Renaming or
-//! removing one is a major-version change: `driver_frontmatter_version` is bumped.**
-//! [`ItemState`] is the deliberately closed vocabulary: it rejects an unknown word,
-//! so a new item state is a coordinated change, not a silent one.
-//!
-//! # Parse only; emission is hand-written
-//!
-//! `serde_yml` is used to **parse** only. RUSTSEC-2025-0068 sits in its emitter
-//! path, and a derived serializer cannot produce the spike generator's single-line
-//! flow maps anyway. [`DriverFrontmatter::emit`] writes the text by hand: every
-//! string double-quoted with `\` and `"` escaped and every control character
-//! escaped as `\uXXXX`, so no raw newline can reach any value (T-27-09), nested
-//! maps are single-line flow maps, and the closing `---` is on its own line.
-//! The types still derive `Serialize` because the store persists several of them
-//! (`RunStatus`, `ItemState`, `Connection`, the caps, `LastEvent`) in `state.json`
-//! through `serde_json`.
+//! Schema v1 of the tool-written frontmatter of a run's `DIRECTION.md`. [`DriverFrontmatter`] is
+//! both emitted ([`DriverFrontmatter::emit`]) and parsed ([`parse_driver_frontmatter`]), so the
+//! writer cannot emit what the reader cannot read.
+//! Reading ignores unknown keys and keeps unknown `status` words, but rejects an unknown major
+//! version. Adding a key or value is not a version change, renaming or removing one is;
+//! [`ItemState`] is deliberately closed.
+//! Emission is hand-written: `serde_yml`'s emitter has RUSTSEC-2025-0068, and escaping keeps raw
+//! newlines out of every value.
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -70,14 +14,11 @@ use std::fmt::{self, Write as _};
 
 use super::state_md::extract_frontmatter;
 
-/// The schema major this build reads and writes (`driver_frontmatter_version`).
 pub const DRIVER_FRONTMATTER_VERSION: u32 = 1;
 
-/// Seconds after which a heartbeat is considered stale; recorded in the block so a
-/// reader applies the same threshold the writer used.
+/// Recorded in the block so a reader applies the writer's threshold.
 pub const HEARTBEAT_STALE_AFTER_S: u64 = 300;
 
-/// The trailing comment on the `generated_by` line.
 pub const GENERATED_BY_COMMENT: &str =
     "# TOOL-WRITTEN. Do not edit: regenerated on every run event.";
 
@@ -85,18 +26,11 @@ fn default_stale_after() -> u64 {
     HEARTBEAT_STALE_AFTER_S
 }
 
-// ---------------------------------------------------------------- RunStatus
-
-/// Where a run is in its life (D-05): spike 002's enum plus `stalled`.
-///
-/// Tolerant on read: a word this build does not know becomes
-/// [`Unknown`](Self::Unknown), so a newer writer's status never fails the whole
-/// block. It serializes as its bare word.
+/// An unknown word becomes [`Unknown`](Self::Unknown), so a newer writer never fails the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatus {
     /// The launcher has begun but the driver has not started.
     Starting,
-    /// The driver is working.
     Running,
     /// Held by an operator.
     Paused,
@@ -104,19 +38,15 @@ pub enum RunStatus {
     Parked,
     /// Ended by `driver:stop` or a tripped cap.
     Stopped,
-    /// Finished all its items.
     Done,
     /// The driver exited without ending the run.
     Crashed,
-    /// The driver ended its turn cleanly while a worker was still unreported and no
-    /// cap had tripped. Distinct from [`Crashed`](Self::Crashed).
+    /// The driver ended its turn cleanly while a worker was unreported and no cap had tripped.
     Stalled,
-    /// A word this build does not know, kept verbatim.
     Unknown(String),
 }
 
 impl RunStatus {
-    /// The bare word as written in the frontmatter.
     pub fn as_str(&self) -> &str {
         match self {
             RunStatus::Starting => "starting",
@@ -131,7 +61,6 @@ impl RunStatus {
         }
     }
 
-    /// Parse a status word; an unknown word becomes [`RunStatus::Unknown`].
     pub fn from_word(word: &str) -> Self {
         match word {
             "starting" => RunStatus::Starting,
@@ -146,9 +75,7 @@ impl RunStatus {
         }
     }
 
-    /// Whether the run has ended and a free lock is expected: `stopped | done |
-    /// crashed | stalled | parked` (27-CONTEXT: terminal statuses are shown as
-    /// written). `Unknown` is not terminal, because nothing was established.
+    /// Ended, so a free lock is expected. `Unknown` is not terminal, as nothing was established.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -183,10 +110,7 @@ impl<'de> Deserialize<'de> for RunStatus {
     }
 }
 
-// ---------------------------------------------------------------- ItemState
-
-/// One DIRECTION item's state (D-19). A **closed** vocabulary: an unknown word is a
-/// parse error, never an `Unknown` variant.
+/// A closed vocabulary: an unknown word is a parse error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ItemState {
@@ -207,7 +131,6 @@ impl ItemState {
         ItemState::Failed,
     ];
 
-    /// The lowercase word as written in the frontmatter.
     pub fn as_str(self) -> &'static str {
         match self {
             ItemState::Pending => "pending",
@@ -218,8 +141,6 @@ impl ItemState {
         }
     }
 }
-
-// ---------------------------------------------------------------- plain records
 
 /// The `items:` roll-up.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,7 +154,6 @@ pub struct ItemCounts {
     pub failed: u32,
 }
 
-/// One item's entry in `item_states`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStateEntry {
     pub state: ItemState,
@@ -243,10 +163,7 @@ pub struct ItemStateEntry {
     pub outcome: Option<String>,
 }
 
-/// `item_states`: item id to entry, in DIRECTION order.
-///
-/// A `Vec` of pairs rather than a map so document order survives parse and emit
-/// (a round trip must never reorder it).
+/// A `Vec` of pairs, not a map, so a round trip keeps document order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemStates(pub Vec<(String, ItemStateEntry)>);
 
@@ -280,7 +197,6 @@ impl<'de> Deserialize<'de> for ItemStates {
     }
 }
 
-/// A counted cap: `used` against an optional `limit`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cap {
@@ -288,7 +204,7 @@ pub struct Cap {
     pub limit: Option<u32>,
 }
 
-/// The wall-clock cap, in minutes (fractional).
+/// In minutes (fractional).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallClockCap {
@@ -296,7 +212,7 @@ pub struct WallClockCap {
     pub limit: Option<f64>,
 }
 
-/// The gap-closure rounds cap: the worst phase's rounds.
+/// Counts the worst phase's rounds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GapCap {
@@ -305,7 +221,6 @@ pub struct GapCap {
     pub phase: Option<String>,
 }
 
-/// The `caps:` block.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Caps {
@@ -314,8 +229,7 @@ pub struct Caps {
     pub gap_rounds: GapCap,
 }
 
-/// The `dispatch_audit:` counters: dispatches logged by the driver, observed by the
-/// hook, and denied.
+/// Dispatches logged by the driver, observed by the hook, and denied.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DispatchAudit {
@@ -324,7 +238,6 @@ pub struct DispatchAudit {
     pub denied: u32,
 }
 
-/// The `last_event:` flow map.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastEvent {
@@ -350,15 +263,9 @@ pub struct Connection {
     pub last_heartbeat: Option<String>,
 }
 
-// ---------------------------------------------------------------- the block
-
-/// The whole v1 block. See the module documentation for the key map and the
-/// schema-evolution rule (adding a value is additive; renaming or removing one is a
-/// `driver_frontmatter_version` major bump).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriverFrontmatter {
-    /// `driverctl <version>`; callers pass that form so the `generated_by: driverctl`
-    /// marker survives.
+    /// Callers pass `driverctl <version>` so the `generated_by: driverctl` marker survives.
     pub generated_by: String,
     pub driver_frontmatter_version: u32,
     pub run_id: String,
@@ -375,7 +282,7 @@ pub struct DriverFrontmatter {
     pub current_step: Option<String>,
     #[serde(default)]
     pub items: ItemCounts,
-    /// D-19: absent in the 17 spike-generated files, hence `default`.
+    /// Absent in spike-generated files, hence `default`.
     #[serde(default)]
     pub item_states: ItemStates,
     #[serde(default)]
@@ -384,41 +291,30 @@ pub struct DriverFrontmatter {
     pub dispatch_audit: DispatchAudit,
     #[serde(default)]
     pub launches: u32,
-    /// How the launcher contained the driver: `bwrap-scope` or `degraded` (28-04,
-    /// D-30). Additive: absent from every frontmatter written before the launcher
-    /// existed, and emitted only when set so those stay byte-identical.
+    /// `bwrap-scope` or `degraded`; emitted only when set, so older blocks stay byte-identical.
     #[serde(default)]
     pub sandbox: Option<String>,
     /// What the host probes found missing when `sandbox` is `degraded`.
     #[serde(default)]
     pub sandbox_missing: Option<Vec<String>>,
-    /// The master-prompt version this launch ran: `driver-prompt/1.0.0` for the
-    /// embedded prompt, `custom:<sha8>` for an operator-supplied one (Phase 29,
-    /// D-03). Additive like `sandbox`: absent from every frontmatter written
-    /// before Phase 29 and emitted only when set, so those stay byte-identical.
+    /// `driver-prompt/1.0.0`, or `custom:<sha8>` for an operator's prompt; emitted only when set.
     #[serde(default)]
     pub prompt_version: Option<String>,
-    /// How the launch authenticated the agent: `setup-token` (a stored token) or
-    /// `host-token` (the host login token) (28.1, D-10). Additive; `None` = not
-    /// recorded (a run older than 28.1, or a `driverctl serve` launch).
+    /// `setup-token` or `host-token`; `None` = not recorded.
     #[serde(default)]
     pub auth: Option<String>,
-    /// The protections this launch lacked, in the fixed vocabulary order (28.1,
-    /// D-26, D-27). `Some(vec![])` means "lacked nothing" and is distinct from `None`
-    /// ("not recorded"). Kept apart from `sandbox_missing`, which names host tool
-    /// pieces (causes), not protections (effects).
+    /// `Some(vec![])` means "lacked nothing", unlike `None` (not recorded). Names effects;
+    /// `sandbox_missing` names causes.
     #[serde(default)]
     pub protections_absent: Option<Vec<String>>,
-    /// The hosts the egress proxy allowed CONNECT to for this launch (28.1, D-07).
-    /// `Some(vec![])` means "no CONNECT egress at all".
+    /// `Some(vec![])` means no CONNECT egress at all.
     #[serde(default)]
     pub egress_allow: Option<Vec<String>>,
-    /// How many inference requests the run's proxy forwarded (28.1); run-cumulative.
+    /// Cumulative over the run.
     #[serde(default)]
     pub inference_requests: Option<u64>,
-    /// What the launcher found in the checkout after the last launch, compared with the state
-    /// before the first one: a line for each finding, with driver-chosen names, shown as
-    /// `PLANTED <n>`.
+    /// Findings of the checkout after a launch against its state before the first one, with
+    /// driver-chosen names; shown as `PLANTED <n>`.
     #[serde(default)]
     pub planted: Option<Vec<String>>,
     #[serde(default)]
@@ -431,22 +327,21 @@ pub struct DriverFrontmatter {
     pub updated_at: String,
 }
 
-// ---------------------------------------------------------------- errors + parse
-
-/// Why a `DIRECTION.md` frontmatter did not parse. Module-local and typed: a
-/// hostile or hand-edited block yields one of these, never a panic (T-27-10).
+/// A hostile or hand-edited block yields one of these, never a panic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontmatterError {
-    /// The text has no `---` ... `---` block.
     NoFrontmatter,
     /// A block exists but no line starts `generated_by: driverctl`.
     NotDriverctl,
-    /// The block is not valid for the schema.
-    Yaml { detail: String },
-    /// `driver_frontmatter_version` names a major this build does not read.
-    UnsupportedVersion { found: u32 },
-    /// The run directory's `DIRECTION.md` could not be read ([`read_driver_run`]).
-    Io { detail: String },
+    Yaml {
+        detail: String,
+    },
+    UnsupportedVersion {
+        found: u32,
+    },
+    Io {
+        detail: String,
+    },
 }
 
 impl fmt::Display for FrontmatterError {
@@ -468,8 +363,7 @@ impl fmt::Display for FrontmatterError {
 
 impl std::error::Error for FrontmatterError {}
 
-/// The two fields read before committing to the full schema, so an unknown major is
-/// reported as such instead of as whatever field changed shape.
+/// Read first, so an unknown major is reported as such and not as whatever field changed.
 #[derive(Deserialize)]
 struct VersionProbe {
     #[allow(dead_code)]
@@ -477,7 +371,6 @@ struct VersionProbe {
     driver_frontmatter_version: u32,
 }
 
-/// Parse the tool-written block of a `DIRECTION.md` (or any text starting with it).
 pub fn parse_driver_frontmatter(text: &str) -> Result<DriverFrontmatter, FrontmatterError> {
     let block = extract_frontmatter(text).ok_or(FrontmatterError::NoFrontmatter)?;
     if !block
@@ -499,11 +392,8 @@ pub fn parse_driver_frontmatter(text: &str) -> Result<DriverFrontmatter, Frontma
     })
 }
 
-// ---------------------------------------------------------------- emission
-
-/// A YAML double-quoted scalar: `\` and `"` escaped, every control character (C0,
-/// DEL, C1) escaped as `\uXXXX`. U+2028 and U+2029 are escaped too: they are not
-/// `char::is_control` but libyaml treats them as line breaks.
+/// Escapes `\`, `"`, control characters, and U+2028/U+2029 (line breaks to libyaml, not
+/// `char::is_control`).
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -529,8 +419,7 @@ fn num_or_null<T: fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "null".to_string(), |n| n.to_string())
 }
 
-/// An `f64` via Rust `Display`; non-finite has no YAML spelling a reader accepts as
-/// a number here, so it is written `null`.
+/// Non-finite has no YAML number a reader accepts here, so it is `null`.
 fn float(v: f64) -> String {
     if v.is_finite() {
         v.to_string()
@@ -544,15 +433,12 @@ fn float_or_null(v: Option<f64>) -> String {
 }
 
 impl DriverFrontmatter {
-    /// The complete block, `---\n` through `---\n`, in D-24 key order.
-    ///
-    /// Hand-written (see the module documentation): no raw newline can appear in
-    /// any value and serde_yml is never used to emit.
+    /// Hand-written, in fixed key order: no raw newline can appear in any value.
     pub fn emit(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
         lines.push("---".to_string());
-        // The value is written plain so the `generated_by: driverctl` marker
-        // survives; control characters are dropped so it cannot span lines.
+        // Written plain so the `generated_by: driverctl` marker survives; control characters are
+        // dropped so it cannot span lines.
         let generated_by: String = self
             .generated_by
             .chars()
@@ -631,8 +517,7 @@ impl DriverFrontmatter {
             a.logged, a.observed, a.denied
         ));
         lines.push(format!("launches: {}", self.launches));
-        // D-30: additive keys, written only when set so every frontmatter that
-        // predates the launcher stays byte-identical.
+        // Additive keys are written only when set, so older blocks stay byte-identical.
         if let Some(sandbox) = &self.sandbox {
             lines.push(format!("sandbox: {}", quote(sandbox)));
         }
@@ -640,11 +525,9 @@ impl DriverFrontmatter {
             let items: Vec<String> = missing.iter().map(|m| quote(m)).collect();
             lines.push(format!("sandbox_missing: [{}]", items.join(", ")));
         }
-        // Phase 29 D-03: the same additive rule, no schema version bump.
         if let Some(version) = &self.prompt_version {
             lines.push(format!("prompt_version: {}", quote(version)));
         }
-        // 28.1 D-26/D-27: the same additive rule, fixed order, no version bump.
         if let Some(auth) = &self.auth {
             lines.push(format!("auth: {}", quote(auth)));
         }
@@ -700,44 +583,26 @@ impl DriverFrontmatter {
     }
 }
 
-// ---------------------------------------------------------------- liveness
-
-/// A run's status as the TUI should show it: the written status, corrected by what
-/// the run lock says about the process (D-07, corrected by D-20/D-22).
-///
-/// **Never persisted.** `Crashed` here is a reading, not a record: nothing in this
-/// module writes it back to `DIRECTION.md` or `state.json`, so a run that was merely
-/// between launches, or whose lock was momentarily unreadable, is never marked
-/// crashed on disk.
+/// The written status corrected by the run lock. Never persisted, so a run whose lock is
+/// momentarily unreadable is never marked crashed on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DerivedStatus {
-    /// The written status is the answer: it is a status a lock cannot contradict
-    /// (`paused`, any terminal one, an unknown word), or the lock agrees with it
-    /// (`running` or `starting` with the run lock held).
+    /// The lock cannot contradict this status, or agrees with it.
     AsWritten(RunStatus),
-    /// `starting` and the driver has never been launched (`launches == 0`): a fresh
-    /// run directory, not a crash.
+    /// `starting` with `launches == 0`: a fresh run directory, not a crash.
     NotLaunched,
-    /// `running`, or `starting` after at least one launch, but the run lock is free
-    /// or absent: the launcher is gone without having written a terminal status.
+    /// `running`, or `starting` after a launch, with the lock free or absent.
     Crashed { written: RunStatus },
-    /// The lock probe could not tell (an errno other than `EWOULDBLOCK`). Neither
-    /// crashed nor alive: `Unknown` is never a synonym for `Free`. The operator
-    /// deciding whether to relaunch must be told that liveness is unestablished, not
-    /// given a guess.
+    /// The probe failed: neither crashed nor alive. `Unknown` is never a synonym for `Free`.
     LivenessUnknown { written: RunStatus },
 }
 
-/// A run directory read into its frontmatter plus the honestly derived status.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DriverRunView {
-    /// The parsed block, exactly as written.
     pub frontmatter: DriverFrontmatter,
-    /// What to show, given the lock ([`derive_status`]).
     pub derived: DerivedStatus,
 }
 
-/// What the lock probe established, reduced to what the rule needs.
 #[cfg_attr(not(unix), allow(dead_code))]
 enum Seen {
     Held,
@@ -745,7 +610,7 @@ enum Seen {
     Unknown,
 }
 
-/// The D-22 table, platform-independent: only the probe is unix-specific.
+/// Platform-independent; only the probe is unix-specific.
 fn derive(fm: &DriverFrontmatter, seen: Seen) -> DerivedStatus {
     let from_probe = |written: RunStatus| match seen {
         Seen::Held => DerivedStatus::AsWritten(written),
@@ -754,44 +619,22 @@ fn derive(fm: &DriverFrontmatter, seen: Seen) -> DerivedStatus {
     };
     match &fm.status {
         RunStatus::Running => from_probe(RunStatus::Running),
-        // R1: a fresh run directory is `starting` with zero launches. A free lock
-        // there is the normal state of something not yet launched.
+        // A free lock is normal before the first launch.
         RunStatus::Starting if fm.launches == 0 => match seen {
             Seen::Held => DerivedStatus::AsWritten(RunStatus::Starting),
             Seen::Free | Seen::Unknown => DerivedStatus::NotLaunched,
         },
         RunStatus::Starting => from_probe(RunStatus::Starting),
-        // R2: `paused` is a clean end (the launcher has exited and the lock is
-        // free by design), and the terminal statuses and an unknown word are
-        // shown as written. D-07 named only `running` for the crash rule.
+        // `paused` is a clean end with a free lock; it, terminal statuses and unknown words show as
+        // written.
         other => DerivedStatus::AsWritten(other.clone()),
     }
 }
 
-/// Derive the shown status from the written one and a probe of the run lock.
-///
-/// The rule (D-22, 27-RESEARCH Answer A, table R1-R6):
-///
-/// | written | lock held | lock free / absent | probe errno |
-/// |---|---|---|---|
-/// | `running` | as written | **crashed** | liveness unknown |
-/// | `starting`, `launches > 0` | as written | **crashed** | liveness unknown |
-/// | `starting`, `launches == 0` | as written | not launched | not launched |
-/// | `paused`, terminal, unknown word | as written | as written | as written |
-///
-/// The probe MUST be `LOCK_SH | LOCK_NB` ([`crate::driver::lock::probe_at`] is):
-/// two readers probing with `LOCK_EX` would each see the other's probe as a holder
-/// and read a dead run as live (R6). The result is derived at read time and never
-/// written anywhere (D-07).
-///
-/// # Phase 28 obligations this rule relies on
-///
-/// * **R3:** `end --reason fresh-exit` records `running`, so the launcher must hold
-///   the run lock ACROSS `fresh-exit` relaunches. Releasing it between launches
-///   makes every fresh-per-item run read as crashed in the gap.
-/// * **R4:** acquire the lock BEFORE writing `running`, and write the terminal
-///   status BEFORE releasing it. The reverse orders leave a window in which a
-///   healthy run reads as crashed.
+/// Derives the shown status from the written one and a run-lock probe; never written back.
+/// The probe must be `LOCK_SH|LOCK_NB`: with `LOCK_EX` two readers see each other as holders.
+/// The launcher must hold the lock across `fresh-exit` relaunches, take it before writing `running`
+/// and write the terminal status before releasing it.
 #[cfg(unix)]
 pub fn derive_status(
     fm: &DriverFrontmatter,
@@ -808,26 +651,13 @@ pub fn derive_status(
     )
 }
 
-/// The largest `DIRECTION.md` [`read_driver_run`] will read (1 MiB, T-30-04). A run
-/// directory is writable from inside an `--unsandboxed` run, so the file is display
-/// data of unbounded size; a bigger one is an unreadable row, not a stalled blocking
-/// worker.
+/// A run directory is writable from inside an `--unsandboxed` run; a bigger file is an unreadable
+/// row, not a stalled worker.
 pub const DIRECTION_READ_MAX_BYTES: u64 = 1 << 20;
 
-/// Open a file in a run directory for reading, once, and check its type on the handle
-/// (WR-02, D-09, D-25).
-///
-/// A run directory is writable by sibling sandboxes and by `--unsandboxed` runs, so
-/// `DIRECTION.md`, `LOG.md` and the edit temp are untrusted names. On unix the open
-/// carries `O_NOFOLLOW` (a symlink at the name fails instead of being followed) and
-/// `O_NONBLOCK` (a FIFO with no writer opens at once instead of parking a
-/// `spawn_blocking` worker forever). The type check then runs on the **open handle**,
-/// so a name swapped in between a check and a read cannot be followed: anything that
-/// is not a regular file is [`std::io::ErrorKind::InvalidData`] "not a regular file".
-/// A missing name stays [`std::io::ErrorKind::NotFound`].
-///
-/// Callers read, size-check and `(dev, ino)`-check the returned handle and never
-/// re-open the path. Same precedent as `config_json::read_bounded`.
+/// Run directory names are untrusted: `O_NOFOLLOW` refuses a symlink, `O_NONBLOCK` keeps a FIFO
+/// from blocking, and the type is checked on the open handle.
+/// Callers use the handle and never re-open the path.
 pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let not_regular = |what: &str| {
         std::io::Error::new(
@@ -856,8 +686,7 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     };
     #[cfg(not(unix))]
     let file = {
-        // No `O_NOFOLLOW` here: refuse a link by name, then open. A narrower guard
-        // than the unix one (the name can still be swapped between the two calls).
+        // No `O_NOFOLLOW` here: check the name, then open. The name can be swapped in between.
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(not_regular("a symbolic link"));
         }
@@ -869,20 +698,8 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Read a run-directory file as bytes through [`open_run_file`], bounded by
-/// [`DIRECTION_READ_MAX_BYTES`] (28-REVIEW WR-03, T-30-04).
-///
-/// The bytes form of [`read_driver_run_text`]'s guard, for the launcher and the CLI
-/// that read `DIRECTION.md` under or beside a run lock: a symlink or FIFO at the name
-/// is [`std::io::ErrorKind::InvalidData`] (never followed, never blocking), a file
-/// over the cap is `InvalidData` "file is larger than 1 MiB" (the size is checked
-/// on the open handle, then the read itself is bounded by `take(cap + 1)` in case it
-/// grew), and a missing name stays [`std::io::ErrorKind::NotFound`].
-///
-/// The `.md` files of a backlog item are read with it too
-/// ([`crate::state_reader::backlog`]): their text goes into a dispatched prompt.
-///
-/// Blocking file I/O: call it only inside `spawn_blocking` on an async runtime.
+/// [`open_run_file`] bounded by [`DIRECTION_READ_MAX_BYTES`], also during the read in case the file
+/// grew. Also reads backlog `.md` files. Blocking.
 pub fn read_run_file_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     // No path in the text, like the errors of `open_run_file`: the callers name the file.
     let too_big =
@@ -902,28 +719,14 @@ pub fn read_run_file_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Read a run directory: its `DIRECTION.md` frontmatter and the derived status.
-///
-/// Reads `<run_dir>/DIRECTION.md` and, on unix, probes `<run_dir>/launcher.lock`
-/// with [`crate::driver::lock::probe_at`], which opens read-only and so never
-/// creates the file. Nothing is written: the run directory is byte-identical
-/// afterwards (D-07). On a platform without `flock` liveness cannot be probed, so
-/// `running` and a launched `starting` derive [`DerivedStatus::LivenessUnknown`]
-/// rather than a guess.
-///
-/// A delegate of [`read_driver_run_text`], which also hands back the file text.
+/// Reads `DIRECTION.md` and probes `launcher.lock` read-only; writes nothing. Without `flock`,
+/// liveness is unknown.
 pub fn read_driver_run(run_dir: &std::path::Path) -> Result<DriverRunView, FrontmatterError> {
     read_driver_run_text(run_dir).map(|(view, _text)| view)
 }
 
-/// [`read_driver_run`] plus the whole `DIRECTION.md` text it parsed (D-06, D-25).
-///
-/// The selected-run view needs the frontmatter, the derived status **and** the body
-/// (live `control`, item titles, `hold`, `answer`), and they must come from one read
-/// of one file: two reads could straddle a splice and pair a new frontmatter with an
-/// old body. The 1 MiB cap (T-30-04) applies exactly as for [`read_driver_run`].
-///
-/// Blocking file I/O: call it only inside `spawn_blocking`.
+/// Status and body must come from one read: two could pair a new frontmatter with an old body.
+/// Blocking.
 pub fn read_driver_run_text(
     run_dir: &std::path::Path,
 ) -> Result<(DriverRunView, String), FrontmatterError> {
@@ -953,47 +756,27 @@ pub fn read_driver_run_text(
     ))
 }
 
-/// Where a project's launcher run directories live, relative to the project root
-/// (the same place `driverctl::serve::DRIVERS_REL` names; that constant is
-/// Linux-only, and a listing must compile everywhere).
+/// Same as `driverctl::serve::DRIVERS_REL`, which is Linux-only.
 pub const DRIVER_RUNS_REL: &str = ".planning/meta-manager/drivers";
 
-/// The shape of a run id the launcher will touch: one plain path component. A
-/// second spelling of `driverctl::serve::RUN_ID_RE` (that module is Linux-only),
-/// pinned equal to it by a test.
+/// Second spelling of `driverctl::serve::RUN_ID_RE` (Linux-only), pinned equal by a test.
 const PLAIN_RUN_ID_RE: &str = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$";
 
 static PLAIN_RUN_ID: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(PLAIN_RUN_ID_RE).expect("static regex"));
 
-/// Whether `name` is the shape of a run id the launcher will touch: one plain path
-/// component. The check a caller makes before joining an id it did not list itself
-/// (a watcher event's path part) onto the drivers directory.
+/// Check an id you did not list yourself (a watcher event's path) before joining it onto the
+/// drivers directory.
 pub fn is_plain_run_id(name: &str) -> bool {
     PLAIN_RUN_ID.is_match(name)
 }
 
-/// One row of [`list_driver_runs`]: the run id (its directory name) and what
-/// [`read_driver_run`] made of it. An unreadable `DIRECTION.md` is that row's
-/// `Err`, never a reason to drop the other rows.
+/// An unreadable `DIRECTION.md` is that row's `Err`, never a reason to drop other rows.
 pub type DriverRunEntry = (String, Result<DriverRunView, FrontmatterError>);
 
-/// List a project's launcher runs, **newest first**, at most `limit` of them (D-30).
-///
-/// Reads `<project_root>/.planning/meta-manager/drivers/`, keeps the directory
-/// entries whose name is a plain run id, sorts them and runs [`read_driver_run`] on each
-/// of the first `limit`. A missing drivers directory is an empty list.
-///
-/// A minted run id starts with `yyyymmdd` but carries no time of day, so the names order
-/// the days only. Within one day the time of the last write to `DIRECTION.md` decides (one
-/// stat per run, before the cut to `limit`), a run without that file coming last, and
-/// then the name, descending.
-///
-/// Read-only and blocking: it must run on `spawn_blocking`, never inside a render
-/// function. A symlink named like a run id is skipped (`DirEntry::file_type` does not
-/// follow it), so a link cannot point the listing at a directory outside the project.
-/// Cross-platform: on a platform without `flock` every `running` run derives
-/// [`DerivedStatus::LivenessUnknown`] rather than a guess.
+/// Newest first, at most `limit`. Run ids carry only the day, so within one the last write to
+/// `DIRECTION.md` decides.
+/// Symlinks are skipped, so a link cannot lead outside the project. Blocking.
 pub fn list_driver_runs(project_root: &std::path::Path, limit: usize) -> Vec<DriverRunEntry> {
     let dir = project_root.join(DRIVER_RUNS_REL);
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1028,12 +811,10 @@ pub fn list_driver_runs(project_root: &std::path::Path, limit: usize) -> Vec<Dri
         .collect()
 }
 
-/// Shared helpers for the tests that plant a FIFO in a run directory (WR-02).
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod fifo_test_support {
     use std::path::Path;
 
-    /// Create a FIFO (no reader, no writer) at `path`.
     pub(crate) fn mkfifo(path: &Path) {
         rustix::fs::mknodat(
             rustix::fs::CWD,
@@ -1045,8 +826,7 @@ pub(crate) mod fifo_test_support {
         .expect("mkfifo");
     }
 
-    /// Run `f` on its own thread and give it five seconds: a regression that blocks
-    /// on the FIFO fails this assertion instead of hanging the suite.
+    /// A read that blocks on the FIFO fails instead of hanging the suite.
     pub(crate) fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1081,8 +861,6 @@ mod tests {
         assert_eq!(again, parsed);
     }
 
-    /// Build `<root>/.planning/meta-manager/drivers/<id>/DIRECTION.md` from the spike
-    /// fixture with `run_id` replaced.
     fn write_run(root: &std::path::Path, id: &str) {
         let dir = root.join(DRIVER_RUNS_REL).join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1221,8 +999,7 @@ mod tests {
 
     #[test]
     fn list_driver_runs_derives_the_status_from_the_lock_not_the_written_word() {
-        // The fixture says `crashed`; a `running` file with no lock must read as
-        // crashed, never as the written `running`.
+        // A `running` file with no lock must read as crashed.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(DRIVER_RUNS_REL).join("20261019-run");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1243,8 +1020,7 @@ mod tests {
         );
     }
 
-    /// 30-REVIEW WR-11 (quick 261028-t3d): a FIFO planted at `launcher.lock` must not
-    /// park the marker-scan worker; the run reads as liveness-unknown.
+    /// A FIFO at `launcher.lock` must not park the marker-scan worker.
     #[cfg(target_os = "linux")]
     #[test]
     fn read_driver_run_text_with_a_fifo_launcher_lock_derives_liveness_unknown_without_blocking() {
@@ -1540,7 +1316,7 @@ mod tests {
             ),
             (&None, &None, &None, &None, &None)
         );
-        // Absent keys: byte-identical to a block that predates 28.1.
+        // Absent keys leave the block byte-identical to an older one.
         let plain = fm.emit();
         for key in [
             "auth:",
@@ -1573,7 +1349,7 @@ mod tests {
         );
         assert_eq!(parse_driver_frontmatter(&text).unwrap(), fm);
 
-        // LNCH-15 empty edge: `[]` is emitted and parsed back as Some(vec![]).
+        // `[]` round-trips as `Some(vec![])`.
         fm.protections_absent = Some(Vec::new());
         fm.egress_allow = Some(Vec::new());
         fm.planted = None;

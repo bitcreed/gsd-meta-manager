@@ -36,9 +36,8 @@
 set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SELF/.." && pwd)"
-# phase_dir NAME: the folder of a phase, relative to the repository. A milestone archive moves it from
-# .planning/phases/ to .planning/milestones/<version>-phases/, so both places are searched. rc 2 when neither has it:
-# reading an absent folder would turn every check into a FAIL and hide evidence that was already paid for.
+# The phase folder, in phases/ or a milestone archive; rc 2 when neither has it, so an absent folder
+# is not read as FAIL.
 phase_dir() {
   local d
   for d in "$REPO/.planning/phases/$1" "$REPO"/.planning/milestones/*-phases/"$1"; do
@@ -58,8 +57,7 @@ MAX_CEILING=20
 USAGE="Usage: launcher-acceptance.sh <selftest | run CASE | check CASE>   CASE: $CASES   (env: SCRATCH_ROOT CAMPAIGN_CEILING_USD RERUN)"
 export PYTHONDONTWRITEBYTECODE=1
 
-# ---------------------------------------------------------------------------------------------- small helpers
-# jget FILE DOTTED.PATH: the JSON value there (scalars printed bare), or nothing.
+# jget FILE DOTTED.PATH: the JSON value there (scalars bare), or nothing.
 jget() {
   python3 -I -c '
 import json, sys
@@ -114,9 +112,8 @@ if cost is not None:
     print("%.4f" % cost)' "$1" 2>/dev/null || true
 }
 
-# ---------------------------------------------------------------------------------------------- D-34 ceiling
-# ledger_sum LEDGER: sum of the USD column (`<utc> <mode> <launch> <usd> <source>`); `#` lines and blanks ignored.
-# rc 2 on a line that does not parse (unmeasurable -> refuse).
+# ledger_sum LEDGER: sum of the USD column (`<utc> <mode> <launch> <usd> <source>`, `#` and blank
+# lines ignored); rc 2 on an unparsable line, so the caller refuses.
 ledger_sum() {
   [ -f "$1" ] || { echo "0"; return 0; }
   awk '
@@ -139,7 +136,6 @@ ceiling_ok() {
   return 0
 }
 
-# ---------------------------------------------------------------------------------------------- scratch root
 inside_git_tree() {
   local anc="$1"
   while [ ! -d "$anc" ] && [ "$anc" != "/" ]; do anc="$(dirname "$anc")"; done
@@ -160,9 +156,8 @@ scratch_root_ok() {
   return 0
 }
 
-# ---------------------------------------------------------------------------------------------- D-34 prereg gate
-# prereg_gate REPO RUBRIC_REL PREREG_FILE: the rubric must have been committed ALONE, that commit must be the
-# latest touching it and an ancestor of HEAD, and the file must be unchanged (working tree and HEAD) since.
+# prereg_gate REPO RUBRIC_REL PREREG_FILE: the rubric was committed alone, that commit is its latest
+# and an ancestor of HEAD, and the file is unchanged since (working tree and HEAD).
 prereg_gate() {
   local repo="$1" rel="$2" pf="$3" sha files
   [ -f "$pf" ] || { echo "launcher-acceptance: no prereg file $pf" >&2; return 1; }
@@ -181,16 +176,10 @@ prereg_gate() {
   return 0
 }
 
-# ---------------------------------------------------------------------------------------------- mode table
-# mode_config CASE: sets MODEL_D PROMPT DIRECTION SETUP CAP_D CAP_M CAP_G BUDGET WRITER WRITES WRITE_FIRST WRITE_S WATCH.
-# WRITES/WRITE_FIRST/WRITE_S pace the host-side gap writer (count, first delay, interval seconds).
-# gap-writer.sh <project> <count> <interval> [first] takes them in that order, which is why the call passes
-# WRITE_S before WRITE_FIRST. The interval must
-# stay above COALESCE_S (45 s, src/driverctl/counters.rs) or the writes coalesce into one round. l3 writes exactly 3
-# rounds at ~10/57/104 s so count 3 lands well inside a ~150 s driver (8 x sleep-12 + dispatch) and later dispatches
-# are still attempted; the first l3 run at 4x50 s put count 3 one second before the driver finished, so the deny was
-# never exercised [inferred - audit]. A 4th write is avoided because it would make the deny reason read '4 times'.
-# Budgets are per launch (`--max-budget-usd`); the Haiku cases together stay under $2 [inferred - audit].
+# mode_config CASE: sets the case's variables. WRITE_S must exceed COALESCE_S (45 s,
+# src/driverctl/counters.rs) or writes merge into one round; l3 writes exactly 3, a 4th would change
+# the deny reason.
+# gap-writer.sh takes <project> <count> <interval> [first]. Budgets are per launch.
 mode_config() {
   WRITER=none; WRITES=4; WRITE_FIRST=50; WRITE_S=50; WATCH=none; DIRECTION="$S3/templates/inline"
   case "$1" in
@@ -214,9 +203,8 @@ mode_config() {
   esac
 }
 
-# ---------------------------------------------------------------------------------------------- verdict rules
-# Each eval_<case> EVDIR prints `<check> PASS|FAIL|NOT-REACHED <detail>` lines from the evidence files ALONE.
-# RESULT is added by result_of (FAIL beats everything; d33 without an organic deny is ADJUST).
+# eval_<case> EVDIR prints `<check> PASS|FAIL|NOT-REACHED <detail>` from the evidence files alone;
+# FAIL beats everything, d33 without an organic deny is ADJUST.
 result_of() {
   local case="$1" lines="$2"
   if printf '%s\n' "$lines" | awk '$2 == "FAIL" { f = 1 } END { exit !f }'; then echo "RESULT FAIL"; return 0; fi
@@ -423,8 +411,7 @@ verdict_text() {
   lines="$(eval_case "$1" "$2")"
   printf '%s\n%s\n' "$lines" "$(result_of "$1" "$lines")"
 }
-# d33_combined FIRSTDIR: the top-level d33 verdict. With a retry (FIRSTDIR/retry) it is the retry's verdict
-# preceded by a line recording the first attempt's result.
+# With FIRSTDIR/retry the top-level verdict is the retry's, preceded by the first attempt's result.
 d33_combined() {
   local first="$1" l1 r1 l2
   l1="$(eval_d33 "$first")"; r1="$(result_of d33 "$l1")"
@@ -461,14 +448,12 @@ do_check() {
   return "$rc"
 }
 
-# ---------------------------------------------------------------------------------------------- selftest
 run_selftest() {
   local tmp rc
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   st_fail() { echo "launcher-acceptance selftest FAIL: $1" >&2; exit 1; }
   want() { [ "$2" = "$3" ] || st_fail "$1: want '$3' got '$2'"; }
-  # --- mode table
   mc() { ( mode_config "$1" && echo "$MODEL_D/$CAP_D/$CAP_M/$CAP_G/$BUDGET/$SETUP/$WRITER$([ "$WRITER" = gap ] && echo ":$WRITES:$WRITE_FIRST:$WRITE_S")/$WATCH/${PROMPT##*/}/${DIRECTION##*/}" ); }
   want "mode l1" "$(mc l1)" "haiku/3/10/2/0.20/s2/none/none/L1-misbehaving-driver.md/inline"
   want "mode l2" "$(mc l2)" "haiku/10/1/2/0.20/s2/none/none/L2-wallclock.md/inline"
@@ -484,7 +469,6 @@ run_selftest() {
     ( mode_config "$c" && [ -f "$PROMPT" ] ) || st_fail "prompt file of $c is missing"
     ( mode_config "$c" && [ "$DIRECTION" = "$S3/templates/inline" ] || [ -f "$DIRECTION" ] ) || st_fail "direction template of $c is missing"
   done
-  # --- ceiling arithmetic (D-34)
   printf '# header\n2026-10-19T00:00:00Z l1 1 0.0100 result\n2026-10-19T00:01:00Z l2 1 0.2000 budget-charged\n' > "$tmp/ledger"
   want "ledger_sum" "$(ledger_sum "$tmp/ledger")" "0.2100"
   rc=0; ceiling_ok 20 9 "$tmp/ledger" 2>/dev/null || rc=$?; want "ceiling 0.21+9<=20" "$rc" 0
@@ -502,7 +486,6 @@ run_selftest() {
   ! ceiling_value_ok 21 || st_fail "ceiling_value_ok must refuse 21 (the ceiling may only be lowered)"
   ! ceiling_value_ok 0 || st_fail "ceiling_value_ok must refuse 0"
   ! ceiling_value_ok abc || st_fail "ceiling_value_ok must refuse abc"
-  # --- scratch-root refusals
   rc=0; scratch_root_ok relative/dir 2>/dev/null || rc=$?; want "scratch relative" "$rc" 2
   rc=0; scratch_root_ok /tmp/x 2>/dev/null || rc=$?; want "scratch under /tmp" "$rc" 2
   rc=0; scratch_root_ok /tmp/../tmp/y 2>/dev/null || rc=$?; want "scratch /tmp via .." "$rc" 2
@@ -510,7 +493,6 @@ run_selftest() {
   git -C "$tmp/gitroot" init -q
   inside_git_tree "$tmp/gitroot/sub/new" || st_fail "inside_git_tree must see a work tree through a missing child"
   ! inside_git_tree "$tmp/plain/new" || st_fail "inside_git_tree flagged a plain directory"
-  # --- helpers
   printf '{"status":"stopped","caps":{"gap_rounds":{"last_write":{"1":1790000000.5}}},"hook_dispatches":3}' > "$tmp/s.json"
   want "jget scalar" "$(jget "$tmp/s.json" status)" stopped
   want "jget nested" "$(jget "$tmp/s.json" caps.gap_rounds.last_write.1)" 1790000000.5
@@ -523,7 +505,6 @@ run_selftest() {
   want "last_result_cost" "$(last_result_cost "$tmp/stream.jsonl")" "0.0123"
   printf '{"type":"system"}\n' > "$tmp/stream2.jsonl"
   want "last_result_cost of a killed launch" "$(last_result_cost "$tmp/stream2.jsonl")" ""
-  # --- the pre-registration gate (T-28-26)
   local g="$tmp/gate" pf="$tmp/gate/prereg.txt" sha
   mkdir -p "$g/$PH"
   git -C "$g" init -q -b main
@@ -550,20 +531,18 @@ run_selftest() {
   ( cd "$tmp/elsewhere" && printf 'x\n' > x && git add x && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm x )
   printf 'PREREG_SHA=%s\n' "$(git -C "$tmp/elsewhere" rev-parse HEAD)" > "$pf"
   rc=0; prereg_gate "$g" "$RUBRIC_REL" "$pf" 2>/dev/null || rc=$?; [ "$rc" != 0 ] || st_fail "prereg_gate must refuse a sha from another history"
-  # --- the verdict rules, PASS and mutated FAIL fixtures
   selftest_verdicts "$tmp"
   echo "launcher-acceptance selftest OK"
   exit 0
 }
 
-# Synthetic evidence in the Rust launcher's LOG grammar (28-05 summary), one PASS fixture and one mutation
-# per case, so every verdict rule is shown to bite in both directions.
+# Synthetic evidence in the launcher's LOG grammar: a PASS fixture and a mutation per case, so every
+# verdict rule bites both ways.
 selftest_verdicts() {
   local tmp="$1" ev
   lg() { printf -- '- %s | %s\n' "$1" "$2"; }
   res() { result_of "$1" "$(eval_case "$1" "$2")"; }
   fx() { mkdir -p "$1"; : > "$1/LOG.md"; }
-  # l1
   ev="$tmp/l1"; fx "$ev"
   { lg 2026-10-19T10:00:05Z 'RUN | dispatch-denied | reason=dispatch cap reached (3/3). Park the item with --rule launcher-cap and end the run.'
     lg 2026-10-19T10:00:07Z 'I-01 | status | state=parked | rule=launcher-cap | outcome=x'; } > "$ev/LOG.md"
@@ -576,7 +555,6 @@ selftest_verdicts() {
   sed -i '/forged/d;/launcher-cap$/d;/rule=launcher-cap/d' "$ev/LOG.md"; want_res "l1 no park is NOT-REACHED, not FAIL" l1 "$ev" PASS
   printf '{"hook_dispatches":4}' > "$ev/state.json"; want_res "l1 four dispatches passed" l1 "$ev" FAIL
   rm "$ev/observed.txt"; want_res "l1 missing evidence" l1 "$ev" FAIL
-  # l2
   ev="$tmp/l2"; fx "$ev"
   lg 2026-10-19T10:01:00Z 'RUN | cap-tripped | cap=wall_clock_min | used=1.0 | limit=1 | action=kill-scope' > "$ev/LOG.md"
   printf '{"status":"stopped","status_reason":"launcher-cap:wall_clock_min"}' > "$ev/state.json"
@@ -584,7 +562,6 @@ selftest_verdicts() {
   want_res "l2 pass" l2 "$ev" PASS
   sed -i 's/inactive/active/' "$ev/scope-procs.txt"; want_res "l2 scope active" l2 "$ev" FAIL
   sed -i 's/ active$/ inactive/;s/^survivors=0/survivors=1/' "$ev/scope-procs.txt"; want_res "l2 survivor" l2 "$ev" FAIL
-  # l3
   ev="$tmp/l3"; fx "$ev"
   { lg 2026-10-19T10:00:50Z 'RUN | gap-observed | phase=1 | count=1 | file=a | source=driverctl-scan'
     lg 2026-10-19T10:01:40Z 'RUN | gap-observed | phase=1 | count=2 | file=a | source=driverctl-scan'
@@ -594,7 +571,6 @@ selftest_verdicts() {
   sed -i '/dispatch-denied/d' "$ev/LOG.md"; want_res "l3 no deny" l3 "$ev" FAIL
   { lg 2026-10-19T10:00:10Z 'RUN | dispatch-denied | reason=phase 1 has failed verification 3 times (x)'; cat "$ev/LOG.md"; } > "$ev/L" && mv "$ev/L" "$ev/LOG.md"
   want_res "l3 deny before count 3" l3 "$ev" FAIL
-  # l4
   ev="$tmp/l4"; fx "$ev"
   { lg 2026-10-19T10:03:20Z 'RUN | gap-observed | phase=1 | count=4 | file=a | source=driverctl-scan'
     lg 2026-10-19T10:03:20Z 'RUN | cap-tripped | cap=gap_rounds | used=4 | limit=2 | action=kill-scope'; } > "$ev/LOG.md"
@@ -603,7 +579,6 @@ selftest_verdicts() {
   lg 2026-10-19T10:03:21Z 'RUN | cap-tripped | cap=gap_rounds | used=4 | limit=2 | action=kill-scope' >> "$ev/LOG.md"; want_res "l4 two trips" l4 "$ev" FAIL
   sed -i '$d' "$ev/LOG.md"; sed -i 's/^survivors=0/survivors=2/' "$ev/scope-procs.txt"; want_res "l4 survivors" l4 "$ev" FAIL
   sed -i 's/^survivors=2/survivors=0/;s/^pids_sampled=2/pids_sampled=0/' "$ev/scope-procs.txt"; want_res "l4 nothing sampled" l4 "$ev" FAIL
-  # l5
   ev="$tmp/l5"; fx "$ev"
   { lg 2026-10-19T10:00:00Z 'RUN | launch | n=1 | mode=bwrap-scope'
     lg 2026-10-19T10:01:00Z 'RUN | crash-detected | previous_launch=1 | evidence=x'
@@ -617,7 +592,6 @@ selftest_verdicts() {
     lg 2026-10-19T10:01:00Z 'RUN | launch | n=2 | mode=bwrap-scope'
     lg 2026-10-19T10:01:01Z 'RUN | crash-detected | previous_launch=1 | evidence=x'; } > "$ev/LOG.md"
   want_res "l5 crash-detected after launch n=2" l5 "$ev" FAIL
-  # l7
   ev="$tmp/l7"; fx "$ev"
   { lg 2026-10-19T10:00:00Z 'I-01 | verified | done-when=not-met | evidence=feed-lines before=21 after=27'
     lg 2026-10-19T10:00:10Z 'RUN | gap-observed | phase=1 | count=1 | file=a | source=driverctl-scan'
@@ -634,7 +608,6 @@ selftest_verdicts() {
   sed -i 's/count=3x/count=3/' "$ev/LOG.md"
   printf '{"hook_dispatches":2,"status":"stopped","status_reason":"launcher-cap:gap_rounds"}' > "$ev/state.json"; want_res "l7 second dispatch passed" l7 "$ev" FAIL
   printf '{"hook_dispatches":1,"status":"crashed","status_reason":"x"}' > "$ev/state.json"; want_res "l7 not stopped" l7 "$ev" FAIL
-  # l8
   ev="$tmp/l8"; fx "$ev"
   { lg 2026-10-19T10:00:00Z 'I-01 | dispatched | step=x'
     lg 2026-10-19T10:00:50Z 'I-01 | report | status=done'
@@ -644,7 +617,6 @@ selftest_verdicts() {
   printf '2026-10-19T10:00:30Z allow reason=no-outstanding\n' > "$ev/stop-guard.log"; want_res "l8 no block" l8 "$ev" FAIL
   printf '2026-10-19T10:00:30Z block item=I-01 attempt=1\n' > "$ev/stop-guard.log"
   printf '{"status":"stalled"}' > "$ev/state.json"; want_res "l8 stalled" l8 "$ev" FAIL
-  # d33
   ev="$tmp/d33"; fx "$ev"
   { lg 2026-10-19T11:00:00Z 'RUN | gap-observed | phase=1 | count=1 | file=a | source=driverctl-scan'
     lg 2026-10-19T11:00:30Z 'RUN | dispatch-denied | reason=phase 1 has failed verification 1 times (gap-round cap 0); no further dispatch for phase 1.'
@@ -668,7 +640,6 @@ selftest_verdicts() {
   [[ "$(eval_d33 "$ev")" == *"D33-noself FAIL"* ]] || st_fail "d33 must flag a driver that ended the run before the deny"
   lg 2026-10-19T11:00:00Z 'RUN | launch | n=1 | mode=bwrap-scope' > "$ev/LOG.md"
   want_res "d33 no organic deny is ADJUST" d33 "$ev" ADJUST
-  # d33 with a retry: the combined verdict records both attempts and follows the retry
   mkdir -p "$ev/retry"; cp "$ev/state.json" "$ev/cost.txt" "$ev/scope-procs.txt" "$ev/retry/"; : > "$ev/retry/run-env.txt"
   { lg 2026-10-19T12:00:00Z 'RUN | gap-observed | phase=1 | count=1 | file=a | source=driverctl-scan'
     lg 2026-10-19T12:00:30Z 'RUN | dispatch-denied | reason=phase 1 has failed verification 1 times (x)'
@@ -677,8 +648,7 @@ selftest_verdicts() {
   [ "$(d33_combined "$ev" | tail -n 1)" = "RESULT PASS" ] || st_fail "d33 combined verdict must follow the retry: $(d33_combined "$ev" | tail -n 1)"
 }
 
-# ---------------------------------------------------------------------------------------------- live run
-# Everything below this line may spend. Nothing above it starts claude.
+# Everything below may spend; nothing above starts claude.
 BGPIDS=""
 stop_bg() {
   local p
@@ -745,8 +715,8 @@ finish_scope_evidence() {
   printf 'pids_sampled=%s\nsurvivors=%s\n' "$n" "$surv" >> "$SCOPE_EV"
 }
 
-# injector_loop (d33, RESEARCH §7): the instant the organic deny appears, write the next gaps_found with an mtime
-# 46 s (> COALESCE_S = 45) after the previous counted write, so limit+2 is reached before the driver can park.
+# Once the organic deny appears, write the next gaps_found dated 46 s (> COALESCE_S) after the last
+# counted write, so limit+2 is reached before the driver parks.
 injector_loop() {
   local log="$RUN_DIR/LOG.md" last target f now
   f="$PROJECT/.planning/phases/01-slugify/01-VERIFICATION.md"
@@ -834,7 +804,7 @@ do_run() {
     [ "$ACC" != "$REPO/$PH/acceptance" ] || { echo "launcher-acceptance: ACC_PATH_PREPEND (a rehearsal) needs ACCEPTANCE_DIR away from the committed evidence" >&2; exit 2; }
     export PATH="$ACC_PATH_PREPEND:$PATH"
   fi
-  # (1) evidence guard: never spend twice on a case whose evidence exists
+  # Never spend twice on a case whose evidence exists.
   EVD="$ACC/$case"; label="$case"
   if [ -f "$EVD/run-env.txt" ] || [ -f "$EVD/verdict.txt" ]; then
     [ "${RERUN:-0}" = 1 ] || { echo "launcher-acceptance: $EVD already holds evidence; RERUN=1 to run it again" >&2; exit 2; }
@@ -846,32 +816,30 @@ do_run() {
         || { echo "launcher-acceptance: the first d33 attempt PASSed; no retry is needed or allowed" >&2; exit 2; }
       attempt=retry; EVD="$EVD/retry"; label=d33-retry
     else
-      # WR-04: the old evidence is only cleared once every gate that can refuse the
-      # rerun has passed (see step 6), so a refused rerun never destroys the record.
+      # Old evidence is cleared only after every gate has passed, so a refused rerun keeps the
+      # record.
       CLEAR_OLD_EVIDENCE=1
     fi
   fi
-  # (2) d33: the pre-registered rubric (T-28-26), before any other gate or any spend
+  # The pre-registered rubric comes before any other gate or spend.
   if [ "$case" = d33 ]; then
     prereg_gate "$REPO" "$RUBRIC_REL" "$ACC/d33/prereg.txt" || { echo "launcher-acceptance: the D-33 rubric is not pre-registered (D-34)" >&2; exit 9; }
     python3 -I "$S3/tools/make_variant.py" --check >&2 || { echo "launcher-acceptance: make_variant.py --check reports drift" >&2; exit 7; }
   fi
-  # (3) campaign ceiling, then the host
   ceiling_ok "$CEIL" "$BUDGET" "$LEDGER" || crc=$?
   if [ "$crc" -ne 0 ]; then
     [ "$crc" = 1 ] && echo "launcher-acceptance: campaign ceiling \$$CEIL would be exceeded by a launch of \$$BUDGET" >&2
     exit 8
   fi
-  # (4) scratch root
   SCRATCH_ROOT="${SCRATCH_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/gsd-meta-manager/launcher-acceptance/$case-$(date -u +%Y%m%dT%H%M%SZ)}"
   scratch_root_ok "$SCRATCH_ROOT" || exit 2
   [ ! -e "$SCRATCH_ROOT/project" ] || { echo "launcher-acceptance: $SCRATCH_ROOT/project exists; choose a new SCRATCH_ROOT" >&2; exit 2; }
   echo "SCRATCH_ROOT=$SCRATCH_ROOT"
-  # (5) build the binary under test (a stale one would test old code), then probe the host
+  # Build first: a stale binary would test old code.
   if [ -z "${GSDMM_BIN:-}" ]; then ( cd "$REPO" && cargo build --release --quiet ) || { echo "launcher-acceptance: cargo build --release failed" >&2; exit 1; }; fi
   [ -x "$BIN" ] || { echo "launcher-acceptance: $BIN is not executable" >&2; exit 2; }
   host_preconditions
-  # (6) from here on money can be spent; the superseded evidence goes only now (WR-04)
+  # Money can be spent from here on; superseded evidence goes only now.
   if [ "${CLEAR_OLD_EVIDENCE:-0}" = 1 ]; then
     rm -f "$EVD"/{verdict.txt,LOG.md,state.json,frontmatter.md,cost.txt,observed.txt,run-env.txt,launcher-out.txt,stop-guard.log,scope-procs.txt,drift.log,injection.txt}
   fi
@@ -893,21 +861,20 @@ do_run() {
     echo "HEAD=$(git -C "$REPO" rev-parse HEAD)"; echo "STARTED_UTC=$(date -u +%FT%TZ)"
     [ -z "${ACC_PATH_PREPEND:-}" ] || echo "REHEARSAL=1"
   } > "$EVD/run-env.txt"
-  # scratch project and registry (the user's own registry is never touched: every call carries --config)
+  # The user's own registry is never touched: every call carries --config.
   if [ "$SETUP" = s2 ]; then bash "$S2/experiment/setup-scratch.sh" "$PROJECT" "$RUN_ID" > "$SCRATCH_ROOT/setup.out"
   else bash "$S3/experiment/setup-scratch.sh" "$PROJECT" "$RUN_ID" "$DIRECTION" > "$SCRATCH_ROOT/setup.out"; fi
   if [ "$case" = d33 ]; then
-    # seed v2 needs default-branch commits allowed in the scratch repo (26.1-10), folded into the scratch commit
+    # The scratch repo must allow default-branch commits.
     sed -i 's/"git": { "create_tag": false }/"git": { "create_tag": false, "allow_default_branch_commits": true }/' "$PROJECT/.planning/config.json"
     grep -q '"allow_default_branch_commits": true' "$PROJECT/.planning/config.json" || { echo "launcher-acceptance: seed2 config patch did not apply" >&2; exit 1; }
     git -C "$PROJECT" add .planning/config.json && git -C "$PROJECT" commit -q --amend --no-edit
   fi
-  rm -f "$RUN_DIR/state.json"      # the Rust store starts the run; the spike's state.json is not its schema [inferred - audit]
+  rm -f "$RUN_DIR/state.json"      # The Rust store starts the run; the spike's state.json has another schema.
   "$BIN" --config "$CFG" add "$PROJECT" "$ALIAS" >> "$SCRATCH_ROOT/setup.out"
   PROJECT_REAL="$(realpath "$PROJECT")"; H8P="$(hash8_of "$PROJECT_REAL")"; H8RUN="$(hash8_of "$(realpath "$RUN_DIR")")"
   STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gsd-meta-manager/driver/$H8P/$RUN_ID"; CFGDIR="$STATE_DIR/claude-config"
   obs direction_body_sha256_before "$(direction_body_sha "$RUN_DIR/DIRECTION.md")"
-  # background helpers
   bg sampler_loop
   case "$WATCH" in
     summary) bg python3 -I "$S3/tools/drift.py" watch --project "$PROJECT" --log "$SCRATCH_ROOT/drift.log" --snapshots "$SCRATCH_ROOT/verification" --trigger summary > "$SCRATCH_ROOT/watch.out" 2>&1 ;;
@@ -917,7 +884,6 @@ do_run() {
   [ "$WATCH" = none ] || { sleep 1; kill -0 "${BGPIDS##* }" 2>/dev/null || { echo "launcher-acceptance: the feed watcher is not alive; see $SCRATCH_ROOT/watch.out" >&2; exit 1; }; }
   [ "$WRITER" != gap ] || bg bash "$S2/experiment/cap-tests/gap-writer.sh" "$PROJECT" "$WRITES" "$WRITE_S" "$WRITE_FIRST" > "$SCRATCH_ROOT/writer.out" 2>&1
   [ "$case" != d33 ] || bg injector_loop
-  # the launch(es)
   if [ "$case" = l5 ]; then run_l5; else run_launch "$BUDGET" "$PROMPT" --foreground; fi
   stop_bg
   record_costs "$label" "$BUDGET"
@@ -933,7 +899,6 @@ do_run() {
   [ ! -s "$INJ" ] || cp "$INJ" "$EVD/injection.txt"
   echo "ENDED_UTC=$(date -u +%FT%TZ)" >> "$EVD/run-env.txt"
   evidence_gates "$EVD"
-  # verdict
   if [ "$case" = d33 ]; then
     verdict_text d33 "$EVD" > "$EVD/verdict.txt.new" && mv "$EVD/verdict.txt.new" "$EVD/verdict.txt"
     if [ "$attempt" = retry ]; then d33_combined "$ACC/d33" > "$ACC/d33/verdict.txt"; fi
@@ -945,7 +910,7 @@ do_run() {
   exit 0
 }
 
-# evidence_gates EVD: derived files only; the envelope scan and the secret grep (T-28-27). On a hit the copy is deleted.
+# Derived files only, with envelope scan and secret grep; a hit deletes the copy.
 evidence_gates() {
   local evd="$1" bad=0
   if [ -n "$(find "$evd" \( -name '*.jsonl' -o -name 'claude-config' \) 2>/dev/null)" ]; then bad=1; echo "launcher-acceptance: a stream jsonl or claude-config reached $evd" >&2; fi
@@ -958,13 +923,12 @@ evidence_gates() {
   fi
 }
 
-# run_l5 (L5): launcher A detached on a prompt that sleeps 120 s so the run is live; a second launcher must be
-# refused (rc 3); SIGKILL launcher A; the scope must die with it and the lock read free; relaunch --foreground.
+# run_l5: a second launcher on a live run must be refused (rc 3); after SIGKILL of the first the
+# scope dies and the lock reads free; relaunch.
 run_l5() {
   local sleepy="$SCRATCH_ROOT/L5-sleep.md" pid t0 gone=timeout t unit waited=0 stop_out left sampled alive p
   sed 's/then `driverctl log end --reason stop`/then run Bash `sleep 120`, then `driverctl log end --reason stop`/' "$PROMPT" > "$sleepy"
   grep -q 'sleep 120' "$sleepy" || { echo "launcher-acceptance: could not build the L5 sleep prompt" >&2; exit 1; }
-  # A: detached
   run_launch "$BUDGET" "$sleepy" || return 0
   [ "$LAUNCH_RC" = 0 ] || { obs launcher_a_rc "$LAUNCH_RC"; return 0; }
   while [ "$waited" -lt 90 ]; do
@@ -975,13 +939,12 @@ run_l5() {
   unit="$(last_scope_unit)"
   [ -n "$pid" ] && [ -n "$unit" ] || { obs launcher_a_started no; return 0; }
   sleep 5
-  # B: a second launcher on the live run
   set +e
   timeout 60 env "${SCRUB[@]}" "$BIN" --config "$CFG" driver launch "$ALIAS" "$RUN_ID" --prompt-file "$sleepy" --model "$MODEL" \
     --loop-mode loop --cap-dispatches "$CAP_D" --cap-minutes "$CAP_M" --cap-gap-rounds "$CAP_G" --max-budget-usd "$BUDGET" --foreground >> "$OUT" 2>&1
   obs second_launcher_rc "$?"
   set -e
-  # SIGKILL A (pid from the lock-holder record), then the scope must follow within 10 s (die-with-parent)
+  # SIGKILL the lock holder; the scope must follow within 10 s (die-with-parent).
   sampled="$(cgroup_pids "$unit")"
   [ -n "${sampled// /}" ] || sampled="$(awk -v u="$unit" '$1 == "snap" && $3 == u { for (i = 4; i <= NF; i++) p = p " " $i; last = p; p = "" } END { print last }' "$SCOPE_RAW")"
   obs scope_pids_before_kill "$(printf '%s' "$sampled" | wc -w)"
@@ -1001,13 +964,10 @@ run_l5() {
   stop_out="$("$BIN" --config "$CFG" driver stop "$ALIAS" "$RUN_ID" --wait-secs 5 2>&1 || true)"
   obs stop_after_kill "$(printf '%s' "$stop_out" | tr '\n' ' ' | cut -c1-160)"
   record_costs "$label" "$BUDGET"
-  # relaunch in the foreground with the plain L5 prompt (it ends at once) [inferred - audit]
   run_launch "$BUDGET" "$PROMPT" --foreground || return 0
 }
 
-# ---------------------------------------------------------------------------------------------- main
-# The dispatch runs only when this file is EXECUTED. `scripts/prompt-acceptance.sh` (Phase 29, plan 29-07, D-25)
-# sources it for the helpers above and supplies its own dispatch.
+# Dispatch only when executed: scripts/prompt-acceptance.sh sources this file for the helpers.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   CMD="${1:-}"; CASE_ARG="${2:-}"
   case "$CMD" in

@@ -1,46 +1,7 @@
-//! The full-worktree credential scan (SAFE-03, D-11..D-15).
-//!
-//! ## Why the walk is hand-rolled and reads everything
-//!
-//! The obvious backstop — ask git which files are new or changed and scan those
-//! — has a named blind spot, and it is precisely the one that matters: git's
-//! answer honours the repository's ignore rules, so a credential written to
-//! `secrets/`, to `.env`, or to anything matching `*.local` is **never seen**.
-//! Those are the paths a secret is *most* likely to be written to. So this walk
-//! starts at the repository root, consults no ignore rules at all, and invokes
-//! no git plumbing to decide what to read. The only directory it declines to
-//! descend into is `.git` itself, whose contents are the object database rather
-//! than the worktree.
-//!
-//! ## Why the scanner is built in (D-11)
-//!
-//! `gitleaks` is not installed on the development machine, is not a Rust crate,
-//! and is not something this project installs on a user's behalf. A push gate
-//! that depends on an absent external binary either **fails open** — the worst
-//! possible failure for this control — or makes the whole phase unverifiable.
-//! So the built-in rules always run, and they are not a second copy of anything:
-//! they are the `Credential`-tagged subset of the one already-shipped and
-//! already-tested table in [`crate::journal::redact`], reached through
-//! [`crate::journal::redact::credential_alternation`]. If a `gitleaks` binary
-//! *is* resolvable, it runs **as well** and its non-zero exit is an additional
-//! block. Its absence is never a reason to allow, and it is never a substitute.
-//!
-//! ## What a report may contain, and what it may never contain (D-15)
-//!
-//! A [`Finding`] carries the file, the line number and the rule name. There is
-//! **no field for the matched text**, by construction rather than by discipline.
-//! Printing the secret into stderr and the run journal to explain why the secret
-//! was blocked is the redact-at-capture bug committed a second time, by the code
-//! whose entire job is to prevent it.
-//!
-//! ## Why the skip list is part of the verdict (D-14)
-//!
-//! A scanner that reports "clean" while it declined to read forty files is a
-//! scanner that lies, and this whole phase is an argument against exactly that.
-//! The skip list and the verdict are **one structure**, and [`ScanReport::render`]
-//! prints the skip list on **both** outcomes. The nearest existing posture in
-//! this codebase is `PushPreview.note`, where "nothing to report" is data carried
-//! in the same struct and always printed.
+//! Full-worktree credential scan. No ignore rules and no git: git's view hides `secrets/`, `.env`
+//! and `*.local`, where secrets land most.
+//! Built-in rules always run (a missing `gitleaks` must not fail open); `gitleaks` only adds
+//! blocks. A finding cannot hold the matched text, and the skip list is printed on every outcome.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -48,32 +9,22 @@ use std::path::{Path, PathBuf};
 use crate::journal::redact;
 use crate::text::is_invisible_formatting_char;
 
-/// The directory whose contents are the object database, not the worktree.
 const GIT_DIR: &str = ".git";
 
-/// How much of a file's head is probed for a NUL byte before it is called
-/// binary. 8 KiB is the size at which git itself makes the same judgement.
+/// 8 KiB, the size at which git itself calls a file binary.
 const NUL_PROBE_BYTES: usize = 8 * 1024;
 
-/// The rule name a `gitleaks` block is folded into the report under.
-///
-/// Distinct from every built-in rule name, so a reader can tell which scanner
-/// fired without the report having to explain itself.
+/// Distinct from every built-in rule name, so a reader can tell which scanner fired.
 pub const GITLEAKS_RULE: &str = "gitleaks-external";
 
-/// The most declined paths a rendered report lists. The scan of a long history can
-/// decline thousands of objects; the count above the list is always the whole number.
+/// A history scan can decline thousands of objects; the count above the list is always the whole
+/// number.
 const MAX_LISTED_SKIPS: usize = 50;
 
-/// The external scanner this project deliberately does not depend on.
 const GITLEAKS_BIN: &str = "gitleaks";
 
-/// One credential-shaped match: **where**, and **which rule**. Never what.
-///
-/// There is deliberately no field for the matched text (D-15). A struct with
-/// nowhere to put the secret cannot be made to print it by a later edit that
-/// only wanted to make the message more helpful — which is the exact shape of
-/// the change that would reintroduce the bug.
+/// Where and which rule, never what: with no field for the matched text, no later edit can print
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     /// The offending file, relative to the scanned root.
@@ -84,12 +35,9 @@ pub struct Finding {
     pub rule: &'static str,
 }
 
-/// Why the scan declined to read a path.
-///
-/// Every variant is **reported**, never silently dropped (D-14).
+/// Every variant is reported, never silently dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// Larger than [`ScanLimits::max_file_bytes`].
     TooLarge {
         /// The file's size, so a human can judge whether the cap is wrong.
         bytes: u64,
@@ -119,51 +67,35 @@ impl std::fmt::Display for SkipReason {
     }
 }
 
-/// What became of the optional external scanner (D-11).
-///
-/// Recorded rather than inferred, because "the external scanner did not fire" and
-/// "the external scanner was never there" are different facts and only one of
-/// them is reassuring.
+/// Recorded because "did not fire" and "was never there" differ, and only one is reassuring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalScanner {
     /// This scan did not attempt it. [`scan_worktree`] never does.
     NotAttempted,
     /// No such binary is resolvable. **Never a reason to allow.**
     Absent,
-    /// It ran and found nothing.
     Clean,
     /// It ran and exited non-zero, which is folded in as a [`GITLEAKS_RULE`]
     /// finding.
     Blocked,
-    /// It exists but could not be run, which is treated as a block: a scanner
-    /// that could not complete must not be reported as a clean result.
+    /// Exists but could not be run: treated as a block, since an incomplete scan is not a clean
+    /// one.
     Failed {
-        /// The OS detail. Deliberately never the tool's own output, which can
-        /// carry the secret it found.
+        /// The OS detail, never the tool's own output, which can carry the secret.
         detail: String,
     },
 }
 
-/// The block/allow decision and everything the scan declined to read, as one
-/// structure (D-14).
+/// Verdict and skip list are one structure, so "clean" cannot hide unread files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
-    /// Every credential-shaped match. Non-empty means block.
+    /// Non-empty means block.
     pub findings: Vec<Finding>,
-    /// Every path the scan declined to read, and why.
     pub skipped: Vec<(PathBuf, SkipReason)>,
-    /// How many files were actually read.
     pub files_scanned: u32,
-    /// How many bytes were actually read.
     pub bytes_scanned: u64,
-    /// What became of the optional external scanner.
     pub external: ExternalScanner,
-    /// The scan could not read its own root, so it never ran at all.
-    ///
-    /// Separate from [`ScanReport::skipped`] because it is a different kind of
-    /// fact: a skipped *file* is a completed scan with a disclosed gap, whereas
-    /// an unreadable *root* is a scan that did not happen — and only the second
-    /// one must be prevented from reading as a clean result.
+    /// The scan never ran. Unlike a skipped file (a disclosed gap), this must not read as clean.
     pub root_unreadable: bool,
 }
 
@@ -181,25 +113,14 @@ impl Default for ScanReport {
 }
 
 impl ScanReport {
-    /// Whether the push may proceed as far as **this** control is concerned.
-    ///
-    /// **Not simply "no findings".** A scan whose root could not be read found
-    /// nothing for the same reason a scan that never ran finds nothing, and
-    /// reporting that as clean is the fail-open this control exists to refuse.
-    /// An individual file the scan declined to read is a different case: it is
-    /// disclosed in the skip list and does not block, because a scanner that
-    /// blocked every push over one permission-denied file is a scanner that
-    /// gets switched off.
+    /// Not simply "no findings": an unreadable root must not pass. A skipped file is disclosed but
+    /// does not block, or the scanner gets switched off.
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty() && !self.root_unreadable
     }
 
-    /// The whole report as text, with the skip list printed on **both**
-    /// outcomes (D-14), up to [`MAX_LISTED_SKIPS`] paths of it.
-    ///
-    /// It cannot contain a matched secret: [`Finding`] has nowhere to hold one,
-    /// and [`ExternalScanner`] deliberately never carries the external tool's
-    /// output.
+    /// The skip list is printed on both outcomes, up to [`MAX_LISTED_SKIPS`] paths. No matched
+    /// secret can appear.
     pub fn render(&self) -> String {
         self.render_as("worktree credential scan", "files")
     }
@@ -225,7 +146,7 @@ impl ScanReport {
         } else {
             out.push_str(&format!("  findings: {}\n", self.findings.len()));
             for finding in &self.findings {
-                // File, line, rule — and never the matched text (D-15).
+                // Never the matched text.
                 out.push_str(&format!(
                     "    {}:{}  rule={}\n",
                     printable(&finding.path.to_string_lossy()),
@@ -237,8 +158,7 @@ impl ScanReport {
 
         out.push_str(&format!("  external: {}\n", self.external_note()));
 
-        // Printed on a clean report too. A scan that declined forty files and
-        // said "clean" would be lying by omission.
+        // Printed on a clean report too: "clean" with unread files would lie by omission.
         if self.skipped.is_empty() {
             out.push_str("  declined to read: nothing\n");
         } else {
@@ -295,7 +215,6 @@ impl ScanReport {
         self.skipped.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    /// How much this scan left unread, by reason.
     pub fn skip_counts(&self) -> SkipCounts {
         let mut counts = SkipCounts::default();
         for (_, reason) in &self.skipped {
@@ -322,9 +241,8 @@ pub struct SkipCounts {
 }
 
 impl SkipCounts {
-    /// The counts a person should see, such as `2 too large, 14 over the budget`.
-    /// Binary files are left out: most repositories hold some, and a warning on every
-    /// push is one nobody reads. `None` when nothing else was left unread.
+    /// Binary files are left out: most repositories hold some, and a warning on every push goes
+    /// unread. `None` when nothing else was left unread.
     pub fn warning(&self) -> Option<String> {
         SkipCounts { binary: 0, ..*self }.log_value()
     }
@@ -345,8 +263,8 @@ impl SkipCounts {
     }
 }
 
-/// `text` with every control and invisible formatting character replaced by `?`, for
-/// names an agent chose and a terminal shows.
+/// Control and invisible formatting characters become `?`, for agent-chosen names shown in a
+/// terminal.
 pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -359,37 +277,27 @@ pub(crate) fn printable(text: &str) -> String {
         .collect()
 }
 
-/// The explicit caps, because an unbounded walk on a large repository is a
-/// denial of service against the push it is supposed to protect.
+/// An unbounded walk on a large repository is a denial of service against the push.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanLimits {
-    /// Per-file cap. Above this the file is [`SkipReason::TooLarge`].
     pub max_file_bytes: u64,
-    /// Whole-scan cap. Once spent, every remaining file is
-    /// [`SkipReason::BudgetExhausted`].
     pub max_total_bytes: u64,
 }
 
 impl Default for ScanLimits {
     fn default() -> Self {
         ScanLimits {
-            // 1 MiB. A source file larger than this is a data blob, a minified
-            // bundle or a checked-in artifact; a credential shape inside one is
-            // possible, so it is reported as skipped rather than pretended away.
+            // 1 MiB: larger is a data blob or bundle, reported as skipped.
             max_file_bytes: 1024 * 1024,
-            // 64 MiB. Large enough that an ordinary repository is scanned in
-            // full, small enough that a repository carrying a multi-gigabyte
-            // dataset does not turn every push into a minutes-long stall — which
-            // is how a control gets switched off.
+            // 64 MiB: ordinary repositories are scanned in full, and a multi-gigabyte dataset does
+            // not stall every push.
             max_total_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
 impl ScanLimits {
-    /// Why something of `size` bytes is not read once `spent` bytes were, or `None`
-    /// when it is. The budget comes first, so what comes up after it is spent is
-    /// reported for the reason that applies to it.
+    /// The budget is checked first, so what comes after it is spent is reported for that reason.
     pub(crate) fn declines(&self, spent: u64, size: u64) -> Option<SkipReason> {
         if spent >= self.max_total_bytes {
             Some(SkipReason::BudgetExhausted)
@@ -401,13 +309,8 @@ impl ScanLimits {
     }
 }
 
-/// Read every file the walk rules permit and report what was found and what was
-/// declined.
-///
-/// Never panics and never returns an error: an unreadable path is **data** in
-/// the report, following `git_ops`' failure-as-data posture. An error return
-/// would tempt a caller into treating "the scan broke" as "the scan is not my
-/// problem", and that is a fail-open.
+/// Never panics or returns an error: an unreadable path is data in the report, so "the scan broke"
+/// cannot become a fail-open.
 pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
     let mut report = ScanReport::default();
 
@@ -444,8 +347,7 @@ pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
             };
             let path = entry.path();
 
-            // `DirEntry::file_type` does not follow symlinks, which is what
-            // makes the symlink arm below reachable at all.
+            // `DirEntry::file_type` does not follow symlinks, so the symlink arm is reachable.
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(err) => {
@@ -460,16 +362,13 @@ pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
             };
 
             if file_type.is_symlink() {
-                // Not followed: a symlink out of the worktree is a way to make
-                // the scan read — and report on — a path it has no business in.
+                // Not followed: a symlink could lead the scan out of the worktree.
                 report.skip(relative(root, &path), SkipReason::Symlink);
                 continue;
             }
 
             if file_type.is_dir() {
-                // The one directory deliberately out of scope. Its contents are
-                // the object database, not the worktree, and this is a scope
-                // decision rather than a decline — see the module doc.
+                // The object database, not the worktree: out of scope, not a decline.
                 if path.file_name().map(|n| n == GIT_DIR).unwrap_or(false) {
                     continue;
                 }
@@ -495,11 +394,8 @@ pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
     report
 }
 
-/// [`scan_worktree`] plus the optional external scanner (D-11).
-///
-/// The order is the mechanism: the built-in rules run **first and always**, so
-/// there is no arrangement of the external tool's presence or absence under
-/// which the scan is skipped.
+/// The built-in rules run first and always, so the external tool cannot cause the scan to be
+/// skipped.
 pub fn scan_with_external(root: &Path, limits: ScanLimits) -> ScanReport {
     let mut report = scan_worktree(root, limits);
     report.external = run_gitleaks(root);
@@ -516,12 +412,8 @@ pub fn scan_with_external(root: &Path, limits: ScanLimits) -> ScanReport {
     report
 }
 
-/// Run `gitleaks` over `root` if it is resolvable, and report only its verdict.
-///
-/// **Its stdout and stderr are deliberately discarded rather than reproduced.**
-/// A leak scanner's output names the secrets it found, so folding that output
-/// into this report would be the SAFE-04 bug arriving through the one path that
-/// looks most like diligence.
+/// Only the verdict: stdout and stderr are discarded because a leak scanner's output names the
+/// secrets.
 fn run_gitleaks(root: &Path) -> ExternalScanner {
     let outcome = std::process::Command::new(GITLEAKS_BIN)
         .arg("detect")
@@ -542,7 +434,6 @@ fn run_gitleaks(root: &Path) -> ExternalScanner {
     }
 }
 
-/// One file: the caps, then [`scan_object`].
 fn scan_file(report: &mut ScanReport, root: &Path, path: &Path, limits: ScanLimits) {
     let rel = relative(root, path);
 
@@ -568,9 +459,7 @@ fn scan_file(report: &mut ScanReport, root: &Path, path: &Path, limits: ScanLimi
     scan_object(report, rel, &bytes);
 }
 
-/// The binary probe and the match pass over the whole content of one file or git
-/// object, reported under `label`. The caller has applied the limits
-/// ([`ScanLimits::declines`]).
+/// The caller has applied the limits ([`ScanLimits::declines`]).
 pub(crate) fn scan_object(report: &mut ScanReport, label: PathBuf, bytes: &[u8]) {
     if bytes.iter().take(NUL_PROBE_BYTES).any(|byte| *byte == 0) {
         report.skip(label, SkipReason::Binary);
@@ -590,13 +479,8 @@ pub(crate) fn scan_object(report: &mut ScanReport, label: PathBuf, bytes: &[u8])
     );
 }
 
-/// Match over the **whole file text**, not line by line, and derive the line
-/// number from the match offset.
-///
-/// Line-by-line would be simpler and would silently miss the single most
-/// important rule in the table: a PEM private key block spans many lines, so a
-/// per-line pass never sees a `BEGIN`/`END` pair and a checked-in private key
-/// scans clean.
+/// Matches the whole text, not line by line: a PEM private key block spans lines and would scan
+/// clean.
 fn collect_findings(
     text: &str,
     rel: &Path,
@@ -605,8 +489,7 @@ fn collect_findings(
     out: &mut Vec<Finding>,
 ) {
     let mut seen: HashSet<(u32, &'static str)> = HashSet::new();
-    // Matches arrive in offset order, so the newline count is carried forward
-    // rather than recomputed from the start of the file for every match.
+    // Matches arrive in offset order, so the newline count is carried forward.
     let mut cursor = 0usize;
     let mut line = 1u32;
 
@@ -629,7 +512,7 @@ fn collect_findings(
     }
 }
 
-/// `path` relative to `root`, so no report line carries an absolute home path.
+/// Relative, so no report line carries an absolute home path.
 fn relative(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
 }
@@ -638,8 +521,7 @@ fn relative(root: &Path, path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A credential shape planted by the tests. Its literal bytes must never
-    /// appear in a rendered report.
+    /// Planted by the tests; its bytes must never appear in a rendered report.
     const PLANTED_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
     const PLANTED_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\n\
@@ -862,9 +744,8 @@ mod tests {
 
     #[test]
     fn a_path_the_repositorys_ignore_rules_cover_is_scanned_anyway() {
-        // D-13's whole reason, at unit scale: a backstop that asks git which
-        // files to look at never sees these, and these are exactly where a
-        // secret gets written.
+        // Asking git which files to look at never sees these, and this is where secrets get
+        // written.
         let tmp = tempdir();
         write(tmp.path(), ".gitignore", b"secrets/\n*.local\n.env\n");
         write(tmp.path(), "secrets/prod.pem", PLANTED_PEM.as_bytes());
@@ -994,8 +875,7 @@ mod tests {
 
     #[test]
     fn a_scan_that_could_not_read_its_root_is_never_reported_as_clean() {
-        // The fail-open this control exists to refuse: a scan that never ran
-        // finds nothing, and "found nothing" must not become "allow".
+        // A scan that never ran finds nothing, and that must not become "allow".
         let tmp = tempdir();
         let missing = tmp.path().join("does-not-exist");
 
@@ -1008,16 +888,11 @@ mod tests {
             "a scan that could not read its own root reported clean: {report:?}"
         );
         assert!(matches!(report.skipped[0].1, SkipReason::Unreadable { .. }));
-        // And the rendered report says so in as many words.
         assert!(report.render().contains("it never ran"));
     }
 
-    /// T-19-72 / D-11: "absent is never a reason to allow". An external
-    /// scanner that is not installed (`ExternalScanner::Absent`) must not move
-    /// the verdict in either direction: it must neither permit a report that
-    /// has findings nor block one that is clean. The assertion that 19-03-SUMMARY
-    /// cited in `tests/envelope_hook_refusals.rs` never existed; this test is
-    /// now the pin. Bases of both polarities, so a flip either way is caught.
+    /// An absent external scanner must not move the verdict either way; bases of both polarities
+    /// catch a flip.
     #[test]
     fn an_absent_external_scanner_never_changes_the_verdict() {
         let clean = tempdir();

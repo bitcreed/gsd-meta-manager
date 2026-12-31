@@ -1,42 +1,9 @@
-//! What the runs of a project left changed, until the owner accepts it.
-//!
-//! A run is compared with the checkout as it was when the run was launched
-//! ([`super::findings`]), so what it left is listed by that run and by no later one. To know
-//! it afterwards the project has a record of its own,
-//! `<driver-root>/<hash8(project)>/planted-known.json`, beside the push mirror and like it
-//! outside every sandbox. It holds
-//!
-//! * the normal state,
-//! * the entries that are **open**: a run left them changed in a way git could act on, and
-//!   the owner has not accepted them. The normal state has them as they were before, and
-//! * the runs that were launched and not compared yet, for example because their launcher was
-//!   killed.
-//!
-//! The open entries decide two things: which hooks of the project start when a one-off run is
-//! landed, and whether the git in the checkout gets a transport during a push. No launch and
-//! no push waits for them. The owner accepts them with a run of the project that left them.
-//!
-//! What changes while no run is on that list is the owner's doing and normal. An open entry
-//! is settled when the owner accepts it ([`accept`]) or when it is as it was before.
-//!
-//! Every look at the checkout that ends up in the record is taken under the record's lock, so
-//! an older look never replaces a newer one. A record that cannot be used counts as one that
-//! knows nothing: everything that is not plain data is open then. So does a record that a
-//! launch could not write, because the list lacks that run; an empty file in the run's state
-//! folder says so ([`UNLISTED_FILE`]) until a record is written.
-//!
-//! The record also says which entries may lead out of the project's git data
-//! ([`super::super::own_git`]). A lead that appeared while a run was on the list stays refused
-//! as long as it is there, in later runs too, and no flag accepts it. One that appeared while
-//! none was is the owner's.
-//!
-//! A run writes everywhere in its project's folder, so also in the git data of a repository
-//! there that is a project of its own, or of a worktree whose repository is there. Such a
-//! project asks the records of the projects around it as well ([`around`]): whether one of
-//! their runs left what leads out of its git data ([`refused_by`]) or what is open there
-//! ([`open_in`]), and whether one of them is at work ([`live_beside`]). For the first a record also remembers what its runs left changed
-//! ([`Known::left`]). No flag accepts what is in there; it is forgotten once the entry is gone
-//! or another one.
+//! The project's record (`planted-known.json`, outside every sandbox): its normal state, what runs
+//! left open until the owner accepts it, and runs not compared yet. Changes while no run is listed
+//! are the owner's.
+//! An unusable or unwritable record knows nothing, so all but plain data is open. A lead a run left
+//! stays refused, also in projects inside this one, and no flag accepts it.
+//! Looks that end up in the record are taken under its lock.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +35,6 @@ use crate::launcher::config_dir::run_state_dir_in;
 use crate::launcher::scope;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
-/// The record, in the project's folder of the driver root.
 pub(crate) const RECORD_FILE: &str = "planted-known.json";
 
 /// The lock that covers every read and change of the record.
@@ -77,11 +43,9 @@ const LOCK_FILE: &str = "planted-known.lock";
 /// In the state folder of a run whose launch could not put it into the record.
 const UNLISTED_FILE: &str = "planted-unlisted";
 
-/// How long to wait for that lock. Its holder looks at the whole checkout, which takes
-/// seconds when that is large.
+/// The holder looks at the whole checkout, which takes seconds when large.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
-/// The project's record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Known {
     version: u32,
@@ -90,12 +54,11 @@ struct Known {
     open: BTreeSet<String>,
     /// The ids of the runs that were not compared yet.
     runs: BTreeSet<String>,
-    /// What leads out of the git data. A record from before there was one has none.
+    /// What leads out of the git data; older records have none.
     #[serde(default)]
     own: Option<OwnRecord>,
-    /// The files and links that a run left changed in a way git could act on, as they are, also
-    /// after the owner accepted them. What of it leads out of the git data of a project in this
-    /// one is refused there. A record from before there was one has none.
+    /// Files and links a run left git-relevant, kept after acceptance: what leads out of an inner
+    /// project's git data through them is refused. Older records have none.
     #[serde(default)]
     left: BTreeMap<String, Entry>,
 }
@@ -107,8 +70,8 @@ struct OwnRecord {
     accepted: Leads,
     /// They appeared while a run was on the list, or nobody can say when.
     left_by_runs: Leads,
-    /// What the entries of those are. While one is the same, it is what a run left, also when
-    /// it leads to another place because a folder on the way changed.
+    /// While an entry is unchanged it stays a run's, even if a folder on the way makes it lead
+    /// elsewhere.
     #[serde(default)]
     left_as: BTreeMap<String, Entry>,
 }
@@ -124,7 +87,6 @@ impl OwnRecord {
         own
     }
 
-    /// Whether `lead` is not the owner's.
     fn is_left(&self, project: &Path, lead: &Lead) -> bool {
         let is_the_same = |left: &Entry| *left == entry_of(&key_path(project, &lead.entry));
         !self.accepted.contains(lead)
@@ -138,8 +100,8 @@ impl OwnRecord {
         leads.iter().filter(is_his).cloned().collect()
     }
 
-    /// Take `leads`, those that are there now. What is new was left by a run, or is the
-    /// owner's, as `after_a_run` says. What is gone counts as new when it comes back.
+    /// New leads are a run's if `after_a_run`, else the owner's; a vanished one counts as new when
+    /// it comes back.
     fn advance(&mut self, project: &Path, leads: &Leads, after_a_run: bool) {
         self.accepted = if after_a_run {
             leads.intersection(&self.accepted).cloned().collect()
@@ -155,15 +117,12 @@ impl OwnRecord {
     }
 }
 
-/// What reading the record came to.
 enum Loaded {
     Missing,
-    /// It is there and cannot be used, for this reason.
     Unusable(String),
     Usable(Box<Known>),
 }
 
-/// What reading the record came to, once it is used up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WasRead {
     Missing,
@@ -185,16 +144,12 @@ impl Known {
         }
     }
 
-    /// The record of a project nothing is known about.
     fn nothing() -> Known {
         Known::new(Snapshot::new())
     }
 
-    /// Take `look`, the checkout as it is now ([`look_at`]), for the normal state, except for
-    /// what is open.
-    ///
-    /// With `after_a_run` everything git-relevant that changed becomes open. Otherwise only
-    /// what was open stays so, with what could not be seen because of it.
+    /// Takes `look` as the normal state except what is open. With `after_a_run` every git-relevant
+    /// change opens; otherwise only what was open stays, with what it hid.
     fn advance(&mut self, look: &Snapshot, project: &Path, after_a_run: bool) {
         let changed = entries(&git_relevant(Some(&self.normal), look, project));
         self.left
@@ -231,11 +186,8 @@ impl Known {
         self.open = open;
     }
 
-    /// Compare what leads out of the project's git data now with the record, as
-    /// [`OwnRecord::advance`] does. `was_read` says whether the record was there and usable.
-    ///
-    /// When a part of the git data cannot be read this is an error, and the record stays as it
-    /// was. No run may be taken off the list then, because nothing was compared.
+    /// `was_read`: the record was there and usable. On unreadable git data it errs and changes
+    /// nothing, so no run may leave the list.
     fn advance_own(
         &mut self,
         driver_root: &Path,
@@ -251,7 +203,6 @@ impl Known {
         Ok(())
     }
 
-    /// The [`OwnRecord`] when there is none yet.
     fn first_own(
         &self,
         driver_root: &Path,
@@ -284,8 +235,7 @@ impl Known {
         self.open.contains(SCAN) && look.truncated && look.entry(key).is_none()
     }
 
-    /// Whether `look` says nothing about the open entry `key` although something is there: a
-    /// walk was cut short, or a folder above it could not be listed.
+    /// A walk was cut short or a folder above could not be listed, though something is there.
     fn is_unseen(&self, key: &str, look: &Snapshot, project: &Path) -> bool {
         if key == SCAN || key.starts_with(STANDING) || look.entry(key).is_some() {
             return false;
@@ -296,9 +246,8 @@ impl Known {
     }
 }
 
-/// The checkout as it is now, with what its [`standing_configs`] say. No entry shows a change
-/// in one of these, so they are listed until a baseline or the normal state says what they
-/// said.
+/// With [`standing_configs`] digests: no entry shows their changes, so they are listed until a
+/// baseline or the normal state records them.
 fn look_at(project: &Path) -> Snapshot {
     let mut look = snapshot(project);
     for config in standing_configs(&Checkout::new(project), &look) {
@@ -308,7 +257,6 @@ fn look_at(project: &Path) -> Snapshot {
     look
 }
 
-/// The path the entry `key` is about.
 fn place_of(snap: &Snapshot, project: &Path, key: &str) -> PathBuf {
     match key.strip_prefix("include:") {
         Some(included) => key_path(project, included),
@@ -316,7 +264,6 @@ fn place_of(snap: &Snapshot, project: &Path, key: &str) -> PathBuf {
     }
 }
 
-/// The findings git could act on, with their entries.
 fn git_relevant(base: Option<&Snapshot>, look: &Snapshot, project: &Path) -> Vec<Found> {
     let mut all = found(base, look, project);
     all.retain(|found| found.finding.is_git_relevant());
@@ -327,7 +274,7 @@ fn entries(found: &[Found]) -> BTreeSet<String> {
     found.iter().map(|found| found.entry.clone()).collect()
 }
 
-/// Make the entry `key` of `to` what it is in `from`, also when it is not there.
+/// Also removes it when `from` lacks it.
 fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
     if key == SCAN {
         [to.git_truncated, to.checkout_truncated, to.build_truncated] = from.cuts();
@@ -360,8 +307,7 @@ fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
             to.linked.remove(key);
         }
         Some(led_to) => {
-            // What a config that is a link leads to has no change of its own when `to` never
-            // said what that was.
+            // A linked config's target has no change of its own when `to` never recorded it.
             if to.linked.insert(key.to_owned(), led_to.clone()).is_none() {
                 for key in led_to {
                     if let Some(entry) = from.git_entries.get(key) {
@@ -375,7 +321,6 @@ fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
     }
 }
 
-/// Add the git directory `key` lies in to those of `to`.
 fn copy_git_dir(from: &Snapshot, to: &mut Snapshot, key: &str) {
     if let Some(place) = from.in_git_dir(key) {
         let dir = from.git_dirs[place.key].clone();
@@ -402,7 +347,6 @@ fn keep_what_was_missed(before: &Snapshot, normal: &mut Snapshot, project: &Path
     normal.git_entries.extend(git_entries);
 }
 
-/// Where the project's record lies, and its lock while this value is alive.
 struct Record {
     path: PathBuf,
     /// The runs with an [`UNLISTED_FILE`], by id.
@@ -415,7 +359,6 @@ impl Record {
         driver_root.join(hash8(project))
     }
 
-    /// Wait for the lock, for the run `run_id`.
     fn lock(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Record> {
         let folder = Self::folder(driver_root, project);
         fs::DirBuilder::new()
@@ -441,8 +384,8 @@ impl Record {
         }
     }
 
-    /// An error when no file can be made beside the record: then a launch could not have
-    /// written what the record does not have.
+    /// Errors when no file can be made beside the record: a launch could not have written it
+    /// either.
     fn can_be_written(&self) -> io::Result<()> {
         let folder = self.path.parent().unwrap_or(Path::new("."));
         tempfile::NamedTempFile::new_in(folder)
@@ -454,8 +397,7 @@ impl Record {
         load_from(&self.path, &self.unlisted)
     }
 
-    /// Replace the record as a whole. No run is unlisted after that, because `known` lists the
-    /// ones that were ([`Record::known_anew`]).
+    /// Replaces the whole record; no run is unlisted after that ([`Record::known_anew`]).
     fn save(&self, known: &Known) -> io::Result<()> {
         let named =
             |path: &Path, e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
@@ -499,7 +441,7 @@ fn load_from(path: &Path, unlisted: &BTreeSet<String>) -> Loaded {
     }
 }
 
-/// The record of the project as it is now, without its lock: it is replaced as a whole.
+/// Lock-free: the record is replaced as a whole.
 fn load_unlocked(driver_root: &Path, project: &Path) -> Loaded {
     let folder = Record::folder(driver_root, project);
     match unlisted_in(&folder) {
@@ -509,7 +451,7 @@ fn load_unlocked(driver_root: &Path, project: &Path) -> Loaded {
     }
 }
 
-/// The names of the folders in `folder`. None when it is not there.
+/// None when it is not there.
 fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -526,8 +468,7 @@ fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(folders)
 }
 
-/// Whether a driver was ever launched for the run in `run_dir`. An error when its state cannot
-/// be read.
+/// Errors when its state cannot be read.
 fn was_launched(run_dir: &Path) -> io::Result<bool> {
     let bytes = match read_run_file_capped(&run_dir.join(STATE_FILE)) {
         Ok(bytes) => bytes,
@@ -538,7 +479,7 @@ fn was_launched(run_dir: &Path) -> io::Result<bool> {
     Ok(state.connections.iter().any(|c| c.role == "launcher"))
 }
 
-/// Whether a driver run ever worked in the project. What cannot be read counts as one.
+/// What cannot be read counts as one.
 fn had_runs(driver_root: &Path, project: &Path) -> bool {
     let has_none = |folder: &Path, is_one: fn(&Path) -> io::Result<bool>| {
         folders_in(folder).is_ok_and(|runs| runs.iter().all(|run| matches!(is_one(run), Ok(false))))
@@ -577,9 +518,8 @@ fn proved_by_baselines(driver_root: &Path, project: &Path, leads: &Leads) -> Lea
     proved(project, leads, &snapshots, &BTreeSet::new())
 }
 
-/// The `leads` that are known to be the owner's without a record of them: those whose entry is
-/// the same in each of the `snapshots`, of which there is at least one, and not `open`, and
-/// those that name a git directory outside the project that leads back to it.
+/// Owner's without a record: unchanged in all `snapshots` (at least one) and not `open`, or naming
+/// an outside git directory that leads back.
 fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet<String>) -> Leads {
     let that_come_back = leads_that_come_back(project);
     let names = RecordedNames::new(project);
@@ -595,12 +535,8 @@ fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet
     leads.iter().filter(is_proved).cloned().collect()
 }
 
-/// The projects around `project`, a canonical path, by their folders: those that have a record
-/// and whose runs could write in its git data, because it lies in their folder or is reached
-/// through it ([`folders_leading_to`]). Reads only.
-///
-/// No list of projects is asked. In a folder without a record no run ever worked, or only runs
-/// of a version that kept none, and what is there counts as the owner's.
+/// Projects with a record whose runs could write in `project`'s git data ([`folders_leading_to`]).
+/// A folder without a record counts as the owner's. Reads only.
 pub(crate) fn around(driver_root: &Path, project: &Path) -> Vec<PathBuf> {
     let has_a_record = |folder: &PathBuf| {
         let of_folder = Record::folder(driver_root, folder);
@@ -617,11 +553,8 @@ pub(crate) fn around(driver_root: &Path, project: &Path) -> Vec<PathBuf> {
     folders.filter(has_a_record).collect()
 }
 
-/// What may lead out of the git data of `project`, a canonical path, now. Reads only.
-///
-/// That is what its own runs allow ([`accepted_beside_own_runs`]) without what the record of a
-/// project `around` it refuses ([`refused_by`]). With such a project the answer names each lead,
-/// also the links on the way, which only a run of that project could have put there.
+/// [`accepted_beside_own_runs`] minus what surrounding projects' records refuse ([`refused_by`]);
+/// with any `around`, each lead is named. Reads only.
 pub(crate) fn accepted_in(driver_root: &Path, project: &Path, around: &[PathBuf]) -> Accepted {
     let of_own_runs = accepted_beside_own_runs(driver_root, project);
     if around.is_empty() {
@@ -645,18 +578,9 @@ pub(crate) fn accepted_in(driver_root: &Path, project: &Path, around: &[PathBuf]
     Accepted::Only(accepted)
 }
 
-/// Those of the `leads` of `project` that a run of the project in `folder`, which is around it,
-/// may have left. A lead whose entry is not in `folder` is none of them.
-///
-/// The record of `folder` says which: what its own git data has is judged as it is there. Any
-/// other entry was left by a run when the record remembers it ([`Known::left`]), or when it is
-/// not as it is in the normal state and nobody can say that the owner changed it: it is open, or
-/// it is a finding now while a run is on the list, below an open entry, or without a usable
-/// record. So the pointers git writes for a worktree or a submodule pass, whoever made these.
-/// What every run had in its baseline is the owner's all the same.
-///
-/// Where a look at `folder` records nothing, as for a link in an ordinary folder, nobody can say
-/// who put the entry there, and it is refused.
+/// The `leads` a run of the surrounding project in `folder` may have left: remembered
+/// ([`Known::left`]), or not in its normal state and not provably the owner's. git's worktree and
+/// submodule pointers pass; what no look records is refused.
 fn refused_by(driver_root: &Path, folder: &Path, project: &Path, leads: &Leads) -> Leads {
     let in_folder = |lead: &Lead| {
         let entry = key_path(project, &lead.entry);
@@ -721,11 +645,8 @@ fn refused_by(driver_root: &Path, folder: &Path, project: &Path, leads: &Leads) 
     refused
 }
 
-/// What the runs of `project` itself let lead out of its git data.
-///
-/// While a run is on the list, only what was accepted before it. Otherwise everything except
-/// what runs left. Where nothing is proved the answer says so by accepting less, and the check
-/// that asks then names the entry.
+/// While a run is listed, only what was accepted before it; otherwise all but what runs left.
+/// Unproved means less accepted.
 fn accepted_beside_own_runs(driver_root: &Path, project: &Path) -> Accepted {
     let (known, was_read) = match load_unlocked(driver_root, project) {
         Loaded::Missing if !had_runs(driver_root, project) => return Accepted::Everything,
@@ -751,11 +672,8 @@ fn accepted_beside_own_runs(driver_root: &Path, project: &Path) -> Accepted {
     Accepted::Only(accepted)
 }
 
-/// Take the lock that says that the launcher of the run `run_id` is at work, in the run's state
-/// folder. The kernel frees it when the launcher ends.
-///
-/// The run's own lock lies in the project, where a driver can move it away with the folder it is
-/// in. No sandboxed driver sees this one.
+/// Lock in the run's state folder, which no sandboxed driver sees (the one in the project can be
+/// moved away); the kernel frees it when the launcher ends.
 pub(crate) fn hold_at_work(
     driver_root: &Path,
     project: &Path,
@@ -773,8 +691,7 @@ pub(crate) fn hold_at_work(
     )
 }
 
-/// Whether the launcher of the run `id` is or may be at work: one of its two locks
-/// ([`hold_at_work`]) is held or cannot be probed.
+/// True also when one of its two locks cannot be probed.
 fn has_a_launcher(driver_root: &Path, project: &Path, id: &str) -> bool {
     let run_dir = project.join(DRIVERS_REL).join(id);
     let state_dir = run_state_dir_in(driver_root, project, id);
@@ -784,16 +701,14 @@ fn has_a_launcher(driver_root: &Path, project: &Path, id: &str) -> bool {
     })
 }
 
-/// Whether nothing of the run `id` works in the project any more: its launcher ended, and the
-/// scopes of its drivers are gone.
+/// Its launcher ended and its drivers' scopes are gone.
 fn is_over(driver_root: &Path, project: &Path, id: &str) -> bool {
     let run_dir = project.join(DRIVERS_REL).join(id);
     !has_a_launcher(driver_root, project, id)
         && scope::units_of_driver_run(&run_dir).is_ok_and(|units| scope::gone(&units).is_ok())
 }
 
-/// The driver run, other than `except`, that is or may be working in `project`, a canonical
-/// path, or in a project [`around`] it: its id, with the folder when it is one around. Reads
+/// The other driver run that is or may be working in `project` (canonical) or one around it. Reads
 /// only.
 pub(crate) fn live_beside(
     driver_root: &Path,
@@ -810,9 +725,8 @@ pub(crate) fn live_beside(
     live_in(driver_root, project, except).or_else(|| around().next())
 }
 
-/// The id of a driver run of `project`, other than `except`, that is or may be at work: its
-/// launcher is, or it was not compared yet and is not proved to be over. Without a usable record
-/// that is asked about every run that has a folder in the project or under the driver root.
+/// At work: its launcher is, or it is not compared and not proved over; without a usable record
+/// every run folder is asked about.
 fn live_in(driver_root: &Path, project: &Path, except: Option<&str>) -> Option<String> {
     let mut ids = BTreeSet::new();
     for folder in [
@@ -840,7 +754,6 @@ fn live_in(driver_root: &Path, project: &Path, except: Option<&str>) -> Option<S
         .cloned()
 }
 
-/// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
 fn unlisted_in(folder: &Path) -> io::Result<BTreeSet<String>> {
     let mut runs = BTreeSet::new();
     for entry in fs::read_dir(folder)? {
@@ -857,9 +770,8 @@ fn unlisted_in(folder: &Path) -> io::Result<BTreeSet<String>> {
     Ok(runs)
 }
 
-/// The normal state of a project without a record, for a run that was launched before: the
-/// baseline it has from then. `None` when it has none, and nothing known when that cannot be
-/// used.
+/// Without a record: the baseline of a run launched before; `None` without one, nothing known when
+/// unusable.
 fn known_to(state_dir: &Path) -> Option<Known> {
     match load_baseline(state_dir) {
         Ok(Some(baseline)) => Some(Known::new(baseline)),
@@ -870,23 +782,17 @@ fn known_to(state_dir: &Path) -> Option<Known> {
     }
 }
 
-/// What [`begin`] came to.
 #[derive(Debug)]
 pub(crate) struct Begun {
-    /// Why the project's record could not be used or written. No hook of the project is
-    /// proved then.
+    /// Why the record could not be used or written; no hook of the project is proved then.
     pub unusable: Option<String>,
-    /// Whether the run has a baseline. Without one its findings are those of strict mode, and
-    /// its push gives the git in the checkout no transport.
+    /// Without a baseline findings are those of strict mode and the push gives the git in the
+    /// checkout no transport.
     pub baseline: io::Result<()>,
 }
 
-/// Give the run `run_id` the checkout as it is now for its baseline, unless it has one, and
-/// put it on the project's list of runs that are not compared yet.
-///
-/// The caller holds the run's lock, and no driver of the run exists. The baseline does not
-/// depend on the record, and no problem with the record ends a launch: when it could not be
-/// written, that is noted beside the baseline ([`UNLISTED_FILE`]).
+/// Gives the run a baseline (if none) and lists it as not compared. The caller holds the run's lock
+/// and no driver exists; record problems never end a launch ([`UNLISTED_FILE`]).
 pub(crate) fn begin(driver_root: &Path, project: &Path, run_id: &str) -> Begun {
     let state_dir = run_state_dir_in(driver_root, project, run_id);
     let (look, listed) = list_run(driver_root, project, run_id, &state_dir);
@@ -907,9 +813,7 @@ pub(crate) fn begin(driver_root: &Path, project: &Path, run_id: &str) -> Begun {
     }
 }
 
-/// Compare the project with its normal state and put the run `run_id` on the list. Returns
-/// the look at the checkout, also after an error, and why a record that was there could not be
-/// used.
+/// Returns the look at the checkout even after an error, plus why an existing record was unusable.
 fn list_run(
     driver_root: &Path,
     project: &Path,
@@ -958,8 +862,7 @@ fn list_run(
     (look, saved.map(|()| unusable))
 }
 
-/// Compare the project with its normal state after the run `run_id` is over, and take the run
-/// off the list. After an error it stays there, and the next launch compares it.
+/// After an error the run stays listed and the next launch compares it.
 pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<()> {
     let record = Record::lock(driver_root, project, run_id)?;
     let (mut known, was_read) = match record.load() {
@@ -981,7 +884,6 @@ pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
     compared
 }
 
-/// What is open in a project now ([`open_in`]).
 pub(crate) struct Open {
     look: Snapshot,
     project: PathBuf,
@@ -997,7 +899,6 @@ impl Open {
         self.entries.is_empty() && self.configs_around.is_empty()
     }
 
-    /// Whether `path` or a folder above it is an open entry.
     pub(crate) fn has(&self, path: &Path) -> bool {
         self.places().any(|place| {
             path.starts_with(&place)
@@ -1031,12 +932,8 @@ impl Open {
     }
 }
 
-/// What the runs of the project left changed and the owner has not accepted, those that are
-/// not compared yet included, and what the runs of the projects [`around`] it left so in its
-/// folder, its git directory or its common directory. Changes nothing.
-///
-/// An error when that is not known: one of these records cannot be used, a launch could not
-/// write it, or it could not be written now.
+/// What runs left unaccepted or uncompared, including surrounding projects' runs in its folders;
+/// errors when that is not known. Changes nothing.
 pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
     let mut open = open_of_own_runs(driver_root, project, run_id)?;
     let places = places_of(project);
@@ -1065,7 +962,7 @@ pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::R
     Ok(open)
 }
 
-/// [`open_in`] for the runs of the project itself. Without a record nothing is open.
+/// Without a record nothing is open.
 fn open_of_own_runs(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
     let nothing = Open {
         look: Snapshot::new(),
@@ -1096,13 +993,9 @@ fn open_of_own_runs(driver_root: &Path, project: &Path, run_id: &str) -> io::Res
     })
 }
 
-/// Accept, for the owner, what is open in the project now, and take the finished run `run_id`
-/// off the list. Returns what was accepted.
-///
-/// These entries go into the project's normal state as they are now. One that a run changes
-/// once more is open again. The run's own baseline stays as it is, so the run still lists
-/// what it left. An entry that leads out of the project's git data is not accepted by this: it
-/// is only compared, as [`settle`] does.
+/// The owner accepts what is open and takes the finished run `run_id` off the list. A later change
+/// reopens it; the run's baseline stays; leads out of the git data are never accepted. Returns what
+/// was accepted.
 pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Vec<Finding>> {
     let record = Record::lock(driver_root, project, run_id)?;
     let (mut known, after_a_run, was_read) = match record.load() {
@@ -1145,7 +1038,6 @@ mod tests {
     const OTHER_CONFIG: &str = "[core]\n\tbare = false\n[alias]\n\tst = status\n";
     const HOOK: &str = ".git/hooks/post-checkout";
 
-    /// A project with a git config, and a driver root.
     struct World {
         dir: tempfile::TempDir,
         project: PathBuf,
@@ -1214,7 +1106,6 @@ mod tests {
                 .collect()
         }
 
-        /// What [`open_in`] says without a run.
         fn open_now(&self) -> io::Result<Vec<String>> {
             let open = open_in(&self.root(), &self.project, "x")?;
             Ok(open.entries.into_iter().collect())
@@ -1887,7 +1778,7 @@ mod tests {
             }
         }
         w.begin("r1");
-        // The record and the baseline of a version that did not look at every folder.
+        // The record and the baseline of a version that does not look at every folder.
         let older = |snap: &mut Snapshot| {
             snap.every_folder = false;
             let is_new = |key: &str| key.starts_with("tests/") || key.starts_with("target/");

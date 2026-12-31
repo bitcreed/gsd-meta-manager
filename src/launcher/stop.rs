@@ -1,28 +1,6 @@
-//! `driver stop`: end a run from the CLI or the TUI (Phase 28; LNCH-01 stop half,
-//! D-09, D-10).
-//!
-//! One library function, [`stop_run`], shared by the command line and the Driver
-//! screen. There are two situations and the **run lock** tells them apart, never
-//! a pid:
-//!
-//! * **The lock is held** (a live launcher). The lock-holder record names the
-//!   launcher's pid and that pid is used for exactly one thing: it is the target
-//!   of a `SIGTERM`. The launcher then stops the sandbox scope with
-//!   `systemctl --user stop` (systemd signals every process of the cgroup and
-//!   escalates to `SIGKILL` itself), records `stopped` with reason `stop:user`
-//!   and releases the lock last. This function waits for the lock to go free.
-//! * **The lock is free** (no launcher). If the last recorded scope is nevertheless
-//!   still active, the launcher died and orphaned it: the scope is stopped by name
-//!   and **nothing is written** (D-09). The reader keeps deriving `crashed` for
-//!   such a run, which is the truth. When systemd gives no answer about the scope,
-//!   that is an error, never "not running". An unsandboxed run has no scope to ask
-//!   about: while its record says that it works, the report says that its agent may
-//!   have outlived the launcher.
-//!
-//! The pid is never a liveness signal and no pid file is read or written
-//! (LNCH-02, T-28-05): a recycled pid can at worst receive one `SIGTERM` in the
-//! instant between the lock probe and the signal, and pid `0`, `1` and our own
-//! are refused outright.
+//! [`stop_run`] for CLI and TUI. The run lock, never a pid, tells a live launcher (SIGTERM it; it
+//! stops the scope) from none (stop an orphaned scope by name, write nothing).
+//! No answer from systemd is an error, never "not running". Pids `0`, `1` and our own are refused.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -39,33 +17,35 @@ use crate::state_reader::driver_frontmatter::{
     read_driver_run, read_run_file_capped, DerivedStatus, RunStatus,
 };
 
-/// How long `systemctl --user is-active` may take.
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 
-/// How long `systemctl --user stop` may take (the unit carries
-/// `TimeoutStopSec=15`, so systemd escalates to `SIGKILL` well inside this).
+/// The unit's `TimeoutStopSec=15` makes systemd `SIGKILL` well inside this.
 const STOP_BUDGET: Duration = Duration::from_secs(60);
 
 /// How long to wait for the holder record of a lock that was just seen held.
 const HOLDER_WAIT: Duration = Duration::from_secs(2);
 
-/// How often the lock is probed while waiting for the launcher to finish.
 const POLL: Duration = Duration::from_millis(100);
 
-/// What [`stop_run`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReport {
     /// The launcher was signalled and the lock was released within the wait.
-    SignalledLauncher { pid: u32, final_status: String },
+    SignalledLauncher {
+        pid: u32,
+        final_status: String,
+    },
     /// The launcher was signalled but still holds the lock after the wait.
-    StillRunning { pid: u32 },
+    StillRunning {
+        pid: u32,
+    },
     /// No launcher holds the run, but its recorded scope was alive; it was
     /// stopped by name and nothing was recorded.
-    ScopeStopped { unit: String },
+    ScopeStopped {
+        unit: String,
+    },
     /// No launcher holds the run, which ran unsandboxed and never recorded an end:
     /// there is no scope to ask about or to stop, so its agent may still be working.
     UnsandboxedOrphan,
-    /// Nothing to stop.
     NotRunning,
 }
 
@@ -156,8 +136,7 @@ fn signal_launcher(
     let pid = holder.pgid;
     let target = signal_target(pid)?;
 
-    // T-28-05: signal only while the lock is still held, so the pid is the
-    // launcher's and not a stranger's that reused it.
+    // Signal only while the lock is still held, so the pid is not a stranger's that reused it.
     if probe_at(lock) != LockProbe::Held {
         return Ok(finished(run_dir, pid));
     }
@@ -204,9 +183,7 @@ fn scope_is_up(printed: Option<&str>) -> Option<bool> {
 /// No launcher: stop the last recorded scope by name if it is still alive.
 fn stop_orphaned_scope(run_dir: &Path) -> Result<StopReport, LauncherError> {
     let state_path = run_dir.join("state.json");
-    // The guarded read, as every other run-directory reader uses (quick 261028-t3d
-    // [inferred — cleanup 2026-10-28]): a FIFO or symlink at `state.json` is a
-    // refusal, not a parked `driver stop`.
+    // Guarded read: a FIFO or symlink at `state.json` is a refusal, not a hung `driver stop`.
     let bytes = match read_run_file_capped(&state_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StopReport::NotRunning),
@@ -276,8 +253,7 @@ fn stop_orphaned_scope(run_dir: &Path) -> Result<StopReport, LauncherError> {
 mod tests {
     use super::*;
 
-    /// quick 261028-t3d: the orphan path reads `state.json` through the guarded read,
-    /// so a FIFO there is a refusal and not a parked `driver stop`.
+    /// A FIFO at `state.json` is a refusal, not a hung `driver stop`.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_orphan_stop_does_not_block_on_a_fifo_state_json() {

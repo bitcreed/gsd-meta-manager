@@ -1,13 +1,7 @@
-//! `gsd-meta-manager task run|status|list|stop|send|budget|attach|land` (quick
-//! 261103-f5y): the host verbs of one-off sandboxed task dispatch.
-//!
-//! Synchronous, dispatched in `main` after tracing and before the tokio runtime, like
-//! `driver`. The return value is the exit code: `0` success, `1` every refusal or
-//! failure. Any number of runs may be live on a project (quick 261103-hx7); `status`,
-//! `stop`, `send` and `budget` take `--run-id` and refuse, listing the live ids, when
-//! none is given and several runs may be live.
+//! The `task` verbs for one-off sandboxed tasks, run before the tokio runtime; exit 0, or 1 on any
+//! refusal or failure. With several live runs on a project, `status`, `stop`, `send` and `budget`
+//! need `--run-id`.
 
-/// Run one `task` verb and return the exit code.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn run(action: gsd_meta_manager::cli::TaskAction, config: Option<std::path::PathBuf>) -> i32 {
     let _ = (action, config);
@@ -52,24 +46,22 @@ mod unix {
     use crate::cli_targets::{err_line, out_line};
     use crate::driver_cli::resolve_project;
 
-    /// A launcher refusal, prefixed with the verb.
     fn report(verb: &str, error: &LauncherError) -> i32 {
         err_line(&format!("task {verb}: {error}"));
         error.exit_code()
     }
 
-    /// A shown string, escaped for the terminal.
     fn shown(text: &str) -> String {
         render_for_terminal(text).to_string()
     }
 
-    /// The first 12 characters of a recorded sha (char-safe: the record is untrusted).
+    /// Char-safe: the record is untrusted.
     fn sha12(sha: &str) -> String {
         sha.chars().take(12).collect()
     }
 
-    /// The run `verb` acts on (quick 261103-hx7, I-03): `run_id`, or the newest run, or
-    /// with `refuse_several_live` the only live one. A refusal is printed and is exit 1.
+    /// `run_id`, else the newest run, or with `refuse_several_live` the only live one. A refusal is
+    /// printed and is exit 1.
     fn pick(
         verb: &str,
         project: &Path,
@@ -163,8 +155,7 @@ mod unix {
         }
     }
 
-    /// The todo's title as the project's checkout shows it (the file name when it is
-    /// unreadable; the run itself checks that the clone has it).
+    /// The file name when unreadable; the run itself checks that the clone has it.
     fn todo_spec(project: &Path, file_name: &str) -> Result<TaskSpec, String> {
         if !valid_todo_file_name(file_name) {
             return Err(format!(
@@ -202,7 +193,7 @@ mod unix {
                 return 1;
             }
         };
-        // I-8: the project's `driver.egress` allowlist, resolved as `driver launch` does.
+        // Resolved as `driver launch` does.
         let egress_allow = match registry.egress_allowlist_for(&alias) {
             Ok(hosts) => hosts,
             Err(e) => {
@@ -210,7 +201,7 @@ mod unix {
                 return 1;
             }
         };
-        // klf I-24: a resume takes its task from the old run's record.
+        // A resume takes its task from the old run's record.
         let resume = match &args.resume_from {
             Some(old_id) => {
                 if !gsd_meta_manager::oneoff::store::valid_oneoff_run_id(old_id) {
@@ -250,8 +241,8 @@ mod unix {
                 }
             },
             (None, Some(text), None) => TaskSpec::Text(text.clone()),
-            // 261103-ubn: the parent and the re-executed daemon both read the entry
-            // from the project checkout (the todo pattern, TOCTOU-tolerant).
+            // Parent and re-executed daemon both read the entry from the project checkout
+            // (TOCTOU-tolerant).
             (None, None, Some(number)) => {
                 match gsd_meta_manager::oneoff::backlog::backlog_spec(&project, number) {
                     Ok(spec) => spec,
@@ -266,8 +257,7 @@ mod unix {
                 return 1;
             }
         };
-        // o2r D-B: the parent scans; the daemon it starts never does (it would race the
-        // directory its own parent just claimed).
+        // Only the parent scans: the daemon would race on the directory its parent just claimed.
         if !args.daemon_child {
             recycle(&project, "task run");
         }
@@ -341,7 +331,7 @@ mod unix {
         ]
     }
 
-    /// The ~8-line summary (I-18): the agent's report and the host's facts, labelled.
+    /// The agent's report and the host's facts, labelled.
     fn summary_lines(view: &OneoffView, alias: &str, live: Option<&Meter>) -> Vec<String> {
         let record = &view.record;
         let mut lines = vec![format!(
@@ -526,7 +516,7 @@ mod unix {
             }
             if let Some(sha) = &landing.merge_sha {
                 lines.push(format!("           merge commit {}", shown(&sha12(sha))));
-                // To be pasted into a shell, and nothing in the record is trusted.
+                // Will be pasted into a shell: nothing in the record is trusted.
                 let project = shell_word(&record.project.display().to_string());
                 match (landing.how, &landing.range) {
                     (Some(MergeHow::Merge | MergeHow::Resolved), _) => lines.push(format!(
@@ -645,16 +635,14 @@ mod unix {
         0
     }
 
-    /// The live run's stream folded once (D-05), or `None` for a run that is not live.
-    /// Bounded: the fold goes through `StreamTail`'s per-line and per-poll limits.
+    /// `None` for a run that is not live. Bounded by `StreamTail`'s per-line and per-poll limits.
     fn live_meter(view: &OneoffView) -> Option<Meter> {
         view.live
             .may_be_live()
             .then(|| meter_of_file(&view.run_dir.join(STREAM_FILE)))
     }
 
-    /// The run's spend so far: what the record already holds (a resume merge's resolver
-    /// spend) plus the live estimate of the stream.
+    /// The recorded spend (a resume merge's resolver) plus the live estimate.
     fn live_spend_usd(recorded: Option<f64>, meter: &Meter) -> f64 {
         recorded.unwrap_or(0.0) + meter.estimate
     }
@@ -678,7 +666,6 @@ mod unix {
         })
     }
 
-    /// One line of `task list`.
     fn list_line(view: &OneoffView) -> String {
         let record = &view.record;
         let result = match (&record.report, &record.outcome) {
@@ -717,9 +704,8 @@ mod unix {
         )
     }
 
-    /// Run the cleanup scan of `project` (quick 261103-o2r, D-B) and say on stderr what it
-    /// did: stdout, and `--json`, stay untouched. Returns the folders without a record that
-    /// it kept: the id and why.
+    /// Runs the cleanup scan, reporting on stderr so stdout and `--json` stay clean; returns the
+    /// kept folders without a record (id, why).
     fn recycle(project: &Path, verb: &str) -> Vec<(String, String)> {
         let report = gsd_meta_manager::oneoff::recycle::recycle_project(project);
         if let Some(summary) = report.summary() {
@@ -743,7 +729,6 @@ mod unix {
             err_line("task list: no one-off directory for this project");
             return 1;
         };
-        // o2r D-B: put the project's run directories in order before listing them.
         let looked_at = recycle(&project, "task list");
         let views = read_runs_in(&project_dir, None);
         let mut folders = folders_without_a_record(&project_dir);
@@ -779,7 +764,6 @@ mod unix {
         0
     }
 
-    /// `task resume` (quick 261103-klf, C-02, I-17).
     fn resume_main(
         target: &str,
         run_id: Option<&str>,
@@ -803,8 +787,7 @@ mod unix {
                 return 1;
             }
         };
-        // Ctrl-C / TERM stops a retried landing's resolver as `task land merge` does; the
-        // handlers are installed only when a landing is actually retried.
+        // Ctrl-C / TERM stops a retried landing's resolver; handlers are installed only then.
         let land_allow = egress_allow.clone();
         let land_opts = move || land::LandOptions::with_signal_handlers(land_allow.clone());
         match resume::start(
@@ -867,7 +850,7 @@ mod unix {
                 return 1;
             }
         };
-        // Refuse a guess before anything is signalled: `stop` resolves the same way.
+        // Refuse a guess before anything is signalled; `stop` resolves the same way.
         let Some(project_dir) = project_dir_for(&project) else {
             err_line("task stop: no one-off directory for this project");
             return 1;
@@ -884,7 +867,7 @@ mod unix {
             }
         };
         let run_id = picked.record.run_id.clone();
-        // Say which target was acted on when it was picked automatically (C-02).
+        // Say which target was picked automatically.
         if which == StopTarget::Auto && !picked.live.may_be_live() && picked.landing {
             out_line(&format!(
                 "task stop: {run_id} is not live but its landing is running; \
@@ -913,9 +896,8 @@ mod unix {
         }
     }
 
-    /// What `task stop` prints for `outcome`: `Ok` with exit 0, or `Err` with exit 1 when
-    /// what was asked for has not happened within the wait. A paused landing finishes its
-    /// attempt first, so for a pause it is enough that the request is there.
+    /// `Err` (exit 1) when what was asked has not happened within the wait. A paused landing
+    /// finishes its attempt first, so a pause only needs the request to be there.
     fn stop_answer(outcome: &StopOutcome, word: &str, wait_secs: u64) -> Result<String, String> {
         let message = shown(&outcome.message());
         match outcome {
@@ -941,7 +923,6 @@ mod unix {
         }
     }
 
-    /// Why a run in the state `live` takes no message and no budget.
     fn not_running_text(alias: &str, live: LiveState) -> String {
         let alias = shown(alias);
         match live {
@@ -1160,8 +1141,7 @@ mod unix {
         };
         let result = match action {
             LandAction::Merge { ref into, .. } => {
-                // I-8: the project's `driver.egress` allowlist, for a conflict resolver
-                // session, resolved as `task run` does.
+                // For a conflict resolver session, resolved as `task run` does.
                 let egress_allow = match registry.egress_allowlist_for(&alias) {
                     Ok(hosts) => hosts,
                     Err(e) => {
@@ -1169,7 +1149,7 @@ mod unix {
                         return 1;
                     }
                 };
-                // I-12: Ctrl-C / TERM stops a resolver the way a run stop does.
+                // Ctrl-C / TERM stops a resolver as a run stop does.
                 match land::LandOptions::with_signal_handlers(egress_allow) {
                     Ok(mut opts) => {
                         opts.into = into.clone();
@@ -1319,7 +1299,6 @@ mod unix {
             }
         }
 
-        /// The summary of a run in the project at `path` whose record has `extra` fields.
         fn summary(path: &str, extra: serde_json::Value) -> Vec<String> {
             let mut record = serde_json::json!({
                 "schema": 1,

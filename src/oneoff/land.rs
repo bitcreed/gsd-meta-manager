@@ -1,43 +1,10 @@
-//! Landing a finished one-off: merge, push or discard (C-18..C-21, I-4, I-10, I-11).
-//!
-//! * **merge** lands the recorded head in the user's checkout, only when the checkout is
-//!   clean and on a branch. Clean is what plain `git status` says, except that changed files
-//!   inside a submodule do not count ([`status_in`]). The fetch from the run's clone starts
-//!   nothing the clone names ([`from_agent_clone`]). When the checkout's HEAD is an ancestor
-//!   of the head it is the user's own `git merge --ff-only`, with the hooks the project had
-//!   when the run was started ([`super::hooks`], C-19). Otherwise the merge is made
-//!   in a private clone and, when it conflicts, resolved by a sandboxed agent session
-//!   ([`super::resolve`]); the checkout changes only at the final fast-forward. A per-run
-//!   land lock admits one landing of a run at a time (I-13).
-//! * **push** sends the head only to `refs/heads/gsd-auto/<alias>/<run-id>`, from
-//!   the launcher's mirror whose URL was pinned before any sandbox, after the SAFE-03
-//!   scan, through the store-free core the driver's push uses. No pull request. When the
-//!   clone of a partial clone lacks objects, it tries once more from the run's branch in the
-//!   project, which the owner may have completed. It holds the land lock until the push is
-//!   recorded, and it cannot be stopped.
-//! * **discard** deletes the run folder once the run is not live, and the run's tracked
-//!   branch `gsd-oneoff/<run-id>` while it still points at the recorded head. It holds the
-//!   land lock through the removal and refuses while a worktree uses that branch. It also
-//!   removes a folder whose record is missing or cannot be read; the branch then stays.
-//!
-//! Quick 261103-hx7: the daemon tracks every finished run that made commits as
-//! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`]). After a landing the
-//! branch is deleted, once the target branch contains its head and no worktree uses it, and
-//! only while it still points at that head ([`delete_tracked_branch_after_landing`]).
-//!
-//! What the planted-file check finds in a clone is a note, in the message
-//! ([`findings_lines`]) and in the record ([`note_findings`]). It stops nothing: new files are
-//! part of normal work, and no git that runs here starts what a clone names. A clone whose git
-//! data is not its own is not read at all, and a merge or a push also needs a project whose git
-//! data is its own ([`own_project`]).
-//!
-//! Every refusal changes nothing in the checkout. The one thing that can leave it half updated
-//! is a fast-forward that ends before its branch moved: its filter failed or something killed
-//! git. The answer and the record then say how to undo that; nothing here undoes it, because
-//! an edit the owner made meanwhile may be among it ([`fast_forward_checkout`]).
-//!
-//! Nothing here or in [`super::resolve`] prints: the TUI runs both in its own process,
-//! where stderr is the screen. What the user must know is a line of the returned message.
+//! Landing a finished one-off: merge, push or discard. A refusal changes nothing in the checkout;
+//! only a fast-forward cut short can leave it half updated, and nothing undoes that, as the owner's
+//! edits may be in it ([`fast_forward_checkout`]).
+//! Push goes only to `refs/heads/gsd-auto/<alias>/<run-id>`, from a mirror whose URL was pinned
+//! before any sandbox.
+//! Nothing here or in [`super::resolve`] prints: the TUI runs both in-process, where stderr is the
+//! screen.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -84,9 +51,8 @@ use super::BRANCH_PREFIX;
 use super::LAND_LOCK_FILE;
 use super::WORK_DIR;
 
-/// The paths whose change the merge confirmation calls out (I-10), besides the agent's
-/// own project config dir and instruction file ([`AgentRuntime::project_config_dir`],
-/// [`AgentRuntime::project_instruction_file`]). The files count in any directory.
+/// Called out by the merge confirmation, besides [`AgentRuntime::project_config_dir`] and
+/// [`AgentRuntime::project_instruction_file`]. The files count in any directory.
 const SENSITIVE_DIRS: &[&str] = &[".github/", ".husky/"];
 const SENSITIVE_FILES: &[&str] = &[
     ".gitattributes",
@@ -111,20 +77,16 @@ pub(super) const MAX_REASON: usize = 400;
 /// How long a second landing of the same run waits for the land lock before refusing.
 const LAND_LOCK_WAIT: Duration = Duration::from_millis(250);
 
-/// What a landing needs besides the project and the run (quick 261103-hx7, I-12).
 #[derive(Debug, Clone)]
 pub struct LandOptions {
     /// The project's `driver.egress` CONNECT allowlist, for a conflict resolver session.
     pub egress_allow: Vec<String>,
-    /// Set by the caller to stop a resolver session: by the CLI's signal handlers, and by
-    /// the TUI for a hard stop or a kill, through the flag it keeps per landing in
-    /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the answer: a
-    /// landing stops before the target moves, and finishes once it is being moved. When
-    /// the TUI is ended during that wait, the resolver ends with it, and a git that is
-    /// updating the checkout finishes by itself.
+    /// Stops a resolver session: set by the CLI's signal handlers and by the TUI on hard stop, kill
+    /// or quit (`App::oneoff_landings`). A landing stops before the target moves and finishes once
+    /// it is being moved; a git updating the checkout finishes by itself.
     pub user_stop: Arc<AtomicBool>,
-    /// `--into <branch>`: land into this existing local branch instead of the run's
-    /// recorded dispatch branch (quick 261103-o2r, D-C).
+    /// `--into <branch>`: land into this existing local branch instead of the recorded dispatch
+    /// branch.
     pub into: Option<String>,
 }
 
@@ -148,7 +110,6 @@ impl LandOptions {
     }
 }
 
-/// The per-run land lock inside `run_dir` (I-13).
 pub(crate) fn land_lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join(LAND_LOCK_FILE)
 }
@@ -162,7 +123,6 @@ pub fn landing_in_progress(run_dir: &Path) -> bool {
     )
 }
 
-/// What the holder record of a push's land lock starts with, before the run id.
 const PUSH_HOLDER_PREFIX: &str = "push:";
 
 /// Whether a push of the run in `run_dir` holds its land lock right now. The holder record
@@ -173,16 +133,9 @@ pub(crate) fn push_in_progress(run_dir: &Path) -> bool {
         && read_holder_at(&path).is_some_and(|h| h.run_id.starts_with(PUSH_HOLDER_PREFIX))
 }
 
-/// The held land lock of a run. Dropping it releases the lock and removes the lock file
-/// (quick 261103-pd7, D-05): every taker went through `acquire_at`, which creates the
-/// file, and nothing but a successful slim ever unlinked it, so each landing, refusal and
-/// scan left a `land.lock` behind.
-///
-/// This `Drop` releases nothing: it only unlinks. The release stays the fd close that
-/// [`RunLock`] relies on. The unlink happens while the lock is still held, and only when
-/// the path still names the inode this guard holds ([`RunLock::is_at`]), so a holder never
-/// removes another holder's file; a taker that locked an inode somebody unlinked meanwhile
-/// notices in [`take_land_lock`] and retries.
+/// Drop only unlinks the file (the release stays the fd close of [`RunLock`]), while still held and
+/// only if the path still names this inode ([`RunLock::is_at`]): a holder never removes another's
+/// file. [`take_land_lock`] retries on an unlinked inode.
 pub(crate) struct LandLock {
     path: PathBuf,
     lock: RunLock,
@@ -194,10 +147,8 @@ impl Drop for LandLock {
     }
 }
 
-/// Unlink the lock file at `path` while `lock` is still held, and only when `path` still
-/// names the inode `lock` holds (quick 261103-qqm, I-06; the rule of [`LandLock`]'s drop,
-/// shared with the launcher's `run.lock`). A failure is ignored: a file left behind is the
-/// scan's to remove.
+/// Only while `lock` is held and `path` still names its inode. A failure is ignored: the scan
+/// removes a file left behind.
 pub(crate) fn unlink_if_held(lock: &RunLock, path: &Path) {
     if lock.is_at(path) {
         let _ = remove_host_file(path);
@@ -207,7 +158,6 @@ pub(crate) fn unlink_if_held(lock: &RunLock, path: &Path) {
 /// How many times a take re-opens the lock path after locking an unlinked inode.
 const LAND_LOCK_REOPENS: usize = 16;
 
-/// Take the land lock of the run, or say why not.
 pub(crate) fn take_land_lock(run_dir: &Path, run_id: &str) -> Result<LandLock, String> {
     take_lock_as(run_dir, run_id)
 }
@@ -223,8 +173,8 @@ fn take_lock_as(run_dir: &Path, holder: &str) -> Result<LandLock, String> {
     })
 }
 
-/// Take the land lock with `acquire`, again when the file it locked is not at the path any
-/// more. A clone that a holder before set aside, and was killed, gets its name back.
+/// Retries when the locked file is not at the path. A clone that a killed holder left set aside
+/// gets its name back.
 fn take_lock_with(
     run_dir: &Path,
     mut acquire: impl FnMut(&Path) -> Result<RunLock, LockError>,
@@ -236,8 +186,7 @@ fn take_lock_with(
             give_names_back(run_dir);
             return Ok(LandLock { path, lock });
         }
-        // The holder before us unlinked the file this descriptor was opened on; locking
-        // it excludes nobody. Drop it (without unlinking) and take the new file.
+        // An unlinked lock file excludes nobody: drop it without unlinking and take the new one.
     }
     Err("land lock: the lock file kept changing under the take".to_owned())
 }
@@ -256,19 +205,16 @@ fn land_lock_refusal(e: LockError) -> String {
     }
 }
 
-/// Everything the merge decision looks at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeFacts {
     /// The run may still be live.
     pub live: bool,
-    /// The run is finished and its head was recorded.
     pub finished_with_head: bool,
     pub commits: u32,
     /// `git status` lists a change ([`status_in`]). Changed files inside a submodule are none.
     pub dirty: bool,
-    /// The landing target is the branch the project's checkout has checked out (quick
-    /// 261103-o2r, D-C). Only then do a dirty checkout and a detached HEAD refuse: any
-    /// other target is moved by `update-ref` and the working tree is never touched.
+    /// The target is the checkout's branch. Only then do a dirty checkout and a detached HEAD
+    /// refuse: any other target is moved by `update-ref`, never touching the working tree.
     pub target_checked_out: bool,
     /// The checkout's branch; `None` on a detached HEAD.
     pub branch: Option<String>,
@@ -277,7 +223,6 @@ pub struct MergeFacts {
     pub ancestor: bool,
 }
 
-/// Whether the merge may run (pure). Each refusal has its own reason.
 pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     if facts.live {
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
@@ -297,8 +242,7 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     if facts.target_checked_out && facts.branch.is_none() {
         return Err("the checkout's HEAD is detached; check out a branch first".to_owned());
     }
-    // `facts.ancestor` is not a refusal any more: it chooses between the fast-forward
-    // and the merge landing (quick 261103-hx7, C-10).
+    // `facts.ancestor` refuses nothing: it chooses between the fast-forward and the merge landing.
     Ok(())
 }
 
@@ -340,7 +284,6 @@ fn refuse_unknown_work(record: &RunRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// The changed paths the merge confirmation calls out (I-10).
 pub fn sensitive_paths(paths: &[String]) -> Vec<String> {
     let runtime = AgentRuntime::default();
     let is_file = |p: &str, f: &str| p == f || p.ends_with(&format!("/{f}"));
@@ -379,9 +322,8 @@ pub fn sensitive_warning(paths: &[String]) -> Vec<String> {
     lines
 }
 
-/// The recorded changed files of `record` and of the runs it continues, without
-/// duplicates (pure). The runs come from `runs`, by the rule of [`resume_predecessors`]:
-/// each link confirmed from both sides, at most [`MAX_RESUME_CHAIN`] of them.
+/// Of `record` and the runs it continues, deduplicated, by the rule of [`resume_predecessors`]:
+/// each link confirmed from both sides, at most [`MAX_RESUME_CHAIN`].
 pub fn chain_changed_files(record: &RunRecord, runs: &[OneoffView]) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -404,10 +346,8 @@ pub fn chain_changed_files(record: &RunRecord, runs: &[OneoffView]) -> Vec<Strin
     files
 }
 
-/// The sensitive-path warning of a landing that moved its target from `old_tip` to
-/// `new_tip`: git lists what that changed, so the runs a resumed run continues and a
-/// conflict resolver's edits count, and what only the target branch had changed does not.
-/// When git cannot list it all, the recorded files of the chain fill in and a line says so.
+/// git lists what moved, so continued runs' and a resolver's edits count and the target's own do
+/// not. If git cannot list it all, the chain's recorded files fill in and a line says so.
 pub(crate) fn landed_warning(
     project: &Path,
     record: &RunRecord,
@@ -435,7 +375,6 @@ pub(crate) fn landed_warning(
     lines
 }
 
-/// The view of `run_id`, or why not.
 fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String> {
     if !super::store::valid_oneoff_run_id(run_id) {
         return Err(format!("{run_id:?} is not a one-off run id"));
@@ -446,9 +385,8 @@ fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String
     Ok((project_dir, view))
 }
 
-/// Git-relevant planted findings in `work` against the baseline saved in `run_dir`
-/// (strict without one). File reads only. They are a note; only the automatic removal of a
-/// clone goes by them ([`super::removal`]).
+/// Against the baseline in `run_dir` (strict without one), file reads only. A note; only the
+/// automatic removal of a clone goes by them ([`super::removal`]).
 pub(crate) fn git_relevant_planted(run_dir: &Path, work: &Path) -> Vec<planted::Finding> {
     planted_findings(run_dir, work, &planted::snapshot(work))
 }
@@ -489,9 +427,8 @@ pub(crate) fn findings_lines(place: &str, found: &[planted::Finding]) -> Vec<Str
     lines
 }
 
-/// Keep one line about what was `found` in `place` among the warnings of `record`, none
-/// without a finding. A line that says the same stays where it is, so that a scan has nothing
-/// to write.
+/// One warning line per `place`; an identical line stays where it is, so that a scan has nothing to
+/// write.
 pub(crate) fn note_findings(record: &mut RunRecord, place: &str, found: &[planted::Finding]) {
     let start = format!("{NOTE_OF_FINDINGS}{place}: ");
     let now = (!found.is_empty()).then(|| {
@@ -519,8 +456,7 @@ pub(crate) fn no_baseline(place: &str, why: &std::io::Error) -> String {
     )
 }
 
-/// Note in the record of `view` what is in the clone the landing reads, and return the lines
-/// for its message. Reads files only. The project itself is no clone of an agent's.
+/// Reads files only; the project itself is no agent's clone. Returns the lines for the message.
 fn note_findings_in_source(view: &mut OneoffView, source: &RunSource) -> Vec<String> {
     let RunSource::Clone(clone) = source else {
         return Vec::new();
@@ -530,8 +466,8 @@ fn note_findings_in_source(view: &mut OneoffView, source: &RunSource) -> Vec<Str
     findings_lines(RUN_CLONE, &found)
 }
 
-/// Write the record, or log why it could not be written and return that as a line for the
-/// message: `what` and the error. The outcome the record describes stands either way.
+/// A failed write is logged and returned as a message line; the outcome the record describes stands
+/// either way.
 pub(crate) fn write_or_say(run_dir: &Path, record: &RunRecord, what: &str) -> Option<String> {
     let error = write_record(run_dir, record).err()?;
     let line = format!("{what}: {error}");
@@ -539,12 +475,10 @@ pub(crate) fn write_or_say(run_dir: &Path, record: &RunRecord, what: &str) -> Op
     Some(line)
 }
 
-/// What is said of a landing whose record could not be written.
 const LANDING_NOT_RECORDED: &str = "the landing succeeded but could not be recorded";
 
-/// Whether `branch` is one of the branches this program keeps for its runs. They are deleted
-/// once their work is elsewhere, so none of them counts as elsewhere: none is the target of a
-/// landing, and none is a reason to delete another.
+/// Branches this program keeps for its runs are deleted once their work is elsewhere, so none is a
+/// landing target or a reason to delete another.
 pub(crate) fn is_run_branch(branch: &str) -> bool {
     branch.starts_with(BRANCH_PREFIX)
 }
@@ -561,9 +495,8 @@ pub(crate) fn tracked_ref(run_id: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{run_id}")
 }
 
-/// The commit the full ref `reference` points at in `project`; `None` when git says there
-/// is no such ref. A git that fails, or prints a warning instead of an answer (a broken
-/// ref), is an error: whoever asks keeps or refuses, and never takes it for "no such ref".
+/// `None` when git says there is no such ref. A failing git, or a warning instead of an answer (a
+/// broken ref), is an error: the caller keeps or refuses, never takes it for "no such ref".
 pub(crate) fn ref_commit(project: &Path, reference: &str) -> Result<Option<String>, String> {
     Ok(ref_commits(project, &[reference])?.remove(0))
 }
@@ -607,7 +540,6 @@ pub(crate) fn ref_commits_with(
     Ok(found)
 }
 
-/// Says that git did not answer `question`, with its text.
 fn no_answer(question: &str, run: &push::GitRun) -> String {
     let text = super::merge::clean_text(&push::redact_urls(&run.last_error), 200);
     let text = match text.as_str() {
@@ -617,9 +549,8 @@ fn no_answer(question: &str, run: &push::GitRun) -> String {
     format!("git gave no answer to whether {question}: {text}")
 }
 
-/// Whether `new` has the commit `old` in its history, in the repository in which `git` runs.
-/// A commit that is proved missing there is in no history. Whatever else git does not
-/// answer is an error: whoever asks keeps or refuses, and never takes it for a no.
+/// A commit proved missing there is in no history. Anything else git does not answer is an error:
+/// the caller keeps or refuses, never takes it for a no.
 pub(crate) fn is_ancestor(git: RunsGit<'_>, old: &str, new: &str) -> Result<bool, String> {
     may_ask_git("merge-base")?;
     let asked = git(&["merge-base", "--is-ancestor", old, new]);
@@ -648,7 +579,6 @@ pub(crate) fn is_ancestor(git: RunsGit<'_>, old: &str, new: &str) -> Result<bool
     Err(no_answer(&question, &asked))
 }
 
-/// [`is_ancestor`] in `project`.
 pub(crate) fn is_in(project: &Path, old: &str, new: &str) -> Result<bool, String> {
     is_ancestor(&|args| git_in(project, args), old, new)
 }
@@ -672,13 +602,9 @@ pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, Strin
     Err(no_answer("the checkout is on a branch", &last))
 }
 
-/// How a fetch names a run clone or land clone as its source: an option and the git directory,
-/// the last arguments before the refspec. Every fetch from such a clone takes them from here.
-///
-/// A fetch starts a git in its source, which reads the configuration there. With the option
-/// that git has no transport, so it starts nothing the clone names, and it takes the cuts in
-/// the clone's history from the launcher's record. It would follow a `.git` that leads to
-/// another repository, so the git data has to be the clone's own.
+/// The source of every fetch from a run or land clone. With the option the git started there has no
+/// transport, so it runs nothing the clone names. It would follow a `.git` to another repository,
+/// so the git data has to be the clone's own.
 pub(crate) fn from_agent_clone(clone: &Path) -> Result<[OsString; 2], String> {
     let own = own_clone_data(clone).map_err(not_readable)?;
     let option = upload_pack_of_clone(&own.root).map_err(not_readable)?;
@@ -700,9 +626,8 @@ fn not_readable(why: String) -> String {
     format!("the clone cannot be read: {why}")
 }
 
-/// The arguments of a hardened fetch of `refspec` from `source`, the arguments that name it. A
-/// refspec may be the id of a commit: from the second version of the protocol on, a source
-/// gives every commit it has, without a ref that names it.
+/// `refspec` may be a commit id: from protocol version 2 on, a source gives every commit it has,
+/// without a ref that names it.
 pub(crate) fn fetch_from(
     source: impl IntoIterator<Item = OsString>,
     refspec: &str,
@@ -715,11 +640,8 @@ pub(crate) fn fetch_from(
     args
 }
 
-/// Whether `commit` is in `project` with everything before it. A fetch from a source that
-/// leaves history out can bring a commit without its parents and still end well.
-///
-/// The branches and tags of the project are taken to be whole, up to where the project itself
-/// is cut.
+/// A fetch from a source that leaves history out can bring a commit without its parents and still
+/// end well. The project's branches and tags are taken to be whole, up to where it is cut.
 pub(crate) fn arrived_whole(project: &Path, commit: &str) -> Result<(), String> {
     let args = [
         "rev-list",
@@ -743,13 +665,9 @@ pub(crate) fn arrived_whole(project: &Path, commit: &str) -> Result<(), String> 
     ))
 }
 
-/// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
-/// `git branch --no-merged` shows unmerged work (quick 261103-hx7, D-02, C-06).
-///
-/// `Ok(ref)` when the branch was made or already pointed at `head`; `Err(note)` says why not.
-/// The commit is fetched by its id, so that no fetch writes a ref, and the fetch starts nothing
-/// that the clone names ([`from_agent_clone`]). The branch is then made only where nothing has
-/// its name: one that is there is not overwritten, and no symbolic ref is followed.
+/// Tracked as `refs/heads/gsd-oneoff/<run-id>` so `git branch --no-merged` shows unmerged work.
+/// Fetched by id, so no fetch writes a ref or starts what the clone names ([`from_agent_clone`]);
+/// an existing branch is not overwritten, no symbolic ref followed.
 pub(crate) fn track_branch(
     project: &Path,
     work: &Path,
@@ -817,19 +735,16 @@ fn git_in(dir: &Path, args: &[&str]) -> push::GitRun {
 /// The longest `git diff` of a landed merge may run.
 pub(super) const DIFF_BUDGET: Duration = Duration::from_secs(60);
 
-/// The longest the full diff export may run.
 const EXPORT_BUDGET: Duration = Duration::from_secs(120);
 
-/// The `git diff` arguments every read of a merge's diff shares, so the shortstat, the
-/// numstat, the hunks and the export agree (klf, I-03): [`diff_args`], first parent
-/// against the merge.
+/// Shared by every read of a merge's diff, so shortstat, numstat, hunks and export agree: first
+/// parent against the merge.
 fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsString> {
     diff_args(project, flags, &format!("{merge_sha}^1"), merge_sha)
 }
 
-/// `git diff <flags> <from> <to>` in `project`: no external driver, no textconv, no
-/// color, no rename detection. A submodule is shown as its two commit ids: for more than that
-/// git starts another git in it, which uses the settings there, and a run can write those.
+/// No external driver, textconv, color or renames. A submodule shows as two commit ids: for more,
+/// git starts a git in it, which uses settings a run can write.
 pub(super) fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), project.as_os_str().to_owned(), "diff".into()];
     args.extend(
@@ -852,10 +767,8 @@ pub(super) fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) ->
 /// The longest path [`landed_paths`] returns, in characters.
 const MAX_LANDED_PATH: usize = 4096;
 
-/// The paths that differ between the commits `from` and `to` of `project`,
-/// control-cleaned: what a landing that moved a branch from one to the other brought in,
-/// a conflict resolver's own edits included. The flag is `false` when git could not list
-/// them all: it failed, or the list was cut at its cap.
+/// Control-cleaned, a resolver's own edits included. The flag is `false` when git failed or the
+/// list was cut at its cap.
 fn landed_paths(project: &Path, from: &str, to: &str) -> (Vec<String>, bool) {
     if !push::is_hex_sha(from) || !push::is_hex_sha(to) {
         return (Vec::new(), false);
@@ -876,13 +789,9 @@ fn landed_paths(project: &Path, from: &str, to: &str) -> (Vec<String>, bool) {
     (paths, diff.success && !diff.truncated)
 }
 
-/// The diff of a landed merge commit against its first parent, for the TUI's `d`
-/// (quick 261103-klf, L-6, C-19, C-20, I-03). Three bounded reads through hardened git
-/// in the project, none of which holds more than its cap in memory: the totals
-/// (`--shortstat`), the per-file summary (`--numstat -z`, 2000 files / 1 MiB) and the
-/// hunks (5000 lines / 512 KiB, after which git is killed). The view is headed by the
-/// conflicted files and, when the hunks were cut, closed by a `truncated — ` marker.
-/// Blocking: the caller runs it on `spawn_blocking`.
+/// Three bounded reads, none holding more than its cap in memory: `--shortstat`, `--numstat -z`
+/// (2000 files / 1 MiB) and the hunks (5000 lines / 512 KiB, then git is killed). Blocking: run on
+/// `spawn_blocking`.
 pub fn merge_diff(
     project: &Path,
     merge_sha: &str,
@@ -936,13 +845,8 @@ pub fn merge_diff(
     ))
 }
 
-/// Write the full diff of a landed merge commit to
-/// `<run-dir>/land/merge-<sha12>.diff` and return the path (klf, C-21, I-04, T-klf-02).
-///
-/// git's stdout goes straight into the file, never through memory. `land/` is created
-/// `0700` if missing; the file is opened `O_NOFOLLOW | O_CREAT | O_TRUNC` with mode
-/// `0600`, so a symlink planted at that path fails the export instead of being followed.
-/// Blocking: the caller runs it on `spawn_blocking`.
+/// To `<run-dir>/land/merge-<sha12>.diff`, straight from git's stdout; `O_NOFOLLOW`, mode `0600`,
+/// so a symlink planted there fails the export. Blocking: run on `spawn_blocking`.
 pub fn export_merge_diff(
     project: &Path,
     run_dir: &Path,
@@ -987,24 +891,22 @@ pub fn export_merge_diff(
 fn record_landing(view: &OneoffView, landing: Landing) -> Option<String> {
     let mut record = view.record.clone();
     record.landed.push(landing);
-    // A later success clears the latest failure (I-19).
     record.land_failure = None;
     write_or_say(&view.run_dir, &record, LANDING_NOT_RECORDED)
 }
 
-/// The branch a landing moves, and whether the project's checkout has it checked out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub branch: String,
     pub checked_out: bool,
 }
 
-/// Which branch a landing aims at before it is looked up (pure, quick 261103-o2r, D-C).
+/// The branch a landing aims at, before it is looked up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetChoice {
     /// A named local branch (`--into`, or the one recorded at dispatch).
     Branch { name: String, explicit: bool },
-    /// A legacy record: the checkout's current branch, as before.
+    /// A legacy record: the checkout's current branch.
     Checkout,
 }
 
@@ -1032,10 +934,8 @@ pub(crate) fn choose_target(
     }
 }
 
-/// The branch a record names, as a name below `refs/heads/`, or the one it stands for
-/// ([`real_branch`]). Runs dispatched while a tag had the branch's name recorded git's
-/// lengthened short form `heads/<name>`: that prefix goes unless a branch of the recorded
-/// name exists.
+/// A record may hold git's lengthened `heads/<name>` (a tag had the name): the prefix goes unless
+/// such a branch exists. Followed to the real branch ([`real_branch`]).
 pub(crate) fn recorded_branch(project: &Path, name: &str) -> Result<String, String> {
     match name.strip_prefix("heads/") {
         Some(rest) if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() => {
@@ -1045,10 +945,8 @@ pub(crate) fn recorded_branch(project: &Path, name: &str) -> Result<String, Stri
     }
 }
 
-/// The branch `name` stands for: where a symbolic ref below `refs/heads/` ends, and `name`
-/// itself for anything else, a branch that does not exist included. git moves the branch a
-/// symbolic ref ends at, so everything that is checked of a target, and everything that is
-/// recorded of it, is about that one.
+/// Follows a symbolic ref below `refs/heads/`; git moves the branch it ends at, so every check and
+/// record of a target is about that one.
 pub(crate) fn real_branch(project: &Path, name: &str) -> Result<String, String> {
     may_ask_git("symbolic-ref")?;
     let reference = format!("refs/heads/{name}");
@@ -1087,8 +985,7 @@ pub(crate) struct Worktree {
     pub branch: Option<String>,
 }
 
-/// Parse `git worktree list --porcelain` output, with `-z` (NUL-separated fields) or
-/// without (newline-separated). Pure.
+/// Parses `git worktree list --porcelain`, with or without `-z`.
 pub(crate) fn parse_worktrees(text: &str) -> Vec<Worktree> {
     let mut found: Vec<Worktree> = Vec::new();
     for field in text.split(['\0', '\n']) {
@@ -1116,7 +1013,6 @@ pub(crate) enum UseKind {
     Bisect,
 }
 
-/// One use of a branch by a worktree of the project ([`branches_in_use`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BranchUse {
     /// The full ref.
@@ -1144,7 +1040,6 @@ impl BranchUse {
     }
 }
 
-/// The text of a state file in a git directory, `None` when there is none.
 fn read_state(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -1176,9 +1071,8 @@ fn held_in(git_dir: &Path) -> Result<Vec<(String, UseKind)>, String> {
     Ok(held)
 }
 
-/// Every use of a branch by a worktree of `project`, the project's own checkout included:
-/// checked out, or held by an unfinished rebase or bisect. What cannot be read is an error,
-/// never "none": moving or deleting a branch a worktree uses would desync that worktree.
+/// Checked out, or held by an unfinished rebase or bisect. What cannot be read is an error, never
+/// "none": moving or deleting a used branch would desync that worktree.
 pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> {
     may_ask_git("worktree")?;
     let mut listed = git_in(project, &["worktree", "list", "--porcelain", "-z"]);
@@ -1216,9 +1110,9 @@ pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> 
         fs::canonicalize(&dir).map_err(|e| format!("could not read {}: {e}", dir.display()))
     };
     let common = asked("--git-common-dir")?;
-    // The main worktree is the first in the list. git finds its path from that of the git
-    // directory, and names the git directory itself when that is not in the checkout. The
-    // project is the main worktree when it has no git directory of its own beside the common one.
+    // The main worktree is listed first. git names the git directory itself when that is not in the
+    // checkout; the project is the main worktree when it has no git directory of its own beside the
+    // common one.
     if let (true, Some(main)) = (asked("--git-dir")? == common, worktrees.first_mut()) {
         main.path = own.clone();
     }
@@ -1254,7 +1148,6 @@ pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> 
     Ok(uses)
 }
 
-/// The uses of `branch` ([`branches_in_use`]).
 fn uses_of(project: &Path, branch: &str) -> Result<Vec<BranchUse>, String> {
     let wanted = format!("refs/heads/{branch}");
     let mut uses = branches_in_use(project)?;
@@ -1282,10 +1175,8 @@ fn check_branch_name(project: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Look the chosen target up in `project` (D-C): the name is validated and followed to its
-/// branch ([`real_branch`]), a run's own branch and one that is gone refuse with the
-/// `--into` hint, and a branch that another worktree has checked out, or that a rebase or bisect in any worktree
-/// holds, refuses naming that worktree.
+/// A run's branch or a gone one refuses with the `--into` hint; one checked out in another
+/// worktree, or held by a rebase or bisect anywhere, refuses naming that worktree.
 fn resolve_target(
     project: &Path,
     choice: TargetChoice,
@@ -1349,11 +1240,9 @@ fn refuse_a_used_target(project: &Path, branch: &str) -> Result<(), String> {
 /// Why [`merge`] did not end with a recorded landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotLanded {
-    /// The reason, for the user.
     pub why: String,
-    /// git was asked to move the target branch and the branch could not be read at the new
-    /// commit: it has the run's work or may have it, and nothing was recorded. For every
-    /// other reason the branch is known not to have moved.
+    /// git was asked to move the target and it could not be read at the new commit: it may have the
+    /// run's work, and nothing was recorded. Otherwise it is known not to have moved.
     pub is_unrecorded: bool,
 }
 
@@ -1378,10 +1267,8 @@ fn may_have_landed(why: &str) -> String {
     format!("{why}; it may have landed, and nothing was recorded")
 }
 
-/// Move `branch` of `project` from `old` to `new` with `git update-ref` and the expected
-/// old value, never touching a working tree or an index (quick 261103-o2r, D-C, I-05).
-/// The tip and the uses of the branch are read again right before; any change refuses
-/// with nothing changed. A symbolic ref is not followed: `branch` is the name of a branch.
+/// `update-ref` with the expected old value, never touching a working tree or index. Tip and uses
+/// are read again right before; any change refuses. A symbolic ref is not followed.
 pub(crate) fn update_target(
     project: &Path,
     branch: &str,
@@ -1443,21 +1330,17 @@ pub(crate) fn update_target(
     }
 }
 
-/// `git status` in the checkout of `project`, for the run `run_id`. The answer is empty for a
-/// clean checkout ([`checkout_status`], [`without_ignored_submodules`]). It starts the owner's
-/// filters, so git is not kept from writing elsewhere ([`super::hooks::status_for_run`]).
+/// Empty for a clean checkout. It starts the owner's filters, so git is not kept from writing
+/// elsewhere ([`super::hooks::status_for_run`]).
 pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
     let args = checkout_status(&[]);
     let status = super::hooks::status_for_run(project, run_id, &args, push::GIT_QUICK);
     without_ignored_submodules(project, status)
 }
 
-/// The arguments of a `git status` in the user's checkout, `more` behind them. git leaves the
-/// index as it is, also when that is out of date.
-///
-/// Of a submodule or a nested repository git compares only the commit. To look at the files
-/// it would start another git in there, which uses the settings there, and a run can write
-/// those. Only an option has priority over the `ignore` of the submodule itself.
+/// The index is left as it is. Of a submodule or nested repository only the commit is compared:
+/// looking at its files starts a git there, which uses settings a run can write. Only an option
+/// beats the submodule's own `ignore`.
 fn checkout_status(more: &[&'static str]) -> Vec<&'static str> {
     let args = [
         "--no-optional-locks",
@@ -1471,9 +1354,8 @@ fn checkout_status(more: &[&'static str]) -> Vec<&'static str> {
     [&args, more].concat()
 }
 
-/// `status`, the answer to [`checkout_status`], without the submodules that the owner told git
-/// to ignore wholly: plain `git status` does not list them either, unless the change is staged.
-/// While his settings cannot be read nothing is left out.
+/// As plain `git status`, which lists them only when the change is staged. Nothing is left out
+/// while the owner's settings cannot be read.
 fn without_ignored_submodules(project: &Path, mut status: push::GitRun) -> push::GitRun {
     let mut entries: Vec<&str> = status.stdout.split('\0').collect();
     if !status.success || !entries.iter().any(|entry| moved_submodule(entry).is_some()) {
@@ -1559,7 +1441,6 @@ impl SubmoduleSettings {
 pub(crate) enum Forwarded {
     /// The branch was read at the new commit.
     Landed {
-        /// The line that says what git complained about.
         complaint: Option<String>,
         /// The hooks of the project that did not run, each with the reason.
         hooks_not_run: Vec<String>,
@@ -1567,7 +1448,7 @@ pub(crate) enum Forwarded {
     /// The branch has the run's work, or may have it or get it, and it could not be read at
     /// the new commit. The text says which.
     Unrecorded(String),
-    /// The branch was not at its expected tip any more; nothing was merged.
+    /// The branch is not at its expected tip; nothing was merged.
     Moved,
     /// The user asked for a stop before the merge began; nothing was merged.
     Stopped(StopKind),
@@ -1645,24 +1526,12 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
     Ok(found)
 }
 
-/// Fast-forward the checkout of `project`, which has `branch` checked out at `tip`, to its
-/// descendant `new` with the user's own git. The branch's merge options cannot turn it into a
-/// merge that leaves the branch where it was.
-///
-/// It stashes nothing and stays out of submodules, whatever the user's settings say: a stash
-/// starts another git in each of them, which uses the settings there, and a run can write
-/// those. A changed file that the merge would touch stops git.
-///
-/// It starts the hooks the project had when the run with the run dir `run_dir` was started
-/// ([`ForMerge`]), and no other.
-///
-/// git is not cut off half-way: neither Ctrl-C nor a time limit ends it. It is left to itself
-/// when the branch is at `new` and a hook does not end, and after a second Ctrl-C.
-///
-/// Afterwards the branch alone decides: it is read, and unless it is at `new` nothing
-/// landed, whatever git's exit status was. When git ended by itself or was killed, what it
-/// left in the checkout is looked at ([`Leftovers`]), and whether it lacked an LFS object. `Err`
-/// says why trying again cannot help.
+/// The user's own git. No stash and no submodules (a git there would use settings a run can write);
+/// only the hooks recorded for the run ([`ForMerge`]).
+/// git is never cut off half-way; it is left to itself when the branch is at `new` and a hook does
+/// not end, or after a second Ctrl-C.
+/// The branch alone, not git's exit status, says whether it landed. `Err` says why trying again
+/// cannot help.
 pub(crate) fn fast_forward_checkout(
     project: &Path,
     run_dir: &Path,
@@ -1790,8 +1659,8 @@ pub(crate) fn fast_forward_checkout(
     })
 }
 
-/// `why`, git's words about the merge, with `missing` behind it, which says what LFS objects it
-/// needs. git's words are cut where the whole would not fit into a reason: a cut id is of no use.
+/// git's words `why` are cut so that `missing`, the needed LFS objects, fits into a reason behind
+/// them: a cut id is of no use.
 fn with_missing_objects(why: &str, missing: &str) -> String {
     let around = "git merge --ff-only ...; ".len();
     let room = MAX_REASON.saturating_sub(around + missing.chars().count());
@@ -1816,7 +1685,6 @@ fn merge_budget() -> Duration {
 /// The most files a command that undoes a landing names.
 const NAMED_IN_A_COMMAND: usize = 100;
 
-/// The first of `names` as they are shown, and how many more there are.
 fn some_names(names: &[String]) -> String {
     let mut shown: Vec<String> = names
         .iter()
@@ -1867,9 +1735,8 @@ struct Leftovers {
 }
 
 impl Leftovers {
-    /// Look at the checkout `project`, which was clean on `branch` at `tip` before git began
-    /// to take it to `new`. Only the files the landing changes are looked for: an edit the
-    /// owner made meanwhile elsewhere is his.
+    /// The checkout was clean at `tip` before git began. Only files the landing changes are looked
+    /// for: an edit the owner made meanwhile elsewhere is his.
     fn of(project: &Path, branch: &str, tip: &str, new: &str) -> Leftovers {
         let status = git_in(project, &checkout_status(&["--untracked-files=all"]));
         // A submodule the owner ignores may have been at another commit before the landing.
@@ -1989,7 +1856,7 @@ fn locks_in(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
-/// Where a landing takes the run's work from (quick 261103-o2r, D-A).
+/// Where a landing takes the run's work from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunSource {
     /// The run's own clone, which an agent wrote.
@@ -2012,7 +1879,6 @@ impl RunSource {
     }
 }
 
-/// What [`choose_source`] looks at.
 pub(crate) struct SourceFacts<'a> {
     pub run_id: &'a str,
     /// The record says the clone was removed.
@@ -2025,9 +1891,8 @@ pub(crate) struct SourceFacts<'a> {
     pub merged_into: Option<&'a str>,
 }
 
-/// Choose where the work comes from (pure). The clone only for a record that was not
-/// pruned and still has it; otherwise the tracked branch at the head; otherwise a refusal
-/// that says where the work is.
+/// The clone only for an unpruned record that still has it, else the tracked branch at the head,
+/// else a refusal that says where the work is.
 pub(crate) fn choose_source(facts: &SourceFacts<'_>, clone: &Path) -> Result<RunSource, String> {
     if facts.pruned_note.is_none() && facts.clone_present {
         return Ok(RunSource::Clone(clone.to_path_buf()));
@@ -2080,8 +1945,7 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
     )
 }
 
-/// The clones that can have the LFS objects of the landed commits: the run's own, and those of
-/// the runs it continues, whose commits land with it. One that is gone only went because the
+/// The run's own clone and those of the runs it continues. One that is gone only went because the
 /// project has its objects.
 fn clones_with_lfs_objects(project: &Path, record: &RunRecord, source: &RunSource) -> Vec<PathBuf> {
     let own = match source {
@@ -2095,13 +1959,9 @@ fn clones_with_lfs_objects(project: &Path, record: &RunRecord, source: &RunSourc
     own.into_iter().chain(continued).collect()
 }
 
-/// Land the run's recorded head in the branch the run was dispatched from (or `--into`):
-/// a fast-forward when that branch's tip is an ancestor of it, otherwise a merge commit
-/// made in a private clone (with a sandboxed agent session resolving conflicts). Never a
-/// rebase (D-04). A target that is not checked out is moved by `update-ref` with the
-/// expected old value; the working tree is never touched (quick 261103-o2r, D-C). When
-/// the landing succeeds the run's clone and bulky files are removed (D-A); a cleanup
-/// problem is a line of the output, never a failure.
+/// Fast-forward, or a merge commit made in a private clone; never a rebase. A target not checked
+/// out moves by `update-ref` with the expected old value, the working tree untouched. A cleanup
+/// problem is an output line, never a failure.
 pub fn merge(project: &Path, run_id: &str, opts: &LandOptions) -> Result<String, NotLanded> {
     let project = fs::canonicalize(project).map_err(|e| format!("project: {e}"))?;
     // The land lock is released when `merge_locked` returns; the slim takes it again.
@@ -2111,7 +1971,7 @@ pub fn merge(project: &Path, run_id: &str, opts: &LandOptions) -> Result<String,
         run_id,
         &format!("removed after landing in {branch}"),
     );
-    // qqm I-04: the runs this one continued landed with it.
+    // The runs this one continued landed with it.
     let mut lines = vec![message, slim.line()];
     lines.extend(super::recycle::close_out_predecessors(&project, run_id));
     Ok(lines.join("\n"))
@@ -2124,9 +1984,9 @@ fn merge_locked(
     opts: &LandOptions,
 ) -> Result<(String, String), NotLanded> {
     let (_, first_view) = view_of(project, run_id)?;
-    // I-13: one landing of a run at a time; the view is read again under the lock.
+    // One landing of a run at a time; the view is read again under the lock.
     let _land_lock = take_land_lock(&first_view.run_dir, run_id)?;
-    // klf I-09: a stop request left by an earlier landing must not stop this one.
+    // A stop request left by an earlier landing must not stop this one.
     super::cancel::clear_request(&first_view.run_dir.join(super::LAND_DIR));
     let (_, mut view) = view_of(project, run_id)?;
     let record = &view.record;
@@ -2148,7 +2008,6 @@ fn merge_locked(
     let head = head.unwrap_or_default();
 
     own_project(project)?;
-    // D-C: where to land, looked up in the project.
     let checkout_branch = checked_out_branch(project)?.filter(|name| push::plausible_branch(name));
     let mut given = opts.into.clone();
     let choice = match choose_target(opts.into.as_deref(), &record.land_target())? {
@@ -2174,10 +2033,8 @@ fn merge_locked(
     facts.target_checked_out = target.checked_out;
     facts.branch = checkout_branch;
 
-    // pd7 D-02: a head the target already contains is recorded as landed. This reads only
-    // the project's own objects (a head never fetched fails the ancestry test), so it does
-    // not need the clone, and a dirty checkout does not block it: nothing in the checkout
-    // changes.
+    // A head the target already contains is recorded as landed. This reads only the project's
+    // objects, so it needs no clone, and a dirty checkout does not block it: nothing there changes.
     if !target.branch.is_empty()
         && !view
             .record
@@ -2200,7 +2057,6 @@ fn merge_locked(
         }
     }
 
-    // D-A: the run's clone, or, once it was removed, the tracked branch.
     let source = run_source(project, &view, &head)?;
     // Before the fetch, so that every later write of the record has the note.
     let findings = note_findings_in_source(&mut view, &source);
@@ -2240,8 +2096,7 @@ fn merge_locked(
     let branch = target.branch.clone();
     let clones = clones_with_lfs_objects(project, record, &source);
     if !facts.ancestor {
-        // I-24: a head the target already contains would make a `--no-ff` merge that
-        // creates nothing.
+        // A head the target already contains would make a `--no-ff` merge that creates nothing.
         if is_in(project, &head, &tip)? {
             return Err(format!("the run already landed in {branch}; nothing to merge").into());
         }
@@ -2264,7 +2119,7 @@ fn merge_locked(
     } else if let Some(kind) = stop() {
         Ok(Forwarded::Stopped(kind))
     } else {
-        // D-C, I-05: not checked out, so nothing but the ref moves.
+        // Not checked out, so nothing but the ref moves.
         update_target(project, &target.branch, &head, &tip, run_id)
     };
     let forwarded = forwarded.map_err(|why| with_lines(why, &carried))?;
@@ -2292,10 +2147,8 @@ fn merge_locked(
             return Err(record_half_done(&view, &text).into());
         }
     };
-    // mnr D-04: name what actually landed. The target advanced from `tip` to
-    // `head`, which can be more than the agent's own commits: a resumed run carries the
-    // commits of the runs it continued (the agent's too, qqm I-05) and a host merge commit
-    // (not the agent's).
+    // Name what landed: `tip..head` can be more than the agent's own commits (continued runs'
+    // commits, and a host merge commit, not the agent's).
     let counted = git_in(project, &["rev-list", "--count", &format!("{tip}..{head}")]);
     let landed = counted
         .success
@@ -2315,7 +2168,7 @@ fn merge_locked(
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
     }
-    // klf I-06: the delete first, then ONE write with the landing and the branch fields.
+    // Delete first, then ONE write with the landing and the branch fields.
     let mut updated = view.record.clone();
     updated.landed.push(Landing {
         how: Some(MergeHow::Ff),
@@ -2335,7 +2188,6 @@ fn merge_locked(
     Ok((said(lines.join("\n")), branch))
 }
 
-/// `text` with `lines` behind it.
 pub(super) fn with_lines(mut text: String, lines: &[String]) -> String {
     for line in lines {
         text.push('\n');
@@ -2344,8 +2196,7 @@ pub(super) fn with_lines(mut text: String, lines: &[String]) -> String {
     text
 }
 
-/// Record that the user ended the landing before anything was merged. Returns the lines to
-/// print.
+/// The user ended the landing before anything was merged. Returns the lines to print.
 fn record_stop(view: &OneoffView, kind: StopKind) -> String {
     let mut record = view.record.clone();
     record.land_failure = Some(LandFailure {
@@ -2364,8 +2215,7 @@ fn record_stop(view: &OneoffView, kind: StopKind) -> String {
     lines.join("\n")
 }
 
-/// Record that the fast-forward was cut short. `text` says what is half done. Returns the
-/// lines to print.
+/// `text` says what is half done. Returns the lines to print.
 fn record_half_done(view: &OneoffView, text: &str) -> String {
     let mut record = view.record.clone();
     record.land_failure = Some(LandFailure {
@@ -2384,16 +2234,13 @@ fn record_half_done(view: &OneoffView, text: &str) -> String {
     lines.join("\n")
 }
 
-/// The lines of `text` as one, for the record.
 pub(crate) fn one_line(text: &str) -> String {
     text.lines().collect::<Vec<_>>().join("; ")
 }
 
-/// The agent's commits in this landing (quick 261103-qqm, I-05): the sum, over the landed
-/// run and the runs it continues, of the commits in `<head> ^<base> ^<old_tip>`, so only
-/// what this landing brought in is counted and a host merge commit (the base of a
-/// `--from master` resume) is not. A member that lacks a base or a head contributes its
-/// recorded `commits`. `None` when one of them cannot be counted.
+/// `<head> ^<base> ^<old_tip>` summed over the run and those it continues, so a host merge commit
+/// (the base of a `--from master` resume) is not counted. A member without base or head gives its
+/// recorded `commits`; `None` when one cannot be counted.
 fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> Option<u32> {
     let counted = |member: &RunRecord| -> Option<u32> {
         let (Some(head), Some(base)) = (member.head.as_deref(), member.base.as_deref()) else {
@@ -2413,10 +2260,8 @@ fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> Opt
         .try_fold(counted(record)?, |sum, n| Some(sum.saturating_add(n?)))
 }
 
-/// The commit on `tip`'s first-parent history that brought `head` in: the oldest commit
-/// of `head..tip` along the first-parent line that has `head` as an ancestor (the merge
-/// commit of a `--no-ff` merge). `head` itself when it sits on that line (a fast-forward,
-/// or a head that is the tip). `None` when git cannot say (quick 261103-pd7, D-02).
+/// The oldest commit of `head..tip` on the first-parent line that has `head` as ancestor, or `head`
+/// itself when on that line. `None` when git cannot say.
 pub(crate) fn containing_commit(project: &Path, head: &str, tip: &str) -> Option<String> {
     may_ask_git("rev-list").ok()?;
     let range = format!("{head}..{tip}");
@@ -2440,10 +2285,8 @@ pub(crate) fn containing_commit(project: &Path, head: &str, tip: &str) -> Option
     Some(oldest.to_owned())
 }
 
-/// Record that the run's head is already in `branch` (whose tip is `tip`): an
-/// `already-landed` landing, `land_failure` cleared, the tracked branch deleted, and one
-/// write of the record. The caller holds the land lock and slims afterwards. The ancestry
-/// is checked again here, on the project's own objects. Returns the line to print.
+/// For a head already in `branch`: records `already-landed` and deletes the tracked branch. The
+/// caller holds the land lock and slims afterwards. Returns the line to print.
 pub(crate) fn record_already_landed(
     project: &Path,
     run_dir: &Path,
@@ -2500,9 +2343,8 @@ pub(crate) fn record_already_landed(
     Ok(lines.join("\n"))
 }
 
-/// The line a fast-forward landing prints (mnr, D-04): `landed` is what the branch
-/// advanced by (`git rev-list --count old..new`), `agent` the run's own commit count.
-/// The line says nothing about a count that is not known.
+/// `landed` is what the branch advanced by (`git rev-list --count old..new`), `agent` the run's own
+/// commit count. An unknown count is left out.
 pub(crate) fn landed_message(
     landed: Option<u32>,
     agent: Option<u32>,
@@ -2522,10 +2364,8 @@ pub(crate) fn landed_message(
     }
 }
 
-/// What deleting the tracked branch after a landing came to (klf, I-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedDelete {
-    /// It is gone.
     Deleted,
     /// There was no such branch, or it points elsewhere (nothing of ours to delete).
     Absent,
@@ -2533,11 +2373,9 @@ pub(crate) enum TrackedDelete {
     Left(String),
 }
 
-/// After a landing the tracked branch's work is reachable from `target`, the branch the
-/// run landed in, so the branch goes (C-07). Only a branch that points at `head` is
-/// touched, and only when the rule for deletions allows it ([`super::removal`]): no
-/// worktree uses the branch, `target` is no run's branch and contains `head`, and no rebase
-/// or bisect holds `target`. A failure is one line, never an error.
+/// Only a branch at `head`, and only when the deletion rule allows it ([`super::removal`]): no
+/// worktree uses it, `target` is no run's branch and contains `head`, no rebase or bisect holds
+/// `target`. A failure is one line, never an error.
 pub(crate) fn delete_tracked_branch_after_landing(
     project: &Path,
     run_id: &str,
@@ -2562,10 +2400,8 @@ pub(crate) fn delete_tracked_branch_after_landing(
     }
 }
 
-/// Delete the tracked branch after a landing and bring `record`'s branch fields in line
-/// with what happened (klf, C-15, I-06). `target` is the branch the run landed in. The
-/// caller writes the record once afterwards. Returns the one line to print when the branch
-/// was left in place; the record keeps it as the note, and a later scan tries again.
+/// Brings `record`'s branch fields in line; the caller writes it once. A branch left in place gives
+/// the returned line, kept as the note for a later scan.
 pub(crate) fn clear_tracking_after_landing(
     project: &Path,
     run_id: &str,
@@ -2593,15 +2429,14 @@ pub(crate) fn clear_tracking_after_landing(
     }
 }
 
-/// The commit up to which the history of a run is the user's own: where the first
-/// clone of its resume chain started. A resumed run's own `base` is the head of the run
-/// it continues, whose commits an agent wrote.
+/// The commit up to which a run's history is the user's own: the start of the first clone of its
+/// resume chain. A resumed run's `base` is an agent's commit.
 pub(crate) fn scan_base(record: &RunRecord) -> Option<&str> {
     record.dispatch_tip.as_deref().or(record.base.as_deref())
 }
 
-/// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`. Once the head is
-/// there the run's clone is removed when the preservation rule agrees (o2r, D-A).
+/// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`; then the clone is
+/// removed when the preservation rule agrees.
 pub fn push(
     project: &Path,
     alias: &str,
@@ -2614,8 +2449,8 @@ pub fn push(
     let Some(dest) = dest else {
         return Ok(message);
     };
-    // o2r D-A: the work is on the remote and in `gsd-oneoff/<id>`; the clone goes when the
-    // preservation rule agrees, otherwise it stays and the line says why.
+    // The work is on the remote and in `gsd-oneoff/<id>`; the clone goes when the preservation rule
+    // agrees, else the line says why it stays.
     let slim = super::recycle::slim_run(&project, run_id, &format!("removed after push to {dest}"));
     Ok(format!("{message}\n{}", slim.line()))
 }
@@ -2657,8 +2492,6 @@ fn push_locked(
         }
     }
     check_destination(&dest, alias).map_err(|reason| format!("{dest} is refused: {reason}"))?;
-    // o2r D-A: the run's clone, or, once it was removed, the project's tracked branch
-    // (the same branch name).
     let head = record.head.clone().unwrap_or_default();
     own_project_data(driver_root, project)?;
     let source = run_source(project, &view, &head)?;
@@ -2773,11 +2606,9 @@ const START_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 /// Why [`discard`] deleted nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotDiscarded {
-    /// The reason, for the user.
     pub why: String,
-    /// When nothing but processes that cannot be looked at is in the way: all of them, each
-    /// by its name and pid. A discard that is given these goes on, when the owner says that
-    /// none of them has anything to do with the run. Empty for every other reason.
+    /// Set when only processes that cannot be looked at are in the way: a discard given these goes
+    /// on, on the owner's word that none has to do with the run.
     pub unreadable: Vec<String>,
 }
 
@@ -2790,14 +2621,10 @@ impl From<String> for NotDiscarded {
     }
 }
 
-/// Delete the run's folder, clone included, and its branch, once the run is not live: the
-/// owner's word is the authority, so nothing has to be in the project. A folder whose record
-/// is missing or cannot be read goes too; its branch then stays, because nobody knows the
-/// head it should be at.
-///
-/// `unrelated` are processes that a refusal named ([`NotDiscarded::unreadable`]) and that have
-/// nothing to do with the run by the owner's word. A scope or a process that certainly works
-/// in a clone is in the way whatever is in it.
+/// On the owner's word alone, nothing has to be in the project; with a missing or unreadable record
+/// the branch stays.
+/// `unrelated` are processes a refusal named ([`NotDiscarded::unreadable`]); a scope or a process
+/// that certainly works in a clone still blocks.
 pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<String, NotDiscarded> {
     if !super::store::valid_oneoff_run_id(run_id) {
         return Err(format!("{run_id:?} is not a one-off run id").into());
@@ -2861,9 +2688,8 @@ pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<Str
         judge(project, subject, authority)
     };
     let nothing = |why: String| format!("{why}; nothing was discarded");
-    // `judge` looks at the processes again, and any that is about to end cannot be looked at
-    // for a moment. One that stays is named like one that was there before; when nobody is
-    // there any more, the folder is judged once more from the start.
+    // A process about to end cannot be looked at for a moment when `judge` looks again: one that
+    // stays is named; once nobody is there the folder is judged again.
     let cleared = match judged() {
         Ok(cleared) => cleared,
         Err(_) => {
@@ -2886,9 +2712,8 @@ pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<Str
     Ok(lines.join("\n"))
 }
 
-/// Delete the tracked branch of a run that is discarded, while it still points at the
-/// recorded head, and record in `run_dir` what became of it. Returns the lines to print. An
-/// error means that nothing was deleted.
+/// Only while it points at the recorded head. Returns the lines to print; an error means that
+/// nothing was deleted.
 fn discard_branch(
     project: &Path,
     record: &RunRecord,

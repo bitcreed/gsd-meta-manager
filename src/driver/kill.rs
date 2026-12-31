@@ -1,64 +1,17 @@
-//! The process-group signal and the teardown grace the launcher uses to stop a
-//! run (D-06, D-08).
-//!
-//! **The fact that makes the design necessary: there are TWO process groups,
-//! not one.** The agent leads a group of its own, distinct from the driver's, so
-//! a signal aimed at the driver's group does not reach it. A stop built from one
-//! signal *looks* like it works; the tell is `pgrep -x claude` still returning
-//! processes afterwards.
-//!
-//! What is left here since Phase 31 retired the legacy `drive` stop path
-//! (`stop_run`, which waited on a detached child and re-probed `/proc`):
-//!
-//! - [`signal_group`], the single place the group-zero refusal lives;
-//! - [`DRIVER_TEARDOWN_GRACE`], the SIGTERM-to-SIGKILL grace that
-//!   `launcher::run::stop_group` waits out.
-//!
-//! Nothing here spawns a process and nothing here writes to disk.
+//! The group signal and teardown grace that stop a run. The agent leads its own process group, so
+//! signaling only the driver's leaves it running (`pgrep -x claude` shows it).
 
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal};
 
-/// How long the launcher waits after the terminate signal before escalating to
-/// the uncatchable one (D-06 step 4). The real consumer is the SIGTERM-to-SIGKILL
-/// wait in `launcher::run::stop_group`.
-///
-/// **One bound is asserted by a unit test: it must be strictly less than fifteen
-/// seconds, including the SIGKILL reap window**, which is where ROADMAP success
-/// criterion #1 verifies - *"leaves no `claude` process, no grandchild build or
-/// server process, and no zombie behind - verified 15 seconds later"*. Even the
-/// escalation path has to have completed and been reaped before that check, or the
-/// criterion is unverifiable by construction.
-///
-/// Twelve seconds was sized against the in-process executor's ten-second group
-/// grace, which Phase 31 retired, so no lower bound is tied to another constant any
-/// more.
+/// SIGTERM-to-SIGKILL wait in `launcher::run::stop_group`. A unit test holds it, plus the SIGKILL
+/// reap window, under 15 seconds.
 pub const DRIVER_TEARDOWN_GRACE: Duration = Duration::from_secs(12);
 
-/// Send `sig` to every process in the group led by `pgid`.
-///
-/// **Through `rustix`, never a shell-out to `/bin/kill` and never a hand-written
-/// negative-pid call** (D-08). Both alternatives are ways to get the sign
-/// convention wrong silently — `kill(pid, …)` and `kill(-pid, …)` differ by one
-/// character and by the entire blast radius — and the repository already took
-/// `rustix` as a direct dependency in plan 17-01 for exactly this call plus the
-/// `flock` in plan 17-02.
-///
-/// **A pgid of zero, or one that does not fit a `pid_t`, is a hard refusal and
-/// never a fall-through.** This is the single most dangerous mistake reachable
-/// from this function: `kill(0, sig)` signals *the caller's own process group*,
-/// which under a TUI is the user's terminal session — so a stop against a run
-/// whose record carried a zero pgid would kill the TUI, its shell, and everything
-/// else sharing that session, rather than the run. `Pid::from_raw` answers `None`
-/// for zero, and that `None` returns an error here.
-///
-/// **`pub(crate)` rather than private, because the launcher's teardown reaches
-/// it** (`launcher::run::stop_group`). Routing every group signal through here
-/// is precisely so the group-zero refusal above lives in exactly one place: a
-/// second `kill_process_group` call site elsewhere in the tree would be a second
-/// chance to get the sign convention or the zero case wrong, and the second one
-/// would have no test in front of it (D-08).
+/// Through `rustix`, so no sign slip between `kill(pid)` and `kill(-pid)`. A zero or non-`pid_t`
+/// pgid is refused: `kill(0, sig)` would hit the user's terminal session. All group signals go
+/// through here.
 pub(crate) fn signal_group(pgid: u32, sig: Signal) -> std::io::Result<()> {
     let raw = i32::try_from(pgid).map_err(|_| {
         std::io::Error::new(
@@ -81,15 +34,10 @@ pub(crate) fn signal_group(pgid: u32, sig: Signal) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// How long a SIGKILL is given to take effect, mirrored from the legacy stop
-    /// path that owned the figure (it was `KILL_REAP_BOUND` in the retired
-    /// `stop_run`). SIGKILL cannot be caught, so this is a reap window rather
-    /// than a grace. Kept as a test mirror so the escalation budget below still
-    /// has its second term.
+    /// SIGKILL cannot be caught, so this is a reap window, not a grace.
     const KILL_REAP_WINDOW: Duration = Duration::from_secs(2);
 
-    /// The point at which ROADMAP success criterion #1 verifies, verbatim from
-    /// the criterion: *"verified 15 seconds later"*.
+    /// A stop is verified this long afterwards.
     const CRITERION_VERIFICATION_POINT: Duration = Duration::from_secs(15);
 
     #[test]
@@ -112,9 +60,7 @@ mod tests {
 
     #[test]
     fn a_zero_process_group_is_refused_rather_than_signalled() {
-        // The single most dangerous mistake reachable from this module: process
-        // group 0 means the CALLER's own group, so under a TUI this would
-        // terminate the user's whole terminal session instead of the run.
+        // Process group 0 is the caller's own: under a TUI the user's whole terminal session.
         let err = signal_group(0, Signal::TERM)
             .expect_err("process group 0 must never be signalled (T-17-37)");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -126,12 +72,8 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
-    /// The positive half of `signal_group`, retargeted from the retired
-    /// `tests/driver_kill*.rs` (Phase 31, D-10 lock/kill exception): those drove
-    /// a real `drive` process and proved a stop reaches a process GROUP. Only the
-    /// refusal half survived in the unit tests above, so this pins the behaviour
-    /// the launcher's teardown relies on: a signal aimed at a leader's pgid
-    /// reaches a member of that group, not just the leader.
+    /// A signal to a leader's pgid reaches the other members too; the launcher's teardown relies on
+    /// it.
     #[test]
     fn a_signal_to_a_process_group_reaches_a_member_of_it() {
         use std::os::unix::process::{CommandExt, ExitStatusExt};

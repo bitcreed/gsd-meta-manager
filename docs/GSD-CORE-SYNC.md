@@ -318,15 +318,15 @@ project against the installed 1.26.0, and each is accepted:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:237` | `smart-entry --json` (`GSD_RUNTIME=claude`) | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; one more word exits 1 (`unexpected positional argument`) |
-| `src/state_reader/config_set.rs:120` | `config-set <key> <value>` | exit 0, `{updated, key, value}` |
-| `src/state_reader/config_set.rs:123` | `config-set <key> null` | exit 0, adds `unset` and `previousValue` |
-| `src/state_reader/config_set.rs:126` | `config-set <key> null --dry-run` | exit 0, `{dry_run, would_unset, key, value}`; an unknown key exits 1 with `Unknown config key` |
-| `src/state_reader/config_set.rs:130` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 |
-| `src/state_reader/config_set.rs:133` | `config-save-defaults <JSON patch>` (new verb) | exit 0, `{saved, created, path, skipped[]}`; a search key is listed in `skipped` |
-| `src/ui/screens/owner_actions.rs:519` (`ACK_VERB`), argv from `ack_args` | `audit-open acknowledge --category … --milestone … [--slug\|--phase\|--file\|--archived-milestone\|--ws]` | exit 0, `{acknowledged, category, phase, file, …}`; an undeclared flag, a missing directory or a shared number exits 1 |
+| `src/state_reader/queue_md.rs:151` | `smart-entry --json` (`GSD_RUNTIME=claude`) | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; one more word exits 1 (`unexpected positional argument`) |
+| `src/state_reader/config_set.rs:79` | `config-set <key> <value>` | exit 0, `{updated, key, value}` |
+| `src/state_reader/config_set.rs:82` | `config-set <key> null` | exit 0, adds `unset` and `previousValue` |
+| `src/state_reader/config_set.rs:85` | `config-set <key> null --dry-run` | exit 0, `{dry_run, would_unset, key, value}`; an unknown key exits 1 with `Unknown config key` |
+| `src/state_reader/config_set.rs:89` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 |
+| `src/state_reader/config_set.rs:92` | `config-save-defaults <JSON patch>` (new verb) | exit 0, `{saved, created, path, skipped[]}`; a search key is listed in `skipped` |
+| `src/ui/screens/owner_actions.rs:437` (`ACK_VERB`), argv from `ack_args` | `audit-open acknowledge --category … --milestone … [--slug\|--phase\|--file\|--archived-milestone\|--ws]` | exit 0, `{acknowledged, category, phase, file, …}`; an undeclared flag, a missing directory or a shared number exits 1 |
 | `tests/launcher_live_isolation.rs:126` (opt-in test, run by hand) | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.26.0"}` |
-| `tests/driver_router_conformance.rs:56`, `scripts/install-conformance-oracle.sh:109` | `query init.manager` | exit 0, JSON with `phases[]` and `recommended_actions[]` |
+| `tests/driver_router_conformance.rs:56`, `scripts/install-conformance-oracle.sh:50` | `query init.manager` | exit 0, JSON with `phases[]` and `recommended_actions[]` |
 | `tests/owner_audit_conformance.rs:44`, `tests/owner_settle_oracle.rs:515` | `query audit-uat [--raw]` | exit 0, JSON `{results[], …}` |
 | `tests/owner_open_conformance.rs:46` | `query audit-open` | exit 0, text report |
 | `tests/owner_settle_oracle.rs:336` | `query init.verify-work <phase> [--ws=<name>]` | exit 0, JSON; `phase_found: false` with `ambiguous_matches` for a shared number |

@@ -1,24 +1,7 @@
-//! Which hooks of the project git may start for a run.
-//!
-//! When a run is started, [`record`] writes down the hooks the project has: the files of the
-//! folder git takes hooks from, and the hooks its git config defines (`hook.<name>.command`,
-//! git 2.54 and later). A landing compares them once more. A hook starts only when it is
-//! proved to be the one that was recorded, and when the landed commits do not touch it.
-//! Whatever cannot be proved does not start; the landing goes on and names it.
-//!
-//! What a driver run left changed is not the project's own until the owner accepts it
-//! ([`open_in`]), so a hook among it is not recorded. While that is not known, no hook is. That
-//! holds for a run of a project around this one, too.
-//!
-//! * [`ForMerge`] is for the fast-forward of the checkout, the user's own git. While every
-//!   hook is proved that merge runs as the user would run it, except that it stashes nothing
-//!   and stays out of submodules: a git in there would use settings a run can write. Otherwise
-//!   git takes its hooks from a folder in the run dir, with one script for every hook that may
-//!   start.
-//! * [`git_for_run`] is for the launcher's own git commands that write to the project. They
-//!   start no hook of the hooks folder, and of the git config's only those that are proved.
-//!   While a driver run is or may be at work in the project, they can write only in the
-//!   project's git directories, and so can the hooks they start.
+//! Which of the project's hooks git may start for a run: only those proved to be the ones
+//! [`record`] wrote down when it started, and untouched by the landed commits.
+//! What a driver run changed and the owner has not accepted ([`open_in`]) is not taken for the
+//! project's own.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +29,7 @@ use crate::launcher::push::{self, GitRun};
 /// The hooks the project had when the run was started, in the run dir.
 pub(super) const RECORD_FILE: &str = "project-hooks.json";
 
-/// What the name of the folder starts with that git takes hooks from while only some of the
-/// project's may start.
+/// Name prefix of the hooks folder used while only some of the project's hooks may start.
 pub(super) const SCRIPTS_PREFIX: &str = "hook-scripts.";
 
 const VERSION: u32 = 1;
@@ -84,7 +66,6 @@ const HOOKS: &[&str] = &[
     "update",
 ];
 
-/// The hooks a fast-forward starts.
 const OF_A_FAST_FORWARD: &[&str] = &[
     "post-merge",
     "post-index-change",
@@ -92,8 +73,8 @@ const OF_A_FAST_FORWARD: &[&str] = &[
     "pre-auto-gc",
 ];
 
-/// The name of the folder in which husky keeps the hooks that git starts. Each of them runs
-/// the project's own hook of the same name, one folder up.
+/// husky's folder of the hooks git starts; each runs the project's hook of the same name one folder
+/// up.
 const HUSKY_FOLDER: &str = "_";
 
 const MAX_FILES: usize = 1000;
@@ -105,23 +86,18 @@ const MAX_SHOWN: usize = 300;
 
 const DIFF_BUDGET: Duration = Duration::from_secs(60);
 
-// ------------------------------------------------------------------------- what is recorded
-
 /// The hooks of a project at one moment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Hooks {
     version: u32,
-    /// The hooks folder, or why nothing is known about it.
     folder: Result<Folder, String>,
-    /// The hooks in the git config by their name, or why nothing is known about them.
     configured: Result<ConfiguredHooks, String>,
 }
 
-/// Files by their path in a folder. `None` stands for one that the planted-file check had an
-/// open finding for: it was there, and is not taken for the project's own.
+/// By path in a folder. `None`: the planted-file check has an open finding for it, so it is not
+/// taken for the project's own.
 type Files = BTreeMap<String, Option<File>>;
 
-/// Hooks by their name, or why one is not known.
 type ConfiguredHooks = BTreeMap<String, Result<Configured, String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,12 +154,8 @@ struct Command {
     places: Vec<PathBuf>,
 }
 
-/// Record the hooks `project` has in the run dir of a run that is about to start.
-///
-/// No sandbox of the run exists yet. What a driver run changed and the owner has not accepted
-/// (`driver_root` has the record of that) is not taken for the project's own. No hook is
-/// proved when that record cannot be read, when a launch could not write it, or when its
-/// folder cannot be written now.
+/// Call before any sandbox of the run exists. Unaccepted changes of a driver run are not taken for
+/// the project's own; no hook is proved when that record cannot be read, written or made writable.
 pub fn record(project: &Path, run_dir: &Path, driver_root: &Path) -> io::Result<()> {
     let project = fs::canonicalize(project)?;
     let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
@@ -204,7 +176,6 @@ pub fn record(project: &Path, run_dir: &Path, driver_root: &Path) -> io::Result<
     Ok(())
 }
 
-/// What [`record`] wrote for the run, or why that cannot be used.
 fn recorded(run_dir: &Path) -> Result<Hooks, String> {
     let text = match fs::read(run_dir.join(RECORD_FILE)) {
         Ok(text) => text,
@@ -233,7 +204,6 @@ fn recorded(run_dir: &Path) -> Result<Hooks, String> {
 }
 
 impl Hooks {
-    /// Nothing is known, because of `why`.
     fn forget(&mut self, why: &str) {
         self.folder = Err(why.to_owned());
         self.configured = Err(why.to_owned());
@@ -325,7 +295,6 @@ impl Now {
         Ok(configured)
     }
 
-    /// Take out what is `open`.
     fn leave_out(&mut self, open: &Open) {
         let is_open = |path: &Path| way_to(path).iter().any(|step| open.has(step));
         let (at, above) = (self.at.clone(), self.above().map(Path::to_path_buf));
@@ -374,24 +343,21 @@ fn hooks_folder(project: &Path) -> Result<PathBuf, String> {
     Ok(project.join(OsStr::from_bytes(path)))
 }
 
-/// The environment of the user's own merge, and of the question which hooks it starts. The
-/// commits are read as they are ([`push::COMMITS_AS_THEY_ARE`]), so the hooks of that merge see
-/// them that way too.
+/// The environment of the user's own merge and of asking which hooks it starts: commits are read as
+/// they are ([`push::COMMITS_AS_THEY_ARE`]), by its hooks too.
 pub(super) const MERGE_ENV: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
     push::COMMITS_AS_THEY_ARE[0],
     push::COMMITS_AS_THEY_ARE[1],
 ];
 
-/// The settings of every git that writes in the project, before the others. The commit-graph
-/// there may be a driver run's. Without the grafts ([`push::COMMITS_AS_THEY_ARE`]) maintenance
-/// would clean away what only a graft of the user holds; the next command he types does it.
+/// Settings of every git that writes in the project, before the others: the commit-graph there may
+/// be a driver run's. Without the user's grafts ([`push::COMMITS_AS_THEY_ARE`]) maintenance would
+/// clean away what only a graft holds.
 fn settings() -> Vec<OsString> {
     let settings = push::NO_COMMIT_GRAPH.iter().chain(push::NO_MAINTENANCE);
     settings.map(OsString::from).collect()
 }
-
-// ----------------------------------------------------------------------------- looking at files
 
 /// How much more may be read. Hooks of a project that has more are not known.
 struct Room {
@@ -458,7 +424,6 @@ fn files_in(folder: &Path, room: &Room, except: Option<&str>) -> io::Result<File
     Ok(files)
 }
 
-/// The files at `places`, `None` for a place where nothing is.
 fn files_at(places: &[PathBuf]) -> Result<BTreeMap<String, Option<File>>, String> {
     let room = Room::new();
     let mut files = BTreeMap::new();
@@ -475,7 +440,6 @@ fn files_at(places: &[PathBuf]) -> Result<BTreeMap<String, Option<File>>, String
     Ok(files)
 }
 
-/// The file at `path`, `None` when nothing has that name.
 fn file_at(path: &Path, room: &Room) -> io::Result<Option<File>> {
     let is_missing = |e: &io::Error| {
         matches!(
@@ -526,7 +490,6 @@ fn file_at(path: &Path, room: &Room) -> io::Result<Option<File>> {
     }))
 }
 
-/// The hooks whose names are in the text of `path`.
 fn hooks_named_in(path: &Path) -> Vec<&'static str> {
     let mut text = Vec::new();
     let read = open_regular(path).and_then(|file| file.take(MAX_BYTES).read_to_end(&mut text));
@@ -543,8 +506,6 @@ fn hooks_named_in(path: &Path) -> Vec<&'static str> {
 fn real(path: &Path) -> PathBuf {
     way_to(path).pop().unwrap_or_default()
 }
-
-// ------------------------------------------------------------------------- the git config
 
 /// The settings of one hook in their order. A variable without a `=` has no value.
 type Settings = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -628,8 +589,8 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// What may name a file in the shell command of a hook: the text between the characters that
-/// end a word or quote it. The target of a `>` is left out, the hook writes that itself.
+/// What may name a file in a hook's shell command: the text between characters that end a word or
+/// quote it. A `>` target is left out, the hook writes that itself.
 fn words_of(command: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -655,8 +616,8 @@ fn words_of(command: &str) -> Vec<String> {
     words
 }
 
-/// The places `words` may stand for, in `project` and in the folders of it they name. A folder
-/// counts only when its word has a `/` in it, so that `make test` does not name `test`.
+/// The places `words` may stand for. A folder counts only when its word has a `/`, so that `make
+/// test` does not name `test`.
 fn places_of(project: &Path, words: &[String]) -> Vec<PathBuf> {
     // `scripts/*.sh` stands for the files in `scripts`.
     let plain = |word: &str| -> String {
@@ -701,8 +662,6 @@ fn places_of(project: &Path, words: &[String]) -> Vec<PathBuf> {
     }
     places
 }
-
-// --------------------------------------------------------------------- what a landing changes
 
 /// The names the landed commits change, by their form in ASCII lower case: a file system may
 /// not tell the cases apart.
@@ -760,9 +719,6 @@ impl Changed {
     }
 }
 
-// ---------------------------------------------------------------------------- the comparison
-
-/// Why hooks may not start.
 struct Refused {
     /// Why none of the hooks folder may.
     all: Option<String>,
@@ -777,7 +733,6 @@ const LANDED: &str = "the landed commits change";
 const AT_START: &str = "when the run was started";
 
 impl Refused {
-    /// Compare the hooks as they are `now` with those that were `recorded`.
     fn of(now: &Now, recorded: &Result<Hooks, String>, changed: &Result<Changed, String>) -> Self {
         let config = match changed {
             Ok(changed) => now
@@ -881,7 +836,6 @@ fn refused_folder(
     None
 }
 
-/// Why the hook `hook` itself may not start.
 fn refused_hook(now: &Now, was: &Folder, changed: &Changed, hook: &str) -> Option<String> {
     let folder = now.hooks.folder.as_ref().ok()?;
     let landed = |path: &Path| {
@@ -907,7 +861,6 @@ fn refused_hook(now: &Now, was: &Folder, changed: &Changed, hook: &str) -> Optio
     landed(&now.at.join(hook))
 }
 
-/// How a file differs from the one that was recorded.
 fn difference(is: Option<&Option<File>>, was: Option<&Option<File>>) -> Option<String> {
     let is = is.and_then(Option::as_ref);
     let was = match was {
@@ -937,9 +890,7 @@ fn difference(is: Option<&Option<File>>, was: Option<&Option<File>>) -> Option<S
     Some(why)
 }
 
-/// The hooks of the git config that may not start. `config` is why none of them may.
-///
-/// One that was recorded and is not in the config any more is among them: its name can be
+/// `config` is why none may. A recorded hook that the config lacks is refused too: its name can be
 /// that of an event, whose hooks a setting switched off.
 fn refused_config(
     now: &Now,
@@ -1011,15 +962,12 @@ fn is_hook(name: &str) -> bool {
     HOOKS.contains(&name)
 }
 
-/// `path` as a message shows it.
 fn shown_path(project: &Path, path: &Path) -> String {
     path.strip_prefix(project)
         .unwrap_or(path)
         .display()
         .to_string()
 }
-
-// ------------------------------------------------------------------------------- starting git
 
 /// The arguments that switch off the hooks `names` of the git config, for git and for every
 /// git that one starts.
@@ -1028,8 +976,8 @@ fn switched_off<'a>(names: impl Iterator<Item = &'a Vec<u8>>) -> Vec<OsString> {
     for name in names {
         let key = [b"hook.", name.as_slice(), b".enabled"].concat();
         if name.contains(&b'=') {
-            // `-c` ends the key at the first `=`. This takes the value of a variable every
-            // git here has: `GIT_TERMINAL_PROMPT=0`, which is a `false`.
+            // `-c` ends the key at the first `=`, so the value comes from a variable every git here
+            // has: `GIT_TERMINAL_PROMPT=0`, a `false`.
             let arg = [b"--config-env=", key.as_slice(), b"=GIT_TERMINAL_PROMPT"].concat();
             args.push(OsString::from_vec(arg));
         } else {
@@ -1040,23 +988,18 @@ fn switched_off<'a>(names: impl Iterator<Item = &'a Vec<u8>>) -> Vec<OsString> {
     args
 }
 
-/// The user's checkout `project`, when its git data is its own ([`own_project_data`]). A one-off
-/// command asks directly before each git that writes there, and before the first one that
-/// serves something from there.
+/// Ask directly before each git that writes in the user's checkout, and before the first that
+/// serves something from there ([`own_project_data`]).
 pub(super) fn own_project(project: &Path) -> Result<OwnGitData, String> {
     let root = driver_root().ok_or("the data directory is unknown")?;
     own_project_data(&root, project)
 }
 
-/// Hardened git in `project` for the run `run_id`: [`push::git`], which starts no hook of the
-/// hooks folder. It does not run unless the project's git data is its own, which is asked
-/// directly before it. Of the hooks in the git config those start that are proved to be the
-/// ones the project had when the run was started.
-///
-/// A driver run that is at work can still change an entry after the question. While one is or
-/// may be, git can therefore write only in the git directories the answer named
-/// ([`push::git_writing_only_in`]). It runs as always where `bwrap` does not work, and where
-/// git writes elsewhere because of a link of the owner ([`OwnGitData::is_contained`]).
+/// Hardened git ([`push::git`], no hooks-folder hook) plus the git-config hooks recorded for the
+/// run; needs git data of its own.
+/// A driver run at work can still change an entry after that check, so git then writes only in the
+/// checked git directories ([`push::git_writing_only_in`]), except where `bwrap` does not work or a
+/// link of the owner leads elsewhere ([`OwnGitData::is_contained`]).
 pub(super) fn git_for_run<S: AsRef<OsStr>>(
     project: &Path,
     run_id: &str,
@@ -1077,8 +1020,6 @@ pub(super) fn status_for_run<S: AsRef<OsStr>>(
     run_git(project, run_id, args, budget, false)
 }
 
-/// The body of both. `may_confine` says whether git may be kept from writing outside the
-/// project's git directories.
 fn run_git<S: AsRef<OsStr>>(
     project: &Path,
     run_id: &str,
@@ -1130,9 +1071,8 @@ pub(super) struct ForMerge {
 }
 
 impl ForMerge {
-    /// Compare the hooks of `project` with those recorded in `run_dir`, right before the
-    /// branch goes from `tip` to `new`. An error when git cannot say which hooks its config
-    /// has: they could not be switched off.
+    /// Call right before the branch goes from `tip` to `new`. An error when git cannot list its
+    /// config's hooks: they could not be switched off.
     pub(super) fn prepare(
         project: &Path,
         run_dir: &Path,
@@ -1293,17 +1233,15 @@ fn line(name: &str, why: &str) -> String {
     )
 }
 
-/// Every reason that comes from the planted-file check has these words, also in the records
-/// of runs that are already there. [`message`] looks for them.
+/// Every reason from the planted-file check has these words, also in stored run records;
+/// [`message`] looks for them.
 const OF_THE_CHECK: &str = "the planted-file";
 
-/// How the owner accepts what the check has open.
 const HOW_TO_ACCEPT: &str = "a driver run may have left this behind; after you looked at it, \
     accept it with `gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any \
     finished driver run of the project, or of the project around it when that one left it; it \
     counts for one-off runs that are started afterwards";
 
-/// The lines a landing's message has about the hooks that did not run.
 pub(super) fn message(not_run: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = not_run
         .iter()
@@ -1331,7 +1269,6 @@ mod tests {
         world.root.path().join("ran")
     }
 
-    /// The hooks that ran.
     fn ran(world: &World) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(ran_in(world))
             .into_iter()
@@ -1378,7 +1315,6 @@ mod tests {
         testing::git(&world.project, &["config", key, value]);
     }
 
-    /// The owner commits everything in his checkout.
     fn commit_all(world: &World) {
         testing::commit(&world.project, "owner.txt", "the owner's\n");
     }
@@ -1426,7 +1362,6 @@ mod tests {
         testing::commit(work, "agent.txt", "agent\n");
     }
 
-    /// What a landing came to.
     struct Landed {
         world: World,
         said: String,

@@ -1,40 +1,7 @@
-//! `RunStore`: the one writer of a driver run's `state.json`, `LOG.md` and
-//! `DIRECTION.md` frontmatter (DCTL-01, D-03).
-//!
-//! Ported from spike 002's `RunStore` (`driverctl.py`) and the launch bookkeeping
-//! of spike 003's launcher. The decisions that shape it:
-//!
-//! * **The run lock is in the type (D-03, D-20).** [`RunStore::open`] takes the
-//!   [`RunLock`] guard by value, so a store without the lock cannot be built, and
-//!   the lock is released only when the store is dropped, after its last save.
-//!   `flock` lasts as long as the descriptor, which is why the guard is a field
-//!   and not a local.
-//! * **Validate fully, then apply (D-04).** A request is validated by
-//!   [`super::protocol`] before anything is touched. The event is then applied to
-//!   a *clone* of the state; the clone is committed only after the LOG line and
-//!   `state.json` are written. A rejection, or an I/O failure on the way, leaves
-//!   the in-memory state as it was and writes nothing further.
-//! * **Counters are not the driver's to set (D-10, D-26).** `caps.dispatches.used`
-//!   counts hook-observed driver-level dispatches the Gate allowed, never the
-//!   driver's own `dispatched` lines; gap rounds come only from
-//!   [`RunStore::observe_verification`]; `crashed` and `stalled` are written only
-//!   by [`RunStore::set_terminal`]. None of these has a request shape.
-//! * **The frontmatter is a derived view (D-19).** [`RunStore::frontmatter`] builds
-//!   a [`DriverFrontmatter`] from `state.json` and `DIRECTION.md`, and writes it
-//!   with [`DriverFrontmatter::emit`] through [`splice_frontmatter`]. There is no
-//!   second sidecar file and the model never writes the block.
-//! * **Forward compatibility (Pitfall 7).** Every field of [`RunState`] defaults and
-//!   [`RunState`] / [`ItemRecord`] carry a flattened `extra` map, so the keys the
-//!   Phase 28 launcher writes (`auth`, `cost`, `active_seconds`, ...) survive a
-//!   rewrite unchanged.
-//! * **Heartbeats are coalesced (D-11).** A heartbeat-only hook rewrites
-//!   `state.json` every time but regenerates `DIRECTION.md` at most once per
-//!   [`HEARTBEAT_REGEN_MIN_S`].
-//! * **Crash detection (D-17).** [`RunStore::begin_launch`] notices a previous
-//!   launch that never logged a driver `RUN end`.
-//!
-//! Synchronous throughout: it takes `flock` and does file I/O, so never call it
-//! from an `async fn` (see the module root).
+//! `RunStore`: the one writer of a driver run's `state.json`, `LOG.md` and `DIRECTION.md`
+//! frontmatter. A request is validated, then applied to a clone that is committed only after the
+//! files are written.
+//! Synchronous (`flock`, file I/O): never call it from an `async fn`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -63,28 +30,22 @@ use crate::state_reader::driver_frontmatter::{
 };
 use crate::text::render_for_terminal;
 
-/// The state file inside a run directory.
 pub const STATE_FILE: &str = "state.json";
 
-/// The event log inside a run directory.
 pub const LOG_FILE: &str = "LOG.md";
 
-/// A heartbeat-only event regenerates `DIRECTION.md` at most this often (D-11).
+/// Heartbeat-only events regenerate `DIRECTION.md` at most this often.
 pub const HEARTBEAT_REGEN_MIN_S: i64 = 120;
 
-/// How long the `git rev-parse` behind a `dispatched` event may take (T-27-18).
+/// Time budget of the `git rev-parse` behind a `dispatched` event.
 pub const DISPATCH_GIT_BUDGET: Duration = Duration::from_secs(2);
 
-/// The evidence recorded when a launch finds the previous one never ended.
 const CRASH_EVIDENCE: &str = "status=running and no RUN end; lock was free";
-
-// ---------------------------------------------------------------- state.json
 
 fn schema_default() -> u32 {
     1
 }
 
-/// The item the driver is working on, as last dispatched.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Current {
@@ -93,7 +54,6 @@ pub struct Current {
     pub step: Option<String>,
 }
 
-/// One item's record in `state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ItemRecord {
@@ -120,7 +80,6 @@ impl Default for ItemRecord {
     }
 }
 
-/// The `caps` block of `state.json`: the counters plus the gap-round window state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StateCaps {
@@ -131,8 +90,8 @@ pub struct StateCaps {
     pub extra: Map<String, Value>,
 }
 
-/// `state.json`: the run's durable state. See the module header for the
-/// forward-compatibility contract.
+/// The run's durable state. Every field defaults and unknown keys are carried in `extra`, so a
+/// rewrite keeps them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunState {
@@ -149,20 +108,19 @@ pub struct RunState {
     pub items: BTreeMap<String, ItemRecord>,
     pub connections: Vec<Connection>,
     pub caps: StateCaps,
-    /// Hook-observed driver-level dispatches the Gate allowed (D-10).
+    /// Driver-level dispatches a hook observed and the Gate allowed; the driver's own `dispatched`
+    /// lines do not count.
     pub hook_dispatches: u32,
     pub denied_dispatches: u32,
     pub last_event: Option<LastEvent>,
     /// Whether the driver itself logged `RUN end` in the current launch.
     pub ended_by_driver: bool,
-    /// The sorted ids that were `running` when the current launch began: each needs
-    /// its one recorded `recovered` decision before any `dispatched` is accepted
-    /// (D-17, PRMT-04). Rebuilt by every [`RunStore::begin_launch`].
+    /// Sorted ids that were `running` when this launch began: each needs one `recovered` before any
+    /// `dispatched` is accepted.
     pub awaiting_recovery: Vec<String>,
-    /// The ids a `recovered` was accepted for in the current launch (a second one
-    /// for the same id is refused). Cleared by every [`RunStore::begin_launch`].
+    /// Ids whose `recovered` was accepted in this launch; a second one is refused.
     pub recovered_this_launch: Vec<String>,
-    /// Keys this build does not know (the launcher's `auth`, `cost`, ...).
+    /// Unknown keys (the launcher's `auth`, `cost`, ...), kept across a rewrite.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -194,7 +152,7 @@ impl Default for RunState {
 }
 
 impl RunState {
-    /// A fresh run: status `starting`, no launches, empty maps (the spike's init).
+    /// A fresh run: status `starting`, no launches, empty maps.
     pub fn new(run_id: &str, project_root: &str, now: &str) -> Self {
         RunState {
             run_id: run_id.to_owned(),
@@ -206,8 +164,6 @@ impl RunState {
     }
 }
 
-// ---------------------------------------------------------------- launcher inputs
-
 /// The caps a launcher applies at a launch (`None` = no limit).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CapLimits {
@@ -216,34 +172,26 @@ pub struct CapLimits {
     pub gap_rounds: Option<u32>,
 }
 
-/// The `state.json` keys that carry the launch posture (D-30). They live in the
-/// forward-compatible `extra` map, so a build that predates them round-trips them.
+/// Launch posture keys, kept in `extra` so a build that does not know them round-trips them.
 const EXTRA_SANDBOX: &str = "sandbox";
 const EXTRA_SANDBOX_MISSING: &str = "sandbox_missing";
-/// The master-prompt version of THIS launch (Phase 29, D-03), set or removed by
-/// every [`RunStore::begin_launch`] like the posture.
+/// This launch's master-prompt version, set or removed by every [`RunStore::begin_launch`].
 const EXTRA_PROMPT_VERSION: &str = "prompt_version";
 
-/// The 28.1 posture keys (D-26, D-27), also in the forward-compatible `extra` map.
-/// The first three are the launch's own: [`RunStore::begin_launch`] clears them and
-/// [`RunStore::record_launch_posture`] sets them. None collides with
-/// [`RUN_STATE_FIELDS`].
+/// Posture keys in `extra`. The first three are per launch: [`RunStore::begin_launch`] clears them,
+/// [`RunStore::record_launch_posture`] sets them. None may collide with [`RUN_STATE_FIELDS`].
 const EXTRA_PROTECTIONS_ABSENT: &str = "protections_absent";
 const EXTRA_EGRESS_ALLOW: &str = "egress_allow";
 const EXTRA_AUTH: &str = "auth";
-/// What the launcher found in the checkout after a launch, compared with the state before the
-/// run's first one. So `begin_launch` leaves it alone, and the launcher writes it with
-/// [`RunStore::set_launcher_list`].
+/// What the launcher found in the checkout compared with its state before the first launch;
+/// run-cumulative, so `begin_launch` leaves it.
 pub const EXTRA_PLANTED: &str = "planted";
-/// The count of inference requests the run's proxy forwarded: run-cumulative, written
-/// with [`RunStore::set_launcher_key`].
+/// Inference requests the run's proxy forwarded, run-cumulative.
 pub const EXTRA_INFERENCE_REQUESTS: &str = "inference_requests";
 
-/// The `state.json` key holding the summed active wall-clock seconds (D-13).
 pub const EXTRA_ACTIVE_SECONDS: &str = "active_seconds";
 
-/// The typed [`RunState`] fields (serialized names): the launcher-key writer
-/// ([`RunStore::set_launcher_key`]) refuses every one of them.
+/// Serialized [`RunState`] field names, which [`RunStore::set_launcher_key`] refuses.
 const RUN_STATE_FIELDS: [&str; 18] = [
     "schema",
     "run_id",
@@ -265,17 +213,13 @@ const RUN_STATE_FIELDS: [&str; 18] = [
     "recovered_this_launch",
 ];
 
-/// The `state.json` key holding the last push of the run (28-08, D-24).
 pub const EXTRA_PUSH: &str = "push";
 
-/// How the status reason of a run starts that a cap stopped.
 const CAP_REASON_PREFIX: &str = "launcher-cap:";
 
-/// How the status reason of a run starts that a push refusal parked.
 pub const PUSH_REFUSED_PREFIX: &str = "push-refused:";
 
-/// The `state.json` key holding `{status, status_reason}` from before a push refusal
-/// parked the run. Written and removed by the store alone.
+/// `{status, status_reason}` from before a push refusal parked the run; only the store writes it.
 const EXTRA_BEFORE_PUSH_PARK: &str = "status_before_push_refusal";
 
 /// What the launcher's push step records about a push (`state.json` `push`).
@@ -289,19 +233,14 @@ pub struct PushRecord {
     pub sha: String,
     /// `pushed`.
     pub outcome: String,
-    /// The pull request the push step opened for this push, if any.
     pub pr: Option<String>,
     /// What the credential scans left unread, by count; `None` when they read
     /// everything.
     pub not_scanned: Option<String>,
 }
 
-/// The 28.1 posture a launch records right after [`RunStore::begin_launch`] (D-26,
-/// D-27, D-10). `None` leaves a key absent ("not recorded"); `Some(vec![])` records
-/// an explicit empty list ("lacked nothing").
-///
-/// A separate struct, not [`LaunchSpec`] fields, so the many `LaunchSpec` literals
-/// elsewhere do not change `[inferred — audit]`.
+/// The posture a launch records after [`RunStore::begin_launch`]. `None` leaves a key absent (not
+/// recorded); `Some(vec![])` records an empty list (lacked nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchPosture {
     /// The protections this launch lacks, in the fixed vocabulary order.
@@ -312,14 +251,12 @@ pub struct LaunchPosture {
     pub auth: Option<String>,
 }
 
-/// The driver process a launch starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverSpec {
     pub model: Option<String>,
     pub mode: String,
 }
 
-/// What [`RunStore::begin_launch`] records about this launch.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaunchSpec {
     /// How the launcher runs the driver (`standalone`, `bwrap`, ...); the launcher
@@ -328,18 +265,15 @@ pub struct LaunchSpec {
     pub limits: CapLimits,
     pub driver: Option<DriverSpec>,
     pub scope_unit: Option<String>,
-    /// The posture word recorded as `sandbox` (`bwrap-scope` | `degraded`, D-30);
-    /// `None` for a launch that is not the sandbox launcher's (`driverctl serve`).
+    /// `bwrap-scope` `degraded`; `None` for a launch that is not the sandbox launcher's (`driverctl
+    /// serve`).
     pub sandbox: Option<String>,
     /// What the host probes found missing, for a degraded launch.
     pub sandbox_missing: Vec<String>,
-    /// The master-prompt version this launch runs (`driver-prompt/1.0.0` or
-    /// `custom:<sha8>`, Phase 29 D-03); `None` for a launch that is not the
-    /// launcher's (`driverctl serve`).
+    /// `driver-prompt/1.0.0` or `custom:<sha8>`; `None` for a launch that is not the launcher's
+    /// (`driverctl serve`).
     pub prompt_version: Option<String>,
 }
-
-// ---------------------------------------------------------------- hooks
 
 /// What the Gate decided about a driver-level dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,23 +283,20 @@ pub enum GateDecision {
     Deny(String),
 }
 
-/// The Phase 28 hook point (D-26): decides a driver-level dispatch from the hook
-/// payload and the run state, including `caps.gap_rounds.per_phase`. The third
-/// argument is the `control` word `DIRECTION.md` reads right now (D-18), so a
-/// human `pause`/`stop` edit reaches the gate without the gate reading files.
+/// Decides a driver-level dispatch. The third argument is `DIRECTION.md`'s current `control` word,
+/// so a human `pause`/`stop` reaches the gate without it reading files.
 pub type Gate = Box<dyn FnMut(&HookPayload, &RunState, Option<&str>) -> GateDecision + Send>;
 
 /// The store's time source, replaceable for tests.
 pub type Clock = Box<dyn Fn() -> DateTime<Utc> + Send>;
 
-/// A terminal status only the launcher may record (D-06, D-17).
+/// A terminal status only the launcher may record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalStatus {
     Crashed,
     Stalled,
     Stopped,
-    /// The launcher parked the run without relaunching (D-15 quota exhausted,
-    /// D-23 token rejected).
+    /// Parked without relaunching: quota exhausted or token rejected.
     Parked,
 }
 
@@ -380,7 +311,6 @@ impl TerminalStatus {
     }
 }
 
-/// What [`RunStore::set_terminal`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalOutcome {
     Applied,
@@ -388,14 +318,13 @@ pub enum TerminalOutcome {
     KeptDriverEnd,
 }
 
-/// Why the store could not open or write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     Io {
         detail: String,
     },
-    /// `state.json` exists but does not parse. The store refuses to open rather
-    /// than overwrite what it cannot read.
+    /// `state.json` exists but does not parse: the store refuses to open rather than overwrite what
+    /// it cannot read.
     CorruptState {
         detail: String,
     },
@@ -423,9 +352,6 @@ fn io_err(context: &str) -> impl Fn(std::io::Error) -> StoreError + '_ {
     }
 }
 
-// ---------------------------------------------------------------- the store
-
-/// One LOG event, before it is formatted.
 struct LogEntry {
     item: String,
     event: &'static str,
@@ -444,9 +370,8 @@ impl LogEntry {
     }
 }
 
-/// A launcher-supplied header value made safe for one LOG header: one line, no
-/// `|`, at most 200 characters. Launcher text is trusted, so it is cleaned rather
-/// than refused.
+/// One line, no `|`, at most 200 characters. Launcher text is trusted, so it is cleaned, not
+/// refused.
 fn header_safe(value: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -462,8 +387,7 @@ fn header_safe(value: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-/// A status reason that fits one LOG header: as it is when it is valid, else cleaned
-/// with [`header_safe`], and never empty.
+/// The reason as is when valid, else cleaned with [`header_safe`]; never empty.
 fn clean_reason(reason: &str) -> String {
     log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
         let cleaned = header_safe(reason);
@@ -475,8 +399,7 @@ fn clean_reason(reason: &str) -> String {
     })
 }
 
-/// A string array out of `state.extra`, for the frontmatter projection. A value that
-/// is not an array is treated as absent; non-string items are skipped.
+/// A non-array value counts as absent; non-string items are skipped.
 fn extra_string_list(state: &RunState, key: &str) -> Option<Vec<String>> {
     state.extra.get(key).and_then(Value::as_array).map(|items| {
         items
@@ -486,7 +409,7 @@ fn extra_string_list(state: &RunState, key: &str) -> Option<Vec<String>> {
     })
 }
 
-/// The latest connected driver connection, if any (spike `driver_conn`).
+/// The latest connected driver connection.
 fn driver_connection(state: &mut RunState) -> Option<&mut Connection> {
     state
         .connections
@@ -495,9 +418,8 @@ fn driver_connection(state: &mut RunState) -> Option<&mut Connection> {
         .find(|c| c.role == "driver" && c.state == "connected")
 }
 
-/// The host's nodename from `uname(2)`, so the launcher connection record carries a
-/// host on macOS as on Linux (28 WR-05; the old `/proc` file read returned `None` on
-/// Darwin). A non-UTF-8 or empty nodename gives `None`.
+/// The nodename from `uname(2)`, not a `/proc` file, which macOS lacks. Non-UTF-8 or empty gives
+/// `None`.
 fn host_name() -> Option<String> {
     rustix::system::uname()
         .nodename()
@@ -507,7 +429,6 @@ fn host_name() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The single writer of one run's state. See the module header.
 pub struct RunStore {
     run_dir: PathBuf,
     project: PathBuf,
@@ -515,32 +436,26 @@ pub struct RunStore {
     /// Held for the store's whole life: dropping it releases the run lock.
     lock: RunLock,
     clock: Clock,
-    /// The Phase 28 dispatch gate; allows everything until one is installed.
+    /// Allows everything until one is installed.
     gate: Gate,
     last_regen: Option<DateTime<Utc>>,
     /// A heartbeat rewrote `state.json` but its regeneration was coalesced away.
     heartbeat_pending: bool,
-    /// How the last splice ended (its outcome, or the text of its error), so a
-    /// tool-health line is written once per transition and not once per event.
+    /// The last splice's outcome or error text, so a tool-health line is written once per
+    /// transition.
     last_splice: Option<Result<SpliceOutcome, String>>,
 }
 
-/// How a commit regenerates the DIRECTION.md frontmatter (D-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Regen {
-    /// Regenerate now.
     Always,
-    /// A heartbeat: regenerate only when [`HEARTBEAT_REGEN_MIN_S`] has passed
-    /// since the last regeneration (or there has been none).
+    /// Only when [`HEARTBEAT_REGEN_MIN_S`] has passed since the last regeneration, or there has
+    /// been none.
     HeartbeatOnly,
 }
 
-/// The derived frontmatter view (D-19): item counts and states in DIRECTION
-/// order, caps with `gap_rounds` from the worst phase, the dispatch audit.
-///
-/// Pure: the same state and DIRECTION always give the same block, so
-/// [`RunStore::frontmatter`] and `driver new` (which emits the never-launched
-/// block before any store exists) share one derivation (Phase 29, D-09).
+/// Item counts and states in DIRECTION order, caps with `gap_rounds` from the worst phase, the
+/// dispatch audit. Pure, so `driver new` shares it before any store exists.
 pub fn frontmatter_for(state: &RunState, direction: &DirectionInfo) -> DriverFrontmatter {
     let mut ids: Vec<String> = Vec::new();
     let source: Vec<&String> = if direction.items.is_empty() {
@@ -649,11 +564,8 @@ impl RunStore {
         Self::open_with_clock(run_dir, project, lock, Box::new(Utc::now))
     }
 
-    /// [`open`](Self::open) with an injected clock.
-    ///
-    /// Loads `state.json` when it exists; a file that does not parse is
-    /// [`StoreError::CorruptState`] and is never overwritten. So is a symlink, a
-    /// FIFO or a file over 1 MiB (27-REVIEW WR-03).
+    /// [`open`](Self::open) with an injected clock. An unparsable `state.json`, a symlink, a FIFO
+    /// or a file over 1 MiB is [`StoreError::CorruptState`] and is never overwritten.
     pub fn open_with_clock(
         run_dir: &Path,
         project: &Path,
@@ -661,11 +573,8 @@ impl RunStore {
         clock: Clock,
     ) -> Result<Self, StoreError> {
         let state_path = run_dir.join(STATE_FILE);
-        // 27-REVIEW WR-03: the guarded read. A symlink, a FIFO (refused without
-        // blocking) or a file over the cap is `InvalidData` and so `CorruptState`,
-        // left as it is. No link-count check: the read is read-only and
-        // `write_state` replaces the file by rename, which never writes through a
-        // link [inferred — cleanup 2026-10-28].
+        // Guarded read. No link-count check: the read is read-only and `write_state` renames, which
+        // never writes through a link.
         let state = match read_run_file_capped(&state_path) {
             Ok(bytes) => serde_json::from_slice::<RunState>(&bytes).map_err(|e| {
                 StoreError::CorruptState {
@@ -703,20 +612,15 @@ impl RunStore {
         })
     }
 
-    /// Install the dispatch gate (D-26). Phase 28 installs its cap gate here; it
-    /// receives the hook payload, the run state (including
-    /// `caps.gap_rounds.per_phase`) and the DIRECTION control word. The default
-    /// allows every dispatch.
+    /// Install the dispatch gate; the default allows every dispatch.
     pub fn set_gate(&mut self, gate: Gate) {
         self.gate = gate;
     }
 
-    /// The run state as the store holds it.
     pub fn state(&self) -> &RunState {
         &self.state
     }
 
-    /// The record of the run lock this store holds.
     pub fn holder(&self) -> &LockHolder {
         self.lock.holder()
     }
@@ -729,14 +633,12 @@ impl RunStore {
         self.run_dir.join(LOG_FILE)
     }
 
-    /// `DIRECTION.md`'s control word and items. An absent file (`NotFound`) is the
-    /// documented "no direction" case (a bare `driverctl serve`, a run dir `driver new`
-    /// has not filled) and has neither. Any other read error is `Err(kind)`: the
-    /// control word is then unknown, which the dispatch paths treat as a hold.
+    /// `DIRECTION.md`'s control word and items. `NotFound` means no direction (a bare `driverctl
+    /// serve`); any other read error is `Err`: the control word is unknown, which dispatch treats
+    /// as a hold.
     fn direction_read(&self) -> Result<DirectionInfo, String> {
-        // 28 WR-03: through `open_run_file` with the 1 MiB cap, so a FIFO, a symlink
-        // or an oversized file planted at the name is an `Err` (the gate then denies
-        // "unreadable"), never a blocked or unbounded read.
+        // A planted FIFO, symlink or oversized file is an `Err` (the gate then denies), never a
+        // blocked or unbounded read.
         let bytes = match read_run_file_capped(&self.run_dir.join(DIRECTION_FILE)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -749,13 +651,10 @@ impl RunStore {
         Ok(parse_direction(body))
     }
 
-    /// [`Self::direction_read`] for readers that can live without it (the
-    /// frontmatter counts): an unreadable file reads as empty.
+    /// As [`Self::direction_read`], but an unreadable file reads as empty.
     fn direction_info(&self) -> DirectionInfo {
         self.direction_read().unwrap_or_default()
     }
-
-    // -- persistence
 
     /// `state.json` via a temp file in the run dir: write, mode 0644, fsync, rename.
     fn write_state(&self, state: &RunState) -> Result<(), StoreError> {
@@ -781,15 +680,8 @@ impl RunStore {
         Ok(())
     }
 
-    /// Persist `next` as `state.json`, append `entries` to LOG.md, commit `next` as
-    /// the new state and regenerate the frontmatter.
-    ///
-    /// WR-03 order: `state.json` first, then the LOG append. The save is the step
-    /// that can fail for lack of space or an I/O error, and a failed save must not
-    /// leave an event in the LOG that the counters never saw (a driver that retries
-    /// would then log it twice). If the LOG append fails after the save, the
-    /// previous `state.json` is written back, so on any failure before the commit
-    /// the files and the in-memory state are as they were.
+    /// `state.json` is saved first, so a failed save leaves no LOG event the counters never saw; if
+    /// the LOG append then fails, the old `state.json` is written back.
     fn commit(
         &mut self,
         mut next: RunState,
@@ -839,22 +731,15 @@ impl RunStore {
         Ok(())
     }
 
-    /// Whether [`HEARTBEAT_REGEN_MIN_S`] has passed since the last regeneration
-    /// (or there has been none). `>=`, as in the spike: exactly 120 s regenerates.
+    /// `>=`: exactly 120 s regenerates.
     fn regen_due(&self) -> bool {
         let now = (self.clock)();
         self.last_regen
             .is_none_or(|last| (now - last).num_milliseconds() >= HEARTBEAT_REGEN_MIN_S * 1000)
     }
 
-    /// The trailing flush of a coalesced heartbeat (Pitfall 6 `[inferred - audit]`).
-    ///
-    /// A heartbeat that rewrote `state.json` but not `DIRECTION.md` would leave the
-    /// frontmatter's heartbeat age growing past `heartbeat_stale_after_s` while the
-    /// real heartbeat is fresh. The launcher's ticker calls this: when a heartbeat
-    /// was suppressed and [`HEARTBEAT_REGEN_MIN_S`] has passed since the last
-    /// regeneration, it regenerates once. Returns whether it regenerated, so the
-    /// "at most one regeneration per 120 s" rule still holds.
+    /// Regenerate a suppressed heartbeat once it is due, so the frontmatter does not look stale
+    /// while the real heartbeat is fresh. Returns whether it did.
     pub fn flush_heartbeat(&mut self) -> bool {
         if !self.heartbeat_pending || !self.regen_due() {
             return false;
@@ -864,9 +749,6 @@ impl RunStore {
         true
     }
 
-    // -- frontmatter
-
-    /// The derived frontmatter view (D-19): see [`frontmatter_for`].
     pub fn frontmatter(&self) -> DriverFrontmatter {
         frontmatter_for(&self.state, &self.direction_info())
     }
@@ -876,23 +758,19 @@ impl RunStore {
         self.frontmatter().emit()
     }
 
-    /// Splice the current frontmatter into `DIRECTION.md` (a run dir without one
-    /// has nothing to regenerate).
+    /// A run dir without `DIRECTION.md` has nothing to regenerate.
     fn regen(&mut self) {
         if !self.run_dir.join(DIRECTION_FILE).exists() {
             return;
         }
         let text = self.frontmatter_text();
-        // A lost race, an insane body or an error is not this request's failure: the
-        // event is already durable in LOG.md and state.json. It is surfaced as a
-        // tool-health line instead (below).
+        // A lost race or splice error does not fail the request: the event is already durable. It
+        // is logged as a tool-health line.
         let report = splice_frontmatter(&self.run_dir, &text);
         self.last_regen = Some((self.clock)());
 
-        // The next event retries after an error as after a lost race, but the log
-        // gives its text: it may be the only place that names a human save which
-        // could not be put back. Escaped, because it holds a path and must stay one
-        // line.
+        // The log gives the error text: it may be the only place naming a human save that could not
+        // be put back. Escaped to stay one line.
         let (result, lock_timed_out) = match report {
             Ok(r) => (Ok(r.outcome), r.lock_timed_out),
             Err(e) => (Err(render_for_terminal(&e.to_string()).to_string()), false),
@@ -901,8 +779,7 @@ impl RunStore {
         if lock_timed_out {
             health.push(LogEntry::run("direction-lock-timeout", Vec::new()));
         }
-        // `[inferred - audit]` once per transition into a bad outcome, so a
-        // heartbeat flood against a half-saved body cannot spam LOG.md.
+        // Once per transition, so a heartbeat flood against a half-saved body cannot spam LOG.md.
         if self.last_splice.as_ref() != Some(&result) {
             match &result {
                 Ok(SpliceOutcome::SkippedInsaneBody) => {
@@ -931,15 +808,9 @@ impl RunStore {
         }
     }
 
-    // -- launch
-
-    /// Record the start of one launch (spike 003 `launcher.run`, D-17).
-    ///
-    /// Order: a `crash-detected` line when the previous launch left the run
-    /// `running` or `starting` without a driver `RUN end`; connected connections
-    /// become `lost`; the last four non-launcher connections are kept; `launches`
-    /// goes up, the status is `running`, the caps limits are applied; the launcher
-    /// (and, when given, the driver) connection is recorded; `RUN | launch`.
+    /// Logs `crash-detected` if the last launch left the run `running`/`starting` without a driver
+    /// `RUN end`, marks connected connections `lost`, keeps the last four non-launcher ones, then
+    /// records the new launch.
     pub fn begin_launch(&mut self, spec: LaunchSpec) -> Result<(), StoreError> {
         let now = self.now_string();
         let mut next = self.state.clone();
@@ -971,9 +842,7 @@ impl RunStore {
 
         next.launches = next.launches.saturating_add(1);
         next.ended_by_driver = false;
-        // D-17: every item left `running` by an earlier launch needs exactly one
-        // recorded recovery decision before this launch may dispatch (the map is
-        // ordered, so the ids come out sorted).
+        // Each item left `running` needs one `recovered` before this launch may dispatch.
         next.awaiting_recovery = next
             .items
             .iter()
@@ -987,8 +856,7 @@ impl RunStore {
         next.caps.dispatches.limit = spec.limits.dispatches;
         next.caps.wall_clock_min.limit = spec.limits.wall_clock_min;
         next.caps.gap_rounds.limit = spec.limits.gap_rounds;
-        // D-30: the posture belongs to THIS launch. A key left by an earlier launch
-        // (a degraded one, then a standalone `driverctl serve`) must not describe it.
+        // The posture is per launch: an earlier launch's key must not describe this one.
         match &spec.sandbox {
             Some(sandbox) => {
                 next.extra.insert(
@@ -1014,8 +882,7 @@ impl RunStore {
             );
         }
 
-        // D-03: the prompt version belongs to THIS launch too; a key left by an
-        // earlier launch must not describe a `driverctl serve` that has none.
+        // The prompt version is per launch too.
         let prompt_version = spec.prompt_version.as_deref().map(header_safe);
         match &prompt_version {
             Some(version) => {
@@ -1029,10 +896,8 @@ impl RunStore {
             }
         }
 
-        // D-26/D-27: the 28.1 posture belongs to THIS launch too. `begin_launch`
-        // clears it; the launcher records it again right after (a `driverctl serve`
-        // launch records none, so it never inherits a launcher launch's posture).
-        // `planted` and `inference_requests` are run-cumulative and stay.
+        // Per launch too: cleared here, then recorded again by the launcher. `planted` and
+        // `inference_requests` are run-cumulative and stay.
         for key in [EXTRA_PROTECTIONS_ABSENT, EXTRA_EGRESS_ALLOW, EXTRA_AUTH] {
             next.extra.remove(key);
         }
@@ -1079,10 +944,7 @@ impl RunStore {
         self.commit(next, &entries, Regen::Always)
     }
 
-    // -- requests
-
-    /// Handle one parsed request. Never panics and never returns an error value:
-    /// every failure is a [`Response`].
+    /// Never panics: every failure is a [`Response`].
     pub fn handle(&mut self, request: Request) -> Response {
         match request {
             Request::Show => Response::frontmatter(self.frontmatter_text()),
@@ -1091,7 +953,6 @@ impl RunStore {
         }
     }
 
-    /// Parse and handle one request line.
     pub fn handle_json(&mut self, bytes: &[u8]) -> Response {
         match protocol::parse_request(bytes) {
             Ok(request) => self.handle(request),
@@ -1099,12 +960,8 @@ impl RunStore {
         }
     }
 
-    /// The first item a crashed launch left `running` that still needs its one
-    /// `recovered` and that `DIRECTION.md` still lists (D-17). Shared by the
-    /// `dispatched` record rule and the dispatch gate, so both refuse on the same set.
-    ///
-    /// An awaiting id the human has since removed from `DIRECTION.md` cannot be
-    /// recovered (the protocol only accepts listed items), so it no longer blocks.
+    /// The first item still needing its `recovered`. An id the human removed from `DIRECTION.md`
+    /// cannot be recovered (only listed items are accepted), so it does not block.
     fn blocking_recovery(&self, direction: &DirectionInfo) -> Option<&String> {
         self.state
             .awaiting_recovery
@@ -1112,10 +969,8 @@ impl RunStore {
             .find(|id| direction.items.is_empty() || direction.items.iter().any(|i| &i.id == *id))
     }
 
-    /// The acceptance rules that depend on more than the event itself: why `event`
-    /// is refused under a human `control: pause|stop` (D-19), until the items a
-    /// crashed launch left `running` have each been recovered once (D-17), or for
-    /// a second `recovered` of one item in a launch.
+    /// Why `event` is refused: a human `pause`/`stop`, items left unrecovered by a crash, or a
+    /// second `recovered` of one item in a launch.
     fn recovery_rejection(
         &self,
         event: &ValidatedEvent,
@@ -1123,10 +978,8 @@ impl RunStore {
     ) -> Option<String> {
         match event {
             ValidatedEvent::Dispatched { .. } => {
-                // D-19 / RESEARCH Open Question 5 [inferred - audit: taken because
-                // D-19's live assertion is `no further dispatched`]: a human
-                // `pause`/`stop` also stops the driver's own `dispatched` record.
-                // It is checked first so a paused relaunch names the control word.
+                // A human `pause`/`stop` also stops the driver's own `dispatched` record; checked
+                // first so a paused relaunch names the control word.
                 if let Some(word) = direction.control.as_deref().and_then(control_hold) {
                     return Some(format!(
                         "control={word}: dispatch nothing new; record the in-flight report, \
@@ -1149,16 +1002,12 @@ impl RunStore {
         }
     }
 
-    /// A `log` request: validate it, apply it to a clone of the state and commit both.
-    ///
-    /// An `end` in a launch that a cap has stopped is logged and changes nothing else:
-    /// the trip is on record before the scope dies, so the driver can still get an
-    /// `end` in, and taking it would show a run the launcher stopped as running or
-    /// done.
+    /// An `end` after a cap stopped the launch is only logged: applying it would show a stopped run
+    /// as running or done.
     fn handle_log(&mut self, event: &str, args: &LogArgs) -> Response {
         let read = self.direction_read();
-        // Fail closed (WR-02): with DIRECTION.md unreadable the human's pause/stop is
-        // unknown, so a new `dispatched` is refused. Every other event still records.
+        // Fail closed: with `DIRECTION.md` unreadable a pause/stop is unknown, so `dispatched` is
+        // refused.
         if event == "dispatched" {
             if let Err(kind) = &read {
                 return Response::rejected(format!(
@@ -1192,8 +1041,7 @@ impl RunStore {
         let now = self.now_string();
         let mut next = self.state.clone();
         if let ValidatedEvent::Recovered { item, .. } = &validated {
-            // The item moves out of the awaiting set into this launch's recovered
-            // set in the same committed state, so a store restart keeps it.
+            // Moved in the same committed state, so a store restart keeps it.
             next.awaiting_recovery.retain(|id| id != item);
             if !next.recovered_this_launch.contains(item) {
                 next.recovered_this_launch.push(item.clone());
@@ -1213,15 +1061,9 @@ impl RunStore {
         }
     }
 
-    /// A Claude Code hook payload (spike `op_hook`).
-    ///
-    /// A driver-level dispatch (`PreToolUse` of `Agent`/`Task` without an
-    /// `agent_id`, D-10) is put to the Gate: allowed, it counts toward
-    /// `hook_dispatches` and `caps.dispatches.used`; denied, it counts toward
-    /// `denied_dispatches`, logs `dispatch-denied` and is answered with `deny`.
-    /// `SessionStart`/`SessionEnd` maintain the driver connection. Everything else
-    /// is a heartbeat: `state.json` is rewritten, `DIRECTION.md` at most once per
-    /// [`HEARTBEAT_REGEN_MIN_S`] (D-11).
+    /// A driver-level dispatch (`PreToolUse` `Agent`/`Task` without `agent_id`) goes to the Gate
+    /// and is counted as allowed or denied. Session events maintain the driver connection; anything
+    /// else is a heartbeat.
     fn handle_hook(&mut self, payload: &HookPayload) -> Response {
         if let Err(Invalid(message)) = protocol::validate_hook(payload) {
             return Response::rejected(message);
@@ -1272,10 +1114,8 @@ impl RunStore {
                 let decision = match self.direction_read() {
                     Ok(direction) => {
                         match (self.gate)(payload, &self.state, direction.control.as_deref()) {
-                            // D-17 at the dispatch itself (WR-06): the Agent tool call is
-                            // refused while an item the last launch left running has no
-                            // `recovered` yet, not only the driver's `dispatched` record.
-                            // The gate's own denials (cap, control) come first.
+                            // Refuses the Agent call itself, not only the `dispatched` record,
+                            // while a crashed item is unrecovered. The gate's denials come first.
                             GateDecision::Allow => match self.blocking_recovery(&direction) {
                                 Some(id) => GateDecision::Deny(format!(
                                     "reconcile first: {id} was running at launch start; log \
@@ -1286,8 +1126,7 @@ impl RunStore {
                             deny => deny,
                         }
                     }
-                    // Fail closed (WR-02): an unreadable DIRECTION.md hides a pause, so
-                    // the dispatch is denied, with the reason in `dispatch-denied`.
+                    // Fail closed: an unreadable `DIRECTION.md` hides a pause.
                     Err(kind) => GateDecision::Deny(format!(
                         "DIRECTION.md is unreadable ({kind}): control unknown, dispatch nothing new"
                     )),
@@ -1321,15 +1160,8 @@ impl RunStore {
         }
     }
 
-    // -- launcher-side observation (no wire op reaches these)
-
-    /// Feed one on-disk `gaps_found` VERIFICATION.md write to the gap-round
-    /// counter (D-09, D-26).
-    ///
-    /// A new round logs `RUN | gap-observed | phase | count | file |
-    /// source=driverctl-scan`, a coalesced re-write logs `RUN | gap-coalesced`, and
-    /// an already-seen digest writes nothing. Launcher-side only: a count is never
-    /// derived from anything the driver sends.
+    /// Feed one `gaps_found` VERIFICATION.md write to the gap-round counter. Launcher-side only: a
+    /// count is never derived from anything the driver sends.
     pub fn observe_verification(
         &mut self,
         write: &VerificationWrite,
@@ -1368,27 +1200,20 @@ impl RunStore {
         Ok(kind)
     }
 
-    /// One scan of the project's VERIFICATION.md files through
-    /// [`observe_verification`](Self::observe_verification); returns how many
-    /// observations changed the counter state (new or coalesced).
+    /// Returns how many observations changed the counter (new or coalesced).
     pub fn scan_tick(&mut self) -> Result<usize, StoreError> {
         let writes = scan_verifications(&self.project);
         self.observe_verifications(&writes)
     }
 
-    /// The project root this store scans for `*-VERIFICATION.md` files.
-    ///
-    /// A caller that holds the store behind a mutex scans with
-    /// [`scan_verifications`] on this path *before* taking the lock and hands the
-    /// result to [`observe_verifications`](Self::observe_verifications), so file
-    /// I/O never runs under the single-writer lock (CR-01).
+    /// Callers behind a mutex run [`scan_verifications`] on this path before locking, so file I/O
+    /// never runs under the single-writer lock.
     pub fn project(&self) -> &Path {
         &self.project
     }
 
-    /// Feed already-scanned writes to
-    /// [`observe_verification`](Self::observe_verification); returns how many
-    /// changed the counter state (new or coalesced).
+    /// [`observe_verification`](Self::observe_verification) for already-scanned writes; returns how
+    /// many changed the counter.
     pub fn observe_verifications(
         &mut self,
         writes: &[VerificationWrite],
@@ -1402,27 +1227,16 @@ impl RunStore {
         Ok(changed)
     }
 
-    /// Record the launcher's verdict on how a launch ended (D-06, D-17).
-    ///
-    /// **Launcher-side only; there is no op, event or argument that reaches this
-    /// from the socket**, so the sandboxed driver cannot forge a `crashed` or
-    /// `stalled` classification. Phase 28 calls it at launch end after
-    /// [`counters::classify_exit`](super::counters::classify_exit) returns `Some`,
-    /// which already yields `None` for a tripped cap or a driver `RUN end`. As a
-    /// second line of defence, a driver `RUN end` on record is kept untouched
+    /// Record how a launch ended. Launcher-side only: nothing on the socket reaches it, so the
+    /// driver cannot forge `crashed` or `stalled`. A driver `RUN end` is kept
     /// ([`TerminalOutcome::KeptDriverEnd`]).
-    ///
-    /// Marks connected connections `disconnected` and logs `RUN | launch-end |
-    /// status | reason`.
     pub fn set_terminal(
         &mut self,
         status: TerminalStatus,
         reason: &str,
     ) -> Result<TerminalOutcome, StoreError> {
-        // WR-02: only a *terminal* driver end is kept. `fresh-exit` records
-        // `running` with `ended_by_driver` set; keeping that would leave a cleanly
-        // stopped `serve` at `running` with its lock released, which the reader
-        // derives as `crashed`.
+        // Only a terminal driver end is kept: `fresh-exit` leaves `running`, which with the lock
+        // released reads as `crashed`.
         if self.state.ended_by_driver && self.state.status.is_terminal() {
             return Ok(TerminalOutcome::KeptDriverEnd);
         }
@@ -1446,20 +1260,9 @@ impl RunStore {
         Ok(TerminalOutcome::Applied)
     }
 
-    /// Record that a launch ended without changing the run's status (D-16, D-05).
-    ///
-    /// The other half of [`set_terminal`](Self::set_terminal): the launcher calls
-    /// this when the driver ended the run itself (a terminal `RUN end`, whose
-    /// status stays as the driver set it) or ended only its context
-    /// (`fresh-exit`, which keeps the run `running` so the launcher can start the
-    /// next launch under the same lock). Marks connected connections
-    /// `disconnected` and logs `RUN | launch-end | rc=<rc> | status=<current>`;
-    /// `rc` is `None` when the launcher has no exit code to report.
-    ///
-    /// **Launcher-side only; no op, event or argument reaches this from the
-    /// socket.** It never touches `status`, `status_reason` or `ended_by_driver`,
-    /// so [`begin_launch`](Self::begin_launch)'s crash rule keeps reading the
-    /// driver's own end.
+    /// Record a launch end without touching status, reason or `ended_by_driver`, so
+    /// [`begin_launch`](Self::begin_launch)'s crash rule still reads the driver's own end.
+    /// Launcher-side only.
     pub fn end_launch(&mut self, rc: Option<i32>) -> Result<(), StoreError> {
         let mut next = self.state.clone();
         for c in &mut next.connections {
@@ -1477,23 +1280,9 @@ impl RunStore {
         self.commit(next, &[entry], Regen::Always)
     }
 
-    // -- launcher-side caps (Phase 28, 28-05; no wire op reaches these)
-
-    /// Record that the launcher tripped a hard cap and is killing the scope (D-14,
-    /// T-28-17): logs `RUN | cap-tripped | cap=<cap> | used=<used> | limit=<limit> |
-    /// action=kill-scope` and sets the status to `stopped` with reason
-    /// `launcher-cap:<cap>`.
-    ///
-    /// **A run the driver has already ended or paused keeps its status, reason and
-    /// `ended_by_driver`**; only the line is logged, because the cap then stops a
-    /// process that lingers, not the work. `fresh-exit` leaves the run `running`, so
-    /// a cap still stops that one.
-    ///
-    /// **Launcher-side only; no op, event or argument reaches this from the
-    /// socket**, so the driver cannot stop itself with a forged cap, and the line
-    /// is committed *before* the launcher stops the scope. `used` and `limit` are
-    /// already formatted by the caller (the wall clock's are minutes). Connections
-    /// stay as they are until the launch end is recorded.
+    /// Record a tripped hard cap: status `stopped`, reason `launcher-cap:<cap>`, unless the driver
+    /// already ended or paused the run. Launcher-side only; committed before the launcher stops the
+    /// scope.
     pub fn trip_cap(&mut self, cap: &str, used: &str, limit: &str) -> Result<(), StoreError> {
         let cap = header_safe(cap);
         let mut next = self.state.clone();
@@ -1515,14 +1304,8 @@ impl RunStore {
         self.commit(next, &[entry], Regen::Always)
     }
 
-    /// Write one launcher-owned key of `state.json`'s forward-compatible `extra`
-    /// map (`active_seconds`, `auth_relaunches`, ...).
-    ///
-    /// Launcher-side only. A name that is a typed [`RunState`] field is refused
-    /// with [`StoreError::Io`], so this cannot be used to write `status`, `caps`,
-    /// `launches` or any other state the store owns through its own methods. A key
-    /// the frontmatter shows, such as `planted` or `inference_requests`, appears there
-    /// at the next regeneration, because this write follows the heartbeat schedule.
+    /// Write one launcher-owned `extra` key. A typed [`RunState`] field name is refused, so this
+    /// cannot write `status`, `caps` or `launches`. Launcher-side only.
     pub fn set_launcher_key(&mut self, key: &'static str, value: Value) -> Result<(), StoreError> {
         if RUN_STATE_FIELDS.contains(&key) {
             return Err(StoreError::Io {
@@ -1534,11 +1317,7 @@ impl RunStore {
         self.commit(next, &[], Regen::HeartbeatOnly)
     }
 
-    /// Write one launcher-owned LIST key of `state.json`'s `extra` map (`planted`,
-    /// ...): every item is made header-safe (one line, no `|`, at most 200
-    /// characters), then the array is stored through [`set_launcher_key`]
-    /// (Self::set_launcher_key), which refuses every typed [`RunState`] field.
-    ///
+    /// [`set_launcher_key`](Self::set_launcher_key) for a list, each item made header-safe.
     /// Launcher-side only.
     pub fn set_launcher_list(
         &mut self,
@@ -1552,12 +1331,8 @@ impl RunStore {
         self.set_launcher_key(key, Value::Array(list))
     }
 
-    /// Record this launch's 28.1 posture (`protections_absent`, `egress_allow`,
-    /// `auth`) right after [`begin_launch`](Self::begin_launch) cleared the last
-    /// launch's. `None` leaves a key absent; `Some(vec![])` stores an empty array.
-    /// The frontmatter is regenerated now, so the posture is visible at once.
-    ///
-    /// Launcher-side only.
+    /// Record this launch's posture and regenerate the frontmatter at once. `None` leaves a key
+    /// absent; `Some(vec![])` stores an empty array. Launcher-side only.
     pub fn record_launch_posture(&mut self, posture: &LaunchPosture) -> Result<(), StoreError> {
         let list = |items: &Vec<String>| {
             Value::Array(
@@ -1594,12 +1369,8 @@ impl RunStore {
         self.commit(next, &[], Regen::Always)
     }
 
-    /// Log one launcher-side `RUN | <event> | k=v ...` line that changes no state
-    /// (`auth-relaunch`, ...). `event` is a static name, so nothing the driver sends
-    /// can name an event; each value is made header-safe (one line, no `|`, at most
-    /// 200 characters) and a `None` value is omitted.
-    ///
-    /// Launcher-side only; no op, event or argument reaches this from the socket.
+    /// Log a `RUN <event> k=v ...` line that changes no state. `event` is static, so the driver
+    /// cannot name one; values are made header-safe. Launcher-side only.
     pub fn log_launcher_event(
         &mut self,
         event: &'static str,
@@ -1618,12 +1389,8 @@ impl RunStore {
         self.commit(self.state.clone(), &[entry], Regen::Always)
     }
 
-    /// Persist the run's summed active wall-clock seconds (D-13): `extra.active_seconds`
-    /// is the exact value, `caps.wall_clock_min.used` its display form in minutes,
-    /// `(secs / 60 * 10).round() / 10` (half away from zero). Cap comparisons use
-    /// the unrounded seconds, never the displayed minutes.
-    ///
-    /// Launcher-side only. A non-finite or negative value is clamped to `0`.
+    /// `extra.active_seconds` is exact; `caps.wall_clock_min.used` is its display form in minutes.
+    /// Caps compare the unrounded seconds. Non-finite or negative is clamped to `0`.
     pub fn record_active_seconds(&mut self, secs: f64) -> Result<(), StoreError> {
         let secs = if secs.is_finite() && secs > 0.0 {
             secs
@@ -1637,13 +1404,8 @@ impl RunStore {
         self.commit(next, &[], Regen::HeartbeatOnly)
     }
 
-    /// Record a push (28-08, D-24): `state.json` `push = {at, dest, sha, outcome[, pr]
-    /// [, not_scanned]}` replaces any earlier record, and `RUN | push | dest=<dest> |
-    /// sha=<short> | outcome=<outcome>[ | not_scanned=<counts>]` is logged. A run that
-    /// an earlier push refusal parked gets its status back
-    /// ([`lift_push_park`](Self::lift_push_park)).
-    ///
-    /// Launcher-side only; no op, event or argument reaches this from the socket.
+    /// Record a push, replacing any earlier record, and give a push-parked run its status back
+    /// ([`lift_push_park`](Self::lift_push_park)). Launcher-side only.
     pub fn record_push(&mut self, record: &PushRecord) -> Result<(), StoreError> {
         let mut next = self.state.clone();
         next.extra.insert(EXTRA_PUSH.to_owned(), push_value(record));
@@ -1664,10 +1426,7 @@ impl RunStore {
         self.commit(next, &[entry], Regen::Always)
     }
 
-    /// Record the pull request opened for the last push (28-08, D-26): `push.pr` is
-    /// set on the existing `push` record and `RUN | pr | url=<url>` is logged.
-    /// A run with no `push` record gets nothing written (there is no push to hang
-    /// it on). Launcher-side only.
+    /// Set `push.pr` and log it; without a `push` record nothing is written. Launcher-side only.
     pub fn record_pr(&mut self, url: &str) -> Result<(), StoreError> {
         let mut next = self.state.clone();
         let Some(Value::Object(push)) = next.extra.get_mut(EXTRA_PUSH) else {
@@ -1678,18 +1437,9 @@ impl RunStore {
         self.commit(next, &[entry], Regen::Always)
     }
 
-    /// Park the run because the push step refused to send its work (28-08, D-25):
-    /// the status becomes `parked` with `reason`, **even when the driver had ended
-    /// the run itself** (`done`, say). That is the one difference from
-    /// [`set_terminal`](Self::set_terminal), which keeps a driver `RUN end`: a run
-    /// whose work was held back must not keep reading as plainly finished.
-    ///
-    /// The status and reason from before are kept for
-    /// [`lift_push_park`](Self::lift_push_park); of several refusals in a row, those
-    /// from before the first.
-    ///
-    /// Writes no LOG line (the caller logs the refusal with its own fields).
-    /// Launcher-side only.
+    /// Park the run because the push step refused its work, even over a driver `RUN end`, so
+    /// held-back work does not read as finished. The status from before the first refusal is kept
+    /// for [`lift_push_park`](Self::lift_push_park). Writes no LOG line.
     pub fn park_after_push(&mut self, reason: &str) -> Result<(), StoreError> {
         let reason = clean_reason(reason);
         let mut next = self.state.clone();
@@ -1704,9 +1454,8 @@ impl RunStore {
         self.commit(next, &[], Regen::Always)
     }
 
-    /// Give a run that a push refusal parked the status and reason it had before, once
-    /// the push step got past its checks. Writes nothing for any other run, nor for one
-    /// parked by a version that did not keep the earlier status. Launcher-side only.
+    /// Restore the status from before a push park; writes nothing for any other run or when none
+    /// was kept. Launcher-side only.
     pub fn lift_push_park(&mut self) -> Result<(), StoreError> {
         let mut next = self.state.clone();
         if !restore_before_push_park(&mut next) {
@@ -1715,9 +1464,7 @@ impl RunStore {
         self.commit(next, &[], Regen::Always)
     }
 
-    /// `git rev-parse --short HEAD` in the project, or `None` (not a repo, a
-    /// failure, or output that is not a hex hash). The value reaches a LOG header,
-    /// so it is held to hex digits (T-27-15, T-27-18).
+    /// `None` on failure or non-hex output: the value reaches a LOG header.
     fn git_base(&self) -> Option<String> {
         let raw = crate::state_reader::git_ops::git_read_raw_within(
             &self.project,
@@ -1730,8 +1477,8 @@ impl RunStore {
     }
 }
 
-/// Whether a cap stopped the current launch. The driver cannot fake the prefix (its
-/// own reasons are stored as `driver:<reason>`), and `begin_launch` clears the reason.
+/// The driver cannot fake the prefix (its reasons are stored as `driver:<reason>`), and
+/// `begin_launch` clears the reason.
 fn stopped_by_cap(state: &RunState) -> bool {
     state.status == RunStatus::Stopped
         && state
@@ -1740,7 +1487,6 @@ fn stopped_by_cap(state: &RunState) -> bool {
             .is_some_and(|reason| reason.starts_with(CAP_REASON_PREFIX))
 }
 
-/// Whether a push refusal parked the run.
 fn parked_by_push(state: &RunState) -> bool {
     state.status == RunStatus::Parked
         && state
@@ -1749,8 +1495,8 @@ fn parked_by_push(state: &RunState) -> bool {
             .is_some_and(|reason| reason.starts_with(PUSH_REFUSED_PREFIX))
 }
 
-/// Undo [`RunStore::park_after_push`] on `next`. `false` when there is nothing to undo.
-/// Only a finished run is ever pushed, so any other earlier status is not believed.
+/// `false` when there is nothing to undo. Only a finished run is pushed, so any other earlier
+/// status is not believed.
 fn restore_before_push_park(next: &mut RunState) -> bool {
     if !parked_by_push(next) {
         return false;
@@ -1772,7 +1518,6 @@ fn restore_before_push_park(next: &mut RunState) -> bool {
     true
 }
 
-/// A [`PushRecord`] as the `push` object of `state.json`.
 fn push_value(record: &PushRecord) -> Value {
     let mut object = Map::new();
     object.insert("at".to_owned(), json!(record.at));
@@ -1962,8 +1707,7 @@ mod tests {
         RunStore::open(&run_dir, dir, lock).unwrap()
     }
 
-    /// A run dir under `dir` with the run lock taken, ready for a planted
-    /// `state.json` (27-REVIEW WR-03).
+    /// A run dir with the run lock taken, ready for a planted `state.json`.
     fn run_dir_and_lock(dir: &Path) -> (PathBuf, RunLock) {
         let run_dir = dir.join(".planning/meta-manager/drivers/r28");
         fs::create_dir_all(&run_dir).unwrap();
@@ -2028,7 +1772,7 @@ mod tests {
         for before in [None, Some(json!({"status": "polishing"})), Some(json!(1))] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = finished(dir.path());
-            // As an older version left it, then with a word this build does not know.
+            // No kept status, then a word this build does not know.
             store.state.status = RunStatus::Parked;
             store.state.status_reason = Some("push-refused:secret_detected".to_owned());
             if let Some(before) = &before {

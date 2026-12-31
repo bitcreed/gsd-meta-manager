@@ -1,27 +1,7 @@
-//! Settle (`x`): record an outcome for TEST and BLOCKED checks by launching
-//! `/gsd-verify-work` with a plain-language instruction (39, D-07).
-//!
-//! **The command is typed.** It is a [`RunCommand`] whose phase and workstream are
-//! re-validated with `is_command_token` / `is_workstream_name` (37 D-11, CWE-88),
-//! and it travels with the instruction as ONE argv element (see
-//! `detail::settle_mux_argv`). Only `RunCommand`'s `Display` spells the slash
-//! command.
-//!
-//! **The instruction is built only from typed values passed through [`clean`]**,
-//! so the text the popup draws equals the argv text (`shown(prompt) == prompt`)
-//! and nothing in a check name or the owner's reason can break verify-work's
-//! argument parse or smuggle a second `--ws`. gsd-core 1.25.0 (#6684) reads only
-//! the first token as the phase argument, so the instruction after it is ignored
-//! by the parse (and announced by a notice, see [`PARSE_NOTICE_SENTENCE`]); the
-//! quote rule stays for installs that still run the older `sed | xargs` parse.
-//!
-//! **Settle always starts a new session** through the multiplexer, even when the
-//! project already runs Claude (owner decision, quick 261125-khh, reversing 39
-//! D-11 for settle only; `v` keeps 37 D-12). It never focuses a session and never
-//! touches the clipboard, so nothing disturbs the context of a live session.
-//!
-//! **This module and `settle_popup.rs` write no file** (D-13a). gsd-core records
-//! the outcome (and, for a move, the todo) when the launched command runs.
+//! Settle (`x`): record an outcome for TEST and BLOCKED checks by launching `/gsd-verify-work` with
+//! an instruction, as ONE argv element of re-validated (CWE-88) and [`clean`]ed values.
+//! Always a new session, so a live session's context is not disturbed. This module and
+//! `settle_popup.rs` write no file: gsd-core records the outcome.
 
 use crate::background::Job;
 use crate::loader::LoadPhase;
@@ -41,55 +21,34 @@ use super::owner_block::{self, GroupKey};
 use super::settle_pending;
 use super::settle_popup::SettleChooserScreen;
 
-/// The prefix of the reason gsd-core treats as a non-blocking deferral (RESEARCH
-/// Pitfall 1): the only `result: skipped` that neither gsd-core nor the reader
-/// counts as an open check.
+/// gsd-core's non-blocking deferral: the only `result: skipped` neither gsd-core nor the reader
+/// counts as open.
 pub const DEFERRED_PREFIX: &str = "Deferred follow-up:";
-/// The most characters of the owner's reason (D-02).
 pub const REASON_MAX_CHARS: usize = 200;
-/// What opens the owner's note in the instruction (quick 261125-khh, D-06): three
-/// typographic left double quotes. Typographic, never ASCII, because verify-work
-/// parses its arguments with `sed | xargs`, which breaks on an ASCII quote. The
-/// note can never contain it (see [`owner_note`]), so it cannot end early.
+/// Typographic, never ASCII: verify-work parses its arguments with `sed|xargs`, which breaks on an
+/// ASCII quote. The note can never contain it ([`owner_note`]).
 pub const NOTE_OPEN: &str = "\u{201c}\u{201c}\u{201c}";
-/// What closes the owner's note: three typographic right double quotes (D-06).
 pub const NOTE_CLOSE: &str = "\u{201d}\u{201d}\u{201d}";
-/// Said right after the recorded reason when there is a note (D-07), so the
-/// agent copies the owner's words verbatim and keeps the delimiters.
+/// So the agent copies the owner's words verbatim and keeps the delimiters.
 const VERBATIM_SENTENCE: &str = " Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim.";
-/// What every settle instruction ends with (quick 261127-0ko): gsd-core's
-/// verify-work `complete_session` step goes on, on zero issues, to the
-/// `verify:post` step hooks, a verification report regeneration through
-/// execute-phase's verify-phase-goal step and `transition.md`. A settle records
-/// the outcome only; closing the phase stays a separate owner action. A function,
-/// not a const, because the sentence names the settled (source) phase `n`, also
-/// for a Move.
+/// On zero issues verify-work goes on to hooks, a verification report and `transition.md`. A settle
+/// only records; closing the phase stays with the owner. `n` is the settled phase, also for a Move.
 fn stop_clause(n: &str) -> String {
     format!(
         " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete.{PARSE_NOTICE_SENTENCE}"
     )
 }
-/// What follows the stop clause (quick 261212-fpz, gsd-core #6684, I-fpz-3):
-/// since v1.25.0 verify-work reads only the first token as the phase argument
-/// and prints `Extra text after the phase argument was ignored.` for the rest,
-/// which is always the instruction here. The notice concerns only how the phase
-/// was read; without this sentence the launched agent could read it as
-/// cancelling the instruction. A fixed authored constant: no interpolation, no
-/// ASCII quote or apostrophe (the older `xargs` parse still breaks on one). Kept
-/// short on purpose: the full argv view of the longest Move must still fit the
-/// 25 body rows of an 80x30 terminal (a longer sentence cost the
-/// `/gsd-secure-phase or /gsd-ui-review` examples of the stop clause their place).
+/// gsd-core 1.25.0 and later (#6684) print `Extra text after the phase argument was ignored.` for
+/// the instruction; this keeps the agent from reading that as cancelling it. No interpolation,
+/// ASCII quote or apostrophe (the older `xargs` parse). Short, so the longest Move fits an 80x30
+/// terminal.
 pub const PARSE_NOTICE_SENTENCE: &str =
     " The extra text notice concerns only the phase argument; this still applies.";
-/// The most characters of a check name or file name in the instruction (D-08).
 pub const NAME_MAX_CHARS: usize = 80;
 
-/// What the owner decides about the checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The owner will not do these checks.
     WontDo,
-    /// The owner defers these checks for good.
     DeferPermanently,
     /// The owner moves these checks to another phase; GSD files a todo for it.
     Move,
@@ -115,34 +74,28 @@ impl Outcome {
     }
 }
 
-/// Whether the settle covers one check or every check of the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettleScope {
     /// One check, by its `OwnerItem::id`.
     Check(String),
-    /// Every check behind the row.
     Phase,
 }
 
-/// One check as the instruction names it. Every text field already went through
-/// [`clean`].
+/// Every text field went through [`clean`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRef {
-    /// The basename of the check's file.
     pub file: String,
     /// `test` for a UAT file, `item` for every other kind.
     pub noun: &'static str,
     /// The check's own number, else its 1-based position in its group.
     pub number: String,
-    /// The check's name.
     pub name: String,
 }
 
-/// What a settle is about, fully resolved and validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleTarget {
     pub alias: String,
-    /// The row's identity, so Yes can find it again.
+    /// So Yes can find the row again.
     pub key: GroupKey,
     pub command: RunCommand,
     pub scope: SettleScope,
@@ -150,7 +103,6 @@ pub struct SettleTarget {
 }
 
 impl SettleTarget {
-    /// The phase token of the command.
     pub fn phase(&self) -> &str {
         self.command.phase.as_deref().unwrap_or_default()
     }
@@ -164,22 +116,19 @@ impl SettleTarget {
     }
 }
 
-/// The phase a Move goes to (D-01, D-06). Its name already went through [`clean`].
+/// Its name went through [`clean`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveTarget {
-    /// The phase token, as gsd-core accepts it on a command line: the roadmap's
-    /// spelling of a numeric phase, a custom id, a bracket token (`05` in the active
-    /// milestone, `GSD.01-05` elsewhere; a typed unknown phase: as typed). Always
-    /// passes `is_phase_argument`.
+    /// As gsd-core accepts it on a command line (`05` in the active milestone, `GSD.01-05`
+    /// elsewhere; an unknown typed phase as typed). Always passes `is_phase_argument`.
     pub number: String,
     /// The roadmap name, or the backlog slug as words.
     pub name: Option<String>,
-    /// Whether the roadmap or the backlog lists the phase (D-06: an unknown one is
-    /// accepted and warned about in the popup).
+    /// In the roadmap or backlog; an unknown phase is accepted and warned about in the popup.
     pub known: bool,
 }
 
-/// The owner's choice. The reason is already cleaned.
+/// The reason is already cleaned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleChoice {
     pub outcome: Outcome,
@@ -188,14 +137,12 @@ pub struct SettleChoice {
     pub move_to: Option<MoveTarget>,
 }
 
-/// A resolved target with the project facts a launch needs.
 #[derive(Debug, Clone)]
 pub(crate) struct SettleDraft {
     pub target: SettleTarget,
     /// The project path: the child's cwd, never part of the argv.
     pub cwd: PathBuf,
-    /// A live session whose working directory IS the project path (T-37-06). Used
-    /// only for the popup's note that the new session starts beside the live one.
+    /// A live session in exactly the project path; only for the popup's note.
     pub live_session: Option<ClaudeSession>,
 }
 
@@ -213,13 +160,9 @@ impl SettlePlan {
     }
 }
 
-/// `text` made safe to put in the prompt and in the popup: no control or invisible
-/// formatting character, whitespace runs become one space, ASCII `'` and `"`
-/// become typographic quotes and `\` becomes `/` (verify-work parses its arguments
-/// with `sed | xargs`, which breaks on all three; RESEARCH Pitfall 2), runs of `-`
-/// collapse to one (so free text never spells `--ws`, Pitfall 3), and a text longer
-/// than `cap` characters is cut to `cap` characters plus `\u{2026}` (Pitfall 9).
-/// Every cap counts characters, never bytes.
+/// Safe for prompt and popup: no control or invisible characters; `'`, `"` and `\` are replaced
+/// (verify-work's `sed|xargs` breaks on them); `-` runs collapse so free text never spells `--ws`;
+/// cut to `cap` characters (not bytes) plus `\u{2026}`.
 pub fn clean(text: &str, cap: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last: Option<char> = None;
@@ -255,7 +198,6 @@ pub fn clean(text: &str, cap: usize) -> String {
     }
 }
 
-/// One check of `group`, named for the instruction.
 fn check_ref(group: &OwnerGroup, item: &OwnerItem, position: usize) -> CheckRef {
     let basename = group.file.rsplit('/').next().unwrap_or(&group.file);
     let number = item
@@ -276,27 +218,21 @@ fn check_ref(group: &OwnerGroup, item: &OwnerItem, position: usize) -> CheckRef 
     }
 }
 
-/// The status line `x` prints on a row whose source file is unreadable.
 pub(crate) const UNREADABLE_REFUSAL: &str = "Cannot settle: the source file is unreadable";
 
-/// The status line `x` prints on a row of an acknowledged file: the marker hides it, it does
-/// not resolve it.
+/// The marker hides an acknowledged file, it does not resolve it.
 pub(crate) const ACKNOWLEDGED_REFUSAL: &str =
     "Cannot settle an acknowledged file: it is hidden until it changes";
 
-/// Why one group's checks cannot be settled: the text `x` prints, and whether the
-/// refusal is permanent for the group's kind (`Never`: the row model hides `x`) or
-/// a state of this one file (`Unreadable`: the model shows `x` dim, with the text).
+/// `Never`: the row model hides `x`; `Unreadable` (a state of this one file): it shows `x` dim with
+/// the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SettleRefusal {
     pub(crate) message: &'static str,
     pub(crate) unreadable: bool,
 }
 
-/// The lane and scope rule of [`settle_target_for`] for one group, pure: FIX,
-/// DECIDE and deferred lanes, archived and acknowledged files, then an unreadable
-/// file, in that order. The one copy, shared by the target builder and the row
-/// action model, so a hint and the key cannot disagree.
+/// Shared by the target builder and the row action model, so a hint and the key cannot disagree.
 pub(crate) fn settle_group_refusal(group: &OwnerGroup) -> Result<(), SettleRefusal> {
     let never = |message: &'static str| {
         Err(SettleRefusal {
@@ -343,9 +279,7 @@ pub(crate) fn groups_behind(
     }
 }
 
-/// Resolve the row `key` (and, for one check, `item`) of `alias` into a
-/// [`SettleTarget`], or the status line that says why nothing starts. Pure over
-/// its arguments, so the refusal table is testable without a screen.
+/// `Err` is the status line. Pure, so the refusal table is testable without a screen.
 pub fn settle_target_for(
     alias: &str,
     state: &ProjectState,
@@ -359,7 +293,7 @@ pub fn settle_target_for(
     let first = groups
         .first()
         .ok_or_else(|| "Row is no longer listed; nothing started".to_owned())?;
-    // D-03: only TEST and BLOCKED checks of the current milestone can be settled.
+    // Only TEST and BLOCKED checks of the current milestone can be settled.
     for group in &groups {
         settle_group_refusal(group).map_err(|refusal| refusal.message.to_owned())?;
     }
@@ -371,9 +305,7 @@ pub fn settle_target_for(
         }
         other => other.map(str::to_owned),
     };
-    // The phase is spelled the way gsd-core accepts it (40 D-12, D-13): a numeric
-    // token as the roadmap writes it, a custom id or a bracket token through the
-    // scope's identity. A phase with no safe spelling is refused, never quoted.
+    // Spelled as gsd-core accepts it; a phase with no safe spelling is refused, never quoted.
     let Some(token) = command_token(state, workstream.as_deref(), &first.phase)
         .filter(|token| is_phase_argument(token))
     else {
@@ -382,8 +314,7 @@ pub fn settle_target_for(
             "Refused: {token} is not a safe phase token; nothing started"
         ));
     };
-    // T-37-18 analog: a root-scoped command while the pointer names a workstream
-    // would record into that workstream.
+    // A root-scoped command while the pointer names a workstream would record into that workstream.
     if workstream.is_none() && active_workstream_set {
         return Err(format!(
             "Cannot settle phase {token}: {alias} has an active workstream set; run it in the project"
@@ -428,9 +359,8 @@ pub fn settle_target_for(
     })
 }
 
-/// The check numbers of one file as a list, in their order, with every run of three or
-/// more consecutive ones as a range: `1-3, 5, 7a, 8-10`. Only a number written the way it
-/// counts can be in a range: `07` and `7a` stay as the file has them.
+/// Runs of three or more become ranges (`1-3, 5, 7a, 8-10`), only for numbers written the way they
+/// count: `07` and `7a` stay as the file has them.
 fn number_list(numbers: &[&str]) -> String {
     let counted = |text: &str| -> Option<u64> {
         let number: u64 = text.parse().ok()?;
@@ -455,10 +385,8 @@ fn number_list(numbers: &[&str]) -> String {
     parts.join(", ")
 }
 
-/// How the instruction names the checks (`R`): one check as `test 2 (\u{201c}name\u{201d})
-/// in FILE`, a phase as its files in row order, each with its numbers. Every number is
-/// named, however many there are: the file can hold open checks of other lanes, which a
-/// count or `all open tests` would cover too.
+/// Every check number is named: a count or `all open tests` would also cover the file's checks of
+/// other lanes.
 pub fn target_text(target: &SettleTarget) -> String {
     if let (SettleScope::Check(_), Some(check)) = (&target.scope, target.checks.first()) {
         let name = if check.name.is_empty() {
@@ -487,12 +415,8 @@ pub fn target_text(target: &SettleTarget) -> String {
         .join(" and ")
 }
 
-/// The owner's already-[`clean`]ed reason as the note between [`NOTE_OPEN`] and
-/// [`NOTE_CLOSE`] (D-06): every `\u{201c}` becomes `\u{2018}` and every `\u{201d}`
-/// becomes `\u{2019}`, nothing else, so the character count (and the cap) is
-/// unchanged. `clean` already turned ASCII double quotes into `\u{201d}`, so after
-/// this the note holds no double quote of any kind and can never close its
-/// delimiter early (T-khh-02).
+/// Replaces `\u{201c}` and `\u{201d}` with single quotes (`clean` already turned ASCII double
+/// quotes into `\u{201d}`), so the note can never close its delimiter early.
 pub fn owner_note(reason: &str) -> String {
     reason
         .chars()
@@ -504,8 +428,7 @@ pub fn owner_note(reason: &str) -> String {
         .collect()
 }
 
-/// The note as the instruction quotes it: [`NOTE_OPEN`], [`owner_note`] and
-/// [`NOTE_CLOSE`]. Empty for an empty reason.
+/// Empty for an empty reason.
 pub fn delimited_note(reason: &str) -> String {
     if reason.is_empty() {
         return String::new();
@@ -513,12 +436,8 @@ pub fn delimited_note(reason: &str) -> String {
     format!("{NOTE_OPEN}{}{NOTE_CLOSE}", owner_note(reason))
 }
 
-/// The exact reason the instruction asks GSD to record (D-07):
-/// `Deferred follow-up: <outcome words>`, then, only with a reason,
-/// ` Owner\u{2019}s note: ` and the [`delimited_note`]. It starts with
-/// [`DEFERRED_PREFIX`] because that prefix is what makes gsd-core count a
-/// `result: skipped` as non-blocking. No period is appended inside the note:
-/// verbatim means verbatim.
+/// Starts with [`DEFERRED_PREFIX`], which makes gsd-core count a `result: skipped` as non-blocking.
+/// No period is added inside the note: verbatim.
 pub fn recorded_reason(choice: &SettleChoice) -> String {
     let outcome = match (&choice.outcome, &choice.move_to) {
         (Outcome::WontDo, _) => "will not do.".to_owned(),
@@ -534,7 +453,6 @@ pub fn recorded_reason(choice: &SettleChoice) -> String {
     format!("{DEFERRED_PREFIX} {outcome}{note}")
 }
 
-/// [`recorded_reason`] and, with a reason, the sentence asking for it verbatim.
 fn recorded_clause(choice: &SettleChoice) -> String {
     let verbatim = if choice.reason.is_empty() {
         ""
@@ -544,7 +462,6 @@ fn recorded_clause(choice: &SettleChoice) -> String {
     format!("{}{verbatim}", recorded_reason(choice))
 }
 
-/// The plain-language instruction after the slash command (D-08).
 pub fn instruction(target: &SettleTarget, choice: &SettleChoice) -> String {
     let r = target_text(target);
     let n = target.phase();
@@ -564,10 +481,9 @@ pub fn instruction(target: &SettleTarget, choice: &SettleChoice) -> String {
     )
 }
 
-/// The Move template (D-07, D-08, D-09; RESEARCH Pitfalls 5 and 12): the deferral
-/// record gsd-core counts as non-blocking, then ONE todo requested the way
-/// `/gsd-capture` files it, titled with phase M's number and roadmap name so
-/// gsd-core's keyword match finds it when M runs. The app runs no todo command.
+/// The deferral gsd-core counts as non-blocking, then one todo as `/gsd-capture` files it, titled
+/// with phase M's number and name so gsd-core's keyword match finds it. The app runs no todo
+/// command.
 fn move_instruction(
     target: &SettleTarget,
     choice: &SettleChoice,
@@ -599,8 +515,6 @@ fn move_instruction(
     )
 }
 
-/// The whole argument of the new session: the typed slash command, a space and the
-/// instruction.
 pub fn prompt(target: &SettleTarget, choice: &SettleChoice) -> String {
     format!("{} {}", target.command, instruction(target, choice))
 }
@@ -614,8 +528,6 @@ fn at_yes(message: String) -> String {
     }
 }
 
-/// What every settle draft reads: the project's path, its state and its Owner
-/// digest, or the status line that says which one is missing.
 fn settle_inputs<'a>(
     ctx: &'a AppContext,
     alias: &str,
@@ -638,12 +550,8 @@ fn settle_inputs<'a>(
     Ok((project.path.as_path(), state, digest))
 }
 
-/// Why `x` would refuse the row `key` (and, for one check, `item`) of `alias`,
-/// from the digest and state alone: the pure part of [`resolve_draft`], the same
-/// lookups and the same [`settle_target_for`] with the one file read (the
-/// `active-workstream` pointer) left out. `None` when only that read or the Yes
-/// recheck could still refuse. The row action model calls it from a render pass
-/// (OWN-12), so the footer and the menu cannot list a key this refuses.
+/// The pure part of [`resolve_draft`] (no pointer file read): the row action model calls it while
+/// rendering, so a hint never lists a key this refuses.
 pub(crate) fn settle_refusal(
     ctx: &AppContext,
     alias: &str,
@@ -666,11 +574,7 @@ pub(crate) fn settle_refusal(
     .err()
 }
 
-/// The draft for the row `key` of `alias` under the current registry, state,
-/// digest, pointer file and session list.
-///
-/// Everything but the pointer file is read here. The answer reads that file, so it runs
-/// in the background.
+/// The answer reads the pointer file, so it runs in the background.
 pub(crate) fn resolve_draft(
     ctx: &AppContext,
     alias: &str,
@@ -689,7 +593,6 @@ pub(crate) fn resolve_draft(
     }
 }
 
-/// [`resolve_draft`] for one state of the pointer file. Pure.
 fn draft_with_pointer(
     ctx: &AppContext,
     alias: &str,
@@ -707,8 +610,7 @@ fn draft_with_pointer(
         ctx.config.preferences.owner_fold_days(),
         active_workstream_set,
     )?;
-    // Exact path equality (T-37-06): a sibling directory that merely shares the
-    // project path as a string prefix is a different project.
+    // Exact path equality: a sibling sharing the path as a string prefix is another project.
     let live_session = ctx
         .active_sessions
         .iter()
@@ -721,10 +623,8 @@ fn draft_with_pointer(
     })
 }
 
-/// The backlog phases (`999.N`) of the project, or of workstream `workstream`:
-/// `(dir_name, number, slug)` from one `read_dir` of its `phases/` directory
-/// through the Backlog tab's own rule. **Called only from key handlers** (the
-/// chooser's `m` and the Yes recheck), never from a render path (OWN-12).
+/// `(dir_name, number, slug)` of the `999.N` phases. Reads the disk: call from key handlers only,
+/// never while rendering.
 pub(crate) fn backlog_for(cwd: &Path, workstream: Option<&str>) -> Vec<(String, String, String)> {
     let planning = cwd.join(".planning");
     match workstream {
@@ -735,12 +635,8 @@ pub(crate) fn backlog_for(cwd: &Path, workstream: Option<&str>) -> Vec<(String, 
     }
 }
 
-/// The phases a Move can go to (D-06) and the default pick: the scope's roadmap
-/// phases that are neither completed nor the `source` phase, in roadmap order, then
-/// its [`backlog_targets`]. The pick is the first roadmap candidate after the
-/// source phase in roadmap order, else the first. Every number is the phase's
-/// `command_token` (a phase with no safe spelling is not offered) and passes
-/// `is_phase_argument`; names go through [`clean`].
+/// Open roadmap phases other than `source`, then backlog ones; only phases with a safe spelling.
+/// The default pick is the first roadmap candidate after `source`, else the first.
 pub(crate) fn move_candidates(
     state: &ProjectState,
     workstream: Option<&str>,
@@ -780,7 +676,6 @@ fn target_name(name: &str) -> Option<String> {
     Some(clean(name, NAME_MAX_CHARS)).filter(|name| !name.is_empty())
 }
 
-/// The backlog phases a Move from `source` can go to, by number.
 fn backlog_targets(source: &str, backlog: &[(String, String, String)]) -> Vec<MoveTarget> {
     let order = |number: &str| -> Vec<u64> {
         number
@@ -803,10 +698,8 @@ fn backlog_targets(source: &str, backlog: &[(String, String, String)]) -> Vec<Mo
         .collect()
 }
 
-/// Whether the roadmap `number` is the phase the command token `token` names: the
-/// numeric rule (`same_phase`), the scope's identity equality (a custom id's case
-/// and `project_code` aliases) and the roadmap lookup of the spelled token (a bare
-/// bracket `05` is `GSD.02-05` in the active milestone).
+/// Numeric match, the scope's identity equality (custom id case, `project_code` aliases), or the
+/// roadmap lookup of the token (a bare `05` is `GSD.02-05` in the active milestone).
 fn names_phase(scope: &ProjectState, number: &str, token: &str) -> bool {
     same_phase(number, token)
         || scope.identity.same(number, token)
@@ -815,19 +708,12 @@ fn names_phase(scope: &ProjectState, number: &str, token: &str) -> bool {
             .is_some_and(|phase| phase.number == number)
 }
 
-/// The refusal of a typed or pasted text that is no phase number.
 pub(super) fn not_a_phase_number(text: &str) -> String {
     format!("Not a phase number: {}", clean(text.trim(), 16))
 }
 
-/// The target a typed phase number names (D-06): a candidate when one has that
-/// number (pad-insensitively), else an unknown phase the popup warns about. A
-/// token that is not a phase number and the source phase itself are refused.
-///
-/// A numeric token may name an unknown phase. A custom id or a bracket token (not a
-/// numeric one) is accepted only as one of the `candidates`, which the reader spelled
-/// through the project's identity (40 D-12): nothing else is ever invented as a
-/// custom spelling.
+/// A numeric token may name an unknown phase; a custom id or bracket token only one of the
+/// `candidates`, so no custom spelling is invented. The source phase is refused.
 pub(crate) fn move_target(
     candidates: &[MoveTarget],
     typed: &str,
@@ -857,9 +743,7 @@ pub(crate) fn move_target(
         }))
 }
 
-/// `x` on the row `key` (and one check `item`, if any) of `alias`: the chooser over
-/// `host`, or the status line that says why not. **Called from key arms only**; it
-/// starts nothing.
+/// Called from key arms only; starts nothing.
 pub(crate) fn settle_open(
     ctx: &AppContext,
     alias: &str,
@@ -884,12 +768,8 @@ pub(crate) fn settle_open(
     }))
 }
 
-/// Yes re-checks what the popup showed (T-39-04): the row, found again by its
-/// identity, must still resolve to the same prompt and project path, and a known
-/// Move target must still be listed. Anything else says why and launches nothing.
-/// The fresh plan is the one launched against.
-///
-/// Like [`resolve_draft`], the answer reads the disk and runs in the background.
+/// The row must still give the same prompt and project path, and a known Move target still be
+/// listed. Reads the disk: runs in the background.
 pub(crate) fn settle_recheck(
     ctx: &AppContext,
     plan: &SettlePlan,
@@ -901,8 +781,8 @@ pub(crate) fn settle_recheck(
         SettleScope::Phase => None,
     };
     let draft = resolve_draft(ctx, &target.alias, &target.key, item);
-    // A known Move target must still be listed under the same name (T-39-13), in the
-    // roadmap or else in the backlog.
+    // A known Move target must still be listed under the same name, in the roadmap or else the
+    // backlog.
     let workstream = target.command.workstream.as_deref();
     let in_roadmap = plan.choice.move_to.as_ref().is_some_and(|to| {
         ctx.project_states.get(&target.alias).is_some_and(|state| {
@@ -936,8 +816,7 @@ pub(crate) fn settle_recheck(
     }
 }
 
-/// The status line after a launch (D-12): `Launched {command} in {alias}: {phrase}
-/// for {target}`.
+/// `Launched {command} in {alias}: {phrase} for {target}`.
 pub(crate) fn launched_status(plan: &SettlePlan) -> String {
     let target = &plan.draft.target;
     let what = match target.scope {
@@ -958,9 +837,7 @@ pub(crate) fn launched_status(plan: &SettlePlan) -> String {
     )
 }
 
-/// Launch the plan in a new session. The real launch is reached only from here;
-/// unit tests record the plan on a thread-local instead, so none of them touches
-/// a multiplexer or a terminal.
+/// Tests record the plan instead, so none touches a multiplexer or a terminal.
 pub(crate) fn launch_settle(plan: &SettlePlan) -> String {
     #[cfg(not(test))]
     {
@@ -973,8 +850,7 @@ pub(crate) fn launch_settle(plan: &SettlePlan) -> String {
     }
 }
 
-/// What the badge says the settle is (I-5): the outcome, and for one check the
-/// check first (`test 2 won't do`).
+/// The outcome, and for one check the check first (`test 2 won't do`).
 fn pending_words(plan: &SettlePlan) -> String {
     let outcome = match (&plan.choice.outcome, &plan.choice.move_to) {
         (Outcome::WontDo, _) => "won't do".to_owned(),
@@ -988,8 +864,7 @@ fn pending_words(plan: &SettlePlan) -> String {
     }
 }
 
-/// What the check line says once the checks are gone: GSD records Won't do and
-/// Deferred permanently as `result: skipped`, so both read `skipped`.
+/// GSD records Won't do and Deferred permanently as `result: skipped`, so both read `skipped`.
 fn pending_done_words(plan: &SettlePlan) -> String {
     match (&plan.choice.outcome, &plan.choice.move_to) {
         (Outcome::Move, Some(to)) => format!("moved to phase {}", to.number),
@@ -997,8 +872,7 @@ fn pending_done_words(plan: &SettlePlan) -> String {
     }
 }
 
-/// The pending entry for `plan`, built from the digest as it is before the launch. Its
-/// fingerprints are still to be taken. `None` without a digest or without a group behind the row.
+/// Built from the digest as before the launch; fingerprints are still to be taken.
 fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::PendingSettle> {
     let target = &plan.draft.target;
     let digest = ctx.owner_digest(&target.alias)?;
@@ -1050,21 +924,14 @@ fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::Pe
     Some(entry)
 }
 
-/// Whether Yes started something worth waiting on (I-10): only when `status` is
-/// the launched line or reports a GUI terminal. The multiplexer's failures
-/// (`Failed to launch: ...`, `... no terminal emulator found ...`) are neither.
+/// Only the launched line or a GUI terminal report counts; the multiplexer's failures (`Failed to
+/// launch: ...`) do not.
 pub(crate) fn launch_started(plan: &SettlePlan, status: &str) -> bool {
     super::session_open::launch_started(status, &launched_status(plan))
 }
 
-/// Yes: check that the row is still what the popup showed ([`settle_recheck`]), launch
-/// the plan in a new session and leave a pending entry on the context so the settled row
-/// shows `settling…` until its checks leave (quick 261118-v6l, I-10). The entry registers
-/// only when the launch started (the status is the launched line or reports a GUI
-/// terminal). The status line says what happened.
-///
-/// Check, fingerprints and launch are one background job, in this order: nothing gets in
-/// between, and a fast write of the new session is never missed (quick 261118-v6l, I-12).
+/// Check, fingerprints and launch are one background job, in this order: nothing gets in between
+/// and a fast write of the new session is not missed.
 pub(crate) fn launch_and_track(ctx: &mut AppContext, plan: &SettlePlan) -> ScreenAction {
     let recheck = settle_recheck(ctx, plan);
     let mut entry = pending_for(ctx, plan);
@@ -1096,9 +963,7 @@ pub(crate) fn launch_and_track(ctx: &mut AppContext, plan: &SettlePlan) -> Scree
 
 const SETTLE: Job = Job::act("launch settle").one_at_a_time("Still opening a session");
 
-/// The real action behind Yes: always launch a new session, even beside a live
-/// one (quick 261125-khh). The project path is the child's cwd, the prompt is ONE
-/// argv element.
+/// Always a new session, even beside a live one; the prompt is ONE argv element.
 #[cfg(not(test))]
 fn launch_settle_real(plan: &SettlePlan) -> String {
     use super::detail::{resolve_launch_plan, settle_mux_argv, settle_terminal_argv};
@@ -1117,14 +982,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Every plan [`launch_settle`] recorded on this thread, drained.
 #[cfg(test)]
 pub(crate) fn take_settle_launches() -> Vec<SettlePlan> {
     SETTLE_LAUNCHES.with(|launches| std::mem::take(&mut *launches.borrow_mut()))
 }
 
-/// Helpers the settle tests share: a throwaway copy of a fixture project, a byte
-/// map of a tree and a context over it.
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::state_reader::gsd_install::InstallRoots;
@@ -1148,7 +1010,6 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A throwaway copy of `tests/fixtures/owner/{name}/.planning`.
     pub(crate) fn temp_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/owner")
@@ -1160,8 +1021,7 @@ pub(crate) mod test_support {
         (dir, root)
     }
 
-    /// Every file and directory under `root`, relative path to bytes (directories
-    /// as empty vectors).
+    /// Directories as empty vectors.
     pub(crate) fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -1211,7 +1071,6 @@ mod tests {
     /// A refusal row: a label, how to break a group, the status line expected.
     type Case = (&'static str, Box<dyn Fn(&mut OwnerGroup)>, &'static str);
 
-    /// The skeleton every template follows, so a table row names only what varies.
     fn expect(
         cmd: &str,
         lead: &str,
@@ -1227,8 +1086,7 @@ mod tests {
         )
     }
 
-    /// The clause a reason adds after the outcome words (D-06, D-07), spelled out
-    /// as a literal: the quoted note and the verbatim sentence.
+    /// Spelled out as a literal.
     fn note_clause(note: &str) -> String {
         format!(
             " Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}{note}\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim."
@@ -1411,7 +1269,6 @@ mod tests {
             prompt(&phase, &choice(Outcome::WontDo, "r")),
             prompt(&again, &choice(Outcome::WontDo, "r"))
         );
-        // The root group of the same project, with no workstream, has no `--ws`.
         let root_key = group_key(&ctx, Lane::Test, None);
         let root_target = target(&ctx, &root_key, None, false).unwrap();
         assert!(!prompt(&root_target, &choice(Outcome::WontDo, "r")).contains("--ws"));
@@ -1621,7 +1478,6 @@ mod tests {
                 "{name}"
             );
         }
-        // A vanished row and a vanished check.
         let group = base();
         let digest = OwnerDigest::default();
         let gone = settle_target_for(
@@ -1723,7 +1579,6 @@ mod tests {
         );
     }
 
-    /// `base` with one check per number, in this order.
     fn group_of(numbers: &[&str]) -> OwnerGroup {
         let mut group = base();
         let model = group.items[0].clone();
@@ -1758,7 +1613,6 @@ mod tests {
             ),
             // Not written the way they count, so they stay as the file has them.
             (&["07", "08", "09"], "tests 07, 08, 09"),
-            // The order of the row is kept.
             (&["4", "5", "6", "1", "2"], "tests 4-6, 1, 2"),
             (&["3", "2", "1"], "tests 3, 2, 1"),
             (&["4"], "test 4"),
@@ -1863,8 +1717,7 @@ mod tests {
             p.contains("Keep it in the UAT file and do not promote it to"),
             "{p}"
         );
-        // No plural pronoun for the one check (the verbatim sentence's `between
-        // them` names the quotes, not the checks).
+        // No plural pronoun for the one check (`between them` names the quotes).
         for plural in ["They ", "Keep them", "promote them"] {
             assert!(!p.contains(plural), "{plural:?} in {p}");
         }
@@ -1883,7 +1736,7 @@ mod tests {
         );
         assert!(!p.contains(". ."), "{p}");
         assert!(!p.contains("  "), "{p}");
-        // D-08: no note, no quotes and no verbatim sentence without a reason.
+        // No note, quotes or verbatim sentence without a reason.
         assert!(!p.contains("Owner\u{2019}s note"), "{p}");
         assert!(!p.contains(NOTE_OPEN) && !p.contains(NOTE_CLOSE), "{p}");
         assert!(!p.contains("verbatim"), "{p}");
@@ -1902,12 +1755,9 @@ mod tests {
             p.contains("will not do. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}no device?\u{201d}\u{201d}\u{201d} Record that reason exactly"),
             "{p}"
         );
-        // Every phase row of the fixture is a real row.
         assert!(!stop_rows(&ctx).is_empty());
     }
 
-    /// D-07: the recorded reason starts with the non-blocking prefix, names the
-    /// outcome and quotes the note between the delimiters, with nothing appended.
     #[test]
     fn recorded_reason_keeps_the_prefix_and_the_quotes() {
         let moved = |reason: &str| SettleChoice {
@@ -1946,8 +1796,8 @@ mod tests {
         );
     }
 
-    /// D-06, T-khh-02: whatever the owner types, the note opens once and closes once,
-    /// holds no double quote of either kind, and keeps the argument parse safe.
+    /// Whatever the owner types, the note opens and closes once, holds no double quote and keeps
+    /// the argument parse safe.
     #[test]
     fn a_note_cannot_close_its_own_quotes() {
         let (_d, root) = temp_fixture("uat-pending");
@@ -1990,8 +1840,6 @@ mod tests {
             }
         }
     }
-
-    // ── Move (39-02, D-01, D-06, D-09) ──────────────────────────────────────
 
     fn numbers(candidates: &[MoveTarget]) -> Vec<&str> {
         candidates.iter().map(|c| c.number.as_str()).collect()
@@ -2048,8 +1896,6 @@ mod tests {
             ["03"],
             "a completed phase is not a candidate"
         );
-        // A phase whose number is not a command token is dropped, so is a bad
-        // backlog number.
         let mut odd = ctx.project_states[ALIAS].clone();
         odd.phases[2].number = "3;rm".to_owned();
         let backlog = vec![("999.x-bad".to_owned(), "999.x".to_owned(), "bad".to_owned())];
@@ -2078,7 +1924,6 @@ mod tests {
         assert_eq!(numbers(&list), ["02", "03", "999.1", "999.2", "999.10"]);
         assert_eq!(names(&list)[2..], ["x", "later idea", "tail"]);
         assert_eq!(pick, 0);
-        // backlog_for reads the real directory names through the Backlog rule.
         std::fs::create_dir_all(root.join(".planning/phases/999.3-parked-thing")).unwrap();
         std::fs::create_dir_all(root.join(".planning/phases/999.x-nope-not-a-number-ok")).unwrap();
         let listed = backlog_for(&root, None);
@@ -2138,7 +1983,6 @@ mod tests {
             move_target(&list, "", "01").unwrap_err(),
             "Not a phase number: "
         );
-        // A decimal phase and a lettered one are tokens.
         assert!(move_target(&list, "7.1", "01").is_ok());
         assert!(move_target(&list, "3A", "01").is_ok());
         assert!(move_target(&list, "-1", "01").is_err());
@@ -2205,7 +2049,7 @@ mod tests {
         assert!(!text.contains("gsd-tools"), "{text}");
     }
 
-    /// The #6684 sentence is fixed text that no parse can break (T-fpz-01).
+    /// The #6684 sentence is fixed text that no parse can break.
     #[test]
     fn the_parse_notice_sentence_is_fixed_and_quote_free() {
         assert!(PARSE_NOTICE_SENTENCE.starts_with(' '));
@@ -2215,13 +2059,11 @@ mod tests {
             assert!(!PARSE_NOTICE_SENTENCE.contains(banned), "{banned:?}");
         }
         assert!(!PARSE_NOTICE_SENTENCE.contains("--ws"));
-        // Every outcome's instruction ends with the stop clause plus that sentence.
         assert!(stop_clause("01").ends_with(PARSE_NOTICE_SENTENCE));
     }
 
-    /// Every settle prompt ends with the stop sentence, naming the settled phase
-    /// and never the Move's target (quick 261127-0ko). Spelled out here so the
-    /// wording is pinned independently of `stop_clause`.
+    /// Every settle prompt ends with the stop sentence naming the settled phase, never the Move's
+    /// target. Spelled out to pin the wording independently of `stop_clause`.
     #[test]
     fn every_settle_prompt_stops_once_the_rows_are_recorded() {
         const STOP: &str = " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
@@ -2318,7 +2160,6 @@ mod tests {
             draft,
             choice: move_choice("", sync()),
         };
-        // Unchanged: the recheck passes and the status names the phase.
         let fresh = settle_recheck(&ctx, &plan)().unwrap();
         assert_eq!(
             launched_status(&fresh),
@@ -2351,8 +2192,7 @@ mod tests {
         assert!(take_settle_launches().is_empty());
     }
 
-    /// Quick 261119-f5b: the lane and scope rule is one pure function, ordered lane,
-    /// scope, acknowledged, unreadable; only the last is a state of one file.
+    /// Ordered lane, scope, acknowledged, unreadable; only the last is a state of one file.
     #[test]
     fn the_settle_group_rule_separates_kinds_from_unreadable_files() {
         use crate::ui::screens::owner_row_actions::fixture;

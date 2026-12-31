@@ -1,75 +1,8 @@
-//! The help overlay — **the only place keys are documented**, and therefore the
-//! only place a key this project binds is discoverable at all.
-//!
-//! ## Why this screen scrolls (Phase 18, UI-SPEC `## Keybindings`)
-//!
-//! It was a hardcoded `Vec<Line>` in a `centered_rect(area, 60, 70)` overlay
-//! **with no scrolling**. It already held around thirty rows, and at an 80×24
-//! terminal that popup is 48×16 — so roughly half of it was already invisible
-//! before Phase 18 added a Driver key section, the sort toggle, two filter rows
-//! and two legends. Adding rows to a screen that cannot show them is a
-//! documentation change with no reader, which is why the scroll work is
-//! required rather than nice to have.
-//!
-//! Three changes, all mandated: the popup grows to `centered_rect(area, 80, 90)`,
-//! it scrolls with the **UIFIX-04 clamp ordering**, and its bottom border says
-//! `more` while content extends below the viewport.
-//!
-//! **One copy of the clamp formula, not three.** [`clamp_scroll`] and
-//! [`ViewportMetrics`] are imported from [`super::detail`], which is where the
-//! Driver output pane and the markdown file views already clamp. A third
-//! hand-rolled `total - visible` expression here is exactly how UIFIX-04 came
-//! back the first time, so there is deliberately no arithmetic of that shape in
-//! this file.
-//!
-//! ## Why the rows are wrapped here
-//!
-//! [`help_lines`] is the authored body, one line per row. [`wrap_body`] fits it to
-//! the popup's text width, so every row can be read to its last word on a narrow
-//! terminal too. Drawing, finding and scrolling count lines of the same wrapped
-//! body ([`HelpScreen::body`]); a second width would scroll to the wrong row.
-//!
-//! ## Why the legends are built from constants
-//!
-//! The badge legend interpolates the `BADGE_*` constants `normal.rs`
-//! renders. Retyping the glyphs as literals here would let
-//! the documentation drift silently away from what the dashboard actually paints
-//! (T-18-63); interpolating them means a renamed or re-pointed glyph fails a
-//! test instead.
-//!
-//! Every legend row is a glyph plus a text label, so no meaning is carried by color
-//! alone, and there is no spinner and no animation anywhere on this surface.
-//!
-//! ## Finding a key (quick 261118-tki)
-//!
-//! Pressing a key in the overlay marks every row whose **key column** lists it.
-//! The current match carries `> ` and REVERSED|BOLD, every other match `* ` and
-//! BOLD, and the popup title reads ` Help  x: 2/4 `. Pressing the same key again
-//! moves to the next match and wraps from the last back to the first. A key no
-//! row lists gives ` Help  no help entry for <key> ` and marks nothing.
-//!
-//! Matching reads key-column tokens only, never a description (so `n` does not
-//! match every row that says "next"), and is case-sensitive (`g` and `G` differ).
-//! The token grammar of [`key_tokens`]: whitespace-separated words, `/` between
-//! alternatives (`j/k`, `q / Esc`), single chars, the names Enter, Esc, Tab, Up,
-//! Down, Left, Right, Home, End, Space, PgUp, PgDn and Shift+Tab, `Shift+<letter>`,
-//! `Ctrl+<char>` and a digit range such as `1-8`.
-//!
-//! Rows under [`NON_KEY_SECTIONS`] (legends and filter syntax) are never matched,
-//! and inside key sections the labels in [`NON_KEY_LABELS`] (mouse gestures, the
-//! inbox's pseudo-keys) name no key. Any other heading is a key section by
-//! default, and a coverage test fails on any key row that is neither tokenizable
-//! nor exempt, so a new row cannot silently become unfindable.
-//!
-//! **Keys that can never highlight:** `?` and Esc close the overlay, Ctrl+C is
-//! taken by `app.rs` before any screen sees it, and Up, Down, PgUp and PgDn
-//! scroll. Rows such as `Up` or `PgUp / PgDn` are therefore found through their
-//! other tokens or not at all. `j` and `k` highlight like any other key.
-//!
-//! The markers are ASCII, and marker plus style carry the meaning, never color
-//! alone. The key's name in the title is built from fixed names and ASCII-graphic
-//! chars only; any other char is shown as `U+XXXX`. Every scroll a match causes
-//! goes through [`clamp_scroll`] via `reveal_offset`.
+//! The help overlay, the only place keys are documented. Drawing, finding and scrolling count the
+//! lines of the same wrapped [`HelpScreen::body`]; a second wrap width would scroll to the wrong
+//! row.
+//! Scroll arithmetic lives only in [`clamp_scroll`]: a second hand-written max-scroll expression
+//! brings back the frozen-viewport bug.
 
 use super::detail::{
     clamp_scroll, ViewportMetrics, PAGE_SCROLL_LINES, WAVES_GLYPH_BLOCKED, WAVES_GLYPH_DONE,
@@ -91,16 +24,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use std::cell::Cell;
 
-/// The mark the popup's bottom border carries while content extends below it.
-///
-/// **Not decoration.** A popup that silently hides half its rows is the same
-/// "looks complete but isn't" failure the Driver pane's ring-overflow notice
-/// exists to prevent, one surface over.
+/// Shown on the bottom border while content extends below: a popup must not silently hide rows.
 pub(super) const MORE_INDICATOR: &str = "\u{25BE} more";
 
-/// The popup's share of the frame, as percentages (UI-SPEC `## Keybindings`): most
-/// of the frame, because the body is long and its rows are wide. On an 80×24
-/// terminal it is 64×21, which leaves 19 rows of 62 cells inside the border.
+/// The popup's share of the frame in percent; at 80x24 that leaves 19 rows of 62 cells inside the
+/// border.
 const POPUP_WIDTH_PCT: u16 = 80;
 const POPUP_HEIGHT_PCT: u16 = 90;
 
@@ -110,15 +38,9 @@ const MIN_TEXT_WIDTH: usize = 30;
 /// The frame width assumed until the first draw records the real one.
 const DEFAULT_FRAME_WIDTH: u16 = 80;
 
-/// The dashboard badges, in the priority order [`super::normal`] ranks them,
-/// each paired with what it actually means.
-///
-/// The glyph column is the shipped constant rather than a retyped literal, so
-/// the legend cannot drift from the dashboard (T-18-63). The glyphs in
-/// [`DRIVER_ONLY_BADGES`] are the driver surface's own and are left out with the
-/// experimental features off. A paused project and one that waits on an external job
-/// both show the needs-a-human badge, so their own badges, which rank below it, are
-/// never painted and have no row.
+/// In [`super::normal`]'s priority order, glyphs from the shipped constants so the legend cannot
+/// drift. Paused and external-job badges are never painted (needs-a-human outranks them), so they
+/// have no row.
 const BADGE_LEGEND: [(&str, &str); 6] = [
     (
         BADGE_CRASHED,
@@ -140,26 +62,17 @@ const BADGE_LEGEND: [(&str, &str); 6] = [
     ),
 ];
 
-/// The badge glyphs only the driver surface can paint: with the experimental
-/// features off `row_badge` can never yield them, so documenting them would name
-/// a glyph nothing renders. (`❢` stays: the legacy needs-a-human predicate paints
-/// it with the flag off too.)
+/// Glyphs only the driver paints, left out with the experimental features off. The needs-a-human
+/// glyph stays: it is painted with the flag off too.
 const DRIVER_ONLY_BADGES: [&str; 4] = [BADGE_CRASHED, BADGE_DRIVEN, BADGE_STALE, BADGE_UNKNOWN];
 
 pub struct HelpScreen {
-    /// How far the popup is scrolled, in rendered lines.
-    ///
-    /// Clamped against [`Self::viewport`] with the UIFIX-04 ordering: the
-    /// down-direction arms add **then** clamp, the up-direction arms clamp
-    /// **first** and subtract second.
+    /// In rendered lines. Down arms add then clamp; up arms clamp first, then subtract.
     scroll_offset: u16,
-    /// What the last render pass could show. Zero before the first pass, which
-    /// yields a max scroll of zero — the correct pre-first-render floor.
+    /// Zero before the first render pass, so the max scroll is zero then.
     viewport: Cell<ViewportMetrics>,
-    /// The frame width of the last render pass, which the body is wrapped for.
     width: Cell<u16>,
-    /// What the last key press found (quick 261118-tki): the marked rows and the
-    /// title hint. `None` until a key other than a scroll key or a closer is pressed.
+    /// `None` until a key other than a scroll key or a closer is pressed.
     highlight: Option<Highlight>,
 }
 
@@ -179,9 +92,8 @@ impl HelpScreen {
         }
     }
 
-    /// Help opened scrolled to the section headed `heading` (the screen's own
-    /// section), for a frame `frame_width` wide; the top when there is no such
-    /// section.
+    /// Opened scrolled to the section headed `heading`, wrapped for `frame_width`; the top when
+    /// there is no such section.
     pub fn at_section(heading: &str, experimental: bool, frame_width: u16) -> Self {
         let mut screen = Self::new();
         screen.width.set(frame_width);
@@ -195,14 +107,12 @@ impl HelpScreen {
         screen
     }
 
-    /// The help body as it is drawn: the authored rows wrapped to the popup.
     fn body(&self, experimental: bool) -> Vec<Line<'static>> {
         wrap_body(help_lines(experimental), text_width(self.width.get()))
     }
 
-    /// Run one find for `key`: cycle when it repeats the active find, else start
-    /// at the first match at or below the top row (wrapping to the first in the
-    /// body), then scroll so the current match is visible.
+    /// A repeat of the active key cycles; a new key starts at the first match at or below the top
+    /// row, wrapping.
     fn find(&mut self, key: HelpKey, experimental: bool) {
         let entries = help_entries(&self.body(experimental));
         let matched = matching_entries(&entries, key);
@@ -232,7 +142,6 @@ impl HelpScreen {
         self.scroll_offset = reveal_offset(self.scroll_offset, entries[matched[current]].first, vp);
     }
 
-    /// The first line of the current match, for the tests.
     #[cfg(test)]
     fn current_line(&self, experimental: bool) -> Option<usize> {
         let Some(Highlight::Found { key, current }) = self.highlight else {
@@ -243,7 +152,6 @@ impl HelpScreen {
         matched.get(current).map(|&m| entries[m].first)
     }
 
-    /// The offset a test can read without rendering a frame.
     #[cfg(test)]
     pub(super) fn scroll_offset(&self) -> u16 {
         self.scroll_offset
@@ -258,7 +166,6 @@ fn centered_rect(area: Rect, pct_width: u16, pct_height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// The popup's frame, shared by the draw and [`text_width`].
 fn popup_block() -> Block<'static> {
     Block::default().borders(Borders::ALL)
 }
@@ -282,10 +189,7 @@ fn page_lines(vp: ViewportMetrics) -> u16 {
         .clamp(1, PAGE_SCROLL_LINES)
 }
 
-/// The `Work State` legend (quick 260929-szq, I-12): what finished, merged,
-/// unmerged, running and stalled work looks like on the Waves pane, the
-/// Roadmap and the dashboard. Every glyph and word is interpolated from the
-/// constants those surfaces render (T-18-63), never retyped.
+/// Every glyph and word comes from the constants the surfaces render, never retyped.
 fn work_state_legend() -> Vec<(String, String)> {
     vec![
         (
@@ -329,7 +233,6 @@ fn work_state_legend() -> Vec<(String, String)> {
     ]
 }
 
-/// The `s` row: the sort toggle and what attention first ranks (36 D-13).
 const SORT_ROW: &str = "Toggle sort: alphabetical / attention first (waiting on a human, then owner work, then driven)";
 
 fn heading(text: &str) -> Line<'static> {
@@ -343,21 +246,8 @@ fn row(key: &str, description: &str) -> Line<'static> {
     Line::from(format!("  {key:<13} {description}"))
 }
 
-/// The whole help body, as a pure function of one startup-resolved flag.
-///
-/// **Extracted from `render` on purpose**, for the reason `footer_spans` was
-/// split out of `build_footer`: a `Paragraph` exposes no public text accessor,
-/// so content assertions against a rendered buffer cannot tell a missing row
-/// from a clipped one. A `Vec<Line>` concatenates cleanly and every content test
-/// below reads this instead.
-///
-/// `experimental` decides whether the driver is documented here at all
-/// (260917-fko D2/D3). **The help screen is the only place keys are documented**,
-/// which is exactly why it has to be gated: leaving the driver rows in while the
-/// surface is hidden would teach a user about a tab they cannot open and keys
-/// that do nothing, and leaving the driver's badge rows in would name glyphs the
-/// dashboard does not paint then. With the flag on, the Driver
-/// section's heading carries the EXPERIMENTAL marker (D3).
+/// A pure function so tests can tell a missing row from a clipped one. With `experimental` off
+/// nothing of the driver is documented: its keys do nothing and its badges are not painted then.
 pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> =
         vec![
@@ -366,10 +256,8 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("j / Down", "Move down"),
         row("k / Up", "Move up"),
         row("Enter", "Open project detail"),
-        // Directly under `Enter`, because the two are the same action differing
-        // only in which tab it lands on. The wording must not be byte-identical
-        // to any other row in this body: the whole-row assertions below cannot
-        // tell two identical rows apart, which the `o` rows' comment records.
+        // Must not be byte-identical to any other row: the whole-row tests could not tell them
+        // apart.
         row("b", "Open project detail on the backlog tab"),
         row("/", "Filter projects: Enter keeps the filter, Esc clears it"),
         row("s", SORT_ROW),
@@ -384,13 +272,9 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("?", "Toggle this help"),
     ];
 
-    // The dashboard's `r`, `x` and `o` driver keys were retired in Phase 31 (D-03): the
-    // Driver tab below documents the `x` kill and `o` opt-in keys that remain.
-
     lines.extend([
         row("e", "Enqueue next action (detail view)"),
-        // The Roadmap tab's cursor keys. Each wording is unique in this body, so the
-        // whole-row assertions can tell them from the dashboard's `Enter`.
+        // Each wording is unique in this body, for the whole-row tests.
         row(
             "j/k g/G",
             "Roadmap tab: move the phase cursor / top / bottom (detail view)",
@@ -424,17 +308,14 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             "Backlog tab: edit the open item where it lives, e.g. ROADMAP.md (detail view)",
         ),
     ]);
-    // Quick 261103-ubn: the Backlog tab's one-key one-off. Documented only with the
-    // experimental flag on, because the key is inert without it (the 260917-fko
-    // discovery gate: a help row for a dead key would advertise it).
+    // Only with the experimental flag on: the key is inert without it.
     if experimental {
         lines.push(row(
             "t",
             "Backlog tab: start the selected item as a one-off /gsd-quick run (experimental)",
         ));
     }
-    // The keys of the Queue, Sessions, Git, Docs and Config tabs. Each description
-    // starts with its tab, so a found row says where the key works.
+    // Each description starts with its tab, so a found row says where the key works.
     lines.extend([
         row("a", "Queue tab: add a command (detail view)"),
         row(
@@ -474,27 +355,18 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("r", "Config tab: reload the settings (detail view)"),
     ]);
     lines.extend([
-        // Phase 24-07 (D-B04) made `m` the Docs / Sessions sub-tab switch;
-        // since quick 260926-1t1 it is an alias of the arrows and `[` / `]`,
-        // documented here only (the strip and footer no longer show it).
+        // `m` is an alias of the arrows and `[` / `]`, documented here only.
         row("m", "Docs / Sessions tab: switch sub-tab (alias of Left / Right) (detail view)"),
         row("a", "Config tab: apply the selected value, or its unset state, to every registered project; asks first (detail view)"),
-        // Quick 260927-t3s (D-01): `g` switches the Config tab's editing
-        // scope. `d`, the old key, is a working alias documented here only
-        // (I-2), as `m` is.
+        // `d` is a working alias of `g`, documented here only, as `m` is.
         row("g", "Config tab: switch between project and global ($GSD_HOME/.gsd/defaults.json; GSD_HOME defaults to ~) settings; d is an alias (detail view)"),
         row("x", "Config tab: unset the selected value, so GSD's default applies, also when GSD changes it (detail view)"),
-        // Still true on the dashboard; the detail view's split of the two is
-        // documented in the navigation block below.
         row("q / Esc", "Quit / Back"),
         row("Ctrl+C", "Force quit"),
         row("Ctrl+U/Ctrl+W", "In a text field: clear it / delete the last word"),
         Line::from(""),
-        // ── The detail view's navigation model (quick 260926-1t1, D-07): a
-        // tab-bar level above each tab's content. Every description is unique
-        // in this body, so the whole-row assertions can tell the rows apart
-        // from the dashboard's `Enter` and the Roadmap's `[ / ]`. Ends with
-        // exactly one blank row, whichever section follows.
+        // Descriptions are unique in this body, for the whole-row tests. Ends with exactly one
+        // blank row.
         heading("Detail View Navigation"),
         Line::from(""),
         row("1-8", "Detail view: jump straight into a tab's content"),
@@ -503,8 +375,6 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             "Detail view: previous / next tab on the tab bar; sub-tab inside Sessions / Docs",
         ),
         row("[ / ]", "Sessions / Docs tab: previous / next sub-tab (detail view)"),
-        // Quick 260929-g9u (I-9): the Config scope strip is a focus level of
-        // its own, where the arrows switch scope.
         row(
             "Left / Right",
             "Config tab scope strip: Project / Global (Down from the tab bar, Up from the first row)",
@@ -516,10 +386,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Tab", "Dashboard and detail view: switch the terminal to the project's session"),
         row("Enter", "Sessions tab: resume the selected session (detail view)"),
         Line::from(""),
-        // ── The Phases tab's Waves pane and the Agents cross-jump (quick
-        // 260926-2l4, D-01, D-05). Every description is unique in this body,
-        // so the whole-row assertions can tell them from the Roadmap's
-        // `j/k g/G` and the Driver's `PgUp / PgDn`. Ends with one blank row.
+        // Descriptions are unique in this body, for the whole-row tests. Ends with one blank row.
         heading("Phases Waves Pane (detail view)"),
         Line::from(""),
         row("Right / Enter", "Phases tab: focus the Waves pane (detail view)"),
@@ -530,10 +397,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Left / Esc", "Waves pane: back to the phase list"),
         row("Enter", "Agents sub-tab: open the agent's plan in the Phases Waves pane"),
         Line::from(""),
-        // ── The Phases tab's Owner block (36-04, D-21; 37-07). Expanding and
-        // folding, plus the four inbox actions `v o A y` on the selected group
-        // (37-03, 37-05, 37-06, 37-07), listed as one row. Every description is
-        // unique in this body and ends in `(detail view)`. Ends with one blank row.
+        // Descriptions are unique in this body and end in `(detail view)`. Ends with one blank row.
         heading("Phases Owner Block (detail view)"),
         Line::from(""),
         row("Up / k", "Phases tab: from the first phase, enter the Owner block above it (detail view)"),
@@ -547,13 +411,9 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("v o A y x", "Owner block: run, open, acknowledge, copy or settle the selected group or check, as in the inbox (detail view)"),
         row("Esc", "Owner block: back to the phase list, or the tab bar when it is empty (detail view)"),
         Line::from(""),
-        // ── The mouse (quick 260926-dyf, D-07). Every description is unique
-        // in this body. Ends with one blank row.
+        // Descriptions are unique in this body. Ends with one blank row.
         heading("Mouse"),
         Line::from(""),
-        // Quick 260926-kes: row clicks on every tab, the Config value click,
-        // the Roadmap fold glyph (escaped, per the house rule), the band
-        // double-click, and the wheel over text panes.
         row("Click", "Mouse: switch tab / sub-tab; select a row on any tab and focus its pane"),
         row("Click value", "Mouse: Config tab: on the selected row, the same as Enter"),
         row("Click \u{25B8}/\u{25BE}", "Mouse: Roadmap: fold / unfold that milestone band"),
@@ -567,19 +427,11 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         Line::from(""),
     ]);
 
-    // ── The Driver tab (Phase 18). There is deliberately no pane-focus
-    // mode: the output pane's default is to follow its tail, so scrolling
-    // is the exception rather than a second mode the user has to track.
-    //
-    // The whole section — heading, blank line, its rows and its trailing
-    // blank — goes together when the experimental surfaces are off; the
-    // blank line above is the one that survives, so the Filter Syntax
-    // heading below has exactly one blank before it either way.
+    // The section and its trailing blank go together when the experimental surfaces are off; the
+    // blank above stays.
     if experimental {
         lines.extend([
-            // D3: the literal word EXPERIMENTAL on the help screen's Driver
-            // heading, one of the two places it must appear. The em dash is
-            // the separator `app.rs` already uses in its status strings.
+            // The word EXPERIMENTAL must appear on this heading.
             heading("Driver Tab (detail view) \u{2014} EXPERIMENTAL"),
             Line::from(""),
             row("Shift+D", "Jump to the Driver tab from any detail tab"),
@@ -595,8 +447,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             ),
             row("u", "Take the item under the cursor off hold"),
             row("e", "Edit this run's DIRECTION.md in $EDITOR"),
-            // The continuation of the `e` row (RESEARCH Pitfall 7, `[inferred —
-            // audit]`): a GUI editor that returns at once leaves the file unchanged.
+            // A GUI editor that returns at once leaves the file unchanged.
             row("", "$VISUAL/$EDITOR must be a terminal editor or"),
             row("", "a blocking wrapper script; a GUI editor that"),
             row("", "returns at once sees an unchanged file."),
@@ -609,10 +460,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
                 "Launch or relaunch this run (asks first, shows the spend ceiling)",
             ),
             row("x", "Kill this run's sandbox now (asks first)"),
-            // The Driver tab's `o` is the only opt-in key (the dashboard's was retired
-            // in Phase 31, D-03).
             row("o", "Toggle driver opt-in for this project"),
-            // Quick 261103-f5y: one-off sandboxed tasks, no driver run needed.
             row(
                 "t",
                 "One-off task: pick a todo or type one; q = /gsd-quick, f = /gsd-fast (asks first); starts another run even while one is live",
@@ -635,8 +483,6 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
                 "In the live view: set or clear the soft spend cap (judged against the lower-bound estimate; asks the agent to wrap up, then stops it)",
             ),
             Line::from(""),
-            // ── The run-state legend (30-01, D-04): glyph, word and gloss for every
-            // status the run list can show, glyphs from the `driver_run` constants.
             heading("Driver Run States"),
             Line::from(""),
         ]);
@@ -644,8 +490,6 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             lines.push(Line::from(format!("  {glyph} {word:<16} {gloss}")));
         }
         lines.push(Line::from(""));
-        // ── The item-state legend (30-02, D-06): every state an item row can show,
-        // glyphs from the `driver_run` constants.
         lines.push(heading("Driver Item States"));
         lines.push(Line::from(""));
         for (glyph, word, gloss) in super::driver_run::ITEM_STATES_LEGEND {
@@ -670,8 +514,6 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             "Owner work in one lane: test, decide or fix (short: //yt //yd //yf)",
         ),
         Line::from(""),
-        // ── What the You column and the summary line say (36 D-21). Only
-        // surfaces this build has; the inbox screen's own section follows.
         heading("Owner Work"),
         Line::from(""),
         row(
@@ -697,10 +539,8 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("(+N old)", "N more test, decide or fix items in archived milestones (detail Old debt adds blocked ones)"),
         row("(blank)", "No owner data: not loaded yet, or the folder or its .planning/ is gone"),
         Line::from(""),
-        // ── The inbox screen (37-07, D-20). Keys in the overlay's ASCII
-        // vocabulary (the glyph scan forbids raw arrows under src/ui/). Every
-        // description is unique in this body, so the whole-row assertions can
-        // tell a row from a same-key row elsewhere. Ends with one blank row.
+        // Keys are spelled in ASCII: the glyph scan forbids raw arrows under src/ui/. Descriptions
+        // are unique in this body.
         heading("Owner Inbox"),
         Line::from(""),
         row("1 2 3 4", "Show one lane: Test, Decide, Fix, Blocked (press the key again for the default view)"),
@@ -718,8 +558,8 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("x", "Settle = record as skipped: the selected check or phase becomes won't do, deferred permanently or moved to phase M (via /gsd-verify-work), so the phase can close; asks first"),
         row("y", "Copy the group as a plain checklist (wl-copy, xclip, xsel, pbcopy, clip.exe, else OSC 52)"),
         row("Stale", "Fold of entries idle for longer than preferences.owner.fold_days (default 90); still counted, Enter lists them"),
-        // One row per label, the label as its pseudo-key under `Labels` (the
-        // 14-cell `looks resolved` does not fit the 13-cell key column).
+        // The label is its own pseudo-key under `Labels`: `looks resolved` does not fit the 13-cell
+        // key column.
         row("Labels", "Label only, never moves or hides a row:"),
         row("", "decision?       the text reads like a ruling"),
         row("", "looks resolved  the text says it is fixed"),
@@ -735,17 +575,13 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             ),
         ),
         Line::from(""),
-        // ── The badge legend. Glyph plus text label on every row, so nothing
-        // is carried by color alone.
+        // Every row is a glyph plus a text label, so nothing is carried by color alone.
         heading("Dashboard Badges"),
         Line::from(""),
     ]);
 
     for (glyph, meaning) in BADGE_LEGEND {
-        // The driven, crashed, stale and unknown badges are the dashboard's
-        // driver surface; with the experimental features off `row_badge` can
-        // never yield them, so documenting them would name a glyph nothing
-        // paints.
+        // `row_badge` never yields the driver's badges with the experimental features off.
         if !experimental && DRIVER_ONLY_BADGES.contains(&glyph) {
             continue;
         }
@@ -753,7 +589,6 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(""));
 
-    // ── The work-state legend (quick 260929-szq): merged vs unmerged work.
     lines.push(heading("Work State"));
     lines.push(Line::from(""));
     for (key, meaning) in work_state_legend() {
@@ -761,7 +596,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(""));
 
-    // Two lines, each within the 62-cell inner width of the 80x24 popup.
+    // Each line fits the 62-cell inner width of the 80x24 popup.
     for hint in [
         "Press ? or Esc to close   Up/Down, PgUp/PgDn scroll",
         "Any other key: highlight its rows (again: next match)",
@@ -775,8 +610,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     lines
 }
 
-/// The character a row's text starts at under `heading`; the continuation rows
-/// hang under it. Key rows are built by [`row`], the legends by [`help_lines`].
+/// The column a row's text starts at under `heading`; continuation rows hang under it.
 fn text_column(heading: &str, text: &str) -> usize {
     if !text.starts_with("  ") {
         return 0;
@@ -790,8 +624,7 @@ fn text_column(heading: &str, text: &str) -> usize {
     }
 }
 
-/// `lines` with every line wider than `width` cells wrapped at spaces, each
-/// continuation indented to its row's text column. No text is dropped.
+/// Wraps at spaces, hanging each continuation under its row's text column. No text is dropped.
 fn wrap_body(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::with_capacity(lines.len() * 2);
     let mut heading = String::new();
@@ -865,7 +698,7 @@ impl Screen for HelpScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
             }
-            // Down-direction: add the delta, **then** clamp (UIFIX-04).
+            // Down: add, then clamp.
             KeyCode::Down => {
                 self.scroll_offset = clamp_scroll(
                     self.scroll_offset.saturating_add(1),
@@ -884,9 +717,8 @@ impl Screen for HelpScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            // Up-direction: clamp **first**, subtract second. The other order is
-            // the UIFIX-04 defect — an offset parked past the end swallows the
-            // first press and the viewport appears frozen.
+            // Up: clamp first, then subtract, or an offset parked past the end swallows the first
+            // press.
             KeyCode::Up => {
                 self.scroll_offset =
                     clamp_scroll(self.scroll_offset, vp.total_lines, vp.visible_height)
@@ -901,8 +733,7 @@ impl Screen for HelpScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            // Every other key is a find (quick 261118-tki): mark the rows whose key
-            // column lists it. Modifier-only and null events change nothing.
+            // Every other key is a find; modifier-only and null events change nothing.
             _ => {
                 if let Some(key) = HelpKey::pressed(code, modifiers) {
                     self.find(key, ctx.experimental);
@@ -914,7 +745,6 @@ impl Screen for HelpScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // Help renders as an overlay on top of whatever is below
         let popup_area = centered_rect(area, POPUP_WIDTH_PCT, POPUP_HEIGHT_PCT);
         frame.render_widget(Clear, popup_area);
 
@@ -967,22 +797,15 @@ impl Screen for HelpScreen {
     }
 }
 
-/// Whether content extends below the viewport at `offset`.
-///
-/// Split out so the indicator's condition is assertable without a frame, and
-/// expressed as a comparison rather than as a second max-scroll subtraction —
-/// the one arithmetic shape this file must not grow a copy of.
+/// A comparison on purpose: this file keeps no second copy of the max-scroll subtraction.
 pub(super) fn more_below(offset: u16, total_lines: u16, visible_height: u16) -> bool {
     offset.saturating_add(visible_height) < total_lines
 }
 
-/// The marker a row carries when it is the current match (ASCII, so the
-/// `src/ui` glyph scan never sees it). It replaces the row's two-space indent.
+/// ASCII, so the `src/ui` glyph scan passes. It replaces the row's two-space indent.
 const CURRENT_MATCH_MARKER: &str = "> ";
-/// The marker every other matching row carries.
 const MATCH_MARKER: &str = "* ";
 
-/// A key as the help body names it, or as a key press reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HelpKey {
     code: KeyCode,
@@ -1001,10 +824,8 @@ impl HelpKey {
         Self { code, ctrl: false }
     }
 
-    /// A key press as the help body would name it. Shift is ignored (chars carry
-    /// their case), except that an ASCII lowercase char reported with SHIFT is
-    /// uppercased, since some keyboard protocols send Shift+d that way. Ctrl is
-    /// part of the key. Alt is ignored. Modifier-only and null events are not keys.
+    /// Shift is ignored, except that an ASCII lowercase char with SHIFT is uppercased (some
+    /// keyboard protocols send Shift+d that way). Ctrl is part of the key, Alt is ignored.
     fn pressed(code: KeyCode, modifiers: KeyModifiers) -> Option<Self> {
         let ctrl = modifiers.contains(KeyModifiers::CONTROL);
         let code = match code {
@@ -1019,8 +840,8 @@ impl HelpKey {
     }
 }
 
-/// The headings whose rows never name a key: their first column holds filter
-/// syntax, a counter label or a glyph. Every other heading is a key section.
+/// Headings whose rows name no key: their first column holds filter syntax, a counter label or a
+/// glyph.
 const NON_KEY_SECTIONS: [&str; 7] = [
     "Filter Syntax",
     "Owner Work",
@@ -1106,8 +927,8 @@ fn composite_keys(piece: &str) -> Option<Vec<HelpKey>> {
     None
 }
 
-/// The first words of key-section labels that are not keys: the mouse gestures
-/// and the inbox's pseudo-keys. Anything else must tokenize (the coverage test).
+/// Labels in key sections that are not keys (mouse gestures, inbox pseudo-keys); anything else must
+/// tokenize.
 const NON_KEY_LABELS: [&str; 6] = [
     "Click",
     "Double-click",
@@ -1117,16 +938,13 @@ const NON_KEY_LABELS: [&str; 6] = [
     "Labels",
 ];
 
-/// One key-section row of the help body (with its continuation rows).
 #[derive(Clone, Debug)]
 struct HelpEntry {
-    /// The first and last line of the entry.
     first: usize,
     last: usize,
     keys: Vec<HelpKey>,
-    /// The label is one of [`NON_KEY_LABELS`]: it names no key on purpose. Only the
-    /// coverage test reads it (it tells an exempt entry from one that failed to
-    /// tokenize), hence the allow.
+    /// A [`NON_KEY_LABELS`] entry. Only the coverage test reads it, to tell it from a failed
+    /// tokenize.
     #[cfg_attr(not(test), allow(dead_code))]
     exempt: bool,
 }
@@ -1135,8 +953,7 @@ fn line_text(line: &Line<'static>) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
-/// The key rows of a help body, read from the key column only (never from a
-/// description). Indexed by chars: `row()` pads by chars.
+/// Reads the key column only. Indexed by chars: `row()` pads by chars.
 fn help_entries(lines: &[Line<'static>]) -> Vec<HelpEntry> {
     let mut entries: Vec<HelpEntry> = Vec::new();
     let mut key_section = false;
@@ -1180,7 +997,6 @@ fn help_entries(lines: &[Line<'static>]) -> Vec<HelpEntry> {
     entries
 }
 
-/// The indexes of the entries that list `key`, in body order.
 fn matching_entries(entries: &[HelpEntry], key: HelpKey) -> Vec<usize> {
     entries
         .iter()
@@ -1190,13 +1006,16 @@ fn matching_entries(entries: &[HelpEntry], key: HelpKey) -> Vec<usize> {
         .collect()
 }
 
-/// What the last key press found.
 #[derive(Clone, Copy, Debug)]
 enum Highlight {
     /// `current` indexes the matching entries, in body order.
-    Found { key: HelpKey, current: usize },
-    /// No key column lists `key`.
-    Missing { key: HelpKey },
+    Found {
+        key: HelpKey,
+        current: usize,
+    },
+    Missing {
+        key: HelpKey,
+    },
 }
 
 /// The offset that shows `line`: the current one when the line is already
@@ -1212,10 +1031,8 @@ fn reveal_offset(offset: u16, line: usize, vp: ViewportMetrics) -> u16 {
     }
 }
 
-/// `lines` with every row of every matched entry marked: `> ` plus
-/// REVERSED|BOLD on the current one, `* ` plus BOLD on the others. The marker
-/// replaces the two-space indent, so the key column stays aligned and the line
-/// count does not change. Style and marker carry the meaning, never color.
+/// The marker replaces the two-space indent, so columns and line count do not change. Marker and
+/// style carry the meaning, never color.
 fn apply_highlight(
     lines: Vec<Line<'static>>,
     entries: &[HelpEntry],
@@ -1242,8 +1059,8 @@ fn apply_highlight(
     out
 }
 
-/// A key's name for the popup title: fixed names and ASCII-graphic chars only,
-/// so no control or wide char from a key press ever reaches a cell (T-tki-01).
+/// Fixed names and ASCII-graphic chars only, so no control or wide char from a key press reaches a
+/// cell.
 fn key_label(key: HelpKey) -> String {
     let base = match key.code {
         KeyCode::Char(' ') => "Space".to_string(),
@@ -1279,14 +1096,10 @@ mod tests {
     use super::*;
     use crate::ui::screens::driver_confirm::tests::ctx_with_project;
 
-    /// Every rendered row, joined — the form a content assertion can search
-    /// without caring which line a phrase landed on.
     fn body() -> String {
         body_with(true)
     }
 
-    /// The same, at a chosen `experimental` flag — the form the 260917-fko
-    /// flag-off assertions read.
     fn body_with(experimental: bool) -> String {
         help_lines(experimental)
             .iter()
@@ -1295,8 +1108,7 @@ mod tests {
             .join("\n")
     }
 
-    /// The body with every run of whitespace collapsed, so a gloss wrapped
-    /// across two rows still reads as one sentence.
+    /// Whitespace collapsed, so a gloss wrapped across two rows still reads as one sentence.
     fn flowed() -> String {
         body().split_whitespace().collect::<Vec<_>>().join(" ")
     }
@@ -1305,7 +1117,6 @@ mod tests {
         screen.handle_key(code, KeyModifiers::NONE, ctx);
     }
 
-    /// The rows of the screen's cells after drawing `screen` on a `w`x`h` terminal.
     fn drawn(screen: &HelpScreen, ctx: &AppContext, w: u16, h: u16) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
         let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
@@ -1409,7 +1220,6 @@ mod tests {
         screen
     }
 
-    /// The Backlog tab's one-off row (quick 261103-ubn), built through `row()`.
     fn backlog_t_row() -> String {
         row(
             "t",
@@ -1439,13 +1249,7 @@ mod tests {
     #[test]
     fn help_lines_documents_every_key_this_phase_binds() {
         let text = body();
-        // Asserted as **whole rows**, not as substrings. `text.contains("x")`
-        // is satisfied by the word "next" and `contains("s")` by almost
-        // anything, so a substring check on a one-letter key is vacuous —
-        // exactly the shape of gate this phase exists to stop shipping.
-        // Building the expected row through the same `row()` helper the body
-        // uses means the assertion is "this key is documented, with this
-        // meaning, on its own row".
+        // Whole rows, not substrings: a substring check on a one-letter key is vacuous.
         for expected in driver_rows() {
             assert!(
                 text.lines().any(|line| line == expected),
@@ -1453,8 +1257,6 @@ mod tests {
                  the row {expected:?} is missing from it:\n{text}"
             );
         }
-        // 37-07 D-20: the inbox screen's section and the Owner block's `v o A y`
-        // row, each asserted as a whole row.
         let heading_at = text
             .lines()
             .position(|line| line == "Owner Inbox")
@@ -1540,17 +1342,11 @@ mod tests {
             );
             assert!(key.chars().count() <= 13, "{key:?} fits the key column");
         }
-        // The dashboard sort toggle and the two needs-a-human filter forms.
         assert!(
             text.contains("Toggle sort"),
             "the dashboard sort toggle must be documented:\n{text}"
         );
-        // The dashboard's backlog shortcut (260916-vqz). Asserted beside the
-        // sort toggle rather than appended to the list above, which is the
-        // Driver TAB's section — `b` is a dashboard key and widening that list
-        // would misfile it. Still a WHOLE ROW: `text.contains("b")` is
-        // satisfied by the word "backlog" itself, by "Toggle", and by most of
-        // this file.
+        // A whole row: `b` as a substring matches most of this body.
         let backlog_row = row("b", "Open project detail on the backlog tab").spans[0]
             .content
             .to_string();
@@ -1559,8 +1355,6 @@ mod tests {
             "the dashboard's backlog shortcut must be documented, and the row \
              {backlog_row:?} is missing:\n{text}"
         );
-        // Quick 261103-ubn: the Backlog tab's one-off key, flag-on, and directly
-        // under the Backlog tab's `e` row.
         let lines: Vec<&str> = text.lines().collect();
         let edit = row(
             "e",
@@ -1625,9 +1419,7 @@ mod tests {
                 "the row {expected:?} must appear exactly once:\n{text}"
             );
         }
-        // Only what the block binds (37-07, OWN-23): nothing this phase does not
-        // build is advertised for it (no mouse action, no injection into a session,
-        // no per-item result, no native acknowledge writer).
+        // Nothing the block does not bind may be advertised for it.
         let block: String = lines
             .iter()
             .filter(|l| l.contains("Owner block"))
@@ -1785,14 +1577,13 @@ mod tests {
 
     #[test]
     fn the_session_badge_legend_names_both_agents() {
-        // 260923-lr9: a Codex session lights the same badge as a Claude one.
+        // A Codex session lights the same badge as a Claude one.
         assert!(
             flowed().contains("Claude or Codex session"),
             "the session badge legend must name both agents"
         );
     }
 
-    /// The rows of the badge legend, without its heading.
     fn badge_rows(experimental: bool) -> Vec<String> {
         body_with(experimental)
             .lines()
@@ -1816,9 +1607,8 @@ mod tests {
         }
     }
 
-    /// A paused project and one that waits on an external job show the
-    /// needs-a-human badge, so the legend names both causes there and has no row
-    /// for a badge the dashboard never paints.
+    /// Paused and external-job projects show the needs-a-human badge, so the legend names both
+    /// causes there and has no row for a badge never painted.
     #[test]
     fn the_badge_legend_lists_only_badges_the_dashboard_can_paint() {
         for experimental in [true, false] {
@@ -1847,9 +1637,7 @@ mod tests {
     #[test]
     fn the_badge_legend_names_the_dashboard_glyphs_by_their_constants() {
         let text = body();
-        // Compared against the exported constants rather than against literals
-        // retyped here: a renamed or re-pointed glyph must fail this test
-        // instead of silently making the documentation wrong (T-18-63).
+        // Against the constants, not retyped literals: a re-pointed glyph must fail here.
         for glyph in [BADGE_DRIVEN, BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
@@ -1878,8 +1666,6 @@ mod tests {
                 .position(|l| *l == "Dashboard Badges")
                 .expect("the badge legend");
             assert!(at > badges, "Work State follows Dashboard Badges");
-            // Whole rows, built from the same constants the surfaces paint
-            // (T-18-63): a re-pointed glyph fails here, never silently.
             for (key, meaning) in [
                 (
                     format!("{WAVES_GLYPH_DONE} {GLYPH_DONE} done"),
@@ -1936,9 +1722,6 @@ mod tests {
         }
     }
 
-    /// Phase 31 retired the Driver tab's read-only legacy runs section (D-03): the help
-    /// names neither the section nor its `L` toggle, with the experimental features on
-    /// or off.
     #[test]
     fn the_help_names_no_legacy_runs_section_and_no_toggle_key() {
         for experimental in [true, false] {
@@ -1958,8 +1741,6 @@ mod tests {
         }
     }
 
-    /// Phase 30 retired message injection (D-02): there is no `i` row and no
-    /// `Injected Message States` legend, with the experimental features on or off.
     #[test]
     fn launcher_steer_the_help_has_no_injection_row_and_no_injected_message_legend() {
         use crate::ui::glyphs::{BALLOT_X, CIRCLE_FILLED, CIRCLE_OPEN, INCREMENT};
@@ -1992,8 +1773,7 @@ mod tests {
         }
     }
 
-    /// The Driver section documents the steering keys, in the UI-SPEC order, with the
-    /// flag on, and none of them with it off.
+    /// The Driver section documents the steering keys in order with the flag on, none with it off.
     #[test]
     fn launcher_steer_the_help_documents_c_a_and_u_only_with_the_flag_on() {
         let on = body_with(true);
@@ -2015,12 +1795,11 @@ mod tests {
             g < c && c < a && a < u && u < e && e < s && s < r,
             "UI-SPEC order:\n{on}"
         );
-        // The old start row is gone: `s` no longer asks for a command and a goal.
         assert!(
             !on.contains("Start a run: command, then optional goal"),
             "{on}"
         );
-        // The continuation rows warn that the editor must block (Pitfall 7).
+        // The continuation rows warn that the editor must block.
         let flow = flowed();
         assert!(
             flow.contains("terminal editor or a blocking wrapper script"),
@@ -2042,13 +1821,13 @@ mod tests {
 
     #[test]
     fn the_help_screen_never_says_sent_received_or_acknowledged() {
-        // `Acknowledged` is also the name of the inbox's fold (37-07), so the fold
-        // list is taken out before the word check.
+        // `Acknowledged` is also an inbox fold's name, so the fold list is removed before the word
+        // check.
         let text = flowed()
             .to_lowercase()
             .replace("old debt, stale, acknowledged and triage", "");
-        // The steering rows must not promise an observation the protocol cannot
-        // make: a write to DIRECTION.md is not the driver having applied it (D-28).
+        // The steering rows must not promise what the protocol cannot observe: a write to
+        // DIRECTION.md is not the driver having applied it.
         for forbidden in ["sent", "received", "acknowledged"] {
             assert!(
                 !text.contains(forbidden),
@@ -2101,7 +1880,6 @@ mod tests {
         assert!(total >= 2);
         assert!(title.contains(&format!("j: 1/{total} ")), "{title}");
         assert_eq!(screen.scroll_offset(), 0, "the first `j` row is visible");
-        // The arrows still scroll.
         press(&mut screen, &mut ctx, KeyCode::Down);
         assert_eq!(screen.scroll_offset(), 1);
         let title = find_char(&mut screen, &mut ctx, 'k');
@@ -2153,8 +1931,7 @@ mod tests {
             "the offset clamps to total - visible and does not grow past it"
         );
 
-        // The UIFIX-04 backstop: because the up arm clamps FIRST and subtracts
-        // second, the very first PageUp after repeated over-scrolling moves.
+        // The up arm clamps first, so the first PageUp after over-scrolling moves.
         press(&mut screen, &mut ctx, KeyCode::PageUp);
         assert_eq!(screen.scroll_offset(), 30 - 19);
     }
@@ -2179,17 +1956,7 @@ mod tests {
         );
     }
 
-    // ── 260917-fko group 5: the help screen in both flag states ───────────
-    //
-    // The help screen is the ONLY place keys are documented, which is why it
-    // is gated rather than trimmed: with the driver hidden, a driver row would
-    // document a tab the user cannot open.
-
-    /// Every driver row this screen carries, built through the same `row()`
-    /// helper the body uses — so the flag-off assertion is the absence of
-    /// WHOLE ROWS, never the absence of a one-letter key. `text.contains("x")`
-    /// is satisfied by the word "next"; a letter-level check here would be
-    /// vacuous in exactly the way this repo already refuses.
+    /// Whole rows, so the flag-off assertion is never the absence of a one-letter substring.
     fn driver_rows() -> Vec<String> {
         [
             ("Shift+D", "Jump to the Driver tab from any detail tab"),
@@ -2258,8 +2025,6 @@ mod tests {
         }
     }
 
-    /// 30-01: the Driver tab's run-state legend names every status the run list
-    /// can show, with its glyph, and the glyphs are the `driver_run` constants.
     #[test]
     fn the_driver_run_states_legend_names_every_run_status_with_its_glyph() {
         use crate::ui::screens::driver_run::{
@@ -2278,7 +2043,6 @@ mod tests {
                 "the legend row for {word:?} is missing:\n{text}"
             );
         }
-        // The rows the failing and the waiting states live on, by glyph and word.
         for (glyph, word) in [
             (GLYPH_RUN_LIVE, "running"),
             (GLYPH_RUN_STALE, "stale"),
@@ -2299,8 +2063,6 @@ mod tests {
             .all(|(_, word, gloss)| !word.is_empty() && !gloss.is_empty()));
     }
 
-    /// 30-02: the item-state legend names every state an item row can show, with the
-    /// glyph the row draws, and goes with the Driver section when the flag is off.
     #[test]
     fn the_driver_item_states_legend_names_every_item_state_with_its_glyph() {
         use crate::ui::screens::driver_run::ITEM_STATES_LEGEND;
@@ -2364,7 +2126,6 @@ mod tests {
             "the driven badge cannot be painted with the flag off, so naming \
              it in the legend would document a glyph nothing renders:\n{text}"
         );
-        // The badges that do not need the driver stay.
         for glyph in [BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
@@ -2373,8 +2134,6 @@ mod tests {
         }
     }
 
-    /// D3's help-screen half: with the flag ON the Driver heading carries the
-    /// literal word EXPERIMENTAL.
     #[test]
     fn the_driver_heading_is_marked_experimental_when_the_flag_is_on() {
         let text = body_with(true);
@@ -2389,8 +2148,7 @@ mod tests {
         );
     }
 
-    /// The gating must not leave the seam it cut visible: no run of two blank
-    /// lines, and no trailing blank run before the closing hint.
+    /// Gating must leave no run of two blank lines and no trailing blank run.
     #[test]
     fn neither_flag_state_leaves_a_double_blank_line_where_a_section_was_cut() {
         for experimental in [false, true] {
@@ -2411,8 +2169,7 @@ mod tests {
         }
     }
 
-    /// The flag-off body is genuinely shorter — the negative assertions above
-    /// cannot all be passing because `body_with` returned nothing.
+    /// Guards the negative assertions above against an empty flag-off body.
     #[test]
     fn the_flag_off_help_body_is_shorter_but_still_documents_the_other_keys() {
         let off = help_lines(false).len();
@@ -2445,10 +2202,8 @@ mod tests {
 
     #[test]
     fn the_body_is_long_enough_that_the_scroll_work_was_required() {
-        // The premise of the whole change, pinned: at an 80x24 terminal the
-        // grown popup's inner height is 24*90/100 - 2 = 19 rows, and the body is
-        // far longer than that. If this ever stops being true the scrolling is
-        // still correct, but the claim in the module doc would not be.
+        // At 80x24 the popup's inner height is 19 rows and the body is far longer, which is why it
+        // must scroll.
         let total = help_lines(true).len();
         assert!(
             total > 19,
@@ -2457,8 +2212,6 @@ mod tests {
         );
     }
 
-    /// Phase 24-05: every Roadmap cursor key is documented as a WHOLE row,
-    /// exactly once, with the flag on and off (they are not driver keys).
     #[test]
     fn the_roadmap_cursor_keys_are_documented_as_whole_rows() {
         for experimental in [true, false] {
@@ -2496,7 +2249,6 @@ mod tests {
         }
     }
 
-    /// One whole row, exactly once, with the flag on and off.
     #[test]
     fn the_a_key_of_the_config_tab_is_documented() {
         let expected = row(
@@ -2513,9 +2265,6 @@ mod tests {
         }
     }
 
-    /// Quick 260927-t3s (D-01, I-2): `g` switches the Config tab between
-    /// project and global settings; `d` is its alias, named only here. One
-    /// WHOLE row, exactly once, with the flag on and off.
     #[test]
     fn the_g_config_scope_switch_is_documented() {
         let expected = row(
@@ -2536,7 +2285,6 @@ mod tests {
         }
     }
 
-    /// The Config tab's `x`: one whole row, exactly once, with the flag on and off.
     #[test]
     fn the_x_config_unset_key_is_documented() {
         let expected = row(
@@ -2557,8 +2305,6 @@ mod tests {
         }
     }
 
-    /// Quick 260929-g9u (I-9): the Config scope strip's arrows. One WHOLE
-    /// row, exactly once, with the flag on and off.
     #[test]
     fn the_config_scope_strip_arrows_are_documented() {
         let expected = row(
@@ -2585,10 +2331,6 @@ mod tests {
         assert!(body().lines().any(|line| line == expected));
     }
 
-    /// `m` switches the sub-tab on the Docs tab (Files / Milestones) and on the
-    /// Sessions tab (Sessions / Agents), as an alias of the arrows. One shared row
-    /// documents both, as a WHOLE row, exactly once, with the flag on and off (it
-    /// is not a driver key).
     #[test]
     fn the_m_sub_view_switch_is_documented() {
         let expected = row(
@@ -2609,10 +2351,6 @@ mod tests {
         }
     }
 
-    /// Quick 260926-1t1 (D-07): the detail view's navigation model — digits,
-    /// the arrows, `[ / ]`, Up / Down / Enter between levels, the Esc vs q
-    /// split and Tab — is documented under its own heading as WHOLE rows,
-    /// each exactly once, with the flag on and off (none is a driver key).
     #[test]
     fn the_detail_navigation_block_is_documented_as_whole_rows() {
         for experimental in [true, false] {
@@ -2652,8 +2390,6 @@ mod tests {
         }
     }
 
-    /// Phase 24-05: the stale `r` row ("Toggle roadmap visualization") is
-    /// gone — `r` toggles nothing on the Roadmap tab.
     #[test]
     fn the_stale_roadmap_toggle_row_is_gone() {
         for line in help_lines(true) {
@@ -2669,9 +2405,6 @@ mod tests {
         assert!(!body().contains("Toggle roadmap visualization"));
     }
 
-    /// Quick 260926-2l4 (D-01, D-05): the Phases Waves pane's keys and the
-    /// Agents `Enter` cross-jump are documented under their own heading as
-    /// WHOLE rows, each exactly once, with the flag on and off.
     #[test]
     fn the_waves_pane_block_is_documented_as_whole_rows() {
         for experimental in [true, false] {
@@ -2712,8 +2445,6 @@ mod tests {
         }
     }
 
-    /// quick 260926-dyf D-07: the mouse block, as whole rows, in both flag
-    /// states.
     #[test]
     fn mouse_help_block_is_documented_as_whole_rows() {
         for experimental in [true, false] {
@@ -2770,8 +2501,6 @@ mod tests {
         }
     }
 
-    /// 30-03: the legend names the crashed, stale and unknown launcher badges by their
-    /// constants with the flag on, and none of the three glyphs appears with it off.
     #[test]
     fn launcher_marker_the_badge_legend_gains_three_rows_gated_on_the_flag() {
         let on = body_with(true);
@@ -2783,11 +2512,9 @@ mod tests {
                 "{glyph:?} documented with the flag off:\n{off}"
             );
         }
-        // The shipped flag glyph stays: the legacy predicate paints it either way.
+        // The legacy predicate paints this glyph with the flag off too.
         assert!(off.contains(BADGE_NEEDS_HUMAN.trim()));
     }
-
-    // ── Quick 261118-tki: pressing a key highlights the rows that list it ──
 
     fn plain_keys(chars: &str) -> Vec<HelpKey> {
         chars.chars().map(HelpKey::plain).collect()
@@ -2999,7 +2726,6 @@ mod tests {
             .to_string()
     }
 
-    /// The entries of the authored body that list `key`, in body order.
     fn matches_of(ctx: &AppContext, key: HelpKey) -> Vec<usize> {
         let lines = help_lines(ctx.experimental);
         matching_entries(&help_entries(&lines), key)
@@ -3196,7 +2922,6 @@ mod tests {
             assert!(!line_of(&screen).contains("Force quit"));
             find_char(&mut screen, &mut ctx, 'c');
         }
-        // Modifier-only and null events change nothing.
         let mut screen = HelpScreen::new();
         find_with(&mut screen, &mut ctx, KeyCode::Null, KeyModifiers::NONE);
         assert!(screen.highlight.is_none());
@@ -3236,7 +2961,6 @@ mod tests {
         assert_eq!(reveal_offset(10, 50, vp), clamp_scroll(50, 100, 20));
         assert_eq!(reveal_offset(10, 5, vp), 5, "above the view");
         assert_eq!(reveal_offset(10, 99, vp), clamp_scroll(99, 100, 20));
-        // At the last page nothing is below, so the last row is visible.
         assert_eq!(reveal_offset(80, 99, vp), 80);
         let none = ViewportMetrics {
             total_lines: 100,
@@ -3266,7 +2990,6 @@ mod tests {
                     offset,
                     clamp_scroll(offset, vp.total_lines, vp.visible_height)
                 );
-                // The marked row and its continuation rows, as far as they fit.
                 let entry = help_entries(&screen.body(true))
                     .into_iter()
                     .find(|e| e.first == at)

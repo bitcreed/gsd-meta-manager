@@ -1,32 +1,6 @@
-//! Layer A for CONTEXT open questions: a port of gsd-core 1.26.0's
-//! `deriveOpenQuestions`, `deriveOpenQuestionsDigest` and `scanContextQuestions`
-//! (`audit.cts`) with `sanitizeForDisplay` (`security.cts`), for the `audit-open` oracle
-//! (Phase 35, D-04, D-10).
-//!
-//! # Numbered facts
-//!
-//! 1. **Which questions.** A non-empty frontmatter `open_questions` list wins, each
-//!    entry as a FAILSAFE string (an entry that is not a scalar reads as the empty
-//!    string) through [`sanitize_for_display`]. Otherwise the first level-2 heading
-//!    whose trimmed, lower-cased text starts with `open questions` opens a
-//!    level-bounded section. A body that is empty or only `none` (any case) holds no
-//!    questions. Else every trimmed line is kept when it is not empty, not a bare `-`
-//!    or `*`, and starts with `-`, `*` or an ASCII digit or contains `?`.
-//! 2. **Sanitizing.** Invisible characters are stripped, role tags and instruction
-//!    markers are neutralized and lines that mimic a protocol leak are dropped from
-//!    a question (the question itself stays, possibly empty, as upstream keeps it).
-//! 3. **Digest.** `sha256` over the concatenation of `<len>:<question>` where `<len>`
-//!    counts UTF-16 code units (JavaScript's `String.length`), over the complete
-//!    sanitized list. A file whose `audit_acknowledged.questions_digest` equals it is
-//!    acknowledged.
-//! 4. **Which files.** Every real subdirectory of each tree's `phases/` (the root and
-//!    every workstream, no milestone filter) and every archived phase directory of
-//!    the root and all workstreams. Names containing `-CONTEXT` and ending in `.md`
-//!    (a `*-CONTEXT-DRAFT.md` too), read through the size cap. An active one may link to
-//!    another file of the planning tree, an archived one stays in its phase directory
-//!    ([`contained_by_scope`]). A file without questions is omitted.
-//! 5. **Fail-safe, beyond upstream.** A file that cannot be read stays in the list
-//!    marked unreadable (upstream skips it).
+//! CONTEXT open questions, ported from gsd-core 1.26.0 (`deriveOpenQuestions`, its digest,
+//! `scanContextQuestions`, `sanitizeForDisplay`) for the `audit-open` oracle.
+//! Beyond upstream: a file that cannot be read stays listed as unreadable.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -47,7 +21,6 @@ use crate::state_reader::ProjectState;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedContext {
     pub questions: Vec<String>,
-    /// Top-level question entries (Layer B, D-18).
     pub entries: Vec<ContextEntry>,
     pub status: String,
     pub updated: Option<chrono::DateTime<chrono::Utc>>,
@@ -191,7 +164,6 @@ pub(super) fn derive_open_questions(text: &str, fm: &Mapping) -> Vec<String> {
         .collect()
 }
 
-/// Whether a line is a markdown horizontal rule (`---`, `***`, `___`, spaces allowed).
 fn is_rule(line: &str) -> bool {
     let mut marks = line.chars().filter(|c| !c.is_whitespace());
     let Some(first) = marks.next() else {
@@ -200,7 +172,6 @@ fn is_rule(line: &str) -> bool {
     matches!(first, '-' | '*' | '_') && marks.clone().all(|c| c == first) && marks.count() >= 2
 }
 
-/// Whether a line is an ATX heading (`#` to `######` then a space or the end).
 fn is_atx_heading(line: &str) -> bool {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     (1..=6).contains(&hashes)
@@ -238,13 +209,9 @@ fn entry_of(lines: &[String]) -> ContextEntry {
     ContextEntry { first_line, folded }
 }
 
-/// The top-level question entries of a document (D-18, Layer B). A non-empty
-/// frontmatter `open_questions` list wins, one entry per element. Otherwise, in the
-/// section [`derive_open_questions`] reads: a list line at the section's smallest list
-/// indent opens an entry; deeper list lines, indented continuations and lazy
-/// continuations directly after an entry line fold into it; a horizontal rule, a
-/// heading or a non-list line at or below that indent after a blank line closes it and
-/// is dropped. A section without any list line yields one entry per `?` line.
+/// A frontmatter `open_questions` list wins. In the section, a line at the smallest list indent
+/// opens an entry and deeper or continuation lines fold in; without list lines, each `?` line is
+/// one.
 pub(super) fn top_level_entries(text: &str, fm: &Mapping) -> Vec<ContextEntry> {
     if let Some(Value::Sequence(items)) = fm.get("open_questions") {
         let entries: Vec<ContextEntry> = items
@@ -333,7 +300,6 @@ pub(super) fn questions_digest(questions: &[String]) -> String {
         .collect()
 }
 
-/// Parse the text of one CONTEXT document.
 pub(crate) fn parse_context(text: &str) -> ParsedContext {
     let fm = frontmatter::extract(text);
     let questions = derive_open_questions(text, &fm);
@@ -355,9 +321,7 @@ pub(crate) fn parse_context(text: &str) -> ParsedContext {
     }
 }
 
-/// Whether a phase directory entry is a plan artifact: `PLAN.md`, `*-PLAN.md`,
-/// `SUMMARY.md` or `*-SUMMARY.md` (presence, not pairing; `*-PLAN-CHECK.md` and the
-/// like do not count). D-17.
+/// Presence, not pairing; `*-PLAN-CHECK.md` and the like do not count.
 fn is_plan_artifact(name: &str) -> bool {
     name == "PLAN.md"
         || name == "SUMMARY.md"
@@ -412,9 +376,8 @@ fn scan_with(
         let Ok(entries) = std::fs::read_dir(&target.path) else {
             continue;
         };
-        // One listing serves both: the CONTEXT names exactly as upstream reads them (no
-        // file-type filter, Layer A) and the D-17 flag, which counts regular files only
-        // (a directory or symlink named like a plan does not mark the phase planned).
+        // Names as upstream reads them (no file-type filter); the planned flag counts regular files
+        // only.
         let mut phase_planned = false;
         let mut listing: Vec<String> = Vec::new();
         for entry in entries.flatten() {
@@ -431,8 +394,8 @@ fn scan_with(
             .filter(|name| name.contains("-CONTEXT") && name.ends_with(".md"))
             .collect();
         names.sort();
-        // The directory's phase through the owning scope's identity (40 D-15); an
-        // archived directory of a workstream reads through that workstream too.
+        // Through the owning scope's identity; a workstream's archive reads through that workstream
+        // too.
         let owner = state
             .scopes()
             .find(|(stream, _)| {

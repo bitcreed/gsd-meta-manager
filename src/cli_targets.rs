@@ -1,13 +1,6 @@
-//! Target resolution shared by the read-only query commands `status`, `inbox` and
-//! `next` (Phase 34, D-18), and the line writers of every command.
-//!
-//! The commands name a project in the same way: a directory holding `.planning/`, or a
-//! registered alias, or a path inside a registered root. `status` and `inbox` take any
-//! number of them, list every registered project when none is named, and report a
-//! project they cannot read as a per-project error entry instead of failing the run.
-//! `next` takes exactly one and is refused with the same message. This module is that
-//! one resolver; each command maps [`Slot::Failed`] to its own error.
-//! Nothing here writes: the registry is read by plain `config::load_config`.
+//! Project resolution shared by `status`, `inbox` and `next`, and the line writers of every
+//! command. `status` and `inbox` report an unreadable project as a per-project error entry. Nothing
+//! here writes.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,8 +76,8 @@ pub fn checked_slot(target: Option<&str>, alias: Option<&str>, root: PathBuf) ->
     }
 }
 
-/// Resolve one argv target (D2, D3): a directory holding `.planning/`, else a
-/// registered alias or a path inside a registered root, else unresolved.
+/// A directory holding `.planning/`, else a registered alias or a path inside a registered root,
+/// else unresolved.
 pub fn resolve_target(config: &Config, cwd: &Path, target: &str) -> Slot {
     let path = Path::new(target);
     if path.join(".planning").is_dir() {
@@ -110,8 +103,7 @@ pub fn resolve_target(config: &Config, cwd: &Path, target: &str) -> Slot {
     }
 }
 
-/// The requested projects in output order: registry order (as `list`) when no
-/// target is named, argv order otherwise. A name given twice appears twice.
+/// Registry order when no target is named, argv order otherwise. A name given twice appears twice.
 pub fn slots(config: &Config, cwd: &Path, targets: &[String]) -> Vec<Slot> {
     if targets.is_empty() {
         list_projects(config)

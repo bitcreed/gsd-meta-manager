@@ -1,15 +1,6 @@
-//! Resolve the optional positional project target given on the top-level CLI
-//! (`gsd-meta-manager <alias|path>`) to the registry alias the TUI opens.
-//!
-//! Resolution order (quick 260930-vvk, D-02):
-//!
-//! 1. an exact, byte-equal registered alias;
-//! 2. otherwise the target as a path, joined onto the caller's cwd and
-//!    canonicalized: the registered project whose canonical root equals it, else
-//!    the nearest registered root that is a component-wise ancestor of it.
-//!
-//! Everything that touches the filesystem lives here, so the `async fn main`
-//! body that calls this stays free of inline fs calls
+//! Resolves the CLI's `<alias|path>` target: an exact alias, else the path's registered project or
+//! nearest registered ancestor.
+//! All filesystem access lives here, keeping `async fn main` free of it
 //! (`tests/async_blocking_guard.rs`).
 
 use std::path::{Path, PathBuf};
@@ -18,23 +9,17 @@ use crate::config::Config;
 use crate::registry;
 use crate::text::render_for_terminal;
 
-/// Why a launch target could not be opened.
-///
-/// `Display` is the single producer of the user-facing message: the target and
-/// the path are escaped there through [`crate::text::render_for_terminal`] and
-/// nowhere else (the D-21-3 single-producer precedent).
+/// `Display` is the only producer of the message and escapes target and path there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchTargetError {
     /// Neither a registered alias nor an existing path.
     NotFound { target: String },
-    /// An existing path that lies under no registered project root. `path` is
-    /// the canonical path.
+    /// An existing path under no registered project root; `path` is canonical.
     Unregistered { target: String, path: PathBuf },
 }
 
 impl LaunchTargetError {
-    /// The one-line hint printed under the error (D-03): what to do about it with the
-    /// projects in `config`. For an existing folder it reads the folder and can run git.
+    /// The hint under the error; for an existing folder it reads it and can run git.
     pub fn suggestion(&self, config: &Config) -> String {
         match self {
             LaunchTargetError::NotFound { .. } => "Register the project first: \
@@ -45,9 +30,8 @@ impl LaunchTargetError {
     }
 }
 
-/// `text` as one terminal-safe shell word for a command line printed to be copied
-/// (WR-03): control and bidi characters are escaped first, then a word with anything
-/// outside the plain path/alias set is single-quoted.
+/// One terminal-safe shell word for a command printed to be copied: control and bidi characters are
+/// escaped, then quoted if needed.
 pub fn shell_word(text: &str) -> String {
     let shown = render_for_terminal(text).to_string();
     let plain = !shown.is_empty()
@@ -61,8 +45,7 @@ pub fn shell_word(text: &str) -> String {
     }
 }
 
-/// How the folder at `path` gets registered, or why it cannot be. This asks what
-/// [`registry::add_project`] asks, in its order, so the `add` it names is not refused.
+/// Asks what [`registry::add_project`] asks, in its order, so the `add` it names is not refused.
 fn unregistered_hint(config: &Config, path: &Path) -> String {
     let Some(main) = registry::linked_worktree_main(path) else {
         return add_hint(config, path);
@@ -125,10 +108,7 @@ impl std::fmt::Display for LaunchTargetError {
 
 impl std::error::Error for LaunchTargetError {}
 
-/// Resolve `target` to the registry alias to open.
-///
-/// `cwd` is a parameter rather than read from the process so that callers (and
-/// tests running in parallel) decide what a relative target is relative to.
+/// `cwd` is a parameter so parallel tests decide what a relative target is relative to.
 pub fn resolve_launch_target(
     config: &Config,
     target: &str,
@@ -138,37 +118,27 @@ pub fn resolve_launch_target(
         target: target.to_string(),
     };
 
-    // [INFERRED] A blank target is refused outright: `cwd.join("")` is cwd
-    // itself, so resolving it as a path would silently open whatever project
-    // the caller happens to be standing in.
+    // A blank target is refused: `cwd.join("")` is cwd and would silently open it.
     if target.trim().is_empty() {
         return Err(not_found());
     }
 
-    // Step 1 (D-02): exact registered alias. A membership lookup on the raw
-    // bytes that creates nothing, the same class as `remove` (D-17-3), so a
-    // legacy alias an older build accepted stays reachable.
+    // Exact alias first, on raw bytes, so a legacy alias stays reachable.
     if config.projects.contains_key(target) {
         return Ok(target.to_string());
     }
 
-    // Step 2 (D-02): the target as a path. `join` keeps an absolute target as
-    // it is; a path that does not exist is simply not found.
     let Ok(canonical_target) = cwd.join(target).canonicalize() else {
         return Err(not_found());
     };
 
-    // The nearest registered root that is the target or a component-wise
-    // ancestor of it. `Path::starts_with` compares whole components, never a
-    // string prefix, so /x/foo can never claim /x/foobar. An exact match is
-    // simply the deepest case.
+    // `Path::starts_with` compares whole components, so /x/foo never claims /x/foobar.
     let best = config
         .projects
         .iter()
         .filter_map(|(alias, project)| {
-            // A stale root (no longer on disk) falls back to its stored path
-            // rather than aborting the lookup, so one dead entry can never
-            // block launching any other project.
+            // A root missing from disk falls back to its stored path, so one dead entry cannot
+            // block the others.
             let root = project
                 .path
                 .canonicalize()
@@ -177,10 +147,7 @@ pub fn resolve_launch_target(
                 .starts_with(&root)
                 .then(|| (root.components().count(), alias))
         })
-        // Deepest root first; [INFERRED] ties (two aliases registered at one
-        // root) go to the lexicographically smallest alias, because `projects`
-        // is a HashMap and its iteration order would otherwise pick a
-        // different project from run to run.
+        // Deepest root first; ties go to the smallest alias, because `projects` is a HashMap.
         .min_by(|(depth_a, alias_a), (depth_b, alias_b)| {
             depth_b.cmp(depth_a).then_with(|| alias_a.cmp(alias_b))
         });
@@ -194,17 +161,9 @@ pub fn resolve_launch_target(
     }
 }
 
-/// Register the unregistered GSD project at `path` under its folder name.
-///
-/// Called when [`resolve_launch_target`] answered `Unregistered` and `path`
-/// (canonical) is a GSD project root ([`crate::registry::is_gsd_project_root`]):
-/// `gsd-meta-manager .` inside a fresh GSD project adds it instead of refusing.
-/// Returns the new alias, or `None` when `path` is not a GSD project root or its
-/// folder name is not an admissible alias — the caller then reports the
-/// original refusal, whose hint names the reason ([`LaunchTargetError::suggestion`]).
-/// Unlike session discovery it is not refused under the
-/// system temp dir, because the user named this folder, the same intent as
-/// `add` (quick 261125-jx7, [inferred]).
+/// Lets `gsd-meta-manager .` add an unregistered GSD project. `None` when not a GSD root or the
+/// folder name is no admissible alias. Unlike discovery, the temp dir is allowed: the user named
+/// the folder.
 pub fn auto_register(config: &mut Config, path: &Path) -> Option<String> {
     if !crate::registry::is_gsd_project_root(path) {
         return None;
@@ -279,8 +238,6 @@ mod tests {
             );
         }
     }
-
-    // ── Path targets (D-02 step 2) ──────────────────────────────────────
 
     /// T/alpha ("alpha"), T/alpha/nested ("inner"), T/foo ("foo") registered;
     /// T/foobar, T/alpha/src/deep and T/alpha/nested/x unregistered.
@@ -477,7 +434,6 @@ mod tests {
         );
     }
 
-    /// The hint for a folder that is not registered.
     fn hint_for(config: &Config, path: &Path) -> String {
         let error = LaunchTargetError::Unregistered {
             target: ".".to_string(),
@@ -528,8 +484,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("fresh-proj");
         std::fs::create_dir_all(root.join(".planning")).unwrap();
-        // The fixture sits under the temp dir on purpose: the temp guard is
-        // session-discovery only.
+        // Under the temp dir on purpose: the temp guard is session-discovery only.
         std::fs::write(root.join(".planning/STATE.md"), "state\n").unwrap();
         let mut config = Config::new();
         assert_eq!(

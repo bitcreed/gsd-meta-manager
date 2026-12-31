@@ -1,31 +1,7 @@
-//! `gsd-meta-manager next <project> --json`: the Phase 20 router as an advisory,
-//! strictly read-only hint (Phase 29, PRMT-05; D-20, D-21).
-//!
-//! The driver's master prompt cites this command as "what the deterministic
-//! router would do next". It is a hint, never a binding: the driver stays free to
-//! disagree, and nothing here stops it.
-//!
-//! # Numbered facts
-//!
-//! 1. **It writes nothing.** `main` dispatches `Commands::Next` before
-//!    `init_tracing` (which creates a log file), and this module takes no lock,
-//!    appends to no journal and creates no directory. The inputs are the project's
-//!    `.planning/` tree (read by the one shared state reader) and, for an alias,
-//!    the registry file (read by `config::load_config`, which returns an empty
-//!    config for a missing file and never writes). That is what lets it run in
-//!    the driver's sandbox, where the run directory and `$HOME` are read-only.
-//! 2. **Every value in the output is a typed token or a closed-set constant.**
-//!    `Decision` payloads, `RouterReason::as_str()` and the router's rationale
-//!    constants — never text read out of a project artifact. The `project` field
-//!    is the resolved root the caller named; `target_phase` was validated as a
-//!    single plain path component before anything was read (T-29-10, T-29-13).
-//! 3. **Exit codes.** `0` a hint was printed; `1` the project could not be
-//!    resolved, has no `.planning/`, or `--target-phase` is not a plain
-//!    component (one `next: ...` line on stderr, nothing on stdout); `2` is clap's
-//!    usage error, including a missing `--json`.
-//! 4. **`status` reuses the hint.** `projects[].next` in `gsd-meta-manager status
-//!    --json` is built by [`hint_for`], the one default-target router hint, so the
-//!    two commands cannot disagree.
+//! `next <project> --json`: the router as an advisory, strictly read-only hint (`status` reuses
+//! [`hint_for`]).
+//! Writes nothing, so it runs in the read-only sandbox; output is typed tokens and constants only,
+//! never project text. Exit 0: hint; 1: unresolved project or bad `--target-phase`; 2: usage.
 
 use std::path::{Path, PathBuf};
 
@@ -36,23 +12,16 @@ use gsd_meta_manager::state_reader::{parse_project_state, ProjectState};
 use gsd_meta_manager::text::render_for_terminal;
 use serde_json::{json, Value};
 
-/// The `source` field: which component produced the hint.
 const SOURCE: &str = "phase-20-router";
 
-/// The `reason` for a goal-met decision.
 const REASON_GOAL_MET: &str = "goal-met";
 
-/// The `reason` for a rule-table miss.
 const REASON_NO_RULE: &str = "no-rule";
 
-/// The `reason` when there is no phase left to route.
 const REASON_NO_TARGET: &str = "no-target";
 
-/// Resolve the project argument to a root that contains `.planning/`, as `status` and
-/// `inbox` do ([`resolve_target`]).
-///
-/// The registry is read only for a target that is not such a root itself: the sandbox
-/// has no registry. Neither way creates a file.
+/// The registry is read only for a target that is no `.planning/` root (the sandbox has no
+/// registry). No file is created.
 fn resolve_root(target: &str, config: Option<&Path>) -> Result<PathBuf, String> {
     let (registry, cwd) = if Path::new(target).join(".planning").is_dir() {
         (Config::default(), PathBuf::new())
@@ -69,12 +38,8 @@ fn resolve_root(target: &str, config: Option<&Path>) -> Result<PathBuf, String> 
     }
 }
 
-/// The first current-milestone roadmap phase whose verification is not goal-met.
-///
-/// Goal-met is [`router::is_goal_met`], the router's own predicate, and NOT
-/// `phase_is_done`: that counts `Executed` as done, so a phase stuck at
-/// `gaps_found` would be skipped and never reported. A phase with no disk
-/// inference at all is not goal-met either. Roadmap order, no re-sorting.
+/// Uses [`router::is_goal_met`], NOT `phase_is_done`, which counts `Executed` as done and would
+/// skip a phase stuck at `gaps_found`.
 fn default_target(state: &ProjectState) -> Option<String> {
     state
         .current_milestone_phases()
@@ -87,10 +52,8 @@ fn default_target(state: &ProjectState) -> Option<String> {
         .map(|phase| phase.number.clone())
 }
 
-/// The D-20 object. `decision: None` is the "nothing left to route" answer.
-///
-/// One arm per `Decision` variant and no wildcard, following the router's own
-/// discipline: a new arm is a compile error here, not a silent fallthrough.
+/// `decision: None` means nothing left to route. No wildcard arm, so a new variant is a compile
+/// error.
 fn hint_json(
     root: &Path,
     target: Option<&str>,
@@ -120,7 +83,7 @@ fn hint_json(
         "reason": reason,
         "detail": detail,
     });
-    // D-18: additive, bracket phases only, never `null`.
+    // Additive, bracket phases only, never `null`.
     if let (Some(display), Some(object)) = (display_id, hint.as_object_mut()) {
         object.insert(
             "display_id".to_string(),
@@ -130,11 +93,7 @@ fn hint_json(
     hint
 }
 
-/// The router hint for the default target (the first unfinished current-milestone
-/// phase), exactly what `next <root> --json` prints without `--target-phase`.
-///
-/// Shared with `status_cli`, so `status`'s `projects[].next` and `next --json`
-/// cannot drift apart.
+/// Shared with `status_cli`, so `status` and `next --json` cannot drift apart.
 pub(crate) fn hint_for(root: &Path, state: &ProjectState) -> Value {
     let target = default_target(state);
     let decision = target.as_deref().map(|phase| router::decide(state, phase));
@@ -144,12 +103,10 @@ pub(crate) fn hint_for(root: &Path, state: &ProjectState) -> Value {
     hint_json(root, target.as_deref(), decision.as_ref(), display)
 }
 
-/// Run `next` and return the process exit code.
 pub fn run(project: &str, target_phase: Option<&str>, config: Option<PathBuf>) -> i32 {
     if let Some(target) = target_phase {
         if !gsd_meta_manager::journal::is_plain_path_component(target) {
-            // The untrusted value is escaped here, once, before it is quoted: it
-            // reaches a terminal (T-29-10, T-29-13).
+            // Escaped once before quoting: it reaches a terminal.
             let shown = render_for_terminal(target).to_string();
             let message = format!(
                 "the target phase {shown:?} is not a single plain path \
@@ -173,8 +130,7 @@ pub fn run(project: &str, target_phase: Option<&str>, config: Option<PathBuf>) -
                 .and_then(|found| state.identity.display_id(&found.number));
             hint_json(&root, Some(phase), Some(&decision), display)
         }
-        // No target left (every current-milestone phase is goal-met, or the roadmap
-        // names none): an honest "nothing to route", not an error (D-20).
+        // Nothing to route is not an error.
         None => hint_for(&root, &state),
     };
     out_line(&hint.to_string());

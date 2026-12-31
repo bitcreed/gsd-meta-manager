@@ -92,7 +92,7 @@ pub fn resume_refusal(view: &OneoffView) -> Result<(), String> {
         return Err("the run was already merged; there is nothing to resume".to_owned());
     }
     match &record.outcome {
-        // o2r I-08: a crashed run (the launcher died) resumes like a killed one.
+        // A crashed run (the launcher died) resumes like a killed one.
         Some(
             AgentOutcome::Paused
             | AgentOutcome::Stopped

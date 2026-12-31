@@ -1,25 +1,5 @@
-//! How a launch ended, decided once (Phase 28; LNCH-03, LNCH-05, D-15, D-16, D-23).
-//!
-//! [`decide`] is the one pure table the launch loop applies at the end of every
-//! launch. First match wins:
-//!
-//! 1. the user asked to stop -> `stopped`, `stop:user`;
-//! 2. a cap tripped -> keep (the trip recorded `stopped`, unless the driver had
-//!    ended or paused the run before);
-//! 3. the driver ended the run itself with a terminal or `pause` `RUN end` -> keep;
-//! 4. the driver ended only its context (`fresh-exit`: still `running`) -> relaunch;
-//! 5. the launch's result is an authentication failure (D-23) -> relaunch with the
-//!    host token again (at most twice per run), or park when the stored token was
-//!    the one rejected;
-//! 6. the quota was exhausted (D-15): a rejected `rate_limit_event`, or a terminal
-//!    reason naming a rate limit -> `parked`, never retried;
-//! 7. otherwise [`classify_exit`]: `stalled` (clean exit, worker outstanding) or
-//!    `crashed`.
-//!
-//! The inputs are facts the launcher observed (exit code, the stream file the
-//! driver wrote, the store's status), never a count or label the driver sends.
-//! [`summarize_stream`] reads the launch's stream-json lines tolerantly: the file
-//! is written by the sandboxed model's process, so every field is untrusted.
+//! How a launch ended, decided once by the pure [`decide`]. Inputs are facts the launcher observed,
+//! never a count or label the driver sends; the stream file is untrusted.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -30,40 +10,31 @@ use crate::driverctl::counters::{classify_exit, ExitClass};
 use crate::driverctl::store::TerminalStatus;
 use crate::state_reader::driver_frontmatter::RunStatus;
 
-/// What a launch's stream-json output says about how it went.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamSummary {
     /// The last `"type":"result"` line, if any.
     pub result: Option<Value>,
-    /// The quota verdict: the first rejected `rate_limit_event`, else the latest.
+    /// The first rejected `rate_limit_event`, else the latest.
     pub rate_limit: QuotaVerdict,
-    /// The last result's `terminal_reason`.
     pub terminal_reason: Option<String>,
 }
 
-/// Everything [`decide`] looks at.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchEnd {
-    /// The driver's exit code; `None` when there was none to report.
     pub rc: Option<i32>,
     /// `driver stop` (SIGTERM/SIGINT to the launcher) was received.
     pub stop_requested: bool,
-    /// The cap the monitor tripped, if any.
     pub tripped: Option<String>,
-    /// The run's status in the store when the launch ended.
     pub status: RunStatus,
     /// Whether the driver itself logged `RUN end` in this launch.
     pub ended_by_driver: bool,
     pub stream: StreamSummary,
-    /// Where this launch's token came from.
     pub token_source: TokenSource,
-    /// How many auth relaunches this run has already made.
     pub auth_relaunches: u32,
     /// The item of the latest dispatch that has no report in LOG.md.
     pub outstanding: Option<String>,
 }
 
-/// What the launch loop does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The status stands; record the launch end only.
@@ -74,37 +45,33 @@ pub enum Verdict {
     AuthRelaunch,
     /// Stop with status `parked` and this reason; no relaunch.
     Park(String),
-    /// Stop with this terminal status and reason.
     Terminal(TerminalStatus, String),
 }
 
-/// How many times a run relaunches after a rejected host token (D-23).
+/// How many times a run relaunches after a rejected host token.
 pub const MAX_AUTH_RELAUNCHES: u32 = 2;
 
-/// The strings that make an error result an authentication failure (D-23, spike
-/// `run.sh`): a token the host's own refresh revoked, or a login that failed.
+/// Mark an error result as an authentication failure: a token the host's own refresh revoked, or a
+/// failed login.
 const AUTH_FAILURE_MARKERS: [&str; 2] = ["OAuth token revoked", "Failed to authenticate"];
 
-/// Only a line that could be one of the two kinds the summary reads is parsed, so a
-/// long stream of assistant turns costs a substring search each, not a JSON parse.
+/// Substring check before JSON parse, so a long stream of assistant turns stays cheap.
 fn worth_parsing(line: &str) -> bool {
     line.contains("\"result\"") || line.contains("rate_limit_event")
 }
 
-/// Reads a launch's stream-json one line at a time, keeping only what
-/// [`StreamSummary`] needs: the stream can be megabytes and is written by the
-/// sandboxed model's process, so nothing else is retained. Every field is untrusted.
+/// Keeps only what [`StreamSummary`] needs: the stream can be megabytes and is written by the
+/// model's process, so every field is untrusted.
 #[derive(Default)]
 pub struct StreamAccumulator {
     result: Option<Value>,
-    /// The first rejected `rate_limit_event` (latched: a later `allowed` event does
-    /// not erase it, WR-02 of the Phase 20 driver).
+    /// The first rejected `rate_limit_event`, latched: a later `allowed` does not erase it.
     rejected: Option<Value>,
     latest_quota: Option<Value>,
 }
 
 impl StreamAccumulator {
-    /// Take one line. Anything that is not a JSON object is ignored.
+    /// Anything that is not a JSON object is ignored.
     pub fn push(&mut self, line: &str) {
         let line = line.trim();
         if !line.starts_with('{') || !worth_parsing(line) {
@@ -125,9 +92,7 @@ impl StreamAccumulator {
         }
     }
 
-    /// The summary, with reset times judged against `now`. One classification: the
-    /// latched rejection if there was one, else the latest event (as the Phase 20
-    /// driver does it).
+    /// Reset times are judged against `now`; a latched rejection wins over the latest event.
     pub fn into_summary(self, now: DateTime<Utc>) -> StreamSummary {
         let rate_limit =
             rate_limit::classify(self.rejected.as_ref().or(self.latest_quota.as_ref()), now);
@@ -145,7 +110,6 @@ impl StreamAccumulator {
     }
 }
 
-/// Summarize a launch's stream-json lines (see [`StreamAccumulator`]).
 pub fn summarize_stream<'a>(
     lines: impl Iterator<Item = &'a str>,
     now: DateTime<Utc>,
@@ -158,8 +122,7 @@ pub fn summarize_stream<'a>(
 }
 
 impl StreamSummary {
-    /// Whether the last result line has subtype `success` (spike
-    /// `classify_run_exit`); no result at all is `false`.
+    /// No result at all is `false`.
     pub fn result_ok(&self) -> bool {
         self.result
             .as_ref()
@@ -169,10 +132,8 @@ impl StreamSummary {
     }
 }
 
-/// Whether `result` is an authentication failure (D-23 `[inferred — audit]`): an
-/// ERROR result (`is_error` true or an `error_*` subtype) whose text, or one of its
-/// `errors`, contains [`AUTH_FAILURE_MARKERS`]. The error requirement is what keeps
-/// a successful run that merely wrote about authentication from being relaunched.
+/// Requires an ERROR result containing an [`AUTH_FAILURE_MARKERS`] entry, so a successful run that
+/// wrote about authentication is not relaunched.
 pub fn is_auth_failure(result: Option<&Value>) -> bool {
     let Some(Value::Object(map)) = result else {
         return false;
@@ -197,7 +158,8 @@ pub fn is_auth_failure(result: Option<&Value>) -> bool {
     })
 }
 
-/// The verdict for a launch end. Pure; the order is the module header's.
+/// First match wins: user stop, tripped cap, driver end, `fresh-exit` relaunch, auth failure,
+/// quota, then [`classify_exit`]. Pure.
 pub fn decide(end: &LaunchEnd) -> Verdict {
     if end.stop_requested {
         return Verdict::Terminal(TerminalStatus::Stopped, "stop:user".to_owned());
@@ -205,9 +167,8 @@ pub fn decide(end: &LaunchEnd) -> Verdict {
     if end.tripped.is_some() {
         return Verdict::Keep;
     }
-    // A driver that ended the run with `RUN end --reason pause` has decided the
-    // run's fate too: `paused` is not in `is_terminal` (a human resumes it), but
-    // relabelling it `crashed` would contradict the driver's own record (29-05).
+    // A `pause` end is the driver's decision too: `paused` is not in `is_terminal`, but relabelling
+    // it `crashed` would contradict its record.
     if end.ended_by_driver && (end.status.is_terminal() || end.status == RunStatus::Paused) {
         return Verdict::Keep;
     }
@@ -251,8 +212,8 @@ pub fn decide(end: &LaunchEnd) -> Verdict {
     ) {
         Some((ExitClass::Stalled, reason)) => Verdict::Terminal(TerminalStatus::Stalled, reason),
         Some((ExitClass::Crashed, reason)) => Verdict::Terminal(TerminalStatus::Crashed, reason),
-        // Unreachable: classify_exit returns None only for a trip or a driver end,
-        // both handled above. Keeping the status is the safe reading.
+        // Unreachable: `classify_exit` is `None` only for cases handled above. Keeping is the safe
+        // reading.
         None => Verdict::Keep,
     }
 }
@@ -312,8 +273,6 @@ mod tests {
             other => panic!("expected a park, got {other:?}"),
         }
     }
-
-    // -- the decision table, top to bottom
 
     #[test]
     fn a_requested_stop_beats_everything() {
@@ -536,8 +495,6 @@ mod tests {
         ));
     }
 
-    // -- summarize_stream
-
     fn summarize(lines: &[&str]) -> StreamSummary {
         summarize_stream(lines.iter().copied(), now())
     }
@@ -585,8 +542,6 @@ mod tests {
         assert_eq!(summary.result, None);
         assert_eq!(summary.terminal_reason, None);
     }
-
-    // -- is_auth_failure
 
     #[test]
     fn an_error_result_naming_a_revoked_token_or_a_failed_login_is_an_auth_failure() {

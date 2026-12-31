@@ -1,17 +1,7 @@
-//! The Owner block of the detail Phases tab (36-03, D-15..D-19).
-//!
-//! A borderless, full-width block above the phase list: a header rule line with
-//! the `closes after` gate, one row per current group the owner must act on, and
-//! one pinned fold line (Old debt, Acknowledged, Todos). Pure and in-memory:
-//! [`block_model`] turns an [`OwnerDigest`] into lines for one width, so nothing
-//! on the render path reads a file. 36-04 adds focus, expansion, open folds and
-//! the cursor: their state lives per project in [`OwnerBlockState`] as
-//! identities ([`GroupKey`], [`Fold`], [`Stop`]), never indices, so it survives a
-//! digest refresh (D-18).
-//!
-//! Every digest string reaches a cell through [`shown`] (the reader does not
-//! escape), and every width is measured in cells with `Line::width()` and
-//! `fit_cells`, never `len()`.
+//! The Owner block of the detail Phases tab. Pure: nothing on the render path reads a file; view
+//! state is identities, never indices, so it survives a digest refresh.
+//! Every digest string reaches a cell through [`shown`] (the reader does not escape); widths are
+//! measured in cells, never `len()`.
 
 use crate::inbox::{self, ClauseForm};
 use crate::state_reader::owner_items::{
@@ -32,28 +22,21 @@ use super::driver::muted_style;
 use super::settle_pending::{self, PendingSettle, PendingSettles};
 use std::time::Instant;
 
-/// The block hides below this many tab rows (D-15).
 const MIN_TAB_ROWS: u16 = 12;
-/// Width of the lane tag column (`BLOCKED`).
 const TAG_W: usize = 7;
-/// Width of the right-aligned checks column (`12 checks`).
 const CHECKS_W: usize = 9;
-/// Width of the age column (`123 d stale`).
 const AGE_W: usize = 11;
-/// Below this width the command column is dropped (D-17).
+/// Below this width the command column is dropped.
 const COMMAND_MIN_W: usize = 100;
-/// Below this width the age column is dropped too (D-17).
+/// Below this width the age column is dropped too.
 const AGE_MIN_W: usize = 80;
 /// Smallest the name column gets before the phrase and phase cell give way.
 const NAME_MIN_W: usize = 12;
 
-/// Most item lines an expanded group shows before `... N more` (D-18).
 const MAX_ITEMS: usize = 5;
-/// Most gap lines an item shows before `... N more gaps`.
 const MAX_GAPS: usize = 2;
 
-/// What identifies a group across digest refreshes (D-18): an owned identity,
-/// because `OwnerGroup` derives no `Hash` and an index would drift.
+/// An owned identity: `OwnerGroup` has no `Hash` and an index would drift across refreshes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GroupKey {
     pub lane: &'static str,
@@ -65,8 +48,7 @@ pub struct GroupKey {
 }
 
 impl GroupKey {
-    /// The key of `group`; public so integration tests resolve a group's key
-    /// through the product (39-03).
+    /// Public so integration tests resolve keys through the product.
     pub fn of(group: &OwnerGroup) -> Self {
         Self {
             lane: group.lane.as_str(),
@@ -78,9 +60,8 @@ impl GroupKey {
         }
     }
 
-    /// A same-phase merged row (D-08): one per (workstream, phase, lane) over its
-    /// files, so its `file` is empty. [`group_for`] never resolves it (kind
-    /// `entry` matches no group); a lookup goes through [`entry_for`].
+    /// One row per (workstream, phase, lane) over its files, with an empty `file`. [`group_for`]
+    /// never resolves it (kind `entry`); use [`entry_for`].
     pub(crate) fn entry(first: &OwnerGroup) -> Self {
         Self {
             kind: "entry",
@@ -89,9 +70,8 @@ impl GroupKey {
         }
     }
 
-    /// A BLOCKED aggregate row: one per (workstream, phase), over all its current files.
-    /// Only its kind `blocked` tells it from a single group: an old debt or an
-    /// acknowledged row of lane `blocked` has the identity of its one group.
+    /// One row per (workstream, phase) over all current files. Only kind `blocked` tells it from a
+    /// single group: an old debt or acknowledged row of lane `blocked` has its group's identity.
     pub(crate) fn aggregate(group: &OwnerGroup) -> Self {
         Self {
             lane: "blocked",
@@ -102,9 +82,7 @@ impl GroupKey {
     }
 }
 
-/// The group with identity `key` (current, archived or acknowledged), cloned.
-/// `None` for the key of an aggregate or merged row (it stands for several groups, and
-/// its kind matches none) and for an identity that has vanished from the digest.
+/// `None` for an aggregate or merged key and for a vanished identity.
 pub(crate) fn group_for(digest: &OwnerDigest, key: &GroupKey) -> Option<OwnerGroup> {
     digest
         .groups
@@ -113,9 +91,8 @@ pub(crate) fn group_for(digest: &OwnerDigest, key: &GroupKey) -> Option<OwnerGro
         .cloned()
 }
 
-/// The groups behind the row with identity `key`: the one group of a plain row, also of
-/// a BLOCKED one in a fold; every current BLOCKED group of the (workstream, phase) for
-/// an aggregate row ([`GroupKey::aggregate`]); empty for a vanished identity.
+/// One group for a plain row (also a BLOCKED one in a fold), every current BLOCKED group of the
+/// phase for an aggregate, empty for a vanished identity.
 pub(crate) fn groups_for_copy(digest: &OwnerDigest, key: &GroupKey) -> Vec<OwnerGroup> {
     if key.kind == "blocked" {
         return digest
@@ -140,12 +117,10 @@ pub(crate) fn scope_label(scope: &Scope) -> Option<String> {
     }
 }
 
-/// The folds on the pinned fold line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fold {
     OldDebt,
-    /// Phases older than `preferences.owner.fold_days` (D-09). Inbox only: the
-    /// Owner block never offers it, so `selectable_folds` does not list it.
+    /// Older than `preferences.owner.fold_days`. Inbox only.
     Stale,
     Acknowledged,
     Todos,
@@ -158,78 +133,63 @@ pub enum Stop {
     FoldLine,
 }
 
-/// The per-project Owner block view state (D-18): identities, never indices, kept
-/// in memory only in `ProjectViewCache.owner_block`.
+/// Identities, never indices; kept in memory only, in `ProjectViewCache.owner_block`.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerBlockState {
-    /// Groups whose item lines are shown.
     pub expanded: HashSet<GroupKey>,
     /// Open folds (Todos never opens).
     pub open_folds: HashSet<Fold>,
-    /// The stop the cursor rests on.
     pub cursor: Option<Stop>,
-    /// The fold the fold line's sub-cursor rests on.
     pub fold_cursor: Option<Fold>,
-    /// The item sub-cursor inside the cursor row's expansion: an
-    /// `OwnerItem::id` (identity, never an index). `None` while the cursor rests
-    /// on the row itself (D-04).
+    /// An `OwnerItem::id`; `None` while the cursor rests on the row itself.
     pub item_cursor: Option<String>,
-    /// The `file PATH` line the sub-cursor rests on (quick 261118-u4e, I-1): the
-    /// path as the group carries it. Never set together with `item_cursor`;
-    /// written only through [`SubStop::store`] ([`set_sub_stop`](Self::set_sub_stop)).
+    /// The group's path. Never set together with `item_cursor`; written only through
+    /// [`SubStop::store`] ([`set_sub_stop`](Self::set_sub_stop)).
     pub file_cursor: Option<String>,
     /// The cursor's last index, so a vanished stop clamps to its neighbor.
     pub cursor_index: usize,
 }
 
 impl OwnerBlockState {
-    /// The sub-stop the sub-cursor rests on, if any.
     pub(crate) fn sub_stop(&self) -> Option<SubStop> {
         SubStop::of(&self.item_cursor, &self.file_cursor)
     }
 
-    /// Move the sub-cursor onto `to` (`None`: back onto the row).
+    /// `None`: back onto the row.
     pub(crate) fn set_sub_stop(&mut self, to: Option<SubStop>) {
         SubStop::store(to, &mut self.item_cursor, &mut self.file_cursor);
     }
 }
 
-/// The cursor as the renderer needs it: the stop index and, on the fold line, the
-/// fold the sub-cursor rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cursor {
     pub stop: usize,
     pub fold: Option<Fold>,
-    /// The `body` index of the selected item's first line (D-04).
+    /// The `body` index of the selected item's first line.
     pub item_line: Option<usize>,
 }
 
-/// The block as lines for one width.
 pub(crate) struct BlockModel {
     pub header: Line<'static>,
-    /// The header picked for the width left beside the widest row-range hint
-    /// (` 1-12 of 34`), drawn when body rows are clipped so the hint never cuts a
-    /// rung mid-clause.
+    /// Picked for the width left beside the row-range hint (` 1-12 of 34`), so the hint never cuts
+    /// a rung mid-clause.
     pub header_hinted: Line<'static>,
     /// Group rows, their expansion lines, and the rows of open folds.
     pub body: Vec<Line<'static>>,
     pub fold_line: Option<Line<'static>>,
-    /// The D-15 predicate: a group row or a fold has something to show.
+    /// A group row or a fold has something to show.
     pub has_content: bool,
     /// Every cursor stop in order: the group rows, then the fold line.
     pub stops: Vec<Stop>,
     /// The `body` index of each stop's row (`None` for the pinned fold line).
     pub stop_lines: Vec<Option<usize>>,
-    /// The selectable folds, in fold-line order.
     pub folds: Vec<Fold>,
     /// The index in `fold_line.spans` of each fold's text.
     pub fold_marks: Vec<(Fold, usize)>,
-    /// The fold line and its marks picked for two cells less, drawn when the
-    /// cursor is on it: the `> ` gutter then fits without cutting the tail (IN-02).
+    /// Picked for two cells less and drawn under the cursor, so the `> ` gutter cuts no tail.
     pub cursor_fold_line: Option<(Line<'static>, Vec<(Fold, usize)>)>,
-    /// Row key, sub-stop and the `body` index of the first line of every drawn
-    /// check and `file PATH` line, in drawn order (the sub-cursor's stops, D-04;
-    /// quick 261118-u4e).
+    /// The sub-cursor's stops (checks and `file PATH` lines), in drawn order, with their `body`
+    /// index.
     pub item_lines: Vec<(GroupKey, SubStop, usize)>,
 }
 
@@ -256,10 +216,6 @@ pub(crate) fn pad(text: &str, w: usize, right: bool) -> String {
         format!("{cut}{}", blanks(gap))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Header (D-16)
-// ---------------------------------------------------------------------------
 
 fn header_with(
     alias: &str,
@@ -291,7 +247,7 @@ fn header_with(
     ])
 }
 
-/// The header at `width`: the first whole form of the five-rung ladder.
+/// The first whole form of the five-rung ladder.
 fn header_line(alias: &str, milestone: &str, gate: &ClosesAfter, width: usize) -> Line<'static> {
     let rungs = [
         (ClauseForm::Full, true),
@@ -309,11 +265,6 @@ fn header_line(alias: &str, milestone: &str, gate: &ClosesAfter, width: usize) -
     fit_spans(last.spans, width)
 }
 
-// ---------------------------------------------------------------------------
-// Rows (D-17)
-// ---------------------------------------------------------------------------
-
-/// One body row before layout: every string already escaped.
 #[derive(Clone)]
 pub(crate) struct RowCells {
     pub(crate) lane: Lane,
@@ -327,8 +278,7 @@ pub(crate) struct RowCells {
     pub(crate) bookkeeping: bool,
     pub(crate) age: Option<(String, bool)>,
     pub(crate) command: String,
-    /// `2 files` and the label counts (D-08, D-11), DIM beside the phrase in the
-    /// inbox; empty from `row_cells` and so always in the Owner block.
+    /// `2 files` and the label counts, DIM in the inbox; always empty in the Owner block.
     pub(crate) extras: String,
 }
 
@@ -337,9 +287,8 @@ impl RowCells {
         cells(&self.ws_prefix) + cells(&self.phase)
     }
 
-    /// The narrowest phase cell that still shows the whole phase text, keeping at
-    /// most `keep` cells of the workstream name (`phase_cell` cuts the name
-    /// first). Never wider than `phase_cell_width`.
+    /// The narrowest phase cell showing the whole phase text, with at most `keep` cells of the
+    /// workstream name.
     pub(crate) fn phase_cell_floor(&self, keep: usize) -> usize {
         let name = self
             .ws_prefix
@@ -369,9 +318,8 @@ fn is_owner_row(group: &OwnerGroup) -> bool {
     owner_items::is_owner_row(group)
 }
 
-/// The phase as the project writes it (40 D-17): the display form for a bracket
-/// group (`[GSD.02] 05`), else the id (`AUTH`, `24`). Display only: row identity and
-/// every comparison keep `group.phase`.
+/// The phase as the project writes it (`[GSD.02] 05`). Display only: identity and comparisons keep
+/// `group.phase`.
 fn display_phase(digest: &OwnerDigest, group: &OwnerGroup) -> String {
     digest
         .display_id(group)
@@ -466,8 +414,7 @@ pub(crate) fn row_cells(
         && group.counts.failed == 0
         && group.counts.unreadable == 0
     {
-        // `inbox::detail` would only repeat the Checks column here: say what the
-        // file reports instead.
+        // `inbox::detail` would only repeat the Checks column: show what the file reports.
         (shown(&group.file_status.replace('_', " ")), false)
     } else {
         (shown(&inbox::detail(group)), false)
@@ -495,16 +442,16 @@ pub(crate) fn row_cells(
     }
 }
 
-/// One body row's source groups (D-18): the group the row speaks for, the BLOCKED
-/// aggregate over its siblings, and the distinct files behind it.
+/// The group the row speaks for, the BLOCKED aggregate over its siblings, and the distinct files
+/// behind it.
 #[derive(Clone)]
 pub(crate) struct RowSrc {
     pub(crate) group: OwnerGroup,
     pub(crate) merged: Option<OwnerGroup>,
     pub(crate) files: Vec<String>,
     pub(crate) key: GroupKey,
-    /// The per-file groups of a same-phase merged entry (D-08), empty for every
-    /// other row. `merged` keeps meaning the BLOCKED tally only.
+    /// The per-file groups of a same-phase merged entry, else empty; `merged` means the BLOCKED
+    /// tally only.
     pub(crate) parts: Vec<OwnerGroup>,
 }
 
@@ -528,9 +475,7 @@ impl RowSrc {
         row_cells(digest, &self.group, self.merged.as_ref())
     }
 
-    /// [`cells`](Self::cells) for the inbox: the same cells plus `extras`, the
-    /// file count of a merged row and the label counts (D-08, D-11; labels never
-    /// move a row).
+    /// Adds `extras`: a merged row's file count and the label counts. Labels never move a row.
     pub(crate) fn inbox_cells(&self, digest: &OwnerDigest) -> RowCells {
         let mut cells = self.cells(digest);
         let mut extras: Vec<String> = Vec::new();
@@ -546,9 +491,8 @@ impl RowSrc {
     }
 }
 
-/// The current rows in D-17 order: TEST (closes-a-phase first), DECIDE, FIX, then
-/// one BLOCKED row per (workstream, phase), each lane in digest order, root groups
-/// before workstream groups.
+/// TEST (closes-a-phase first), DECIDE, FIX, then one BLOCKED row per (workstream, phase); digest
+/// order within a lane, root before workstream groups.
 pub(crate) fn current_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     let mut picked: Vec<RowSrc> = Vec::new();
     let mut blocked_seen: Vec<(Option<String>, String)> = Vec::new();
@@ -592,9 +536,8 @@ pub(crate) fn current_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     picked
 }
 
-/// The key the current rows sort by (D-17): lane, then closes-a-phase first within
-/// TEST, then root groups before workstream groups. A lingering row of a finished
-/// settle is placed by it too.
+/// Lane, then closes-a-phase first within TEST, then root before workstreams; lingering settle rows
+/// are placed by it too.
 fn current_order_key(src: &RowSrc) -> (u8, u8, u8) {
     let g = &src.group;
     (
@@ -617,10 +560,8 @@ pub(crate) fn entry_key(entry: &TriageEntry) -> GroupKey {
     }
 }
 
-/// The rows of the TUI inbox (38, D-08/D-09), next to the frozen
-/// [`current_sources`]: owner entries from [`triage_entries`], the model the CLI
-/// uses. Unfolded entries come first, the Stale fold's second; both in D-17 order.
-/// Pure and in-memory: built on the render path from the cached digest.
+/// Unfolded entries and the Stale fold's, from [`triage_entries`], the CLI's model;
+/// [`current_sources`] stays frozen. Pure: built on the render path.
 pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc>, Vec<RowSrc>) {
     let entries: Vec<TriageEntry> = triage_entries(digest, fold_days)
         .into_iter()
@@ -639,11 +580,8 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                 if blocked_seen.contains(&key) {
                     continue;
                 }
-                // A BLOCKED row stays the 36 aggregate over every file of its
-                // (workstream, phase), whatever the age of each file: a merged
-                // blocked entry contributes its parts. The row is one row with one
-                // identity, so it sits in the Stale fold only when every sibling is
-                // folded; one fresh sibling keeps the whole aggregate in its lane.
+                // A BLOCKED row is one aggregate over all files of its phase: it folds as Stale
+                // only when every sibling does.
                 let blocked_entries: Vec<&TriageEntry> = entries
                     .iter()
                     .filter(|e| {
@@ -696,8 +634,7 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
     (rows, folded)
 }
 
-/// The owner entry drawn as the row with identity `key`, looked up afresh. `None`
-/// for a vanished identity.
+/// Looked up afresh; `None` for a vanished identity.
 pub(crate) fn entry_for(
     digest: &OwnerDigest,
     key: &GroupKey,
@@ -716,8 +653,7 @@ pub(crate) fn archived_rank(group: &OwnerGroup) -> usize {
     }
 }
 
-/// The rows an open Old debt shows: the archived groups the inbox lists with
-/// `--include archived`, by milestone rank, then lane.
+/// The archived groups the inbox lists with `--include archived`, by milestone rank, then lane.
 pub(crate) fn old_debt_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     let filters = inbox::Filters {
         archived: true,
@@ -732,7 +668,6 @@ pub(crate) fn old_debt_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     groups.into_iter().map(RowSrc::single).collect()
 }
 
-/// The rows an open Acknowledged shows: the groups flagged `acknowledged`.
 pub(crate) fn acknowledged_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     let filters = inbox::Filters {
         archived: true,
@@ -748,23 +683,19 @@ pub(crate) fn acknowledged_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
     groups.into_iter().map(RowSrc::single).collect()
 }
 
-/// The distinct source files behind the row with identity `key` (current, old
-/// debt or acknowledged): one for a group, several for a BLOCKED aggregate. Empty
-/// for an identity that has vanished.
+/// One for a group, several for a BLOCKED aggregate, empty for a vanished identity.
 pub(crate) fn files_for(digest: &OwnerDigest, key: &GroupKey) -> Vec<String> {
     row_src_for(digest, key)
         .map(|src| src.files)
         .unwrap_or_default()
 }
 
-/// The archived lanes summed, behind the Old debt fold (matches the CLI).
-/// Acknowledged groups are not in it.
+/// Matches the CLI; acknowledged groups are not counted.
 fn old_debt_total(digest: &OwnerDigest) -> usize {
     digest.archived.total()
 }
 
-/// The selectable folds (D-19): Old debt when it has content, Acknowledged when
-/// the digest carries acknowledged groups; Todos never.
+/// Todos is never selectable.
 pub(crate) fn selectable_folds(digest: &OwnerDigest) -> Vec<Fold> {
     let mut folds = Vec::new();
     if old_debt_total(digest) > 0 {
@@ -776,8 +707,7 @@ pub(crate) fn selectable_folds(digest: &OwnerDigest) -> Vec<Fold> {
     folds
 }
 
-/// The cursor stops and what the view state may keep, from the digest alone (no
-/// width), so a key handler can use them without drawing.
+/// From the digest alone (no width), so key handlers need no drawing.
 pub(crate) struct Skeleton {
     pub stops: Vec<Stop>,
     pub folds: Vec<Fold>,
@@ -809,7 +739,6 @@ pub(crate) fn skeleton(digest: &OwnerDigest, view: &OwnerBlockState) -> Skeleton
     Skeleton { stops, folds, keys }
 }
 
-/// Column widths for one block width.
 struct Grid {
     phase_w: usize,
     name_w: usize,
@@ -827,8 +756,7 @@ fn grid_for(rows: &[RowCells], width: usize) -> Grid {
     let show_age = width >= AGE_MIN_W;
     let longest = |f: fn(&RowCells) -> usize| rows.iter().map(f).max().unwrap_or(0);
     let mut phase_w = longest(RowCells::phase_cell_width).clamp(5, 18);
-    // A BLOCKED row's tally spills over the columns it leaves blank, so it does
-    // not size the name column.
+    // A BLOCKED tally spills over its blank columns, so it does not size the name column.
     let name_nat = rows
         .iter()
         .filter(|r| r.lane != Lane::Blocked)
@@ -850,13 +778,10 @@ fn grid_for(rows: &[RowCells], width: usize) -> Grid {
         0
     };
     let age_part = if show_age { 2 + AGE_W } else { 0 };
-    // gutter + tag + 1, the phase cell and its gap, the name's gap, the checks
-    // column, the phrase column with its gap, and the age.
     let fixed = |phase_w: usize, phrase_w: usize| {
         2 + TAG_W + 1 + phase_w + 2 + 2 + checks_w + 2 + phrase_w + age_part
     };
-    // The command column keeps a floor wherever it is shown, so a long phrase
-    // cannot starve it to nothing.
+    // A floor, so a long phrase cannot starve the command column.
     let command_floor = if command_nat > 0 {
         2 + command_nat.min(COMMAND_FLOOR_W)
     } else {
@@ -908,9 +833,8 @@ pub(crate) fn age_spans(age: &(String, bool), row: &RowCells) -> Vec<Span<'stati
     out
 }
 
-/// The phase cell as (Magenta prefix, text) in `width` cells. A workstream name
-/// gives way inside its prefix (`ws v0-14-v\u{2026} ph 26`) so the phase number,
-/// which tells the rows of one workstream apart, is never the part that is cut.
+/// (Magenta prefix, text). The workstream name gives way first (`ws v0-14-v\u{2026} ph 26`), never
+/// the phase number, which tells its rows apart.
 pub(crate) fn phase_cell(row: &RowCells, width: usize) -> (String, String) {
     if cells(&row.ws_prefix) + cells(&row.phase) <= width {
         return (row.ws_prefix.clone(), row.phase.clone());
@@ -920,7 +844,6 @@ pub(crate) fn phase_cell(row: &RowCells, width: usize) -> (String, String) {
         .strip_prefix("ws ")
         .and_then(|p| p.strip_suffix(' '));
     if let Some(name) = name {
-        // `ws `, the name, a space, then the phase text with its own lead space.
         let room = width.saturating_sub(cells("ws ") + 1 + cells(&row.phase));
         if room >= 2 {
             return (format!("ws {} ", fit_cells(name, room)), row.phase.clone());
@@ -934,7 +857,6 @@ pub(crate) fn phase_cell(row: &RowCells, width: usize) -> (String, String) {
     }
 }
 
-/// The row as spans, cut to `width` and without trailing blanks.
 fn row_line(row: &RowCells, grid: &Grid, width: usize) -> Line<'static> {
     let plain = style_for(row, Style::default());
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -948,7 +870,6 @@ fn row_line(row: &RowCells, grid: &Grid, width: usize) -> Line<'static> {
         format!("{} ", pad(lane_tag(row.lane), TAG_W, false)),
         tag_style,
     ));
-    // Phase cell: the Magenta `ws` prefix, then the phase text.
     let (prefix, rest) = phase_cell(row, grid.phase_w);
     let gap = blanks(grid.phase_w.saturating_sub(cells(&prefix) + cells(&rest)));
     if prefix.is_empty() {
@@ -972,8 +893,7 @@ fn row_line(row: &RowCells, grid: &Grid, width: usize) -> Line<'static> {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(pad(&row.checks, grid.checks_w, true), plain));
         spans.push(Span::raw("  "));
-        // The phase column, which a bookkeeping phrase may spill out of across
-        // the age and command columns (their cells are blank on that row).
+        // A bookkeeping phrase may spill across the age and command columns, blank on its row.
         let mut phrase = row.phrase.clone();
         let mut spilled = false;
         if row.bookkeeping && cells(&phrase) > grid.phrase_w {
@@ -1019,7 +939,6 @@ fn row_line(row: &RowCells, grid: &Grid, width: usize) -> Line<'static> {
             }
         }
     }
-    // Trailing blanks carry no meaning and are not drawn.
     while spans
         .last()
         .is_some_and(|span| span.content.trim().is_empty())
@@ -1032,10 +951,6 @@ fn row_line(row: &RowCells, grid: &Grid, width: usize) -> Line<'static> {
     }
     fit_spans(spans, width)
 }
-
-// ---------------------------------------------------------------------------
-// Fold line (D-19, collapsed)
-// ---------------------------------------------------------------------------
 
 /// The Old debt entries: the first two distinct (label, phase) archived groups
 /// the inbox would list with `--include archived`, and whether more follow.
@@ -1118,7 +1033,6 @@ fn fold_line(
         return None;
     }
     let summary = old_debt_summary(digest);
-    // The Todos text for the full and the short forms.
     let (todos_full, todos_short) = if hidden.todos_unreadable {
         ("Todos ?".to_owned(), "Todos ?".to_owned())
     } else {
@@ -1169,17 +1083,12 @@ fn fold_line(
     Some((fit_spans(last, width), marks))
 }
 
-// ---------------------------------------------------------------------------
-// Expanded group lines (D-18)
-// ---------------------------------------------------------------------------
-
-/// One dimmed line indented `indent` cells, every string already escaped.
+/// Every string must already be escaped.
 pub(crate) fn dim_line(indent: usize, text: &str, width: usize) -> Line<'static> {
     let text = format!("{}{text}", blanks(indent));
     Line::from(Span::styled(fit_cells(&text, width), dim()))
 }
 
-/// `{test} {name}`, or the name alone.
 fn item_text(item: &OwnerItem) -> String {
     match item.test.as_deref().filter(|t| !t.trim().is_empty()) {
         Some(test) => format!("{} {}", shown(test), shown(&item.name)),
@@ -1212,10 +1121,7 @@ fn gap_text(gap: &crate::state_reader::owner_items::OwnerGap) -> String {
     format!("gap: {} ({}{reason})", shown(&gap.name), shown(&gap.result))
 }
 
-/// Up to five of `items` as lines, each with its detail and gap lines, then
-/// `... N more`.
-/// With `labeled` (the inbox, D-11) an item the matcher labels ends in a DIM
-/// `  (decision?)`, the CLI's wording.
+/// With `labeled` (the inbox) a matched item ends in a DIM `  (decision?)`, the CLI's wording.
 fn item_lines(
     items: &[OwnerItem],
     width: usize,
@@ -1263,16 +1169,12 @@ fn item_lines(
     }
 }
 
-/// The lines under an expanded group row: up to five items, each with its detail
-/// and gap lines, then `... N more`, then one `file` line per distinct file.
 #[cfg(test)]
 pub(crate) fn expansion_lines(src: &RowSrc, width: usize, shift: usize) -> Vec<Line<'static>> {
     expansion_lines_mapped(src, width, shift).0
 }
 
-/// [`expansion_lines`] plus the line index of every sub-stop it draws: each item
-/// (the `... N more` line is never one) and each `file PATH` line, in drawn order
-/// (quick 261118-u4e, I-1). The stops equal [`row_sub_stops`].
+/// The `... N more` line is never a stop. The stops equal [`row_sub_stops`].
 pub(crate) fn expansion_lines_mapped(
     src: &RowSrc,
     width: usize,
@@ -1285,7 +1187,6 @@ pub(crate) fn expansion_lines_mapped(
     (lines, stops)
 }
 
-/// One `file PATH` line per non-empty file of `src`, each a [`SubStop::File`].
 fn file_lines(
     src: &RowSrc,
     width: usize,
@@ -1299,11 +1200,8 @@ fn file_lines(
     }
 }
 
-/// The lines under an expanded inbox row plus the line index of every sub-stop
-/// (item or `file PATH` line, in drawn order): a merged row (D-08) lists each
-/// file's items under its own `file PATH` sub-heading (each part's items in part
-/// order); every other row is [`expansion_lines_mapped`] with labels. The stops
-/// equal [`inbox_sub_stops`].
+/// A merged row lists each file's items under its own `file PATH` sub-heading. The stops equal
+/// [`inbox_sub_stops`].
 pub(crate) fn inbox_expansion_lines_mapped(
     src: &RowSrc,
     width: usize,
@@ -1329,8 +1227,7 @@ pub(crate) fn inbox_expansion_lines_mapped(
     (lines, stops)
 }
 
-/// The ids of the first [`MAX_ITEMS`] items of `src`: exactly the ids
-/// [`expansion_lines_mapped`] draws.
+/// Exactly the ids [`expansion_lines_mapped`] draws.
 pub(crate) fn row_item_ids(src: &RowSrc) -> Vec<String> {
     src.items()
         .iter()
@@ -1339,8 +1236,7 @@ pub(crate) fn row_item_ids(src: &RowSrc) -> Vec<String> {
         .collect()
 }
 
-/// The ids [`inbox_expansion_lines_mapped`] draws: a merged row lists each part's
-/// first [`MAX_ITEMS`] ids in part order, every other row is [`row_item_ids`].
+/// A merged row lists each part's first [`MAX_ITEMS`] ids in part order.
 #[cfg(test)]
 pub(crate) fn inbox_item_ids(src: &RowSrc) -> Vec<String> {
     if src.parts.len() < 2 {
@@ -1353,11 +1249,8 @@ pub(crate) fn inbox_item_ids(src: &RowSrc) -> Vec<String> {
         .collect()
 }
 
-/// The group and item behind the drawn check `id` of the row `src` (quick
-/// 261118-u4e): the candidate groups in order are the merged row's `parts`, the
-/// row's own group, then the digest's groups of the same lane, scope, workstream
-/// and phase (a BLOCKED aggregate's siblings); the first holding an item with
-/// that id wins. `None` when a refresh made the id vanish.
+/// The first group holding `id`: the merged row's `parts`, the row's group, then the digest's
+/// siblings. `None` when a refresh made the id vanish.
 pub(crate) fn item_source(
     digest: Option<&OwnerDigest>,
     src: &RowSrc,
@@ -1369,8 +1262,7 @@ pub(crate) fn item_source(
     })
 }
 
-/// The groups that can hold what row `src` draws, in lookup order: a merged
-/// row's `parts`, the row's own group, then the digest's groups of the same
+/// In lookup order: a merged row's `parts`, the row's group, then the digest's groups of the same
 /// lane, scope, workstream and phase (a BLOCKED aggregate's siblings).
 fn candidate_groups<'a>(
     digest: Option<&'a OwnerDigest>,
@@ -1392,15 +1284,12 @@ fn candidate_groups<'a>(
         .chain(siblings)
 }
 
-/// The line index of `stop` in an `*_expansion_lines_mapped` map.
 pub(crate) fn sub_line(map: &[(usize, SubStop)], stop: &SubStop) -> Option<usize> {
     map.iter().find(|(_, s)| s == stop).map(|(line, _)| *line)
 }
 
-/// A sub-cursor stop inside an expanded row (quick 261118-u4e, I-1): a drawn
-/// check, or a `file PATH` line. Hosts keep one as two fields (`item_cursor`,
-/// `file_cursor`, never both set); [`SubStop::of`] and [`SubStop::store`] are the
-/// only code that combines the two.
+/// A drawn check or `file PATH` line. Hosts keep it as `item_cursor` and `file_cursor`, never both
+/// set; only [`SubStop::of`] and [`SubStop::store`] combine them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubStop {
     /// An `OwnerItem::id`.
@@ -1410,7 +1299,7 @@ pub(crate) enum SubStop {
 }
 
 impl SubStop {
-    /// The stop the two stored fields name; the item wins if a bug set both.
+    /// The item wins if both are set.
     pub(crate) fn of(item: &Option<String>, file: &Option<String>) -> Option<SubStop> {
         item.clone()
             .map(SubStop::Item)
@@ -1429,9 +1318,7 @@ impl SubStop {
     }
 }
 
-/// The sub-stops of an expanded Owner block row, in drawn order: the first
-/// [`MAX_ITEMS`] checks, then one file line per non-empty file. Exactly the stops
-/// [`expansion_lines_mapped`] draws.
+/// Exactly the stops [`expansion_lines_mapped`] draws.
 pub(crate) fn row_sub_stops(src: &RowSrc) -> Vec<SubStop> {
     row_item_ids(src)
         .into_iter()
@@ -1446,8 +1333,6 @@ pub(crate) fn row_sub_stops(src: &RowSrc) -> Vec<SubStop> {
         .collect()
 }
 
-/// The `body` index of `stop` under the row `key` in `model`, when the model
-/// draws it.
 pub(crate) fn sub_stop_line(model: &BlockModel, key: &GroupKey, stop: &SubStop) -> Option<usize> {
     model
         .item_lines
@@ -1456,9 +1341,8 @@ pub(crate) fn sub_stop_line(model: &BlockModel, key: &GroupKey, stop: &SubStop) 
         .map(|(_, _, line)| *line)
 }
 
-/// The sub-stops of an expanded inbox row, in drawn order: a row with fewer than
-/// two parts has those of an Owner block row ([`row_sub_stops`]); a merged row lists, per part, its file line and then that part's first [`MAX_ITEMS`]
-/// checks. Exactly the stops [`inbox_expansion_lines_mapped`] draws.
+/// Exactly the stops [`inbox_expansion_lines_mapped`] draws; a merged row lists each part's file
+/// line before its checks.
 pub(crate) fn inbox_sub_stops(src: &RowSrc) -> Vec<SubStop> {
     if src.parts.len() < 2 {
         return row_sub_stops(src);
@@ -1476,10 +1360,8 @@ pub(crate) fn inbox_sub_stops(src: &RowSrc) -> Vec<SubStop> {
         .collect()
 }
 
-/// One step of the sub-stop walk inside an expanded row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubStep {
-    /// The sub-cursor lands on this stop.
     Stop(SubStop),
     /// Backward from the first stop: back onto the row itself.
     Parent,
@@ -1487,8 +1369,7 @@ pub(crate) enum SubStep {
     Leave,
 }
 
-/// Where the sub-cursor goes from `current` (`None` on the row) within `stops`;
-/// a stop that is not listed behaves as `None`.
+/// `current` is `None` on the row; an unlisted stop counts as `None`.
 pub(crate) fn sub_step(stops: &[SubStop], current: Option<&SubStop>, forward: bool) -> SubStep {
     let at = current.and_then(|stop| stops.iter().position(|s| s == stop));
     match (at, forward) {
@@ -1504,8 +1385,7 @@ pub(crate) fn sub_step(stops: &[SubStop], current: Option<&SubStop>, forward: bo
     }
 }
 
-/// The group behind the `file PATH` line `path` of the row `src` (quick
-/// 261118-u4e): [`item_source`]'s candidate order, matching the group's file.
+/// Searches in [`item_source`]'s order for the group with file `path`.
 pub(crate) fn file_source(
     digest: Option<&OwnerDigest>,
     src: &RowSrc,
@@ -1516,7 +1396,6 @@ pub(crate) fn file_source(
         .cloned()
 }
 
-/// The source of the row with identity `key` (current, old debt or acknowledged).
 pub(crate) fn row_src_for(digest: &OwnerDigest, key: &GroupKey) -> Option<RowSrc> {
     current_sources(digest)
         .into_iter()
@@ -1525,20 +1404,13 @@ pub(crate) fn row_src_for(digest: &OwnerDigest, key: &GroupKey) -> Option<RowSrc
         .find(|src| src.key == *key)
 }
 
-// ---------------------------------------------------------------------------
-// Model, height, render
-// ---------------------------------------------------------------------------
-
-/// Patch `style` onto every span of `line`.
 fn patch_line(line: &mut Line<'static>, style: Style) {
     for span in &mut line.spans {
         span.style = span.style.patch(style);
     }
 }
 
-/// The block for one project at `width` cells, with the view state's expanded
-/// groups and open folds applied: [`block_model_with`] without pending settles.
-/// What the tests build (the Phases tab always passes the context's).
+/// [`block_model_with`] without pending settles, for tests.
 #[cfg(test)]
 pub(crate) fn block_model(
     alias: &str,
@@ -1550,18 +1422,14 @@ pub(crate) fn block_model(
     block_model_with(alias, milestone, digest, view, width, None)
 }
 
-/// The cells a pending settle's badge takes the place of (quick 261118-v6l, I-6).
 fn clear_for_badge(cells: &mut RowCells) {
     cells.phrase.clear();
     cells.age = None;
     cells.command.clear();
 }
 
-/// [`block_model`] with the pending settles of the context (quick 261118-v6l): a
-/// row a settle covers shows its badge in place of the phrase, age and command, and
-/// a finished settle's row, already gone from the digest, lingers as a draw-only
-/// line. Such a line is in the body only: no stop, no item lines, no expansion,
-/// and it is left out of the grid so nothing reflows when it goes.
+/// A covered row shows its settle badge; a finished settle's row, gone from the digest, lingers as
+/// a draw-only line (no stop, outside the grid) so nothing reflows when it goes.
 pub(crate) fn block_model_with(
     alias: &str,
     milestone: &str,
@@ -1620,8 +1488,7 @@ pub(crate) fn block_model_with(
     } else {
         grid_for(&all, width)
     };
-    // Where the phrase column starts: the badge takes the place of phrase, age and
-    // command from here to the row end.
+    // The badge replaces phrase, age and command from here to the row end.
     let phrase_x = 2 + TAG_W + 1 + grid.phase_w + 2 + grid.name_w + 2 + grid.checks_w + 2;
     let now = pending.map(|(_, now)| now);
     let ghost_lines: Vec<(usize, Line<'static>)> = lingering
@@ -1699,7 +1566,6 @@ pub(crate) fn block_model_with(
                 }
             }
         }
-        // The lingering rows that sort after every real row of this section.
         body.extend(
             ghosts
                 .iter()
@@ -1718,8 +1584,7 @@ pub(crate) fn block_model_with(
         Some((line, marks)) => (Some(line), marks),
         None => (None, Vec::new()),
     };
-    // The skeleton listed the rows in the order `push_rows` drew them, and the
-    // fold line stop (always drawn when a fold is selectable) comes last.
+    // `sk.stops` is in `push_rows` draw order, the fold line stop last.
     let stops = sk.stops;
     stop_lines.resize(stops.len(), None);
     let widest_hint = format!(" {0}-{0} of {0}", body.len());
@@ -1744,15 +1609,13 @@ pub(crate) fn block_model_with(
     }
 }
 
-/// Rows the block takes in a tab `tab_height` rows tall (D-15): zero when there is
-/// nothing to show or the tab is short, else the header, the body rows and the fold
-/// line, capped at 40% of the tab (at least 4 rows).
+/// 0 when nothing shows or the tab is short; capped at 40% of the tab (at least 4 rows).
 pub(crate) fn block_height(model: &BlockModel, tab_height: u16) -> u16 {
     if !model.has_content || tab_height < MIN_TAB_ROWS {
         return 0;
     }
     let wanted = 1 + model.body.len() + usize::from(model.fold_line.is_some());
-    // In `usize`: `tab_height * 40` overflows `u16` past 1638 rows (IN-05).
+    // `tab_height * 40` overflows `u16` past 1638 rows.
     let cap = (usize::from(tab_height) * 40 / 100).max(4);
     u16::try_from(wanted.min(cap)).unwrap_or(u16::MAX)
 }
@@ -1764,8 +1627,7 @@ pub(crate) fn window_rows(model: &BlockModel, height: u16) -> usize {
     usize::from(height).saturating_sub(1 + fold)
 }
 
-/// The scroll offset that keeps the cursor's row in view by whole rows, starting
-/// from `offset`; the cursor row's expansion stays in view when it fits.
+/// Keeps the cursor's row and, when it fits, its expansion in view.
 pub(crate) fn follow_offset(
     model: &BlockModel,
     cursor_stop: Option<usize>,
@@ -1798,10 +1660,7 @@ pub(crate) fn follow_offset(
     offset.min(max_offset)
 }
 
-/// Draw the block into `area` (its height is [`block_height`]): the header, the
-/// body rows from `offset`, and the fold line pinned as the last row. When body
-/// rows are clipped the header's right edge shows the DIM row range. The `cursor`
-/// row (focus is Owner) shows `> ` in its gutter, BOLD and Cyan (D-17).
+/// `cursor` is set while focus is Owner. Clipped body rows show a DIM row range in the header.
 pub(crate) fn render_owner_block(
     frame: &mut Frame,
     area: Rect,
@@ -1841,7 +1700,7 @@ pub(crate) fn render_owner_block(
         _ => frame.render_widget(Paragraph::new(model.header.clone()), header_rect),
     }
     let cursor_line = cursor.and_then(|c| model.stop_lines.get(c.stop).copied().flatten());
-    // D-04: a selected item is highlighted in place (no gutter), its row is not.
+    // A selected item is highlighted in place (no gutter), its row is not.
     let item_line = cursor.and_then(|c| c.item_line);
     if window > 0 {
         let rows: Vec<Line<'static>> = model
@@ -1895,7 +1754,6 @@ pub(crate) fn cursor_style() -> Style {
         .remove_modifier(Modifier::DIM)
 }
 
-/// The cursor row: `> ` in the gutter and the whole row BOLD plus Cyan.
 fn mark_cursor_row(line: &mut Line<'static>) {
     patch_line(line, cursor_style());
     if let Some(first) = line.spans.first_mut() {
@@ -1905,12 +1763,9 @@ fn mark_cursor_row(line: &mut Line<'static>) {
     }
 }
 
-/// The cells the fold line's `> ` cursor gutter takes.
 const CURSOR_GUTTER_CELLS: usize = 2;
 
-/// The fold line behind a cursor: a `> ` gutter in front and the fold under the
-/// sub-cursor BOLD plus Cyan. The line keeps to `width` cells; its rung was picked
-/// for `width - 2`, so the gutter does not push a fitting rung into `…` (IN-02).
+/// The line's rung was picked for `width - 2`, so the gutter cuts no tail.
 fn fold_line_with_cursor(
     model: &BlockModel,
     line: &Line<'static>,
@@ -1935,11 +1790,6 @@ fn fold_line_with_cursor(
     fit_spans(spans, width)
 }
 
-// ---------------------------------------------------------------------------
-// Cursor and view-state operations (D-18, D-20)
-// ---------------------------------------------------------------------------
-
-/// A cursor movement over the stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Move {
     Next,
@@ -1950,7 +1800,6 @@ pub(crate) enum Move {
     By(isize),
 }
 
-/// Where a [`Move`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moved {
     /// The cursor is on a stop (it may not have changed).
@@ -1961,8 +1810,7 @@ pub(crate) enum Moved {
     PastFirst,
 }
 
-/// The index of the cursor in `stops`; a vanished stop resolves to its last
-/// index clamped to the list. `None` for an empty list.
+/// A vanished stop resolves to its last index, clamped; `None` for an empty list.
 pub(crate) fn resolve_cursor(view: &OwnerBlockState, stops: &[Stop]) -> Option<usize> {
     if stops.is_empty() {
         return None;
@@ -1980,7 +1828,6 @@ fn set_cursor(view: &mut OwnerBlockState, stops: &[Stop], index: usize) {
     view.cursor = stops.get(index).cloned();
 }
 
-/// Move the cursor over `stops` (identities; the index is only remembered).
 pub(crate) fn move_cursor(view: &mut OwnerBlockState, stops: &[Stop], mv: Move) -> Moved {
     let Some(at) = resolve_cursor(view, stops) else {
         return Moved::Within;
@@ -1999,16 +1846,13 @@ pub(crate) fn move_cursor(view: &mut OwnerBlockState, stops: &[Stop], mv: Move) 
     Moved::Within
 }
 
-/// Enter the block on its first stop: from the tab bar above it, or as the
-/// Phases tab's only focusable level when the phase list is empty (quick
-/// 261118-tm6).
+/// From the tab bar, or when the phase list is empty.
 pub(crate) fn enter_first(view: &mut OwnerBlockState, stops: &[Stop]) {
     if !stops.is_empty() {
         set_cursor(view, stops, 0);
     }
 }
 
-/// Enter the block on its last stop (D-20).
 pub(crate) fn enter_last(view: &mut OwnerBlockState, stops: &[Stop]) {
     if !stops.is_empty() {
         set_cursor(view, stops, stops.len() - 1);
@@ -2023,8 +1867,7 @@ pub(crate) fn resolved_fold(view: &OwnerBlockState, folds: &[Fold]) -> Option<Fo
         .or_else(|| folds.first().copied())
 }
 
-/// Toggle the group under the cursor, or, on the fold line, the fold under the
-/// sub-cursor. Only view state changes. Returns whether anything toggled.
+/// On the fold line, toggles the fold under the sub-cursor. Returns whether anything toggled.
 pub(crate) fn toggle(view: &mut OwnerBlockState, folds: &[Fold]) -> bool {
     match view.cursor.clone() {
         Some(Stop::Row(key)) => {
@@ -2048,10 +1891,7 @@ pub(crate) fn toggle(view: &mut OwnerBlockState, folds: &[Fold]) -> bool {
     }
 }
 
-/// Expand (`expand`) or collapse the group under the cursor (Right/`l` and
-/// Left/`h`, quick 261119-f5b). Collapsing from a check or `file PATH` line puts
-/// the cursor back on the row, as [`toggle`] does; a row already in the asked
-/// state, and the fold line, change nothing. Returns whether anything changed.
+/// Collapsing from a sub-stop puts the cursor back on the row. Returns whether anything changed.
 pub(crate) fn set_expanded(view: &mut OwnerBlockState, expand: bool) -> bool {
     let Some(Stop::Row(key)) = view.cursor.clone() else {
         return false;
@@ -2068,8 +1908,7 @@ pub(crate) fn set_expanded(view: &mut OwnerBlockState, expand: bool) -> bool {
     true
 }
 
-/// Move the fold sub-cursor to the next or previous selectable fold (Todos is
-/// not one); it stays at the ends.
+/// Stays at the ends.
 pub(crate) fn fold_step(view: &mut OwnerBlockState, folds: &[Fold], forward: bool) {
     let Some(current) = resolved_fold(view, folds) else {
         view.fold_cursor = None;
@@ -2084,9 +1923,8 @@ pub(crate) fn fold_step(view: &mut OwnerBlockState, folds: &[Fold], forward: boo
     view.fold_cursor = Some(folds[to]);
 }
 
-/// Bring the view state in line with a (possibly refreshed) digest: groups that
-/// vanished stop being expanded, folds that lost their content close, a cursor
-/// whose stop vanished falls to the nearest remaining index (D-18).
+/// After a refresh: vanished groups and emptied folds close, a vanished cursor falls to the nearest
+/// index.
 pub(crate) fn clamp(view: &mut OwnerBlockState, digest: &OwnerDigest) {
     let sk = skeleton(digest, view);
     view.expanded.retain(|key| sk.keys.contains(key));
@@ -2102,8 +1940,7 @@ pub(crate) fn clamp(view: &mut OwnerBlockState, digest: &OwnerDigest) {
             view.cursor_index = 0;
         }
     }
-    // The sub-stop survives while its row is still the cursor row, still
-    // expanded and still draws it (D-04, T-39-11).
+    // The sub-stop survives only while its row is the cursor row, expanded and still draws it.
     let keep = sub.filter(|stop| match &view.cursor {
         Some(Stop::Row(key)) if view.expanded.contains(key) => {
             row_src_for(digest, key).is_some_and(|src| row_sub_stops(&src).contains(stop))
@@ -2113,10 +1950,8 @@ pub(crate) fn clamp(view: &mut OwnerBlockState, digest: &OwnerDigest) {
     view.set_sub_stop(keep);
 }
 
-/// A cursor step that walks the check lines and `file PATH` lines of an expanded
-/// row first (D-04; quick 261118-u4e, I-1): `forward` is `j`/Down. Leaving the
-/// row moves by [`move_cursor`]; a backward leave onto an expanded row lands on
-/// that row's last sub-stop.
+/// Walks an expanded row's sub-stops before leaving it; a backward leave onto an expanded row lands
+/// on its last sub-stop.
 pub(crate) fn step_with_items(
     view: &mut OwnerBlockState,
     digest: &OwnerDigest,
@@ -2156,11 +1991,7 @@ pub(crate) fn step_with_items(
     moved
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-/// A synthetic digest modeled on the UI-SPEC fixture, reused by the detail tests.
+/// Reused by the detail tests.
 #[cfg(test)]
 pub(crate) fn sample_owner_digest() -> OwnerDigest {
     use crate::state_reader::owner_items::{
@@ -2314,9 +2145,8 @@ pub(crate) fn sample_owner_digest() -> OwnerDigest {
     }
 }
 
-/// [`sample_owner_digest`] plus four BLOCKED groups that only a fold lists: an archived
-/// and an acknowledged one, each in phase 23, which has current BLOCKED groups, and in a
-/// phase that has none. The second value is the four.
+/// Adds four BLOCKED groups only a fold lists (archived and acknowledged, in a phase with and
+/// without current ones); also returns them.
 #[cfg(test)]
 pub(crate) fn blocked_fold_digest() -> (OwnerDigest, Vec<OwnerGroup>) {
     let mut digest = sample_owner_digest();
@@ -2362,7 +2192,6 @@ mod tests {
             assert_eq!(groups_for_copy(&digest, &key), one, "{key:?}");
             assert_eq!(group_for(&digest, &key).as_ref(), Some(group), "{key:?}");
         }
-        // The current row of phase 23 stands for its two current files.
         let aggregate = GroupKey::aggregate(&folded[2]);
         let files: Vec<String> = groups_for_copy(&digest, &aggregate)
             .iter()
@@ -2479,7 +2308,6 @@ mod tests {
         let row = rows.iter().find(|r| r.contains(command)).expect("the row");
         let row = row.replace(command, "");
         assert!(row.contains("workstream img"), "{row}");
-        // The phrase column holds 30 cells.
         assert!(row.contains("milestone done: start the nex"), "{row}");
         assert_eq!(row.matches("img").count(), 1, "{row}");
         assert!(!row.contains("ph ") && !row.contains("1 check"), "{row}");
@@ -2507,7 +2335,6 @@ mod tests {
     #[test]
     fn the_command_column_is_not_starved_at_exactly_one_hundred_columns() {
         let mut digest = sample_owner_digest();
-        // A long phrase on one row used to take every cell the command needed.
         let fix = digest
             .groups
             .iter_mut()
@@ -2550,7 +2377,6 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut digest = sample_owner_digest();
-        // Many rows, so the body is clipped in a short block.
         let template = digest
             .groups
             .iter()
@@ -2687,7 +2513,7 @@ mod tests {
         );
         assert!(!empty.has_content);
         assert_eq!(block_height(&empty, 30), 0);
-        // IN-05: no `u16` overflow on a very tall tab; the content is the bound.
+        // No `u16` overflow on a very tall tab.
         let wanted = u16::try_from(1 + model.body.len() + 1).unwrap();
         assert_eq!(block_height(&model, u16::MAX), wanted);
         assert_eq!(block_height(&model, 1639), wanted);
@@ -2703,7 +2529,6 @@ mod tests {
         digest.hidden.acknowledged_files = 0;
         digest.hidden.todos = 0;
         digest.hidden.todos_oldest_days = None;
-        // Acknowledged groups still earn the Acknowledged fold (D-15).
         let model = block_model("sample", "v2.2", &digest, &OwnerBlockState::default(), 120);
         assert!(model.body.is_empty());
         assert!(model.fold_line.is_some());
@@ -2727,7 +2552,6 @@ mod tests {
             tags,
             ["TEST", "TEST", "TEST", "TEST", "DECIDE", "DECIDE", "FIX", "BLOCKED"]
         );
-        // Closes-a-phase first, in digest order, then the rest.
         assert!(
             rows[0].contains("ph 21") && rows[0].contains("closes phase"),
             "{}",
@@ -2752,11 +2576,9 @@ mod tests {
                 && rows[7].contains("2 device \u{b7} 1 third party \u{b7} 1 other")
         );
         assert!(rows[0].contains("29 d stale"), "{}", rows[0]);
-        // No acknowledged, archived or Deferred row.
         assert!(!rows
             .iter()
             .any(|r| r.contains("ack-") || r.contains("old-work") || r.contains("later")));
-        // A bookkeeping-only row carries no command column of its own.
         assert_eq!(rows[2].matches("/gsd-verify-work 22").count(), 1);
     }
 
@@ -2853,9 +2675,7 @@ mod tests {
         assert!(at(30).ends_with('\u{2026}'));
     }
 
-    /// IN-02: a rung that fits the width exactly would lose its tail to `…` once
-    /// the cursor's `> ` gutter is added, so the cursor line picks its rung for two
-    /// cells less and the fold under the sub-cursor stays whole.
+    /// A rung that fits exactly would lose its tail once the `> ` gutter is added.
     #[test]
     fn the_cursor_fold_line_picks_its_rung_for_the_gutter() {
         let digest = sample_owner_digest();
@@ -2980,10 +2800,8 @@ mod tests {
         assert_eq!(rest[10], "    \u{2026} 1 more");
         assert_eq!(rest[11], "    file phases/24/24-UAT.md");
         assert!(rest[12].contains("TEST"), "{rest:?}");
-        // Every expansion line but the items is DIM.
         let detail = &model.body[at + 2];
         assert!(detail.spans[0].style.add_modifier.contains(Modifier::DIM));
-        // A group with no items shows just its file.
         let model = block_model(
             "s",
             "m",
@@ -3017,8 +2835,7 @@ mod tests {
         let rest: Vec<&str> = lines[at + 1..].iter().map(|l| l.trim_end()).collect();
         assert_eq!(&rest[..4], ["    a", "    b", "    c", "    d"]);
         assert_eq!(rest[4], "    file phases/23/23-UAT.md");
-        // The sample's two groups share one path (a synthetic fixture), so one
-        // distinct file; a second path adds a second line.
+        // The sample's two groups share one path, so one distinct file.
         let mut digest = digest;
         for g in digest
             .groups
@@ -3049,7 +2866,6 @@ mod tests {
         view.open_folds.insert(Fold::OldDebt);
         let model = block_model("s", "m", &digest, &view, 120);
         let lines = lines_of(&model);
-        // Old debt: two milestone sub-headers and three rows, the rows are stops.
         assert_eq!(model.stops.len(), 9 + 3);
         assert!(lines.iter().any(|l| l.trim() == "v1.1"));
         assert!(model
@@ -3058,7 +2874,6 @@ mod tests {
             .map(text)
             .unwrap()
             .starts_with("\u{25be} Old debt"));
-        // Open-fold rows follow the current rows, ahead of the pinned fold line.
         assert!(lines[8].trim() == "v1.1", "{lines:#?}");
     }
 
@@ -3074,7 +2889,6 @@ mod tests {
         fold_step(&mut view, &folds, false);
         fold_step(&mut view, &folds, false);
         assert_eq!(view.fold_cursor, Some(Fold::OldDebt));
-        // A fold that stopped being selectable falls back to the first.
         view.fold_cursor = Some(Fold::Todos);
         assert_eq!(resolved_fold(&view, &folds), Some(Fold::OldDebt));
         fold_step(&mut view, &[], true);
@@ -3146,7 +2960,6 @@ mod tests {
         let sk = skeleton(&digest, &view);
         assert_eq!(view.cursor_index, 6);
         assert_eq!(view.cursor.as_ref(), sk.stops.get(6));
-        // Everything gone: no cursor at all.
         clamp(&mut view, &OwnerDigest::default());
         assert_eq!(view.cursor, None);
         assert_eq!(resolve_cursor(&view, &[]), None);
@@ -3160,14 +2973,11 @@ mod tests {
         assert_eq!(follow_offset(&model, Some(0), 5, 3), 0);
         assert_eq!(follow_offset(&model, Some(7), 0, 3), 5);
         assert_eq!(follow_offset(&model, Some(4), 5, 3), 4);
-        // The fold line is pinned: it never moves the window.
         assert_eq!(follow_offset(&model, Some(8), 2, 3), 2);
-        // An offset past the end clamps.
         assert_eq!(follow_offset(&model, None, 99, 3), 5);
     }
 
-    /// The block drawn at a terminal size, one `String` per row (trailing blanks
-    /// kept, so a changed fill shows up too).
+    /// Trailing blanks kept, so a changed fill shows up too.
     fn drawn(
         width: u16,
         term_height: u16,
@@ -3250,28 +3060,24 @@ mod tests {
             .expect("the fixture's TEST ph 24 group");
         let key = GroupKey::of(first);
         assert_eq!(group_for(&digest, &key).as_ref(), Some(first));
-        // An acknowledged group is still found by its identity.
         let acked = digest
             .groups
             .iter()
             .find(|g| g.acknowledged)
             .expect("an acknowledged group");
         assert!(group_for(&digest, &GroupKey::of(acked)).is_some());
-        // A BLOCKED aggregate key has no single group.
         let blocked = digest
             .groups
             .iter()
             .find(|g| g.lane == Lane::Blocked)
             .expect("a BLOCKED group");
         assert!(group_for(&digest, &GroupKey::aggregate(blocked)).is_none());
-        // A vanished identity is None.
         let mut gone = key.clone();
         gone.phase = "99".to_owned();
         assert!(group_for(&digest, &gone).is_none());
     }
 
-    /// The 36 layout is frozen (coordinator directive 4): the block renders the
-    /// same bytes as when the goldens were written, before D-11's `run` field.
+    /// The block layout is frozen: it renders the same bytes as the goldens.
     #[test]
     fn owner_block_output_is_pinned() {
         for (name, w, h, view, cursor) in pin_views() {
@@ -3288,13 +3094,10 @@ mod tests {
         }
     }
 
-    // ── The item sub-cursor (39-02, D-04) ───────────────────────────────────
-
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    /// A merged inbox row over two copies of the sample's phase 24 group.
     fn merged_src(digest: &OwnerDigest) -> RowSrc {
         let first = digest
             .groups
@@ -3330,10 +3133,8 @@ mod tests {
         assert_eq!(sub_step(&stops, Some(&item("a")), false), SubStep::Parent);
         assert_eq!(sub_step(&stops, None, false), SubStep::Leave);
         assert_eq!(sub_step(&[], None, true), SubStep::Leave);
-        // A stop that is not listed behaves as the row.
         assert_eq!(sub_step(&stops, Some(&item("zzz")), true), stop(item("a")));
         assert_eq!(sub_step(&stops, Some(&file("zzz")), false), SubStep::Leave);
-        // An item and a file with the same text are different stops.
         assert_eq!(
             sub_step(&[file("a")], Some(&item("a")), true),
             stop(file("a"))
@@ -3382,14 +3183,12 @@ mod tests {
             assert_eq!(items_of(&map), row_item_ids(src), "{:?}", src.key);
             let (lines, map) = inbox_expansion_lines_mapped(src, 100, 0);
             assert_eq!(items_of(&map), inbox_item_ids(src), "inbox {:?}", src.key);
-            // The drawn stops, in order, are exactly the walk's stops.
             let drawn: Vec<SubStop> = map.iter().map(|(_, stop)| stop.clone()).collect();
             assert_eq!(drawn, inbox_sub_stops(src), "inbox {:?}", src.key);
             assert!(
                 map.windows(2).all(|w| w[0].0 < w[1].0),
                 "stops are in drawn order"
             );
-            // Each mapped line is where that item's (or file's) text starts.
             for (line, stop) in &map {
                 match stop {
                     SubStop::Item(id) => {
@@ -3418,7 +3217,6 @@ mod tests {
             }
         }
         assert!(checked > 10, "the check ran over real items: {checked}");
-        // The merged row walks the first part's drawn items, then the second's.
         let merged = merged_src(&digest);
         assert_eq!(
             inbox_item_ids(&merged),
@@ -3426,7 +3224,6 @@ mod tests {
         );
         let map = inbox_expansion_lines_mapped(&merged, 100, 0).1;
         assert_eq!(sub_line(&map, &SubStop::Item("v1".to_owned())), Some(9));
-        // Merged rows draw each file line before that part's checks.
         assert_eq!(
             inbox_sub_stops(&merged)
                 .iter()
@@ -3447,8 +3244,7 @@ mod tests {
         );
     }
 
-    /// The walk state over the sample: phase 24 (six checks, two drawn after the
-    /// fifth is cut) and phase 21 are the first two TEST rows.
+    /// Phase 24 (six checks) and phase 21 are the first two TEST rows.
     fn walk_view(digest: &OwnerDigest) -> (OwnerBlockState, Vec<Stop>, GroupKey, GroupKey) {
         let mut view = OwnerBlockState::default();
         let rows = current_sources(digest);
@@ -3463,8 +3259,8 @@ mod tests {
     #[test]
     fn step_with_items_enters_and_leaves_rows() {
         let digest = sample_owner_digest();
-        // Row a is phase 21 (two checks), row b phase 24 (six checks); each draws
-        // one `file PATH` line after its checks (quick 261118-u4e, I-1).
+        // Row a is phase 21 (two checks), row b phase 24 (six); each draws one `file PATH` line
+        // after its checks.
         let (mut view, stops, a, b) = walk_view(&digest);
         let file_of = |key: &GroupKey| key.file.clone();
         let fwd = |view: &mut OwnerBlockState| step_with_items(view, &digest, &stops, true);
@@ -3490,18 +3286,15 @@ mod tests {
         fwd(&mut view);
         assert_eq!(at(&view), file(&a));
         assert_eq!(view.item_cursor, None);
-        // Past the last stop: the next row, sub-stop cleared.
         fwd(&mut view);
         assert_eq!(at(&view), (Some(Stop::Row(b.clone())), None));
         assert_eq!(view.file_cursor, None);
-        // Backward from the row lands on the previous expanded row's LAST stop.
         back(&mut view);
         assert_eq!(at(&view), file(&a));
         back(&mut view);
         assert_eq!(at(&view), item(&a, 1));
         back(&mut view);
         assert_eq!(at(&view), item(&a, 0));
-        // From the first item: its own row, sub-stop cleared.
         back(&mut view);
         assert_eq!(at(&view), (Some(Stop::Row(a.clone())), None));
         assert_eq!(back(&mut view), Moved::PastFirst);
@@ -3548,14 +3341,12 @@ mod tests {
         step_with_items(&mut view, &digest, &stops, true);
         assert_eq!(view.cursor, Some(Stop::Row(rows[empty + 1].key.clone())));
         assert_eq!(view.sub_stop(), None);
-        // `k` back onto the expanded row lands on its file line, then the row.
         step_with_items(&mut view, &digest, &stops, false);
         assert_eq!(view.cursor, Some(Stop::Row(rows[empty].key.clone())));
         assert!(view.file_cursor.is_some());
         step_with_items(&mut view, &digest, &stops, false);
         assert_eq!(view.cursor, Some(Stop::Row(rows[empty].key.clone())));
         assert_eq!(view.sub_stop(), None);
-        // A collapsed row is crossed.
         let mut view = OwnerBlockState {
             cursor: Some(Stop::Row(rows[0].key.clone())),
             ..OwnerBlockState::default()
@@ -3581,13 +3372,11 @@ mod tests {
         let folds = selectable_folds(&digest);
         assert!(toggle(&mut view, &folds));
         assert_eq!(view.item_cursor, None, "Enter collapses and clears");
-        // A refresh that keeps the item keeps it.
         let (mut view, stops, _, _) = walk_view(&digest);
         step_with_items(&mut view, &digest, &stops, true);
         step_with_items(&mut view, &digest, &stops, true);
         clamp(&mut view, &digest);
         assert_eq!(view.item_cursor.as_deref(), Some("check 1"));
-        // A refresh that drops it falls back to its row.
         let mut changed = digest.clone();
         for group in &mut changed.groups {
             if group.phase == "21" && group.lane == Lane::Test {
@@ -3597,7 +3386,6 @@ mod tests {
         clamp(&mut view, &changed);
         assert_eq!(view.item_cursor, None);
         assert!(matches!(view.cursor, Some(Stop::Row(_))));
-        // So does a refresh that removes the row, or one that collapses it.
         let (mut view, stops, a, _) = walk_view(&digest);
         step_with_items(&mut view, &digest, &stops, true);
         view.expanded.remove(&a);
@@ -3605,7 +3393,7 @@ mod tests {
         assert_eq!(view.item_cursor, None);
     }
 
-    /// Quick 261118-u4e: a file cursor follows the item cursor's rules.
+    /// A file cursor follows the item cursor's rules.
     #[test]
     fn a_file_cursor_survives_only_while_its_row_still_draws_it() {
         let digest = sample_owner_digest();
@@ -3618,13 +3406,11 @@ mod tests {
         walk_to_file(&mut view, &stops);
         let file = view.file_cursor.clone().expect("the file line");
         assert_eq!(file, a.file);
-        // A refresh that keeps it keeps it, and the model finds its line.
         clamp(&mut view, &digest);
         assert_eq!(view.file_cursor.as_deref(), Some(file.as_str()));
         let model = block_model("sample", "v2.2", &digest, &view, 100);
         let line = sub_stop_line(&model, &a, &SubStop::File(file.clone())).expect("a line");
         assert!(text(&model.body[line]).contains(&format!("file {file}")));
-        // A refresh that moves the file away drops it.
         let mut moved = digest.clone();
         for group in &mut moved.groups {
             if group.phase == "21" && group.lane == Lane::Test {
@@ -3633,7 +3419,6 @@ mod tests {
         }
         clamp(&mut view, &moved);
         assert_eq!(view.file_cursor, None);
-        // A collapse drops it too, as do Enter/Space and every cursor move.
         let (mut view, stops, a, _) = walk_view(&digest);
         walk_to_file(&mut view, &stops);
         view.expanded.remove(&a);
@@ -3688,7 +3473,6 @@ mod tests {
             item_line: Some(item_at),
         });
         let line_of = |y: usize| usize::from(u16::try_from(y).unwrap());
-        // Every cell's text is the same, except the row's `> ` gutter.
         for y in 1..on_row.area.height {
             for x in 0..on_row.area.width {
                 let (a, b) = (on_row[(x, y)].clone(), on_item[(x, y)].clone());
@@ -3702,7 +3486,6 @@ mod tests {
         let cell = &on_item[(6, item_y)];
         assert_eq!(cell.fg, Color::Cyan);
         assert!(cell.modifier.contains(Modifier::BOLD));
-        // The item line has no gutter change and the row line is not the cursor.
         assert_eq!(on_item[(0, item_y)].symbol(), " ");
         let row_y = u16::try_from(row_line + 1).unwrap();
         assert_eq!(on_item[(0, row_y)].symbol(), " ", "no `> ` on the row");
@@ -3765,7 +3548,6 @@ mod tests {
         let bad = test_group(&bracket, "GSD.2-07-bad");
         assert_eq!(bracket.display_id(&bad), None);
         assert_eq!(row_cells(&bracket, &bad, None).phase, "ph GSD.2-07-bad");
-        // The block draws the row, at a wide and at a narrow terminal.
         for width in [140, 80] {
             let model = block_model("b", "v2.0", &bracket, &OwnerBlockState::default(), width);
             let rows: Vec<String> = model.body.iter().map(text).collect();
@@ -3796,7 +3578,6 @@ mod tests {
             );
             assert!(!header.contains("GSD.02-0"), "{header}");
         }
-        // The lane and open-phase lists are drawn the same way.
         let mut lanes = bracket.clone();
         lanes.closes_after.lane_phases.test = vec!["GSD.02-05".to_owned()];
         lanes.closes_after.test = 1;
@@ -3806,7 +3587,6 @@ mod tests {
         assert!(header.contains("test 1 (ph [GSD.02] 05)"), "{header}");
         // The gate itself keeps the canonical keys (counts, JSON, comparisons).
         assert_eq!(bracket.closes_after.not_built, ["GSD.02-03", "GSD.02-05"]);
-        // Numeric and custom headers draw their ids as before.
         let custom = fixture_digest("custom-ids");
         let model = block_model("c", "v1.0", &custom, &OwnerBlockState::default(), 200);
         let header = text(&model.header);

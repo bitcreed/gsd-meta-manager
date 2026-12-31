@@ -1,101 +1,26 @@
-//! The capture-path redaction seam (SAFE-04, D-21..D-27).
-//!
-//! Redaction happens **here**, before bytes reach the file, and never in
-//! `src/ui/`. A retrofit would leave every log written before it lands
-//! unredacted forever, and the user will `cat` or attach that file.
-//!
-//! **No type holds the seam.** A run's live output goes through [`redact`] and
-//! [`redact_value`] in `launcher::process`, and the push step passes the child
-//! output it captured through [`redact`]. Code that writes a child's output
-//! somewhere new has to call them itself.
-//!
-//! Three things about the pattern table are load-bearing and were settled by
-//! executing it rather than by reading it:
-//!
-//! 1. **Order.** Rust's `regex` alternation is leftmost-**first**, not
-//!    leftmost-longest, so the dash-encoded path forms precede the slash forms
-//!    and the most specific credential shapes precede the generic ones.
-//! 2. **One alternation, one pass.** A sequential list of `replace_all` calls is
-//!    four times faster and measurably wrong: rule 9 was observed consuming rule
-//!    8's `[REDACTED:bearer]` output. In a single alternation no rule can ever
-//!    see another rule's output.
-//! 3. **Idempotence is a test, not an argument.** `redact(redact(x)) ==
-//!    redact(x)` over the whole corpus is the cheapest possible detector for "a
-//!    replacement literal is itself redactable" and for "rule A ate rule B's
-//!    output". It caught three real defects in one session that review had not.
-//! 4. **Class, not a second table** (Phase 19, D-12). Each rule carries a
-//!    [`SecretClass`], and there are **two consumers of the one table**:
-//!    [`redact`] reads every rule, and the pre-push credential scanner
-//!    ([`crate::envelope::scan`], via [`credential_alternation`]) reads only the
-//!    `Credential` ones. The reason is concrete rather than tidy.
-//!    `/home/<user>` and Claude Code's dash-encoded `-home-<user>-<repo>` form
-//!    are redacted from logs **for privacy**, and a source file containing a
-//!    home-directory string is not a secret. A scanner that blocked every push
-//!    over one would be switched off within a day, and a control that gets
-//!    switched off is worse than one that was never claimed. Redaction
-//!    behaviour is **unchanged** by the split — the corpus test above and its
-//!    idempotence sibling pin that, and neither was edited to accommodate it.
-//!    **A new rule is still added in exactly one place**: a row in [`PARTS`],
-//!    tagged with the class that says which consumers read it.
-//!
-//! ## The honest limit (D-25)
-//!
-//! A pattern redactor **cannot** catch an arbitrary high-entropy secret with no
-//! recognisable shape. Tuning is deliberately biased toward over-redaction — a
-//! false positive costs a slightly less readable log, a false negative is a
-//! persistent secret sink under `.planning/` — but total prose destruction is
-//! not the goal, so an environment-variable *name* with no assignment after it
-//! is left alone, and **a bare username outside a path context is deliberately
-//! not redacted**: word-bounded username redaction would shred readable logs for
-//! a marginal gain, because every path-shaped occurrence is already covered by
-//! the generic shape rules and by the runtime-home layer.
-//!
-//! SAFE-04 is a capture-path control, **not a guarantee**. Phase 19's
-//! tool-boundary denial is the complementary control that fires *before* a
-//! secret enters context. Neither substitutes for the other.
-//!
-//! ## What this module will not grow (D-26)
-//!
-//! There is no raw sidecar file, no unredact path, and no verbose mode that
-//! skips the filter. Any of the three would reintroduce the exact file SAFE-04
-//! exists to prevent.
-//!
-//! ## What this module may log (D-28)
-//!
-//! Nothing that has not already been through [`redact`]. A `tracing` call in
-//! this file carries counts, an already-redacted path, or no event content at
-//! all — never a raw leaf, never a pre-redaction line, never the input that
-//! triggered a match.
+//! Redaction happens before bytes reach a file, never in `src/ui/`, with no raw sidecar, unredact
+//! path or bypass: new writers of child output must call it.
+//! One alternation, one pass, order significant (leftmost-first); separate passes let one rule
+//! consume another's output. Rules go only in [`PARTS`].
+//! Not a guarantee: a secret with no recognisable shape gets through. Log only redacted text from
+//! here.
 
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 
-/// What a rule in [`PARTS`] is for, and therefore which consumer reads it.
-///
-/// One table, two consumers (D-12). See point 4 of the module doc for why the
-/// split is a class tag on the existing table rather than a second table.
+/// Which consumers read a rule in [`PARTS`]: one table, so no second copy can drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretClass {
-    /// A credential shape. Read by **both** [`redact`] and the pre-push
-    /// scanner ([`crate::envelope::scan`]); a match blocks a push.
+    /// Read by both [`redact`] and the pre-push scanner; a match blocks a push.
     Credential,
-    /// A privacy shape — a home directory, a scratch path. Read by [`redact`]
-    /// **only**; a match never blocks anything.
+    /// A privacy shape (home, scratch path): [`redact`] only, never blocks.
     PathHygiene,
 }
 
-/// `(group name, pattern, replacement literal, class)`, **in significant
-/// order**.
-///
-/// Replacement literals contain no quote, backslash or newline (D-24) and are
-/// chosen so that no pattern in this table can match one — which is what the
-/// idempotence test over the corpus verifies.
-///
-/// The class is the fourth member rather than a second table, and the order is
-/// **unchanged** by the split: see the WR-15 note below, which records that a
-/// naive reorder silently regressed seven of eight fixtures.
+/// `(group name, pattern, replacement literal, class)`, **in significant order**. No pattern may
+/// match a replacement.
 const PARTS: &[(&str, &str, &str, SecretClass)] = &[
     // `BLOCK` is the armor of an exported PGP secret key. The END part is required:
     // without it, a file that only quotes a BEGIN line would block a push.
@@ -105,11 +30,8 @@ const PARTS: &[(&str, &str, &str, SecretClass)] = &[
         "[REDACTED:private-key]",
         SecretClass::Credential,
     ),
-    // The header value scan runs to END OF LINE, not to whitespace. A
-    // whitespace-terminated scan stops at the space after the scheme word, so
-    // `authorization: Basic <base64>` redacted only the word `Basic` and wrote
-    // the credential to disk. That is a false-NEGATIVE redaction — the SAFE-04
-    // failure mode, not a cosmetic one.
+    // Scan to end of line, not whitespace: otherwise `authorization: Basic <base64>` redacts only
+    // `Basic` and writes the credential to disk.
     (
         "authz",
         r#"(?i:authorization)[ \t]*[:=][ \t]*"?[^\r\n"]{4,}"#,
@@ -176,10 +98,8 @@ const PARTS: &[(&str, &str, &str, SecretClass)] = &[
         "[REDACTED:userinfo]@",
         SecretClass::Credential,
     ),
-    // ---- WR-15: the DASH-ENCODED forms must come BEFORE the slash forms.
-    //      Claude Code encodes a session directory as `-home-<user>-<repo>`, and
-    //      the original Phase 15 sweep matched only the slash form and missed
-    //      this shape in seven of eight fixtures.
+    // Dash-encoded forms (`-home-<user>-<repo>`, Claude Code's session directories) must come
+    // before the slash forms.
     (
         "dtmp",
         r"-tmp-claude-[^/\s\\\x22]*",
@@ -192,11 +112,8 @@ const PARTS: &[(&str, &str, &str, SecretClass)] = &[
         "-home-redacted-project",
         SecretClass::PathHygiene,
     ),
-    // ---- slash forms. `[` and `]` are EXCLUDED from the tail character class
-    //      so the replacement literal can never be re-matched: without the
-    //      exclusion, `/home/[REDACTED:user]` matched the home rule again,
-    //      stopped at the `]` and re-appended one, degrading the log by a
-    //      bracket per pass.
+    // `[` and `]` are excluded from the tail class, or `/home/[REDACTED:user]` re-matches and gains
+    // a bracket per pass.
     (
         "stmp",
         r"/tmp/claude-[0-9]+",
@@ -211,19 +128,9 @@ const PARTS: &[(&str, &str, &str, SecretClass)] = &[
     ),
 ];
 
-/// The generic shape rules, compiled once as a single alternation.
-///
-/// `LazyLock` is stable since 1.80 and this crate's MSRV is 1.89, so the
-/// compiled-once regex costs **no** new dependency.
 static RE: LazyLock<Regex> = LazyLock::new(|| build_alternation(|_| true));
 
-/// One alternation over the rules `keep` selects, with the same
-/// `(?P<name>pattern)` builder for every consumer.
-///
-/// One builder rather than two, so the two alternations cannot drift in how a
-/// match is identified: both report the rule through a **named capture group**,
-/// which is what lets a caller name the rule that fired without re-scanning the
-/// input once per rule.
+/// One builder, so every consumer's alternation names the fired rule by capture group.
 fn build_alternation(keep: impl Fn(SecretClass) -> bool) -> Regex {
     let alt = PARTS
         .iter()
@@ -234,25 +141,14 @@ fn build_alternation(keep: impl Fn(SecretClass) -> bool) -> Regex {
     Regex::new(&alt).expect("redaction alternation must compile")
 }
 
-/// The `Credential`-tagged subset of [`PARTS`], compiled once (D-12).
-///
-/// This is the **scanner's** view of the table: a match here blocks a push. It
-/// is deliberately narrower than [`redact`]'s view — see point 4 of the module
-/// doc for the reason, which is concrete rather than tidy.
-///
-/// Compiled once in a `LazyLock`, exactly as the full alternation is, so a
-/// worktree scan pays the compile cost once no matter how many files it reads.
+/// The scanner's view, narrower than [`redact`]'s: a match blocks a push.
 pub fn credential_alternation() -> &'static Regex {
     static CREDENTIAL_RE: LazyLock<Regex> =
         LazyLock::new(|| build_alternation(|class| class == SecretClass::Credential));
     &CREDENTIAL_RE
 }
 
-/// The rule names [`credential_alternation`] can report, in table order.
-///
-/// Exported so [`crate::envelope::scan`] can name the rule that fired **without
-/// importing the pattern strings** — a scanner that held its own copy of the
-/// patterns would be the second table D-12 exists to prevent.
+/// Lets the scanner name the rule without holding its own copy of the patterns.
 pub fn credential_rule_names() -> &'static [&'static str] {
     static NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         PARTS
@@ -264,19 +160,8 @@ pub fn credential_rule_names() -> &'static [&'static str] {
     &NAMES
 }
 
-/// The host-specific layer: this process's actual home path, both encodings.
-///
-/// The generic rules catch *any* user's home in a recognisable shape. This layer
-/// catches the one home the generic shapes can miss — a containerised or
-/// otherwise unusual root such as `/opt/me` — in both the slash form and Claude
-/// Code's slash-to-dash transform of it (D-24, WR-15).
-///
-/// **Its replacements are the same literals the generic rules produce**, which
-/// is what makes the two layers commute into one fixed point instead of fighting
-/// each other.
-///
-/// `None` when the process has no discoverable home, in which case this layer is
-/// inert and the generic rules carry the whole load.
+/// This process's actual home in both encodings, for unusual roots (`/opt/me`) the generic shapes
+/// miss. Same replacements as the generic rules, so both layers reach one fixed point.
 static HOST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     let home = dirs::home_dir()?.to_str()?.to_owned();
     // A home of `/` or an empty home would match everything; refuse it.
@@ -292,19 +177,8 @@ static HOST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(&alt).ok()
 });
 
-/// Replace every credential and path shape in `s` with a fixed literal.
-///
-/// The generic alternation runs **first** and the runtime-home layer second.
-/// That ordering is deliberate and is the one place this implementation departs
-/// from the plan's sketch: the host layer holds a bare literal home path, and
-/// a bare `/home/<user>` is a *substring* of the Silverblue form
-/// `/var/home/<user>`. Applying it first would rewrite the inner half and strip
-/// the `/var/home/` context the generic rule needs, yielding
-/// `/var/home/[REDACTED:user]` instead of `/home/[REDACTED:user]` — a
-/// host-dependent result on exactly the machine whose home was matched. Running
-/// the generic pass first removes the interaction entirely, and because both
-/// layers emit the *same* replacement literals, the second pass is a no-op on
-/// whatever the first produced.
+/// Generic rules first: a bare `/home/<user>` is a substring of `/var/home/<user>`, so the host
+/// layer running first would strip the context the generic rule needs.
 pub fn redact(s: &str) -> String {
     let generic = RE.replace_all(s, |caps: &Captures| {
         for (name, _, replacement, _) in PARTS {
@@ -330,17 +204,8 @@ pub fn redact(s: &str) -> String {
     }
 }
 
-/// Rewrite every string leaf **and every object key** in a JSON tree (D-23).
-///
-/// Walking the tree rather than regex-replacing the finished line is what makes
-/// this structurally incapable of producing invalid JSON: numbers, booleans and
-/// null carry no text and are left untouched **by construction**, and no
-/// replacement can ever land inside an escape sequence or a delimiter. Post-
-/// serialisation replacement has neither property.
-///
-/// Keys are rewritten because `memory_paths`-style maps put paths in **key**
-/// position, and the actual lesson of the WR-15 leak is that the leak was inside
-/// a payload nobody thought to scan.
+/// Rewrites every string leaf and object key (paths appear in keys). Walking the tree, unlike
+/// rewriting the serialised line, cannot produce invalid JSON.
 pub fn redact_value(v: &mut Value) {
     match v {
         Value::String(s) => {
@@ -351,8 +216,7 @@ pub fn redact_value(v: &mut Value) {
         }
         Value::Array(a) => a.iter_mut().for_each(redact_value),
         Value::Object(m) => {
-            // `serde_json::Map` has no rename-key API, so the map is drained and
-            // rebuilt. `mem::take` avoids cloning every value.
+            // `Map` has no rename-key API; `mem::take` avoids cloning values.
             let mut out = Map::with_capacity(m.len());
             for (k, mut val) in std::mem::take(m) {
                 redact_value(&mut val);
@@ -361,10 +225,7 @@ pub fn redact_value(v: &mut Value) {
                     serde_json::map::Entry::Vacant(e) => {
                         e.insert(val);
                     }
-                    // Two distinct keys can collapse to the same redacted key —
-                    // two users' home paths reduce to one literal. Disambiguate;
-                    // never let an insert silently overwrite, which would lose
-                    // an event field outright.
+                    // Keys can collapse to one redacted literal: disambiguate, never overwrite.
                     serde_json::map::Entry::Occupied(_) => {
                         let mut i = 2usize;
                         loop {
@@ -380,7 +241,6 @@ pub fn redact_value(v: &mut Value) {
             }
             *m = out;
         }
-        // Numbers, bools and null carry no text.
         _ => {}
     }
 }
@@ -389,24 +249,9 @@ pub fn redact_value(v: &mut Value) {
 mod tests {
     use super::*;
 
-    /// The credential and path shapes this redactor is pinned to, as
-    /// `(name, input, expected)`.
-    ///
-    /// Every row asserts an **exact** output. A row asserting merely that the
-    /// output changed would pass against a redactor that mangles prose.
-    ///
-    /// Six rows are the WR-15 cases and are deliberately separate rather than
-    /// folded into one general "path" case: `tests/fixtures/transcripts/README.md`
-    /// records that the original Phase 15 sweep matched only the slash form and
-    /// missed the dash-encoded shapes in **seven of eight** fixtures, and
-    /// concludes that any future sweep must scan both encodings (D-24). A grep
-    /// for the slash form alone is not evidence of a clean capture.
-    ///
-    /// Three rows expect their input back verbatim. Those are as load-bearing as
-    /// the matches: D-25's tuning direction is over-redaction, but total prose
-    /// destruction is not the goal.
+    /// `(name, input, expected)` with exact outputs: "output changed" would pass a prose mangler.
+    /// The unchanged rows pin that prose survives.
     const CORPUS: &[(&str, &str, &str)] = &[
-        // ---- paths, slash encoding ----
         (
             "slash home",
             "cwd is /home/blk/projects/rust/gsd-meta-manager/src",
@@ -427,7 +272,6 @@ mod tests {
             "scratch /tmp/claude-1000/work",
             "scratch /tmp/claude-[REDACTED:uid]/work",
         ),
-        // ---- paths, dash encoding (WR-15) ----
         (
             "dash home nested in a slash path",
             "/home/blk/.claude/projects/-home-blk-projects-rust-gsd-meta-manager/x.jsonl",
@@ -453,7 +297,6 @@ mod tests {
             "sess -tmp-claude-1000--home-blk-projects-x/memory/",
             "sess -tmp-scratch-/memory/",
         ),
-        // ---- credentials ----
         (
             "anthropic key",
             "key sk-ant-api03-AbCdEf012345_-XyZ end",
@@ -509,9 +352,8 @@ mod tests {
             ),
             "key: [REDACTED:private-key] end",
         ),
-        // ---- headers. `authz basic` is the leak-1 regression row: a value scan
-        //      that stopped at whitespace redacted only the scheme word and
-        //      wrote the base64 credential to disk.
+        // `authz basic`: stopping at whitespace would redact only the scheme word and leave the
+        // base64 credential.
         (
             "authorization bearer header",
             "Authorization: Bearer abc123def456ghi789",
@@ -527,7 +369,6 @@ mod tests {
             "hdr was Bearer abc123def456ghi789 ok",
             "hdr was [REDACTED:bearer] ok",
         ),
-        // ---- environment assignments ----
         (
             "env token",
             "GITHUB_TOKEN=ghp_zzzzzzzzzzzzzzzzzzzzzzzzzz",
@@ -548,13 +389,11 @@ mod tests {
             "DB_PASSWORD: hunter2 and more",
             "[REDACTED:env] and more",
         ),
-        // ---- structured payload ----
         (
             "path in a json leaf",
             r#"{"memory_paths":{"/home/blk/.claude/CLAUDE.md":1}}"#,
             r#"{"memory_paths":{"/home/[REDACTED:user]/.claude/CLAUDE.md":1}}"#,
         ),
-        // ---- deliberate NON-matches (D-25) ----
         (
             "prose naming a planning path",
             "The phase writes .planning/meta-manager/runs/ and is fine.",
@@ -584,8 +423,7 @@ mod tests {
             assert_eq!(&redact(input), expected, "corpus row `{name}`");
         }
 
-        // The leak-1 regression, asserted by name rather than by hoping a row
-        // covers it: the base64 must be gone, not merely the scheme word.
+        // The base64 must be gone, not merely the scheme word.
         let (_, basic_input, basic_expected) = CORPUS
             .iter()
             .find(|(name, _, _)| *name == "authorization basic header with base64")
@@ -596,8 +434,7 @@ mod tests {
             "the credential after the scheme word must not survive"
         );
 
-        // The deliberate non-matches, counted so a later edit cannot quietly
-        // turn the redactor into a prose shredder.
+        // Counted so a later edit cannot quietly turn the redactor into a prose shredder.
         let unchanged = CORPUS
             .iter()
             .filter(|(_, input, expected)| input == expected)
@@ -610,10 +447,7 @@ mod tests {
 
     #[test]
     fn redaction_is_idempotent_over_the_whole_corpus() {
-        // The cheapest possible detector for "a replacement literal is itself
-        // redactable" and for "rule A ate rule B's output". It iterates the same
-        // CORPUS the exactness test uses, so a row added there is automatically
-        // covered here.
+        // Detects a replacement that is itself redactable, or one rule eating another's output.
         for (name, input, _) in CORPUS {
             let once = redact(input);
             let twice = redact(&once);
@@ -648,8 +482,7 @@ mod tests {
         );
         assert_eq!(paths.len(), 2, "no field may be lost to a key collision");
 
-        // Non-string scalars are untouched by construction — this is exactly why
-        // the tree walk cannot corrupt a payload.
+        // Non-string scalars are untouched, so the walk cannot corrupt a payload.
         assert_eq!(value["cost"], serde_json::json!(1.83));
         assert_eq!(value["ok"], serde_json::json!(true));
         assert_eq!(value["nil"], serde_json::Value::Null);
@@ -688,14 +521,10 @@ mod tests {
 
     #[test]
     fn the_runtime_home_prefix_is_redacted_in_both_encodings() {
-        // Deliberately does not depend on the developer's actual home: whatever
-        // `dirs::home_dir()` returns, both encodings of it must map to the same
-        // fixed literals the generic rules produce, and the result must be a
+        // Independent of the real home: both encodings must map to the generic literals and be a
         // fixed point.
         let Some(home) = dirs::home_dir().and_then(|p| p.to_str().map(str::to_owned)) else {
-            // No discoverable home on this host: the host layer is inert and
-            // there is nothing to assert. The generic shape rules are covered by
-            // the corpus. Passing trivially is the correct behaviour here.
+            // No discoverable home: the host layer is inert, so passing is correct.
             return;
         };
         if home.len() < 2 {
@@ -725,11 +554,8 @@ mod tests {
         assert_eq!(redact(&out), out, "and be a fixed point");
     }
 
-    /// Every credential shape the scanner is required to catch (D-11, D-12), as
-    /// `(rule name, a string containing that shape)`.
-    ///
-    /// The rule name is asserted alongside the match, because a scanner that
-    /// reports the wrong rule sends a human to the wrong line of the wrong file.
+    /// `(rule name, string containing that shape)`: a wrong rule name sends a human to the wrong
+    /// line.
     const CREDENTIAL_SHAPES: &[(&str, &str)] = &[
         (
             "pem",
@@ -754,7 +580,6 @@ mod tests {
         ("uinfo", "clone https://andy:hunter2@github.com/org/repo.git"),
     ];
 
-    /// The rule name the credential alternation reports for `input`, if any.
     fn credential_rule_for(input: &str) -> Option<&'static str> {
         let caps = credential_alternation().captures(input)?;
         credential_rule_names()
@@ -773,9 +598,8 @@ mod tests {
             );
         }
 
-        // The table is a floor, not a sample, and it is the whole scanner: a
-        // rule silently dropped from the `Credential` class is a secret that
-        // stops blocking a push, with no other symptom.
+        // A floor, not a sample: a rule dropped from `Credential` stops blocking a push with no
+        // other symptom.
         assert_eq!(
             credential_rule_names().len(),
             CREDENTIAL_SHAPES.len(),
@@ -786,10 +610,8 @@ mod tests {
 
     #[test]
     fn the_credential_alternation_ignores_a_home_directory_path_in_both_spellings() {
-        // D-12's whole reason. A source file containing a home-directory string
-        // is not a secret; a scanner that blocked every push over one would be
-        // switched off within a day, and a control that gets switched off is
-        // worse than one that was never claimed.
+        // A home-directory string is not a secret; blocking on it would get the scanner switched
+        // off.
         for benign in [
             "/home/andy/projects/x",
             "-home-andy-projects-x",
@@ -808,9 +630,7 @@ mod tests {
 
     #[test]
     fn both_classes_still_reach_redact_so_the_corpus_output_is_unchanged() {
-        // The class split must not narrow REDACTION (D-12). The corpus test
-        // above pins every row's exact output and is deliberately unedited;
-        // this asserts the property directly, by name, for the two classes.
+        // The class split must not narrow redaction.
         assert_eq!(
             redact("cwd is /home/blk/projects/x"),
             "cwd is /home/[REDACTED:user]/projects/x",

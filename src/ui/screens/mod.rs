@@ -32,12 +32,7 @@ pub mod settle_popup;
 mod text_prompt;
 pub mod worktree_scan;
 
-/// The render-surface census and its behavioural probe (CR-01).
-///
-/// Test-only, because it exists to hold the production modules above to an
-/// invariant rather than to add behaviour of its own. It is declared HERE, in
-/// the module that owns the [`Screen`] trait, because that trait is what it
-/// enumerates.
+/// Test-only render-escape probe, declared beside the [`Screen`] trait it enumerates.
 #[cfg(test)]
 mod render_escape_guard;
 
@@ -60,118 +55,27 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
-// ---------------------------------------------------------------------------
-// The render adjudication — a COMPILE-TIME obligation, not a source census
-// ---------------------------------------------------------------------------
-
-/// The seal.
-///
-/// It is what makes [`RenderAdjudicated`] un-implementable downstream: a
-/// consumer of this crate cannot name `sealed::Sealed`, so it cannot satisfy the
-/// supertrait, so it cannot declare its own screen adjudicated.
-///
-/// # CORRECTED 2026-08-27 (21-30, WR-02): this doc claimed as a type property something that was convention
-///
-/// **The sentence this corrects, verbatim:** *"Inside the crate the only route
-/// is [`adjudicate_screen`], which is what keeps the disposition vocabulary to
-/// the two constants below."*
-///
-/// Both halves of that sentence were wrong, in different ways, and they are
-/// fixed differently.
-///
-/// * **"the only route" — STILL FALSE, and now narrowed to what it is.** `mod
-///   sealed` is `pub(crate)`, which the paragraph below argues for and which is
-///   right. But that is exactly what lets a screen inside this crate hand-write
-///   `impl sealed::Sealed for X {}` and `impl RenderAdjudicated for X { .. }`
-///   and skip the macro entirely. That is **convention, not a type property**,
-///   and saying otherwise would repeat the defect WR-02 reports. It is given a
-///   CONTROL instead of a claim: `render_escape_guard`'s
-///   `no_hand_written_render_adjudicated_impl_skips_the_macro` census reports
-///   any `impl .. RenderAdjudicated for` outside the macro's own definition
-///   site, and was observed red by planting one.
-/// * **"keeps the disposition vocabulary to the two constants" — now TRUE, and
-///   by the type system rather than by the macro.** [`RenderDisposition`] has
-///   exactly two variants, so a hand-written in-crate impl that skipped the
-///   macro still could not invent a third disposition: there is no third value
-///   to write. See that type's doc.
-///
-/// # What IS genuinely guaranteed here, restated as what it is
-///
-/// 1. **Adjudication is MANDATORY** — `Screen: RenderAdjudicated`, so an
-///    unadjudicated implementor does not compile (E0277, quoted verbatim in
-///    [`RenderAdjudicated`]'s doc and re-observed by planting each round).
-/// 2. **`RenderAdjudicated` is un-implementable DOWNSTREAM** — the seal, above.
-/// 3. **The vocabulary is exactly two values** — the enum, since 21-30.
-///
-/// Not guaranteed, and not claimed: that an in-crate screen goes through the
-/// macro. That one has a census.
-///
-/// **`pub(crate)` rather than fully private, and the reason is the whole point
-/// of the mechanism.** A `Screen` may be added in ANY module of this crate —
-/// that is what the census walking all of `src/` is for — so the macro that
-/// expands the seal has to be invocable from any module of this crate. A
-/// private `mod sealed` is reachable only from `ui::screens` and its
-/// descendants, which was measured: the macro-generated plant in
-/// `src/driver/liveness.rs` failed with `error[E0603]: module `sealed` is
-/// private`. A seal that only seals the directory the screens happen to live in
-/// today would push the next screen outside the mechanism rather than into it.
-/// `pub(crate)` keeps the downstream property intact — nothing outside this
-/// crate can name it.
+/// The seal: a crate outside cannot name it, so cannot implement [`RenderAdjudicated`]. In-crate
+/// code could hand-write the impls; a census in `render_escape_guard` reports that.
+/// `pub(crate)`, not private: a screen may live in any module of this crate.
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
-/// **The disposition vocabulary, made a TYPE so a third value is not
-/// EXPRESSIBLE** (WR-02, 21-30).
-///
-/// # The claim this closes, and why the doc was false as written
-///
-/// [`sealed`]'s doc used to say that the macro *"is what keeps the disposition
-/// vocabulary to the two constants below"*. That was **false**: a screen inside
-/// this crate can hand-write `impl Sealed` and `impl RenderAdjudicated` and
-/// return any `&'static str` it likes, because `pub(crate) mod sealed` is
-/// nameable from every module of this crate — which is exactly the property
-/// that same doc argues for, one paragraph up. Only the probe's runtime
-/// `panic!` caught a third spelling, and only for a screen the probe reaches.
-///
-/// Under this enum a third value cannot be WRITTEN, so there is nothing to
-/// catch. The two constants below keep their names and become enum-valued,
-/// which is what makes every one of the eleven `adjudicate_screen!` invocation
-/// sites byte-identical: the macro takes `$disposition:expr`, and a const path
-/// is still an expression.
-///
-/// **Declared `pub` inside a `pub(crate)` module, the same mechanism
-/// [`sealed::Sealed`] already uses.** A `pub` trait method returning a
-/// `pub(crate)` type trips `private_interfaces`; this keeps the type genuinely
-/// crate-private (nothing outside can name the module path) without that.
-///
-/// # Deliberately an enum RETURN, never an associated const
-///
-/// The whole UI is `Box<dyn Screen>`. An associated const on a supertrait makes
-/// `Screen` dyn-incompatible and would break every screen transition in the
-/// tree. An enum return type is dyn-compatible, so round 9's prohibition on
-/// associated consts still stands and this change does not touch it — re-proven
-/// at runtime by `render_escape_guard`'s `the_screen_stays_object_safe_after_the_return_type_change`.
+/// A third disposition cannot be written, even by a hand-written in-crate impl. Declared `pub`
+/// inside a `pub(crate)` module to avoid `private_interfaces`.
+/// Returned, never an associated const: that would make `Screen` dyn-incompatible.
 pub(crate) mod disposition {
-    /// Exactly two variants. See the module doc.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum RenderDisposition {
-        /// The screen draws at least one string this build did not author — a
-        /// registry key, or a workspace/phase/file/entry name read from
-        /// `.planning/`.
+        /// The screen draws at least one string this build did not author (a registry key, or a
+        /// name read from `.planning/`).
         RendersAttackerInfluencedIdentity,
-        /// The screen draws only text this build authored itself.
         RendersNoAttackerInfluencedIdentity,
     }
 
     impl RenderDisposition {
-        /// The stable snake_case spelling, following the `envelope/policy.rs`
-        /// typed-reason idiom: the taxonomy is stated in one place and every
-        /// consumer compares against it rather than respelling the string.
-        ///
-        /// **Byte-identical to the values the two `&'static str` constants held
-        /// before 21-30**, so no reason, message or serialized disposition
-        /// changed when the vocabulary became a type.
+        /// The one spelling of the taxonomy; consumers compare against it.
         pub const fn as_str(self) -> &'static str {
             match self {
                 Self::RendersAttackerInfluencedIdentity => "renders_attacker_influenced_identity",
@@ -185,109 +89,25 @@ pub(crate) mod disposition {
 
 pub(crate) use disposition::RenderDisposition;
 
-/// The screen draws at least one string this build did not author — a registry
-/// key, or a workspace/phase/file/entry name read from `.planning/`.
-///
-/// **Enum-valued since 21-30 (WR-02), and it kept its name on purpose**: the
-/// eleven `adjudicate_screen!` invocation sites naming it are byte-identical
-/// across that change. Narrowed from `pub` to `pub(crate)` at the same time,
-/// which is semver-breaking on a published crate and useless downstream anyway —
-/// the trait it feeds is un-implementable there.
 pub(crate) const RENDERS_ATTACKER_INFLUENCED_IDENTITY: RenderDisposition =
     RenderDisposition::RendersAttackerInfluencedIdentity;
 
-/// The screen draws only text this build authored itself. Enum-valued since
-/// 21-30; see the constant above.
 pub(crate) const RENDERS_NO_ATTACKER_INFLUENCED_IDENTITY: RenderDisposition =
     RenderDisposition::RendersNoAttackerInfluencedIdentity;
 
-/// **What a screen says about the identity it renders — carried by the screen,
-/// enforced by the compiler** (CR-05).
-///
-/// # Why this is a trait bound and not a better scan
-///
-/// Eight rounds of this phase closed the render surface by naming sites, and
-/// each time the named set turned out to be a subset of the set that existed.
-/// Round 8 moved the enumeration into a filesystem walk, which was better — and
-/// the round-8 review then measured that walk short in TWO source spellings at
-/// once: a `macro_rules!`-generated implementor, whose name no line-oriented
-/// scan can extract, and an `impl` header wrapped across two physical lines,
-/// which is not one line to match. The census reported ELEVEN while the tree
-/// held THIRTEEN, and reported it green.
-///
-/// A scan's completeness is bounded by source FORMATTING. That is one level
-/// below where anybody was looking, and it is exactly the level CR-05 found. So
-/// the property moved into the type system:
-///
-/// ```text
-/// pub trait Screen: RenderAdjudicated { … }
-/// ```
-///
-/// An `impl Screen for X` where `X` carries no adjudication does not compile.
-/// Observed, not argued — a throwaway implementor was added to
-/// `src/driver/liveness.rs`, a file two directory levels down with nothing to do
-/// with the UI, and `cargo build` said:
-///
-/// ```text
-/// error[E0277]: the trait bound `TwelfthScreenNobodyAdjudicated: RenderAdjudicated` is not satisfied
-///    --> src/driver/liveness.rs:349:18
-///     |
-/// 349 | impl Screen for TwelfthScreenNobodyAdjudicated {
-///     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `RenderAdjudicated` is not implemented for `TwelfthScreenNobodyAdjudicated`
-///     |
-/// note: required by a bound in `Screen`
-/// ```
-///
-/// Both of the round-8 reviewer's plants are covered by that one bound. The
-/// macro-generated implementor must expand an adjudication or it does not
-/// compile; the wrapped header is not a text pattern at all. And a third
-/// spelling nobody has invented is covered too, because under a type bound there
-/// is no spelling to be short of.
-///
-/// # Two shapes this deliberately is NOT
-///
-/// * **Methods, never associated consts.** The whole UI is `Box<dyn Screen>`,
-///   and [`ScreenAction::Push`] and [`ScreenAction::Replace`] both carry one. An
-///   associated const on a supertrait makes `Screen` dyn-incompatible and would
-///   break every screen transition in the tree. Methods returning `&'static str`
-///   keep the vtable, and the probe calls both of them through `&dyn Screen`.
-/// * **Sealed, never publicly implementable.** See [`sealed`].
-///
-/// # What this buys beyond CR-05
-///
-/// The disposition stops being a row in another file that *restates* what a
-/// screen does and becomes something the screen *carries*, beside the
-/// [`Screen::render`] it describes. `render_escape_guard`'s probe reads
-/// [`disposition`](RenderAdjudicated::disposition) off the constructed instance,
-/// so the disposition it checks and the disposition the screen declares cannot
-/// drift — a class of defect the both-ways set equality could only catch for
-/// *membership*, never for *content*.
+/// As a supertrait of [`Screen`], makes an unadjudicated screen a compile error, which no source
+/// scan can guarantee (macros, wrapped headers).
+/// Methods, not associated consts, keep `Screen` dyn-compatible.
 pub trait RenderAdjudicated: sealed::Sealed {
-    /// One of [`RENDERS_ATTACKER_INFLUENCED_IDENTITY`] or
-    /// [`RENDERS_NO_ATTACKER_INFLUENCED_IDENTITY`], and nothing else —
-    /// **because since 21-30 (WR-02) there is no third value to return.**
-    ///
-    /// This used to read `&'static str` and end *"The probe `panic!`s on any
-    /// third value."* That sentence described a runtime backstop for a hole the
-    /// type system left open. [`RenderDisposition`] closes the hole, so the
-    /// backstop has nothing left to catch and the probe's wildcard arm is gone.
-    /// **That is a strengthening, not a relaxation**: a third value is no longer
-    /// detectable at runtime because it is no longer writable.
     fn disposition(&self) -> RenderDisposition;
 
-    /// **Which values this screen draws and where their bytes come from** —
-    /// never "escaped" or "safe". It is what a future reader inherits, and it
-    /// lives beside the `render` it describes rather than in another file.
+    /// Which values this screen draws and where their bytes come from, never just "escaped" or
+    /// "safe".
     fn adjudication_reason(&self) -> &'static str;
 }
 
-/// Adjudicates a screen: it writes the [`sealed::Sealed`] impl and the
-/// [`RenderAdjudicated`] impl together.
-///
-/// A crate outside cannot write one at all. Inside this crate a hand-written one
-/// compiles, and the census in `render_escape_guard` reports it; see [`sealed`].
-///
-/// Invoked once per screen, beside that screen's `impl Screen`.
+/// Writes the [`sealed::Sealed`] and [`RenderAdjudicated`] impls together; invoked once per screen,
+/// beside its `impl Screen`.
 macro_rules! adjudicate_screen {
     ($type:ty, $disposition:expr, $reason:expr $(,)?) => {
         impl $crate::ui::screens::sealed::Sealed for $type {}
@@ -304,17 +124,12 @@ macro_rules! adjudicate_screen {
     };
 }
 
-// Path-addressable rather than textually scoped: the `pub mod` declarations at
-// the top of this file come BEFORE the macro definition, so textual scoping
-// would leave it invisible in every screen module that has to invoke it.
+// Re-exported by path: the `pub mod` declarations come before the macro, so textual scoping would
+// hide it from them.
 pub(crate) use adjudicate_screen;
 
-/// A screen of the TUI.
-///
-/// **`RenderAdjudicated` is a supertrait and that is load-bearing** (CR-05): an
-/// implementor with no adjudication does not compile. Read that trait's doc for
-/// the E0277 this was observed producing and for why a source census could not
-/// deliver the same property.
+/// The `RenderAdjudicated` supertrait is load-bearing: a screen without an adjudication does not
+/// compile.
 pub trait Screen: RenderAdjudicated {
     fn handle_key(
         &mut self,
@@ -324,36 +139,24 @@ pub trait Screen: RenderAdjudicated {
     ) -> ScreenAction;
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext);
     fn name(&self) -> &str;
-    /// Whether a character typed now lands in a text field.
-    ///
-    /// Asked for keys that waited out a stall ([`crate::input::StaleGate`]): typed text
-    /// is kept, everything else is dropped. A confirmation never says yes here, so a
-    /// `y` typed before its question was on screen cannot answer it.
+    /// Asked by [`crate::input::StaleGate`] for keys that waited out a stall: typed text is kept,
+    /// the rest dropped. A confirmation never says yes, so a `y` typed before its question showed
+    /// cannot answer it.
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         false
     }
-    /// Take the pasted `line` in a way of its own. `false` types it character by character,
-    /// which is right wherever a character is only text.
-    ///
-    /// Asked only while [`Screen::captures_text`] says yes. A screen whose text field shares
-    /// a key with a command has to answer: what is pasted is never a command.
+    /// `false` types the paste char by char. A screen whose text field shares a key with a command
+    /// must answer: what is pasted is never a command.
     fn paste(&mut self, _line: &str, _ctx: &mut AppContext) -> bool {
         false
     }
-    /// What the user has selected here: the tab, the row, an open menu, whatever a key acts
-    /// on, by identity. Two texts are only compared, so that an answer of the background can
-    /// tell whether he has moved on ([`crate::background::Place`]). An open text field is
-    /// told apart by [`Screen::captures_text`].
-    ///
-    /// A screen that gives nothing counts as left at the next key or click.
+    /// What a key would act on, by identity, compared to tell whether the user moved on. `None`
+    /// counts as left at the next key or click.
     fn spot(&self, _ctx: &AppContext) -> Option<String> {
         None
     }
-    /// Whether this screen draws `ctx.error_message`.
-    ///
-    /// `App` clears the error at a key only when the top screen draws it. An error can
-    /// arrive while a popup or the help is on top, and the key that closes that one must
-    /// not remove what nobody has seen.
+    /// `App` clears the error at a key only when the top screen draws it, so a popup or the help
+    /// cannot remove an error nobody has seen.
     fn shows_error(&self) -> bool {
         false
     }
@@ -361,14 +164,10 @@ pub trait Screen: RenderAdjudicated {
     fn project_alias(&self) -> Option<&str> {
         None
     }
-    /// Whether this screen shows the merge diff of the one-off run `run_id` of `alias`.
-    ///
     /// Only then does the exported diff open in the editor when it is ready.
     fn shows_merge_diff(&self, _alias: &str, _run_id: &str) -> bool {
         false
     }
-    /// Whether this screen waits for the new run it asked for with `slug` in `alias`.
-    ///
     /// Only then does the answer close it and go on with the run.
     fn waits_for_new_run(&self, _alias: &str, _slug: &str) -> bool {
         false
@@ -378,12 +177,8 @@ pub trait Screen: RenderAdjudicated {
     fn animates(&self) -> bool {
         false
     }
-    /// One mouse input, already filtered and double-click-classified by `App`
-    /// (quick 260926-dyf).
-    ///
-    /// **The default ignores it, and modal, overlay and text-entry screens rely
-    /// on that default**: a click can never confirm a dialog or land in a text
-    /// field (I-13, T-dyf-03).
+    /// The default ignores the mouse, and modal and text-entry screens rely on it: a click never
+    /// confirms a dialog or lands in a text field.
     fn handle_mouse(
         &mut self,
         _input: crate::ui::mouse::MouseInput,
@@ -393,11 +188,9 @@ pub trait Screen: RenderAdjudicated {
     }
 }
 
-/// The most rows a live error takes at the bottom of a screen.
 const ERROR_ROWS: u16 = 3;
 
-/// The live error as the footer of a screen: red, wrapped, and escaped here because its
-/// text comes from many places. `None` without one.
+/// Escaped here because its text comes from many places. `None` without an error.
 pub(crate) fn error_footer(ctx: &AppContext) -> Option<Paragraph<'static>> {
     let error = ctx.error_message.as_deref()?;
     let text = String::from(crate::text::render_for_terminal(error));
@@ -417,47 +210,20 @@ pub(crate) fn footer_rows(ctx: &AppContext, area: Rect) -> u16 {
 pub enum ScreenAction {
     None,
     Push(Box<dyn Screen>),
-    /// Pop the screen that returned this **and** push `screen` in its place, as
-    /// one transition (WR-03).
-    ///
-    /// The difference from [`Push`](ScreenAction::Push) is what happens when the
-    /// pushed screen pops: a `Push` returns the user to the screen that handed
-    /// off, and a `Replace` returns them past it. That distinction is a safety
-    /// property wherever the handed-off screen *dispatches* something, because a
-    /// screen the user lands back on is a screen they can re-submit.
-    ///
-    /// The concrete bug: `DriverStartScreen`'s Step B pushed the confirmation
-    /// and stayed on the stack, so confirming with `y` started a run and popped
-    /// the user back onto Step B — with an empty input buffer and the preview
-    /// closed, looking exactly as it had before they confirmed. A second `Enter`
-    /// pushed a second confirmation for the same command and a second `y`
-    /// started a **second run**. `admit` counts live runs across all projects
-    /// and does not stop a second run of the same project; the child's `flock`
-    /// refusal is invisible because its stdio is `/dev/null`; and the start handler
-    /// (since retired, Phase 31) had already overwritten the observed run with the
-    /// second driver's pid, so for up to five seconds `x` would signal the
-    /// wrong, already-dead pid while the real run kept going.
+    /// Pops the returning screen and pushes this one, so popping it goes past the caller. Use it
+    /// when the pushed screen dispatches something: a caller left on the stack can be re-submitted
+    /// and start a second run.
     Replace(Box<dyn Screen>),
     Pop,
     Quit,
     SetStatusMessage(String),
-    /// Suspend the TUI and open a file in $EDITOR — at a 1-based line when the
-    /// second field is set and the editor is one `editor_args` knows how to
-    /// position (quick-260924-drx).
+    /// At a 1-based line when given and the editor is one `editor_args` can position.
     SuspendAndEdit(std::path::PathBuf, Option<usize>),
-    /// Put an action onto the app's channel. The one-off screens use it.
     DispatchAction(Box<Action>),
-    /// Flip terminal mouse capture (the `M` key, quick 260926-dyf D-06).
-    ///
-    /// `App` owns the desired state and shows the status message; the binary's
-    /// main loop applies it to the terminal. Never written to `config.json`.
+    /// `App` owns the state; the main loop applies it. Never written to `config.json`.
     ToggleMouseCapture,
-    /// Ask the terminal to set its clipboard (37-07, D-09): the string is a
-    /// complete OSC 52 sequence.
-    ///
-    /// Like [`ScreenAction::ToggleMouseCapture`], `App` only holds it
-    /// (`App::pending_osc52`); the binary's main loop writes it to the terminal
-    /// after the frame, never from `render` or a key handler.
+    /// A complete OSC 52 sequence; the main loop writes it after the frame, never `render` or a key
+    /// handler.
     WriteOsc52(String),
 }
 
@@ -468,144 +234,51 @@ pub enum DefaultsEditTarget {
     Global,
 }
 
-// ── Live driver output: the first bounded in-memory collection in this repo ──
-//
-// `grep -rn VecDeque src/` returned nothing before this block, so there was no
-// precedent to imitate — only the conventions the three constants below and the
-// sanitiser follow deliberately (D-18).
-
-/// How many rendered lines one alias's live-output ring holds before the oldest
-/// are dropped.
-///
-/// The bound is what stops a multi-hour run growing this buffer without limit:
-/// a driven run emits stream events continuously for hours, and one 68-second
-/// spike turn alone emitted 22 `thinking_tokens` events. At
-/// [`DRIVER_OUTPUT_LINE_CELLS`] characters per line this bounds one alias to
-/// roughly 400 KB.
-///
-/// 2000 is a defensible starting value with **no tuning data behind it**
-/// It is a named constant so tuning is a one-line change.
+/// Bounds a multi-hour run: with [`DRIVER_OUTPUT_LINE_CELLS`], about 400 KB per alias. No tuning
+/// data behind the value.
 pub const DRIVER_OUTPUT_RING_LINES: usize = 2_000;
 
-/// How many launcher runs the Driver tab lists (28-07, D-30): the newest twenty.
-/// A bound on the blocking read, not a paging scheme.
+/// A bound on the blocking read, not paging.
 pub const LAUNCHER_RUNS_LISTED: usize = 20;
 
-/// The hard per-line truncation applied at append time, by **character** count.
-///
-/// A line longer than this is cut and suffixed with a single ellipsis. The count
-/// is in `char`s and never bytes: byte slicing panics on a multibyte boundary,
-/// and every string in this buffer originated on disk in an agent's output,
-/// where multibyte content is routine rather than exotic.
-///
-/// 512 is a defensible starting value with **no tuning data behind it** — it is
-/// comfortably wider than any terminal this tool is used in, so the truncation
-/// is a memory bound rather than a display decision. Named so tuning is a
-/// one-line change.
+/// Counted in `char`s: byte slicing panics on a multibyte boundary. A memory bound, wider than any
+/// terminal in use.
 pub const DRIVER_OUTPUT_LINE_CELLS: usize = 512;
 
-/// How many lines one journal record may expand into before the rest is cut.
-///
-/// One record's text is split on newlines before it is buffered, so a single
-/// pathological record could otherwise flush the whole ring in one append and
-/// erase every line that preceded it. This cap is what makes that impossible.
-///
-/// 64 is a defensible starting value with **no tuning data behind it**; it is
-/// generous for an assistant message and small against
-/// [`DRIVER_OUTPUT_RING_LINES`]. Named so tuning is a one-line change.
+/// So one pathological record cannot flush the whole ring.
 pub const DRIVER_OUTPUT_RECORD_MAX_LINES: usize = 64;
 
-// The control-class constants — `ESC`, `CONTROL_REPLACEMENT` and `TAB_WIDTH` —
-// are **defined in `crate::text`** now, beside the one production spelling of
-// the class, `crate::text::strip_terminal_controls` (D-21-9). This module has no
-// definition of its own and no second spelling.
-//
-// They are re-imported here for the TESTS ONLY, and that is deliberate: the
-// pre-existing `sanitize_render_line` tests below assert with these names, and a
-// refactor that forced their bodies to be edited would not have been
-// behaviour-preserving. Nothing in the production path of this module refers to
-// them any more, which is why the import is `#[cfg(test)]` — an unconditional
-// one would be an unused import under `-D warnings`.
+// Defined in `crate::text`; imported for the tests only.
 #[cfg(test)]
 use crate::text::{CONTROL_REPLACEMENT, ESC};
 
-/// The truncation marker appended to a line cut at [`DRIVER_OUTPUT_LINE_CELLS`]: `…`.
-///
-/// **Stays here, and does not move to `text.rs` with the class.** A display cap
-/// is a display concern; the class is a class. Hoisting the cap into a general
-/// escaping helper would silently truncate every CLI echo, every error message
-/// and every rendered name at [`DRIVER_OUTPUT_LINE_CELLS`], which is why the
-/// round-8 review's proposed `display_identity(&sanitize_render_line(..))`
-/// one-liner is wrong as a general composition (D-21-9).
+/// Stays out of `text.rs`: a display cap in a general escaping helper would truncate every CLI echo
+/// and error message.
 const ELLIPSIS: char = '\u{2026}';
 
-/// Which journal source a buffered line came from, and therefore how it renders.
-///
-/// The kind is carried on the line rather than re-derived at render time because
-/// the record it came from is gone by then — the buffer holds owned `String`s
-/// and plain data, never a borrow of the journal.
+/// Carried on the line: the record is gone by render time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverLineKind {
-    /// The header line of a log event: its time, item, name and values.
+    /// A log event's header line.
     Output,
     /// Any other line of the log, such as the detail of a worker's report.
     Stderr,
 }
 
-/// One line of live driver output, control-stripped and capped at append time,
-/// carried in a type that cannot reach a terminal cell unescaped.
+/// Control-stripped and capped at append time, in a type that cannot reach a terminal cell
+/// unescaped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverOutputLine {
-    /// Which journal source produced it.
     pub kind: DriverLineKind,
-    /// The line's text — **the agent's own prose, read back off disk**.
-    ///
-    /// **What the TYPE guarantees, replacing what a caller used to promise**
-    /// (21-28 T1, CR-02). This field read `pub text: String` with a doc saying
-    /// it was "already through [`sanitize_render_line`]". That was true and it
-    /// was not enough: `sanitize_render_line` answers only the CONTROL class
-    /// (`ESC` / C0 / `DEL` / C1), so `U+202E`, `U+00AD` and the
-    /// `U+E0000..U+E007F` tag block passed through it untouched — and
-    /// `driver.rs`'s `output_line` handed the `String` straight to
-    /// `Span::styled`. The tag block SURVIVES a `Paragraph` (measured per widget
-    /// family; see `render_escape_guard`'s LIMIT 4), so those characters reached
-    /// cells in the pane that displays what the model wrote, in a phase named
-    /// for prompt-injection hardening.
-    ///
-    /// The two halves now live where each can be enforced:
-    ///
-    /// * **Control class + display cap, at APPEND time**, in
-    ///   [`push_record`](DriverOutput::push_record) — the cap has to be applied
-    ///   where the ring is bounded, or the ring stores unbounded lines (D-21-38).
-    /// * **Invisible-formatting class, at RENDER time**, because
-    ///   [`crate::text::Untrusted`] implements no `Display`, no `AsRef<str>` and
-    ///   no `Into<Cow<'_, str>>`. There is no way to hand this to a ratatui sink
-    ///   except [`shown`](crate::text::Untrusted::shown), so the render site is
-    ///   a compile error until it escapes. A reader working through a list of
-    ///   sites is not what holds this; the compiler is.
-    ///
-    /// The split is behaviour-preserving and that is PINNED, not asserted:
-    /// `driver::tests::the_wrapped_line_composition_equals_shown_capped` shows
-    /// `Untrusted::from_untrusted_source(sanitize_render_line(raw)).shown()`
-    /// equals `shown_capped(raw)` over every `LOOK_ALIKE_PAIRS` fixture and the
-    /// tree's control-class fixtures, with a non-vacuity arm so an equality
-    /// between two identity functions cannot pass forever.
+    /// The agent's prose read back from disk. Controls are stripped and length capped in
+    /// [`push_record`](DriverOutput::push_record), bounding the ring; the type forces `shown()` at
+    /// render.
     pub text: crate::text::Untrusted,
 }
 
-/// The bounded lines of one launcher run's log.
-///
-/// * It lives in [`LauncherLogTail::ring`], in the project's [`ProjectViewCache`], and
-///   goes with it. It deliberately does NOT live on `ProjectState`: that type derives
-///   `PartialEq`, and `app.rs` uses the derived equality to suppress the "Updated:
-///   {alias}" status message. A log grows every few seconds, so a field there would flood
-///   the status bar for an entire multi-hour run.
-/// * It holds owned `String`s, an enum and two counters — **never a file handle and never
-///   a join handle** — so a clone copies data and nothing else.
-///
-/// The inner collection is **private on purpose**: the cap is enforced in
-/// [`push_record`](DriverOutput::push_record), and a caller able to push directly could
-/// bypass it.
+/// The bounded lines of one launcher run's log. Not on `ProjectState`: its `PartialEq` drives
+/// "Updated:", which a growing log would flood. The collection is private so the cap cannot be
+/// bypassed.
 #[derive(Debug, Default, Clone)]
 pub struct DriverOutput {
     lines: VecDeque<DriverOutputLine>,
@@ -614,25 +287,16 @@ pub struct DriverOutput {
 }
 
 impl DriverOutput {
-    /// Sanitise one journal record's text and append it, dropping the oldest
-    /// lines while over [`DRIVER_OUTPUT_RING_LINES`].
-    ///
-    /// **The cap asymmetry follows the legacy journal writer's:** the counter is
-    /// the mechanism, not a per-drop log. Every dropped line increments
-    /// [`dropped`](DriverOutput::dropped) and nothing else happens; the render
-    /// layer shows one first line naming the count. A per-drop notice would
-    /// itself be a line, and the buffer would spend its whole capacity
-    /// announcing its own overflow.
+    /// Drops the oldest lines over [`DRIVER_OUTPUT_RING_LINES`], only counting them: a per-drop
+    /// notice would itself fill the buffer.
     pub fn push_record(&mut self, kind: DriverLineKind, raw: &str) {
         let (lines, truncated) = sanitize_record_lines(raw);
         if truncated {
             self.record_truncated = true;
         }
         for text in lines {
-            // **The ONE wrap site.** `push_record` is the only place a
-            // `DriverOutputLine` is constructed, so wrapping here is what makes
-            // the carrier's guarantee hold for every line in the ring rather
-            // than for the lines one caller remembered to wrap (21-28 T1).
+            // The only place a `DriverOutputLine` is constructed, so wrapping here covers every
+            // line.
             let text = crate::text::Untrusted::from_untrusted_source(text);
             self.lines.push_back(DriverOutputLine { kind, text });
             while self.lines.len() > DRIVER_OUTPUT_RING_LINES {
@@ -642,145 +306,55 @@ impl DriverOutput {
         }
     }
 
-    /// The buffered lines, oldest first.
     pub fn lines(&self) -> impl Iterator<Item = &DriverOutputLine> {
         self.lines.iter()
     }
 
-    /// How many lines the ring has dropped since it was made.
-    ///
-    /// Monotonic: it counts drops, not the current shortfall, so the rendered
-    /// notice reads "{N} earlier lines dropped" truthfully after any number of
-    /// wraps.
+    /// Monotonic count of all drops, not the current shortfall.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// Whether **any** record appended to this buffer was cut at
-    /// [`DRIVER_OUTPUT_RECORD_MAX_LINES`].
-    ///
-    /// Deliberately sticky rather than tracking only the most recent record: a
-    /// pane that silently loses lines is precisely the "looks done but isn't"
-    /// failure the phase context enumerates, and a flag that a later ordinary
-    /// record clears would lose the signal.
+    /// Sticky: a later ordinary record must not clear the signal that lines were lost.
     pub fn record_truncated(&self) -> bool {
         self.record_truncated
     }
 
-    /// How many lines are currently buffered. Never exceeds
-    /// [`DRIVER_OUTPUT_RING_LINES`].
     pub fn len(&self) -> usize {
         self.lines.len()
     }
 
-    /// Whether nothing has been buffered yet.
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
 }
 
-/// The live tail of the selected launcher run's `LOG.md` (30-02, D-23).
-///
-/// One per project view, on [`ProjectViewCache::launcher_log`]. It holds the byte
-/// cursor of the last read, the identity of the file that cursor belongs to, the
-/// bounded ring of lines already shown, and the park rules the log recorded. Owned
-/// strings and plain numbers only: **never a file handle**, so it clones and moves
-/// across threads freely.
-///
-/// A read result is applied only when it started where this cursor now stands, so a
-/// stale or duplicated read can never show a line twice
-/// ([`driver_run::apply_log_read`]).
+/// Cursor, file identity, bounded ring and park rules; never a file handle. A read applies only if
+/// it started at the current cursor, so no line shows twice.
 #[derive(Debug, Default, Clone)]
 pub struct LauncherLogTail {
     /// The run this tail speaks for; empty before the first read.
     pub run_id: String,
-    /// Where the next read starts.
     pub cursor: crate::journal::reader::TailCursor,
-    /// `(dev, ino)` of the `LOG.md` the cursor belongs to; a different one means the
-    /// file was replaced (unix; `None` elsewhere, where truncation alone is detected).
+    /// A different `(dev, ino)` means the file was replaced; `None` off unix, where only truncation
+    /// is detected.
     pub ident: Option<(u64, u64)>,
-    /// The lines shown, through the one sanitising append.
     pub ring: DriverOutput,
-    /// Item id to the `rule` of its last `status state=parked` event in the log
-    /// (D-16). `item_states` carries no rule, so the log is the only tool-written
-    /// source of why an item parked. Only rules from the log template's closed set
-    /// are recorded.
+    /// Item id to the `rule` of its last parked event, the only tool-written source of why an item
+    /// parked. Only rules from the log template's closed set.
     pub park_rules: std::collections::BTreeMap<String, String>,
     /// The log was truncated or replaced and is being read again from the start.
     pub reset_notice: bool,
-    /// The run has no `LOG.md`.
     pub missing: bool,
     /// Why the last read of the log failed; the lines already shown stay. A good read
     /// clears it.
     pub error: Option<String>,
 }
 
-/// Make one string from disk safe to hand to the terminal.
-///
-/// **Every string this phase renders that originated on disk is untrusted**, and
-/// this is the single append-time gate all of them pass through (18-UI-SPEC,
-/// `## Untrusted Input Boundary`). Agent prose lands in an event's `text`,
-/// `Diagnostic.detail`, the legacy `RunRecord.goal` on re-read and `gsd_command`.
-///
-/// **This function is now the CLASS plus the CAP, and nothing else** (D-21-9).
-/// The character-class rules moved verbatim in behaviour to
-/// [`crate::text::strip_terminal_controls`], which is the ONE production
-/// spelling of them; what remains here is the display cap. Read that function's
-/// doc for rules 1-3, including why C1 is not covered by the `ESC` rule.
-///
-/// 4. The result is truncated by **`char`** count to
-///    [`DRIVER_OUTPUT_LINE_CELLS`] and suffixed with [`ELLIPSIS`]. Byte slicing
-///    panics on a multibyte boundary, so the truncation is a `char` operation
-///    and there is a test for exactly that.
-///
-/// **The refactor is behaviour-preserving and that is certified, not asserted.**
-/// Every pre-existing test below passes with an UNMODIFIED body, and
-/// [`the_capped_and_uncapped_compositions_agree_below_the_cap`](tests::the_capped_and_uncapped_compositions_agree_below_the_cap)
-/// pins in both directions that the only difference between this and
-/// `strip_terminal_controls` is the cap: they agree on every input whose
-/// expansion is shorter than the cap, and they diverge above it.
-///
-/// **What it does NOT do, restated because the composition matters.** It answers
-/// only the CONTROL class. The invisible-formatting class — `U+202E`, `U+00AD`,
-/// `U+E0041` — passes through untouched.
-///
-/// **CORRECTED 2026-08-27 (21-28), with the falsified sentence quoted verbatim
-/// beside its replacement.** The paragraph above used to end:
-///
-/// > *"…passes through untouched, which is why `driver.rs` and
-/// > `driver_confirm.rs` compose `display_identity(&sanitize_render_line(..))`."*
-///
-/// That clause was offered as this function's own justification for answering
-/// one class — and it was FALSE for four sites at the moment it was written:
-/// the driver output pane (through [`DriverOutput::push_record`], reaching
-/// `driver.rs`'s `output_line`), the injection rows, the dry-run preview, and
-/// `driver_confirm.rs`'s opt-in disclosure. All four applied this function
-/// alone. A reader who believed the clause had no reason to re-check the files,
-/// which is how the gap survived a round whose entire subject was this
-/// composition.
-///
-/// **What is true after 21-28, stated so a reader can check it rather than
-/// trust it.** The two classes are held in two different ways, and the
-/// difference is the point:
-///
-/// * The **output pane is held by a TYPE.** [`DriverOutputLine::text`] is
-///   [`crate::text::Untrusted`], so its render site does not compile until it is
-///   `shown()`. A new render of that value is a compile error.
-/// * The **remaining site is held by a CALL** — `driver.rs`'s `shown_capped`.
-///   (The injection rows and the dry-run preview that used to be two more were
-///   retired in Phase 31, and `driver_confirm.rs`'s opt-in disclosure
-///   renderer in 31-08.) Their carriers are bare `String`s, so a NEW render of
-///   one would not fail to compile. What bounds that is the render-escape probe
-///   and a census, not the compiler — **under-protection, silent** (D-21-39).
-///
-/// This function itself still answers exactly one class; the uncapped
-/// composition of both is [`crate::text::render_for_terminal`].
-///
-/// This is built **beside** [`crate::journal::redact`] rather than on top of it:
-/// that module redacts secrets in what is written to disk, which is a different job
-/// from making bytes already on disk safe to paint.
-///
-/// Pure, which is what makes it testable at all.
+/// The single append-time gate for untrusted on-disk text: [`crate::text::strip_terminal_controls`]
+/// plus a `char` cap. Controls only: invisible formatting such as `U+202E` passes through.
+/// For both classes use [`crate::text::render_for_terminal`]. Redacting secrets is
+/// [`crate::journal::redact`]'s job.
 pub fn sanitize_render_line(raw: &str) -> String {
     let cap = DRIVER_OUTPUT_LINE_CELLS;
     let expanded = crate::text::strip_terminal_controls(raw);
@@ -789,20 +363,14 @@ pub fn sanitize_render_line(raw: &str) -> String {
         return expanded;
     }
 
-    // Give the marker a cell of its own so the result stays within the cap:
-    // `cap - 1` surviving characters plus the ellipsis is exactly `cap`.
+    // `cap - 1` chars plus the ellipsis stays within the cap.
     let mut out: String = expanded.chars().take(cap - 1).collect();
     out.push(ELLIPSIS);
     out
 }
 
-/// Split one journal record's text into buffered lines, sanitising each.
-///
-/// The split on `\n` happens **first**, before anything else: assistant output
-/// is genuinely multi-line and is more readable split than collapsed onto one
-/// truncated row. Returns the lines and whether the record was cut at
-/// [`DRIVER_OUTPUT_RECORD_MAX_LINES`] — the caller surfaces the cut rather than
-/// swallowing it.
+/// Splits on newlines first, then sanitizes. The flag says the record was cut at
+/// [`DRIVER_OUTPUT_RECORD_MAX_LINES`], for the caller to surface.
 pub fn sanitize_record_lines(raw: &str) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut truncated = false;
@@ -816,116 +384,14 @@ pub fn sanitize_record_lines(raw: &str) -> (Vec<String>, bool) {
     (lines, truncated)
 }
 
-/// **The Defaults tab's in-progress edit text — a TYPE, because the defect it
-/// closes is not an unescaped render** (CR-03, 21-30).
-///
-/// # What was actually wrong
-///
-/// `entry.value` for a `ConfigValueKind::String` row of the project's
-/// `.planning/config.json` IS escaped where the Defaults list draws it:
-/// `detail.rs`'s list render calls `shown(&entry.value)`. Pressing Enter on that
-/// row copied **the same `entry.value`** into a plain `String` field and the
-/// edit popup one render away drew that field raw, through a `Clear`ed
-/// `Paragraph` where this tree measured the tag block surviving into cells.
-///
-/// So this was never a site that nobody escaped. It was **an escape that
-/// existed and was laundered by a round trip through an untyped buffer** — and
-/// escaping at the second render would have fixed this field while leaving the
-/// mechanism intact for the next one. Wrapping [`crate::text::Untrusted`] is
-/// what makes the round trip impossible instead of merely repaired: this type
-/// has no `Display`, no `AsRef<str>` and no `Into<Cow<'static, str>>`, and the
-/// only route to a cell is [`shown`](Self::shown).
-///
-/// # The construction that actually fails, MEASURED (WR-04, T-21-33-03)
-///
-/// `21-33`'s executor wrote the failing call into a scratch edit and captured
-/// the compiler's answer verbatim. Handing the buffer to ratatui directly —
-/// `Span::styled(buffer, Style::default())` — is refused at the bound the three
-/// absences are about:
-///
-/// ```text
-/// error[E0277]: the trait bound `Cow<'_, str>: std::convert::From<screens::EditBuffer>` is not satisfied
-///     --> src/ui/screens/mod.rs:1774:37
-///      |
-/// 1774 |         ratatui::text::Span::styled(buffer, ratatui::style::Style::default())
-///      |         --------------------------- ^^^^^^ the trait `std::convert::From<screens::EditBuffer>` is not implemented for `Cow<'_, str>`
-///      |         |
-///      |         required by a bound introduced by this call
-///      |
-///      = note: required for `screens::EditBuffer` to implement `Into<Cow<'_, str>>`
-/// note: required by a bound in `ratatui::prelude::Span::<'a>::styled`
-///     --> ratatui-core-0.1.2/src/text/span.rs:163:12
-///      |
-///  161 |     pub fn styled<T, S>(content: T, style: S) -> Self
-///      |            ------ required by a bound in this associated function
-///  162 |     where
-///  163 |         T: Into<Cow<'a, str>>,
-///      |            ^^^^^^^^^^^^^^^^^^ required by this bound in `Span::<'a>::styled`
-/// ```
-///
-/// **Correction, dated and left legible rather than made silently.** Until
-/// `21-33` this paragraph argued from `Span::styled(buffer.clone(), ..)`. That
-/// example named a method this type does not have — `EditBuffer` derives
-/// nothing at all, `Clone` included — so it never described a reachable call.
-/// Measured, it fails at a different error entirely, before the trait bound is
-/// ever consulted:
-///
-/// ```text
-/// error[E0599]: no method named `clone` found for struct `screens::EditBuffer` in the current scope
-///     --> src/ui/screens/mod.rs:1778:44
-///      |
-///  787 | pub struct EditBuffer(crate::text::Untrusted);
-///      | --------------------- method `clone` not found for this struct
-/// ```
-///
-/// The old example therefore demonstrated a missing `Clone`, not the three
-/// absences it was cited for. A maintainer who tested the claim would have
-/// found the example wrong and might reasonably have concluded the claim was
-/// too — which is why this is corrected in place with both errors on the
-/// record rather than quietly rewritten.
-///
-/// # The absences are CERTIFIED, not asserted in prose
-///
-/// Verification pass 11 measured this doc's trait-absence claim as prose-only
-/// (`grep -c "implements_"` in this file returned **0**), the same standard
-/// 21-27 had already applied to [`crate::text::Untrusted`]. All three absences
-/// are now driven by
-/// [`an_edit_buffer_implements_none_of_the_string_conversions`](tests::an_edit_buffer_implements_none_of_the_string_conversions),
-/// an autoref-specialization probe with a matching `String` presence arm per
-/// absence, each observed RED by planting its impl. Adding any one of the three
-/// now fails that test instead of passing silently.
-///
-/// # The thing this fix could have made WORSE, and why there is exactly one raw take
-///
-/// The escape is for READING. What the operator types must be what gets
-/// PERSISTED. The safest-LOOKING implementation — escape once, keep the escaped
-/// form — would write a `U+XXXX` spelling into the operator's `config.json`,
-/// silently rewriting their file with a rendering of itself. That is strictly
-/// worse than the popup this closes, and it would pass every escaping assertion
-/// in this tree. Hence [`take_raw_for_persistence`](Self::take_raw_for_persistence):
-/// one take, named for the one question it answers, pinned byte-identical by
-/// `tests::what_the_operator_types_is_what_is_persisted`.
-///
-/// # Character operations, not byte operations
-///
-/// [`edit`](Self::edit) adds and removes whole characters, never bytes. A
-/// byte-indexed edit buffer is the same shape as the `&sid[..8]` panic round 9
-/// replaced one file over, and it is asserted over a multibyte edit by
-/// `tests::the_edit_buffer_pushes_and_pops_whole_characters` rather than assumed
-/// from `String::pop`'s documentation.
-///
-/// # Why a wrapper rather than a bare `Untrusted` field
-///
-/// [`ProjectViewCache`] derives `Default`. A bare `Untrusted` field would need
-/// `impl Default for Untrusted` — a trait ADDITION to the carrier in the same
-/// round that certified its trait surface at six absences (21-27, WR-01), made
-/// in a file this change does not own. A hand-written `Default` on the wrapper
-/// costs nothing and leaves the carrier exactly where it was certified
-/// (D-21-48).
+/// The Defaults tab's edit text. No `Display`, `AsRef<str>` or `Into<Cow>`, so it cannot reach a
+/// cell unescaped.
+/// Persist the raw text via [`take_raw_for_persistence`](Self::take_raw_for_persistence): the
+/// escaped form would corrupt the user's config.
+/// A wrapper so `Untrusted` needs no `Default`.
 pub struct EditBuffer(crate::text::Untrusted);
 
-/// Hand-written rather than derived, so [`crate::text::Untrusted`] does not have
-/// to grow a `Default` — see the type's doc, D-21-48.
+/// Hand-written so [`crate::text::Untrusted`] does not need a `Default`.
 impl Default for EditBuffer {
     fn default() -> Self {
         Self(crate::text::Untrusted::from_untrusted_source(String::new()))
@@ -933,15 +399,11 @@ impl Default for EditBuffer {
 }
 
 impl EditBuffer {
-    /// Seed the buffer with a value this build did not author — the
-    /// `entry.value` the operator pressed Enter on.
     pub fn seed_from_untrusted_source(raw: String) -> Self {
         Self(crate::text::Untrusted::from_untrusted_source(raw))
     }
 
-    /// Apply a key the operator pressed, by the rules of every text prompt
-    /// ([`text_prompt::edit_text`]). Returns whether it was an editing key, never what
-    /// it changed.
+    /// Returns whether it was an editing key, never what it changed.
     pub fn edit(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
         let mut raw = self.0.as_raw_for_logic_only().to_string();
         let edited = text_prompt::edit_text(&mut raw, code, modifiers, |_, _| true);
@@ -949,41 +411,28 @@ impl EditBuffer {
         edited
     }
 
-    /// Discard the edit (Esc).
     pub fn clear(&mut self) {
         self.0 = crate::text::Untrusted::from_untrusted_source(String::new());
     }
 
-    /// **What a human READS** — both classes escaped, via
-    /// [`crate::text::render_for_terminal`]. The only route from this type to a
-    /// terminal cell.
+    /// Both classes escaped; the only route from this type to a terminal cell.
     pub fn shown(&self) -> crate::text::Rendered {
         self.0.shown()
     }
 
-    /// How many CHARACTERS the buffer holds. A count, never content.
+    /// A count, never content.
     pub fn char_count(&self) -> usize {
         self.0.as_raw_for_logic_only().chars().count()
     }
 
-    /// **The SECRET prompt's only render route** (quick task 260926-jnf,
-    /// T-jnf-02): one bullet per typed character and nothing of the content, so
-    /// the operator can see keystrokes and Backspace land while an API key
-    /// being typed never reaches a cell. A secret prompt must draw this, never
-    /// [`shown`](Self::shown).
+    /// A secret prompt must draw this, never [`shown`](Self::shown), so a typed API key never
+    /// reaches a cell.
     pub fn masked(&self) -> String {
         crate::ui::glyphs::BULLET_OPERATOR.repeat(self.char_count())
     }
 
-    /// **The one raw take, and the one question it answers: what gets WRITTEN
-    /// BACK to the operator's `.planning/config.json`.**
-    ///
-    /// Takes by value and leaves the buffer empty, the way
-    /// `std::mem::take(&mut cache.defaults_text_buffer)` did — the Enter handler
-    /// both persists the value and closes the overlay in one step. Deliberately
-    /// unattractive to type: reaching for it is a choice a reviewer sees in a
-    /// diff. There is no second raw accessor and no `Display`, so a display
-    /// escape has no route to disk.
+    /// The one raw take, only for writing back to the user's `.planning/config.json`; leaves the
+    /// buffer empty. No other raw accessor or `Display` may exist.
     pub fn take_raw_for_persistence(&mut self) -> String {
         let raw = self.0.as_raw_for_logic_only().to_string();
         self.clear();
@@ -991,11 +440,8 @@ impl EditBuffer {
     }
 }
 
-/// What the Phases-tab Waves-pane cursor rests on (quick 260926-2l4,
-/// [inferred I-6]): a wave header (or a merged row, which answers to any wave
-/// in its range) by wave number — `None` is the `w?` bucket — or a plan by its
-/// scanned stem. An identity, never an index: when its target disappears the
-/// cursor falls to the first row at or after it.
+/// A wave header (`None` is the `w?` bucket) or a plan stem. An identity, never an index: a
+/// vanished target falls to the next row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WavesCursor {
     Wave(Option<u32>),
@@ -1006,13 +452,8 @@ pub enum WavesCursor {
 pub struct ProjectViewCache {
     pub backlog_items: Vec<BacklogItem>,
     pub backlog_selected: usize,
-    /// The Backlog content pane is open AND focused: while set, j/k and
-    /// PgUp/PgDn scroll the pane instead of moving the selection
-    /// (quick-260924-drx). Enter or Esc clears it.
+    /// While set, j/k and PgUp/PgDn scroll the pane instead of moving the selection.
     pub backlog_expanded: bool,
-    /// First visible row of the open Backlog content pane. Reset whenever the
-    /// pane opens or closes; clamped through `clamp_scroll` against the
-    /// metrics the last render recorded.
     pub backlog_scroll: u16,
     pub git_entries: Vec<GitLogEntry>,
     /// Why the last load of the log failed. `None` after a load that succeeded. The rows of
@@ -1020,23 +461,12 @@ pub struct ProjectViewCache {
     pub git_error: Option<crate::text::Untrusted>,
     pub git_selected: usize,
     pub git_planning_only: bool,
-    /// The selected commit's message AND file stat, or why git could not show the
-    /// commit — **and its presence IS "the pane is open"** (QD-09).
-    ///
-    /// There is deliberately no separate `git_detail_open` flag beside it. A
-    /// value plus an active flag is two fields that can disagree, and this pane
-    /// is closed from SIX different key arms; six sites setting two fields is
-    /// six chances for one of them to set only one. Every transition goes
+    /// Its presence is "the pane is open", with no separate flag to disagree. Change it only
     /// through [`ProjectViewCache::open_git_commit_detail`],
     /// [`ProjectViewCache::close_git_commit_detail`] or
-    /// [`ProjectViewCache::apply_loaded_commit_detail`], so the three fields
-    /// below cannot drift apart.
+    /// [`ProjectViewCache::apply_loaded_commit_detail`].
     pub git_commit_detail: Option<Result<GitCommitDetail, crate::text::Untrusted>>,
-    /// Scroll offset into [`Self::git_commit_detail`]'s body.
-    ///
-    /// **Meaningless while the Option is `None`** and zeroed on both
-    /// transitions, so a newly opened commit starts at its first line rather
-    /// than inheriting the previous commit's offset.
+    /// Zeroed on open and close.
     pub git_commit_scroll: u16,
     pub loading_backlog: bool,
     /// Something changed while the Backlog was being read, so it is read once more.
@@ -1053,272 +483,145 @@ pub struct ProjectViewCache {
     /// The row the Phases tab's selected phase was on when it was selected. Used while
     /// [`Self::pipeline_key`] is `None` or names a phase that is not in the list.
     pub pipeline_selected: usize,
-    /// The scoped key of the Phases tab's selected phase: phases that only a worktree
-    /// holds enter and leave the list with every scan, and the selection stays on its
-    /// phase. Kept while the phase is out of the list, so that it is selected again when
-    /// it is back. `None` until a key, a click or the first scan sets it.
+    /// By key, not row: worktree-only phases come and go with each scan. Kept while the phase is
+    /// absent; `None` until a key, a click or the first scan.
     pub pipeline_key: Option<String>,
-    /// The Phases tab's Waves-pane cursor (quick 260926-2l4, [inferred I-6]):
-    /// a row IDENTITY, never an index, so it survives refreshes and folds.
-    /// `None` until the pane is entered; cleared whenever the phase selection
-    /// moves on the list.
+    /// A row identity, never an index, so it survives refreshes and folds. Cleared when the phase
+    /// selection moves.
     pub waves_cursor: Option<WavesCursor>,
-    /// The Waves-pane waves whose fold state differs from the default, keyed
-    /// by `(phase_key, wave)` — `None` is the `w?` bucket. Toggled by
-    /// `Enter`/`Space` on a wave or merged row; per project, in memory only,
-    /// the `roadmap_fold_toggles` pattern ([inferred I-4]).
+    /// Keyed by `(phase_key, wave)`, `None` being the `w?` bucket. In memory only.
     pub waves_toggles: std::collections::HashSet<(String, Option<u32>)>,
-    /// The Phases tab's Owner block view state (36-04, D-18): the expanded
-    /// groups, open folds, cursor stop and fold sub-cursor, all row IDENTITIES
-    /// (`GroupKey`, `Fold`, `Stop`), never indices, so they survive a digest
-    /// refresh the way `waves_cursor` survives a roadmap reload. Per project, in
-    /// memory only; a restart resets it.
+    /// Row identities, never indices, so it survives digest refreshes. In memory only.
     pub owner_block: owner_block::OwnerBlockState,
-    /// What the Roadmap tab's cursor rests on: a phase (by `phase_key`) or a
-    /// band row. `None` means "resolve to the default" (the active phase,
-    /// else the first phase not done). A reader-generated key, not
-    /// third-party prose, and never an index: it survives ROADMAP reloads and
-    /// folds (D-A05). The Phases tab writes it back when its selection moves,
-    /// so the two tabs share one selected phase (D-B03).
+    /// `None` resolves to the default (the active phase, else the first not done). Never an index,
+    /// so it survives ROADMAP reloads; the Phases tab writes it back so both share one phase.
     pub roadmap_cursor: Option<crate::ui::roadmap_graph::CursorTarget>,
-    /// The Roadmap bands whose fold state differs from the default (the
-    /// shipped summary folded, every other band open). Toggled per project by
-    /// `Space` / `Enter` on that tab; in memory only (D-B09).
+    /// Bands whose fold state differs from the default (only the shipped summary folded). In memory
+    /// only.
     pub roadmap_fold_toggles: std::collections::HashSet<crate::ui::roadmap_graph::BandKey>,
-    /// The `h` / `l` edge walk in progress: repeating the key cycles the
-    /// ORIGIN phase's edges. Cleared by every other Roadmap key.
+    /// Repeating `h` / `l` cycles the origin phase's edges; every other Roadmap key clears it.
     pub roadmap_edge_walk: Option<crate::ui::roadmap_graph::EdgeWalk>,
     pub queue_selected: usize,
     pub sessions_selected: usize,
-    /// The highlighted line of the Sessions tab's Agents sub-view list,
-    /// clamped against `detail::agent_list_len` at every key and render.
+    /// Clamped against `detail::agent_list_len` at every key and render.
     pub agents_selected: usize,
-    /// The last-used sub-view of each tab that has two (Sessions › Agents,
-    /// Docs › Milestones), keyed by `detail::tab_index` — so the tab's digit
-    /// re-opens the sub-tab the operator left it on (quick 260926-1t1, D-04).
-    /// Written by every arrival through `detail::switch_to_sub_view`, read by
-    /// `detail::switch_to_tab`. Per project and in memory only, like
-    /// `detail_sub_view_per_project`.
+    /// Keyed by `detail::tab_index`, so a tab's digit reopens the sub-tab left there. Written by
+    /// `detail::switch_to_sub_view`, read by `detail::switch_to_tab`.
     pub last_sub_view_per_tab: HashMap<usize, DetailSubView>,
     pub archive_depth: crate::archive::ArchiveDepth,
-    /// Milestone version strings scanned out of `.planning/archive/`.
-    ///
-    /// **`Untrusted`, not `String`** (D-21-20). These are directory-derived
-    /// names read off disk, drawn by the Archive tab's `MilestoneList` depth
-    /// through a `ListItem`. Leaving this one a bare `String` while
-    /// `ArchiveFile::name` and `PhaseArchive::{name, display_name}` carry the
-    /// type would put one raw carrier in the middle of a set that is otherwise
-    /// closed — which is the shape that let one of three `display_identity`
-    /// call sites be dead for four rounds.
+    /// `Untrusted`: directory names read off disk.
     pub archive_milestones: Vec<crate::text::Untrusted>,
     /// Whether a listing of the milestones has arrived, an empty one included.
     pub archive_listed: bool,
-    /// The release-map badge per milestone key (`<version>-RELEASE-MAP.json`,
-    /// quick task 261201-89k), replaced wholesale by each discovery so a deleted
-    /// map drops its badge. Plain counts and authored words, so not `Untrusted`
-    /// (I-89k-2).
+    /// Replaced whole by each discovery, so a deleted map drops its badge. Counts and authored
+    /// words only, so not `Untrusted`.
     pub archive_release_maps: HashMap<String, crate::archive::ReleaseMapBadge>,
     pub archive_selected: [usize; 4],
     pub archive_scroll_offset: u16,
     pub archive_loading: bool,
-    /// The BODY of the archive file being viewed.
-    ///
-    /// Deliberately still a `String`, and this is a disclosure rather than an
-    /// omission: a file body is not a name. It is rendered through
-    /// `archive::render_markdown_lines`, a whole markdown pipeline with its own
-    /// question about what escaping means for a document, and half-retyping it
-    /// here would claim a bound this plan does not deliver. Named in the
-    /// remainder instead. **Direction: under-protection, silent.**
+    /// Still a `String`, not `Untrusted`: escaping a markdown body is
+    /// `archive::render_markdown_lines`'s question. Under-protection, silent.
     pub archive_file_content: Option<String>,
-    /// Path `archive_file_content` was read from; lets the `$EDITOR` return
-    /// path re-read the body after an edit (mirrors `browser_file_path`).
+    /// Lets the `$EDITOR` return path re-read the body.
     pub archive_file_path: Option<PathBuf>,
-    /// The NAME of the archive file being viewed, drawn into the tab header.
-    ///
-    /// **`Untrusted`** (D-21-20), for the same reason as `archive_milestones`.
     pub archive_file_name: Option<crate::text::Untrusted>,
     pub defaults_config: Option<crate::state_reader::config_json::GsdConfig>,
-    /// Parsed contents of ~/.gsd/defaults.json — layered under
-    /// `defaults_config` for display and editable via the `g` scope switch
-    /// (`d` is its alias; quick 260927-t3s D-01, I-2).
+    /// `~/.gsd/defaults.json`, layered under `defaults_config` for display; edited via the `g`
+    /// scope switch (`d` is its alias).
     pub defaults_user_config: Option<crate::state_reader::config_json::GsdConfig>,
-    /// Why the project's `config.json` could not be used at the last load: it reads on
-    /// from the file's name. `None` when it was loaded or does not exist. Both reasons
-    /// hold only our own words, positions and the operating system's error text, never
-    /// file content, because these files can hold API keys.
+    /// `None` when loaded or absent. Reasons hold only our words, positions and OS error text,
+    /// never file content: these files can hold API keys.
     pub defaults_config_error: Option<String>,
     /// The same for the global defaults file.
     pub defaults_user_config_error: Option<String>,
-    /// The global-defaults file resolved at Config arrival and on `r`
-    /// (`~/.gsd/defaults.json` in production). The Config tab reads it and
-    /// writes to it, so the file that was loaded is the file that gets
-    /// written; `None` means global edits are not persisted (quick
-    /// 260927-t3s, I-7). Tests point it at a TempDir.
+    /// Read and written, so the file loaded is the file written; `None` means global edits are not
+    /// persisted.
     pub defaults_user_path: Option<std::path::PathBuf>,
-    /// The answer of `git check-ignore -q --no-index -- .planning` in the
-    /// project root: `None` until the probe answers (and while it runs); only
-    /// the Project view's `commit_docs` rows read it, to show gsd-core's
-    /// gitignored-`.planning/` rung (quick task 261201-89j).
+    /// Answer of `git check-ignore -q --no-index -- .planning`; `None` until the probe answers.
     pub defaults_planning_gitignored: Option<bool>,
-    /// Which file the Defaults tab is currently editing.
     pub defaults_edit_target: DefaultsEditTarget,
     pub defaults_selected: usize,
-    /// When `Some(entry_idx)`, a dropdown OR text input is open for that entry.
-    /// The render code decides which UI to show based on the entry's kind.
+    /// `Some(entry_idx)` while a dropdown or text input is open for that entry.
     pub defaults_editing: Option<usize>,
     /// Cursor position inside the open dropdown (only used for Bool/Enum).
     pub defaults_dropdown_selected: usize,
-    /// In-progress text the user is typing for a String-kind entry.
-    ///
-    /// **[`EditBuffer`], not `String`** (CR-03, 21-30). It is seeded with a copy
-    /// of an `entry.value` the list render already escapes, so as a bare
-    /// `String` it laundered that escape into a raw popup one render away. Read
-    /// the type's doc for why the fix is a type rather than a `shown()` at the
-    /// popup.
+    /// [`EditBuffer`], not `String`: it is seeded from an on-disk value, which a bare `String`
+    /// would draw unescaped.
     pub defaults_text_buffer: EditBuffer,
-    /// The operator-typed `/` filter for the Config tab (quick 260922-hdi).
-    ///
-    /// Matched raw (case-insensitively) against each row's key and category,
-    /// and only ever drawn through `shown()`. It narrows what the tab SHOWS;
-    /// `defaults_selected` / `defaults_editing` stay indices into the
-    /// UNFILTERED entry list.
+    /// Matched raw, drawn only through `shown()`. Narrows what is shown; selection and editing
+    /// indices stay into the unfiltered list.
     pub defaults_filter: String,
     /// True while the Config tab's filter input line has focus: every
     /// character key edits `defaults_filter` instead of firing a shortcut.
     pub defaults_filter_typing: bool,
-    // ── Docs browser tab state ────────────────────────────────────────
     pub browser_depth: crate::browser::BrowserDepth,
-    /// `None` until the user first activates the Docs tab; then set to the
-    /// initial active-phase dir (or `.planning/` root if milestone complete).
+    /// `None` until the Docs tab is first activated; then the active-phase dir, or `.planning/` if
+    /// the milestone is complete.
     pub browser_current_dir: Option<PathBuf>,
-    /// Root directory of the browse session (the project's `.planning/`).
-    /// Used as the boundary for "navigate up" — Backspace at this dir is a no-op.
+    /// The project's `.planning/`; Backspace at this dir is a no-op.
     pub browser_root: Option<PathBuf>,
-    /// Entry directory the browser opened on (active phase or root). `g` jumps
-    /// to `browser_root`; `p` jumps back here.
+    /// `g` jumps to `browser_root`, `p` back here.
     pub browser_entry_dir: Option<PathBuf>,
     pub browser_entries: Vec<crate::browser::BrowserEntry>,
     pub browser_selected: usize,
     pub browser_scroll_offset: u16,
-    /// The BODY of the browsed file. Still a `String`, for the same reason and
-    /// with the same disclosed direction as `archive_file_content` above.
+    /// A `String` for the same reason, and with the same under-protection, as
+    /// `archive_file_content`.
     pub browser_file_content: Option<String>,
-    /// Path the current `browser_file_content` was read from; lets the
-    /// `$EDITOR` return path re-read the body after an edit.
+    /// Lets the `$EDITOR` return path re-read the body.
     pub browser_file_path: Option<PathBuf>,
-    /// The NAME of the browsed file, drawn into the Browse tab's breadcrumb
-    /// header. **`Untrusted`** (D-21-20).
     pub browser_file_name: Option<crate::text::Untrusted>,
-    // ── Driver tab view state (D-18) ──────────────────────────────────
-    //
-    // View state lives here rather than beside the ring buffer on
-    // `AppContext` because `ProjectViewCache` is `#[derive(Default)]`: these
-    // five fields are additive with zero constructor churn, while a field on
-    // `AppContext` costs an edit at all four construction sites.
-    /// Scroll offset of the live-output pane, in lines.
-    ///
-    /// Clamped in the key handler against the viewport metrics the render pass
-    /// records — PageDown adds *then* clamps, PageUp/Up clamps *first* then
-    /// subtracts (UIFIX-04).
+    // View state lives here, not on `AppContext`: `ProjectViewCache` is `Default`, so a field needs
+    // no constructor change.
+    /// In lines. PageDown adds then clamps; PageUp/Up clamps first, then subtracts.
     pub driver_scroll_offset: u16,
-    /// Whether the output pane is following the tail.
-    ///
-    /// The one behaviour a `Paragraph::scroll` viewer does not give for free
-    /// (D-19). `false` by default, which is correct: an unselected Driver tab
-    /// has nothing to follow, and the tab sets it when a run is selected.
     pub driver_follow: bool,
-    /// The project's **launcher** runs (`.planning/meta-manager/drivers/<run-id>/`),
-    /// newest first, at most 20 (28-07, D-30).
-    ///
-    /// Filled by its own off-thread listing
-    /// ([`AppContext::schedule_launcher_refresh`], 30-01) from
-    /// [`crate::state_reader::driver_frontmatter::list_driver_runs`], and replaced
-    /// wholesale by `Action::LauncherRunsRefreshed`. Each row carries the status
-    /// `read_driver_run` derived from the run lock, never the raw `status:` word.
-    /// An unreadable `DIRECTION.md` is that row's `Err`.
+    /// Newest first, at most 20, listed off-thread. Each row's status comes from the run lock,
+    /// never the raw `status:` word.
     pub launcher_runs: Vec<crate::state_reader::driver_frontmatter::DriverRunEntry>,
-    /// Index into `launcher_runs` of the highlighted row (28-07, D-11); re-pinned to
-    /// [`Self::launcher_selected_id`] whenever `Action::LauncherRunsRefreshed`
-    /// replaces the rows.
+    /// Re-pinned to [`Self::launcher_selected_id`] on every refresh.
     pub launcher_selected: usize,
-    /// Whether the first `Action::LauncherRunsRefreshed` for this alias has landed.
-    /// Until it has, the detail pane shows `Loading...` rather than an empty state
-    /// that would claim there are no runs.
+    /// Until then the pane shows `Loading...`, not an empty state claiming no runs.
     pub launcher_listed: bool,
-    /// Alive while a listing of this project's launcher runs is running
-    /// ([`AppContext::schedule_launcher_refresh`]): every running listing holds the other
-    /// end, which goes away with its thread however that ends, so the mark cannot stick.
-    /// Per project, so one on a dead disk does not stop the listing of another.
+    /// Alive while a listing runs: its thread holds the other end, so the mark cannot stick. Per
+    /// project, so a dead disk does not stop another's listing.
     pub(crate) launcher_listing: std::sync::Weak<()>,
-    /// The id of the run the selection is pinned to. A refresh that adds a newer run
-    /// above the selected one keeps this run selected; if the run is gone the index
-    /// is clamped into range instead.
+    /// A refresh keeps this run selected; if it is gone the index is clamped.
     pub launcher_selected_id: Option<String>,
-    /// This project's launcher-run marker for the dashboard (30-03, D-12, D-13): the
-    /// highest of crashed, parked, driven, stale and unknown across its launcher runs,
-    /// and whether any holds its run lock.
-    ///
-    /// `None` until the project's first marker scan lands, so before that there is no
-    /// driver-derived badge and no attention contribution, never a guessed class. Set
-    /// wholesale by `Action::LauncherMarkersRescanned` (the 20-tick scan), by
-    /// `Action::LauncherMarkerScanned` (a `DriverRun` event for a project whose Driver
-    /// tab is not on top) and by the launcher-run refresh handlers (tab on top).
+    /// The highest of crashed, parked, driven, stale and unknown over its launcher runs. `None`
+    /// until the first marker scan, so no badge is guessed.
     pub launcher_marker: Option<driver_run::LauncherMarker>,
-    /// What the last read of the **selected** launcher run's `DIRECTION.md` found:
-    /// the frontmatter, the live body `control` and the body's items (30-02, D-06).
-    ///
-    /// Filled off the render thread by `schedule_launcher_refresh` and
-    /// `schedule_selected_run_refresh` and stored only when its `run_id` is still the
-    /// selected run's, so a late result for a run the user has moved off is dropped.
-    /// The renderer shows it only under the run it names ([`RunDetail::run_id`]).
-    ///
-    /// [`RunDetail::run_id`]: driver_run::RunDetail::run_id
+    /// Read off the render thread; stored only if its `run_id` is still the selected run's, so late
+    /// results are dropped.
     pub launcher_detail: Option<Box<driver_run::RunDetail>>,
-    /// The live tail of the selected launcher run's `LOG.md` (30-02, D-23).
     pub launcher_log: LauncherLogTail,
-    /// The id of the item the item cursor is on (`[` / `]`), an identity rather than
-    /// an index so a refresh that reorders rows keeps it. Re-defaulted to the first
-    /// parked item, else `current_item`, else the first row when the selection
-    /// changes or the id is no longer listed.
+    /// An identity, so a refresh that reorders rows keeps it.
     pub launcher_item_cursor: Option<String>,
     /// Answers that could not be written while the user was somewhere else, by run id
     /// and item id. The next `a` on that item of that run takes the text into its input.
     pub answer_drafts: HashMap<(String, String), String>,
-    /// The launch form's host check and `driver check` verdict for the run the form is
-    /// open on (30-05, D-20): the run id it was computed for, and the plain-data result.
-    ///
-    /// Written by `Action::DriverLaunchPreflighted` and read by the form, which ignores
-    /// a result whose run id is not its own. The R key clears it before it opens a form,
-    /// so a form never shows the verdict of an earlier one.
+    /// Ignored unless its run id is the form's; the R key clears it before opening, so no earlier
+    /// verdict shows.
     pub launch_preflight: Option<(String, driver_launch::LaunchPreflight)>,
-    /// What the new-run slug input shows besides its preview (30-05, D-18): today only
-    /// that the run it asked for already exists. Cleared when the input opens and on
-    /// every edit of the slug.
+    /// Says the asked run already exists; cleared when the input opens and on every edit of the
+    /// slug.
     pub new_run_status: Option<driver_launch::NewRunStatus>,
-    /// The pending todos the one-off picker lists (quick 261103-f5y): `None` while
-    /// the listing is in flight, filled by `Action::OneoffTodosListed`.
+    /// `None` while the listing is in flight.
     pub oneoff_todos: Option<Result<crate::oneoff::todos::PendingTodos, String>>,
-    /// The project's listed one-off runs, newest first, read by the Driver tab's
-    /// slow-tick refresh (`Action::OneoffStatusRefreshed`). Empty when the project has
-    /// none (quick 261103-hx7, C-27).
+    /// Newest first, read by the Driver tab's slow tick.
     pub oneoff_runs: Vec<crate::oneoff::store::OneoffView>,
     /// The one-off run folders whose record is missing or cannot be read, from the same
     /// refresh.
     pub oneoff_folders: Vec<crate::oneoff::store::RunFolder>,
-    /// The merge diff the `T` list's `d` asked for, keyed by the run it belongs to
-    /// (`Action::OneoffDiffLoaded`); never shown for another run (I-22).
+    /// Keyed by run; never shown for another run.
     pub oneoff_diff: Option<(String, Result<Vec<String>, String>)>,
-    /// The run whose last discard was refused because of nothing but processes that cannot
-    /// be looked at, and those processes (`Action::OneoffDiscardRefused`). `D` on that run
-    /// names them and asks whether they have anything to do with it.
+    /// The run whose discard was refused only for processes that cannot be inspected; `D` on it
+    /// names them and asks whether they concern it.
     pub oneoff_unreadable: Option<(String, Vec<String>)>,
-    /// The live viewer's bounded line buffer (quick 261103-gt1), filled by
-    /// `Action::OneoffStreamBatch` from the background tail.
     pub oneoff_stream: Option<oneoff_viewer::OneoffStream>,
 }
 
 impl ProjectViewCache {
-    /// Whether the browser or the archive viewer shows the file at `path`.
     pub fn shows_file(&self, path: &std::path::Path) -> bool {
         self.browser_shows(path) || self.archive_shows(path)
     }
@@ -1407,11 +710,7 @@ impl ProjectViewCache {
         }
     }
 
-    /// Open the Git tab's commit pane on `detail`.
-    ///
-    /// The ONE place the pane opens (QD-09): it sets the Option, zeroes the
-    /// scroll offset so the new commit starts at its first line, and ends the
-    /// waiting, because the thing that was loading has just arrived.
+    /// The one place the pane opens: also zeroes the scroll and ends the waiting.
     pub fn open_git_commit_detail(
         &mut self,
         detail: Result<GitCommitDetail, crate::text::Untrusted>,
@@ -1421,8 +720,7 @@ impl ProjectViewCache {
         self.pending_commit_detail = None;
     }
 
-    /// Put a newly read log on the Git tab, with the cursor on the commit it was on. When
-    /// that commit is no longer listed, its pane closes.
+    /// Keeps the cursor on its commit; if the new log lacks it, its pane closes.
     pub(crate) fn show_git_log(&mut self, entries: Vec<GitLogEntry>) {
         let raw = |entry: &GitLogEntry| entry.hash.as_raw_for_logic_only().to_string();
         let selected = self.git_entries.get(self.git_selected).map(raw);
@@ -1440,12 +738,7 @@ impl ProjectViewCache {
         self.git_error = None;
     }
 
-    /// Close the Git tab's commit pane.
-    ///
-    /// The ONE place the pane closes, called from all six key arms that dismiss
-    /// it — Esc, `j`, `k`, PageUp, PageDown and the `p` filter toggle. Six arms
-    /// each clearing three fields by hand is six chances for one of them to
-    /// clear two.
+    /// The one place the pane closes, so no key arm can clear only some of the fields.
     pub fn close_git_commit_detail(&mut self) {
         self.git_commit_detail = None;
         self.git_commit_scroll = 0;
@@ -1457,13 +750,8 @@ impl ProjectViewCache {
         self.git_commit_detail.is_some() || self.pending_commit_detail.is_some()
     }
 
-    /// Apply a commit detail that has just finished loading.
-    ///
-    /// `hash` is the raw hash the load was asked for. Only the answer the pane waits for
-    /// counts: any other one belongs to a commit the user has left, or to a pane he has
-    /// closed, and changes nothing. The awaited answer ends the waiting, and opens the pane
-    /// if its row is still selected, so one commit's text never stands under the row of
-    /// another.
+    /// Only the answer for the raw `hash` the pane waits for counts; it opens the pane only if its
+    /// row is still selected, so no commit's text stands under another's row.
     pub fn apply_loaded_commit_detail(
         &mut self,
         hash: &str,
@@ -1500,182 +788,65 @@ pub struct AppContext {
     pub status_message: Option<(String, std::time::Instant)>,
     pub error_message: Option<String>,
     pub event_tx: Option<UnboundedSender<Action>>,
-    /// Count of full `parse_project_state` dispatches this process has issued.
-    ///
-    /// * **Load-bearing for OBS-06.** A driver journal append must never
-    ///   increment it. `App::schedule_reparse` is the only writer, which is
-    ///   what makes the assertion "zero re-parses" mean anything.
-    /// * It is deliberately **not** `#[cfg(test)]`-gated, for two reasons: a
-    ///   gated counter means the test exercises a different binary than
-    ///   production, and the count is a legitimate diagnostic in its own right
-    ///   that Phase 18's driver surface may want to render.
+    /// Full `parse_project_state` dispatches; only `App::schedule_reparse` writes it, so a journal
+    /// append can be asserted to cause zero. Not `#[cfg(test)]`, so tests run the production code.
     pub reparse_dispatches: u64,
-    /// Per-alias owner digest: what waits on the human, in the current milestone
-    /// and archived (36 D-02).
-    ///
-    /// * A **sibling map**, like `agent_views` below, and for the same reason: it
-    ///   must not live on `ProjectState`. That type's derived `PartialEq` drives
-    ///   the `Updated: {alias}` message and is compared by the driver loop, `next`
-    ///   and the router; a digest field there would make every UAT row flipped to
-    ///   `pass` look like a project change.
-    /// * Filled by a re-parse (`ProjectStateLoaded.digest`) and, once per
-    ///   alias, by the digest-only first fill (`OwnerDigestLoaded`); never on the
-    ///   render path. An alias without an entry renders a blank `You` cell, never
-    ///   `·` (absent data must not read as clean, D-09). A project whose folder or
-    ///   `.planning/` is gone holds no entry (WR-01); surfaces read through
-    ///   [`AppContext::owner_digest`], never this map directly.
-    /// * Removed with the project's state when it is removed from the dashboard
-    ///   (WR-02), and pruned with the other alias-keyed maps in
-    ///   `App::prune_driver_maps` as the backstop.
+    /// What waits on the human, per alias. Not on `ProjectState`, whose `PartialEq` drives
+    /// "Updated:". No entry reads as blank, never clean; read through [`AppContext::owner_digest`].
     pub owner_digests: HashMap<String, crate::state_reader::owner_items::OwnerDigest>,
-    /// Aliases whose owner digest cannot arrive until a new trigger (37-04,
-    /// coordinator directive 2): the reader panicked in the reparse task
-    /// (`ProjectStateLoaded { digest: None }`) or in the first fill
-    /// (`Action::OwnerDigestFailed`). The inbox shows them as `unreadable`
-    /// instead of `loading`, so absent data is never counted as clean and never
-    /// loads forever; there is no timer. A later digest for the alias clears the
-    /// entry and `App::prune_driver_maps` drops an unregistered alias.
+    /// Aliases whose digest cannot arrive until a new trigger (reader panic): shown `unreadable`,
+    /// never clean or loading forever.
     pub owner_digest_failed: std::collections::HashSet<String>,
-    /// The `(alias, project-relative file)` pairs whose acknowledge child is running
-    /// (37 D-16): a second `A` for the same file says so instead of starting
-    /// another writer. Inserted when Yes starts the child, removed by the
-    /// `OwnerAcknowledged` handler; a child that never answers is bounded by its
-    /// 10 s budget, and the runner always sends a result.
+    /// `(alias, relative file)` pairs with an acknowledge child running: a second `A` must not
+    /// start another writer. The runner always answers.
     pub owner_ack_busy: std::collections::HashSet<(String, String)>,
-    /// A clipboard tool is running (37-07, IN-06): a second `y` says so instead of
-    /// stacking another `wl-copy` or `xclip`. Set when the copy starts, cleared by
-    /// the `ClipboardCopied` handler; the runner always answers.
+    /// A second `y` must not stack another clipboard tool; the runner always answers.
     pub owner_copy_busy: bool,
-    /// The Owner inbox's view state (37-03, D-10): the cursor identity and the
-    /// scroll offset. It lives on the context rather than on `InboxScreen` so a
-    /// popup pushed above the inbox can repaint it as its background, and `i`
-    /// on the dashboard resets it so every visit starts on the first row.
+    /// On the context so a popup above the inbox can repaint it; `i` resets it.
     pub inbox_view: inbox::InboxViewState,
-    /// What each settle Yes left behind: the `settling…` badge on the settled row
-    /// until its checks leave the list (quick 261118-v6l).
-    ///
-    /// * **In memory only**: the app writes nothing to a project. It survives
-    ///   refreshes, screen switches and the inbox's `i` reset (which is why it is
-    ///   not in `inbox_view`), and is gone after a restart. It is not on
-    ///   `ProjectState` either, whose `PartialEq` drives `Updated:`.
-    /// * Alias-keyed: `App::prune_driver_maps` drops the entries of an
-    ///   unregistered alias.
-    /// * Written by `owner_settle::launch_and_track` (Yes) and by the App's refresh
-    ///   (`ProjectStateLoaded`) and tick; read by the inbox and the Owner block.
+    /// The settling badge until the settled checks leave the list. In memory only: the app writes
+    /// nothing to a project. Not in `inbox_view`, which `i` resets.
     pub settle_pending: settle_pending::PendingSettles,
-    /// The rows whose command `v` launched in the last seconds, so that a held key
-    /// launches each one once.
-    ///
-    /// In memory only. It is not in `inbox_view`, because `i` resets that. An entry means
-    /// nothing once its time is over, so nothing has to prune it.
+    /// So a held key launches each row once. In memory only; not in `inbox_view`, which `i` resets.
     pub recent_launches: owner_actions::RecentLaunches,
-    /// Per-alias running-agents view, from the agents scan (AGENT-05, D-C01).
-    ///
-    /// * A map of its own, because it must not live on `ProjectState`. That type derives
-    ///   `PartialEq` and `app.rs` uses the derived equality to suppress the
-    ///   "Updated: {alias}" status message; agent state moves on every scan, so
-    ///   a field there would flood the status bar for as long as a wave runs
-    ///   (ARCHITECTURE AP1).
-    /// * It holds ids, counts, strings and times — **never a file handle, a
-    ///   child process or a join handle** (D-20).
-    /// * A scan answers project by project, and each answer replaces or removes the
-    ///   entry of its own project only: one the scan has not reached keeps what it
-    ///   has. [`AppContext::forget_project`] drops the entry of a project that leaves
-    ///   the registry or gets another path, with `App::prune_driver_maps` as the
-    ///   backstop.
-    /// * A project with no agent rows and no worktree-less agents has **no
-    ///   entry**, which is what keeps its dashboard row byte-identical to one
-    ///   the scan never saw (D-C14).
-    /// * Derived in the handler, never at render time: the render reads
-    ///   [`AgentView::summary_forms`](crate::agents::waves::AgentView::summary_forms)
-    ///   and the view's fields only.
+    /// Per-alias agents view. Not on `ProjectState`, whose `PartialEq` drives "Updated:". A project
+    /// without agents has no entry, which keeps its dashboard row unchanged. Derived in the
+    /// handler, never at render time.
     pub agent_views: HashMap<String, crate::agents::waves::AgentView>,
     /// The running agents scan, and the projects that had a first result.
     pub agents_scans: worktree_scan::AgentsScans,
-    /// How the dashboard orders its rows (D-25, OBS-07).
-    ///
-    /// [`SortMode::Alphabetical`] is the default and that is load-bearing — see
-    /// the type's own doc.
     pub sort_mode: SortMode,
     pub watcher: Option<FileWatcher>,
     pub last_refresh: HashMap<String, std::time::Instant>,
-    /// The project loader and what is still loading (quick 261222-ih3). Read
-    /// through [`AppContext::load_phase`]; the per-alias entries go with the
-    /// project in [`AppContext::forget_project`] and `App::prune_driver_maps`.
+    /// Read through [`AppContext::load_phase`]; per-alias entries go with the project.
     pub loads: crate::loader::Loads,
     pub suggestion_index: usize,
     pub input_buffer: String,
     pub needs_redraw: bool,
     pub active_sessions: Vec<crate::session_detector::ClaudeSession>,
-    /// Where each session lives in a terminal multiplexer: PID-keyed, written
-    /// only by the `SessionLocationsResolved` handler, read by the Sessions tab,
-    /// never resolved at render time.
+    /// PID-keyed; written only by the `SessionLocationsResolved` handler, never resolved at render
+    /// time.
     pub session_locations: crate::multiplexer::SessionLocationCache,
-    /// Parsed milestone archives, keyed alias first, milestone second — see
-    /// [`crate::archive::ArchiveCache`] for why that is a type.
     pub archive_cache: crate::archive::ArchiveCache,
-    /// Whether the experimental surfaces — today, every driver surface plus the
-    /// Backlog tab's one-off `t` — exist
-    /// at all in this TUI session (quick task 260917-fko, D1/D2).
-    ///
-    /// **Resolved exactly once, at startup**, in `App::from_config` from
-    /// [`crate::experimental::experimental_features_enabled`], and read from
-    /// here by every gate point thereafter. One field rather than a call at
-    /// each site, because two sites re-reading the environment could disagree
-    /// mid-session and leave a tab that cannot be navigated to or a key that
-    /// acts on a surface the user cannot see (threat T-fko-02).
-    ///
-    /// `false` is the default and that is load-bearing: the driver spawns a
-    /// real agent against a real repository, and a user who never asked for
-    /// that must not be able to discover it by pressing a key. It is a
-    /// **discovery** gate, not an authorisation boundary — `driver_opt_in` is
-    /// untouched by it (D4) and gates no launch; it only shapes the push policy.
+    /// Gates the driver surfaces and the one-off `t`. Resolved once at startup so sites cannot
+    /// disagree. Off by default: a discovery gate, not an authorization boundary.
     pub experimental: bool,
-    /// The work handed off the UI thread ([`crate::background`]).
     pub background: crate::background::Background,
 }
 
-/// How the dashboard orders its rows (D-25, OBS-07).
-///
-/// **Alphabetical is the default and keeping it so is load-bearing.** A
-/// dashboard whose row order changes under the cursor while a run progresses is
-/// a usability regression a demo will not catch: the user looks away, a run
-/// finishes, the ranking shifts, and the next keystroke acts on a different
-/// project than the one that was under the cursor. The attention-first mode is
-/// opt-in, is announced in the summary row while it is active, and pins the
-/// selection to the **alias** rather than the index for exactly that reason.
+/// Alphabetical must stay the default: rows that move under the cursor make the next key act on
+/// another project. Attention-first is opt-in and pins the selection to the alias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortMode {
-    /// Case-insensitive alphabetical. Unchanged from v1.0.
     #[default]
     Alphabetical,
     /// Stable sort by [`attention_rank`], alphabetical within each rank.
     AttentionFirst,
 }
 
-/// Whether a project is waiting on a human (D-14, OBS-02, OBS-07).
-///
-/// **A predicate over evidence that exists today, not a fabricated state.** The
-/// sources, each of which something already writes:
-///
-/// * `state.paused` — a non-empty HANDOFF, the existing v1.4 signal that is
-///   already badged elsewhere. A stale HANDOFF is not `paused` (the parser
-///   decides, quick 260926-16t), so it does not summon anyone.
-/// * `state.external_job_waiting` — an external job the project is blocked on.
-///
-/// The finished-run-outcome source (a legacy `drive` run that ended
-/// `PermissionDenied`, `Failed`, `Stalled` or `TimedOut`) went with the legacy
-/// run reader in Phase 31: nothing in the TUI can observe such a run any more.
-/// Launcher crashes and parked runs reach the dashboard through the launcher
-/// marker ([`AppContext::needs_attention_for`]), not through this predicate.
-///
-/// The paused and external-job sources are read for the project's root AND for
-/// each of its workstreams: a workstream is its own planning directory with its
-/// own HANDOFF and `async-jobs/`, so a human-waiting workstream must raise the
-/// project's badge, rank and `/h` membership. Launcher markers are keyed by
-/// alias with no workstream identity and stay project-level.
-///
-/// Pure, and that is what makes it testable at all.
+/// Waiting on a human: a non-stale HANDOFF or a waiting external job, at the root or in any
+/// workstream. Launcher crashes and parked runs come via [`AppContext::needs_attention_for`]
+/// instead.
 pub fn needs_human(state: &ProjectState) -> bool {
     state.paused
         || state.external_job_waiting
@@ -1685,18 +856,8 @@ pub fn needs_human(state: &ProjectState) -> bool {
             .any(|ws| ws.state.paused || ws.state.external_job_waiting)
 }
 
-/// Where a project sorts under [`SortMode::AttentionFirst`]: lower is sooner.
-///
-/// Four ranks and no more, because the sort is stable and alphabetical order is
-/// preserved within each: rank 0 is a project waiting on a human, rank 1 is one
-/// with owner work (decide, test or fix in the current milestone, 36 D-13),
-/// rank 2 is one being driven right now, and rank 3 is everything else.
-/// Driven-and-live ranks **below** needs-a-human deliberately — a live run needs
-/// nothing from the user, while a parked one does. Owner work ranks above a
-/// driven run because it is the user's own to-do list. The owner rank needs no
-/// experimental flag; the driven rank keeps its gate in `attention_rank_for`.
-///
-/// Pure, so the ordering is testable without a dashboard.
+/// Lower sorts sooner: 0 needs a human, 1 owner work, 2 driven and live, 3 the rest. A live run
+/// needs nothing from the user, so it ranks below his own to-do list.
 pub fn attention_rank(needs_human: bool, has_owner_work: bool, driven_and_live: bool) -> u8 {
     if needs_human {
         0
@@ -1721,13 +882,7 @@ impl AppContext {
             .collect()
     }
 
-    /// The same context with [`AppContext::experimental`] set to `on`.
-    ///
-    /// Every test fixture in the tree builds its context with the flag ON, so
-    /// the roughly thirty driver tests written before quick task 260917-fko
-    /// keep asserting exactly what they always asserted. The flag-off tests
-    /// flip this one field rather than growing a second full-field `AppContext`
-    /// literal beside each fixture.
+    /// [`AppContext::experimental`] set to `on`; fixtures default it on.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_experimental(mut self, on: bool) -> Self {
@@ -1735,25 +890,8 @@ impl AppContext {
         self
     }
 
-    /// Re-read `alias`'s Archive tab from disk **in place** after a change
-    /// under its `.planning/`.
-    ///
-    /// The milestone list is re-discovered if the tab has listed it, and every
-    /// milestone archive already loaded for the alias is re-loaded. Neither
-    /// sets `archive_loading`: the current listing stays on screen until the
-    /// new one lands through the same `ArchiveMilestonesDiscovered` /
-    /// `ArchiveLoaded` handlers the first load uses, which replace it whole.
-    ///
-    /// Not gated on the changed path naming `milestones/`. The watcher sends
-    /// one `Planning` event per project per debounce batch carrying the FIRST
-    /// path in the batch, so a complete-milestone write sharing a batch with a
-    /// `STATE.md` write would arrive named `STATE.md`. The cost is bounded by
-    /// what the user has opened: an alias whose Archive tab was never visited
-    /// schedules nothing.
-    ///
-    /// A missing channel returns silently rather than through
-    /// `error_message`: this runs on watcher events the user did not ask for,
-    /// and the view it would refresh is still correct as of its last load.
+    /// Re-reads in place; the current listing stays until the new one lands. Not gated on the
+    /// changed path: the watcher reports only the first path of a batch. Silent without a channel.
     pub fn schedule_archive_refresh(&self, alias: &str, project_path: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
             return;
@@ -1769,10 +907,8 @@ impl AppContext {
 
         let tx = tx.clone();
         let alias = alias.to_string();
-        // The project's `.planning/`: discovery spans the root's archives and
-        // each workstream's milestones, and a loaded key (a bare version,
-        // `<ws>/` or `<ws>/<version>`) is resolved by
-        // `archive::parse_milestone_key` rather than as a path segment.
+        // A loaded key (`<version>`, `<ws>/` or `<ws>/<version>`) goes through
+        // `archive::parse_milestone_key`, not in as a path segment.
         let root = project_path.to_path_buf();
         let planning_dir = root.join(".planning");
         let _ = spawn_detached("archive", move || {
@@ -1798,20 +934,13 @@ impl AppContext {
         });
     }
 
-    /// Read `alias`'s Backlog again after a change under its `.planning/`, if its tab has
-    /// been opened. The present list stays on screen until the new one is there.
+    /// Only if its tab was opened; the present list stays until the new one is there.
     pub fn schedule_backlog_refresh(&mut self, alias: &str) {
         file_views::reload_backlog(self, alias);
     }
 
-    /// Ask git, off the UI thread, whether `.planning` is ignored in
-    /// `project_root`, and deliver the answer as
-    /// [`Action::PlanningGitignoreProbed`] (quick task 261201-89j).
-    ///
-    /// The probe is [`crate::state_reader::git_ops::planning_dir_gitignored`]
-    /// under its budget. Without an answer nothing is sent, and a missing channel
-    /// (tests) returns silently: the cache then keeps `None` and the Project view
-    /// shows no rung.
+    /// Off the UI thread, answered by [`Action::PlanningGitignoreProbed`]. Without an answer or a
+    /// channel the cache keeps `None`.
     pub fn schedule_planning_gitignore_probe(&self, alias: &str, project_root: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
             return;
@@ -1826,46 +955,28 @@ impl AppContext {
         });
     }
 
-    /// Get sorted project aliases for consistent ordering in the table.
-    ///
-    /// Alphabetical order is computed first in **both** modes, which is what
-    /// makes [`SortMode::AttentionFirst`] stable: `sort_by_key` is a stable
-    /// sort, so projects of equal rank keep the case-insensitive alphabetical
-    /// order established here.
-    ///
-    /// `sort_by_key` rather than `sort_by` is not stylistic — commit 1984a6c
-    /// changed it for clippy 1.97's `unnecessary_sort_by`, and the lint returns
-    /// if that is undone.
+    /// Alphabetical first in both modes: the stable `sort_by_key` then keeps it within a rank.
+    /// `sort_by` trips clippy's `unnecessary_sort_by`.
     pub fn sorted_aliases(&self) -> Vec<String> {
         let mut aliases: Vec<String> = self.config.projects.keys().cloned().collect();
         aliases.sort_by_key(|a| a.to_lowercase());
-        // While the startup batch loads, ranking on what happens to have arrived would
-        // move rows under the cursor with every result (quick 261222-ih3, D-04): it
-        // is done once, when the last rank is known.
+        // While the startup batch loads, ranking would move rows under the cursor, so it happens
+        // once, when the last rank is known.
         if self.sort_mode == SortMode::AttentionFirst && self.loads.unranked.is_empty() {
             aliases.sort_by_key(|a| self.attention_rank_for(a));
         }
         aliases
     }
 
-    /// Whether `alias` is waiting on a human, from the state this context holds.
-    ///
-    /// A parked launcher run is not in it: that one reaches the dashboard through the
-    /// launcher marker ([`needs_attention_for`](Self::needs_attention_for)).
+    /// A parked launcher run is not included; see
+    /// [`needs_attention_for`](Self::needs_attention_for).
     pub fn needs_human_for(&self, alias: &str) -> bool {
         self.project_states.get(alias).is_some_and(needs_human)
     }
 
-    /// Whether `alias` needs attention: the shipped needs-a-human predicate **or** a
-    /// launcher-run marker in {crashed, parked, stale} (30-03, OBS-07, D-12).
-    ///
-    /// This is what the `h` filter and the `AttentionFirst` rank 0 read. `unknown` does
-    /// not count (a failed lock probe is not a call for a human), and neither does a
-    /// healthy `driven` run. The launcher half is gated on the experimental flag like
-    /// every other driver surface, and on the marker having landed at all: before the
-    /// first scan nothing is guessed. The badge's rank-4 input stays
-    /// [`needs_human_for`](Self::needs_human_for) alone, so a stale project shows `⬖`
-    /// and still sorts first.
+    /// Needs-a-human or a crashed, parked or stale launcher marker. `unknown` and healthy `driven`
+    /// do not count; nothing is guessed before the first scan. The badge uses
+    /// [`needs_human_for`](Self::needs_human_for) alone.
     pub fn needs_attention_for(&self, alias: &str) -> bool {
         self.needs_human_for(alias)
             || (self.experimental
@@ -1876,10 +987,8 @@ impl AppContext {
                     .is_some_and(|marker| marker.needs_attention()))
     }
 
-    /// Recompute `alias`'s marker from its cached launcher rows (30-03, D-13): what the
-    /// refresh handlers call while the Driver tab is open, so the dashboard behind it
-    /// agrees with the tab without a second listing. A no-op with the flag off. Returns
-    /// whether the marker changed.
+    /// Keeps the dashboard in step with the open Driver tab without a second listing. No-op with
+    /// the flag off; returns whether it changed.
     pub fn refresh_launcher_marker_from_cache(&mut self, alias: &str) -> bool {
         if !self.experimental {
             return false;
@@ -1896,12 +1005,8 @@ impl AppContext {
         true
     }
 
-    /// Replace every registered project's launcher marker from one scan (30-03, D-13).
-    ///
-    /// Authoritative, so a registered alias absent from `markers` gets `None` (and an
-    /// alias with no cache entry yet is not given one to hold a `None`). Returns whether
-    /// any marker changed, so the caller recomputes the filtered rows and redraws only
-    /// then: a scan lands every ~5 s for the life of the process.
+    /// Authoritative: an alias absent from `markers` gets `None`. Returns whether any changed, so
+    /// redraws happen only then (a scan lands every ~5 s).
     pub fn apply_launcher_markers(
         &mut self,
         markers: &HashMap<String, driver_run::LauncherMarker>,
@@ -1921,22 +1026,8 @@ impl AppContext {
         changed
     }
 
-    /// Schedule the off-thread listing of `alias`'s launcher runs (30-01, D-13, D-25).
-    ///
-    /// The listing, every `DIRECTION.md` read inside it and every run-lock probe are
-    /// blocking file work, so they run on a background thread and come back as
-    /// [`crate::action::Action::LauncherRunsRefreshed`]; no render function and no
-    /// key handler on the Driver tab opens a file. This is the **single producer** of
-    /// launcher rows. Its callers are the Driver tab's `switch_to_tab` arm, a
-    /// `ChangeKind::DriverRun` watcher event for the open tab, and the slow-tick
-    /// rescan, which is what turns a lock released by `SIGKILL` into `crashed`
-    /// without any file event.
-    ///
-    /// Its thread holds `ProjectViewCache::launcher_listing` until it ends. Only the slow
-    /// tick skips a listing for that mark: the other callers list because something has just
-    /// changed, and one that already runs may have read the old state.
-    ///
-    /// With no event channel it refuses visibly (S4), like its sibling.
+    /// The only producer of launcher rows; all file reads and lock probes are off-thread. Only the
+    /// slow tick skips when one is running: other callers follow a change a running one may miss.
     pub fn schedule_launcher_refresh(&mut self, alias: &str, project_path: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
             self.error_message = Some(format!(
@@ -1950,8 +1041,8 @@ impl AppContext {
         let (pinned_id, old_index) = self.view_cache.get(alias).map_or((None, 0), |cache| {
             (cache.launcher_selected_id.clone(), cache.launcher_selected)
         });
-        // The LOG tail's place, copied now: the task decides below which run it is
-        // for, and reads from here only if that is the run the tail belongs to.
+        // The tail's place, copied now: the task reads from it only if it belongs to the run it
+        // picks.
         let (tail_run, tail_cursor, tail_ident) = self
             .view_cache
             .get(alias)
@@ -1960,8 +1051,7 @@ impl AppContext {
                 (tail.run_id.clone(), tail.cursor, tail.ident)
             })
             .unwrap_or_default();
-        // Quick 261103-f5y: whether a one-off is cached, so a project with none (the
-        // common case) is sent no `OneoffStatusRefreshed` at all.
+        // So a project with no one-off is sent no `OneoffStatusRefreshed`.
         let had_oneoff = self
             .view_cache
             .get(alias)
@@ -1982,8 +1072,8 @@ impl AppContext {
                 &project,
                 LAUNCHER_RUNS_LISTED,
             );
-            // The run the app will select once this listing lands (the same rule),
-            // read once more for its items: the list's own read did not keep the body.
+            // The run the app will select, read again for its items: the list read did not keep the
+            // body.
             let selected =
                 driver_run::pinned_index(&launcher_runs, pinned_id.as_deref(), old_index);
             let selected = launcher_runs
@@ -2015,8 +1105,7 @@ impl AppContext {
                 detail,
                 log,
             });
-            // Quick 261103-f5y: the one-offs ride the same slow-tick rescan (quick
-            // 261103-hx7: the newest runs, not only the latest).
+            // One-offs ride the same slow-tick rescan.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let (runs, folders) = crate::oneoff::store::read_listed(&project);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -2031,14 +1120,8 @@ impl AppContext {
         });
     }
 
-    /// Schedule the re-read of **one** launcher run (30-02, D-24, D-25): its
-    /// `DIRECTION.md` (one read, the lock probe) on a background thread, answered by
-    /// [`crate::action::Action::LauncherRunRefreshed`].
-    ///
-    /// For a `DriverRun` watcher event that names the selected run, so a heartbeat
-    /// rate stream of events costs one small read each rather than a re-listing of
-    /// twenty runs. `run_id` may come from a watcher path, so it is checked to be one
-    /// plain path component before it is joined onto the drivers directory.
+    /// For a watcher event naming the selected run: one small read, not a re-listing. `run_id` may
+    /// come from a watcher path, so it is checked to be one plain path component before joining.
     pub fn schedule_selected_run_refresh(
         &mut self,
         alias: &str,
@@ -2081,16 +1164,8 @@ impl AppContext {
         });
     }
 
-    /// Schedule the one-project launcher-marker scan (30-03, D-13): `list_driver_runs`
-    /// for `project_path` reduced by [`driver_run::launcher_marker`], on a background thread,
-    /// answered by [`crate::action::Action::LauncherMarkerScanned`].
-    ///
-    /// For a `DriverRun` watcher event on a project whose Driver tab is not on top, so a
-    /// run that parks or ends while the user is elsewhere changes the dashboard badge at
-    /// once instead of at the next slow tick. A no-op with the experimental flag off (no
-    /// launcher surface exists then) and with no event channel, silently: it runs on
-    /// watcher events the user did not ask for, and the badge is still right as of the
-    /// last 20-tick scan.
+    /// So a run that parks or ends while the Driver tab is not on top changes the badge at once.
+    /// Silent no-op with the flag off or without a channel.
     pub fn schedule_launcher_marker(&self, alias: &str, project_path: &std::path::Path) {
         if !self.experimental {
             return;
@@ -2111,24 +1186,15 @@ impl AppContext {
         });
     }
 
-    /// Run gsd-core's acknowledge writer for `req` on a blocking task (37 D-15,
-    /// D-16) and answer with [`crate::action::Action::OwnerAcknowledged`].
-    ///
-    /// `run` is [`owner_actions::run_ack`], or a stand-in, so a test never starts a real
-    /// child.
-    ///
-    /// Refuses visibly without an event channel (the result could not be reported),
-    /// refuses a second run for the same `(alias, project-relative file)`, then marks the file busy,
-    /// sets `Acknowledging {file} via gsd-core...` and runs `run` on
-    /// `spawn_blocking`. The task always answers, even when the runner panics, so
-    /// the busy entry cannot stick.
+    /// `run` is [`owner_actions::run_ack`] or a stand-in, so tests never start a child. Refuses a
+    /// second run for the same file, and always answers, even on panic, so the busy entry cannot
+    /// stick.
     pub(crate) fn start_owner_acknowledge_with<F>(&mut self, req: owner_actions::AckRequest, run: F)
     where
         F: FnOnce(&owner_actions::AckRequest) -> String + Send + 'static,
     {
         let file = req.target.name().to_owned();
-        // Busy is keyed by the project-relative path: two workstreams or a
-        // current and an archived milestone share a basename (IN-01).
+        // Keyed by relative path: workstreams and milestones share basenames.
         let busy_key = req.target.rel_file.clone();
         let Some(tx) = self.event_tx.clone() else {
             self.status_message = Some((
@@ -2168,8 +1234,7 @@ impl AppContext {
         });
     }
 
-    /// Copy `text` (`lines` lines) with the native clipboard `tool` on a blocking
-    /// task (37-07, D-09) and answer with [`crate::action::Action::ClipboardCopied`].
+    /// Answered by [`crate::action::Action::ClipboardCopied`].
     // The unit tests go through the `owner_actions` seam instead of this wrapper.
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn start_copy(&mut self, tool: crate::clipboard::Tool, text: String, lines: usize) {
@@ -2178,13 +1243,7 @@ impl AppContext {
         });
     }
 
-    /// [`Self::start_copy`] with the runner injected, so no test starts a real
-    /// clipboard tool.
-    ///
-    /// Refuses visibly without an event channel (the result could not be
-    /// reported). It claims nothing before the tool answered: the status line
-    /// says `Copied ...` only from the answer. The task always answers, even when
-    /// the runner panics.
+    /// Says `Copied ...` only from the tool's answer, which comes even when the runner panics.
     pub(crate) fn start_copy_with<F>(
         &mut self,
         tool: crate::clipboard::Tool,
@@ -2226,9 +1285,7 @@ impl AppContext {
         });
     }
 
-    /// Re-read the selected launcher run when the cache holds no detail **for it**
-    /// (30-02): after the highlight moved onto a run, or back from the legacy rows.
-    /// A no-op when the selection is not a launcher run or its detail is present.
+    /// Re-reads the selected run when no detail for it is cached, e.g. after the highlight moved.
     pub fn refresh_selected_run_if_missing(&mut self, alias: &str) {
         let Some(cache) = self.view_cache.get(alias) else {
             return;
@@ -2246,22 +1303,14 @@ impl AppContext {
         self.schedule_selected_run_refresh(alias, &path, &run_id);
     }
 
-    /// Have the loader compute one project's owner digest and send it back as
-    /// [`Action::OwnerDigestLoaded`] (36 D-03, the first fill).
-    ///
-    /// Digest-only: it clones the state already parsed for `alias` and never calls
-    /// `parse_project_state`, so `reparse_dispatches` and the OBS-06 guarantee keep
-    /// their meaning. Like `App::schedule_reparse` it runs on the loader pool
-    /// ([`crate::loader`]). Silent without an event channel or a stored state. A
-    /// reader panic is answered with [`Action::OwnerDigestFailed`]: the row keeps no
-    /// digest, which reads as unreadable, never as clean and never as loading
-    /// forever (D-09, WR-04, 37-04).
+    /// Clones the parsed state and never calls `parse_project_state`, so `reparse_dispatches` keeps
+    /// its meaning. A reader panic answers [`Action::OwnerDigestFailed`]: unreadable, never clean.
     pub(crate) fn schedule_owner_digest(&mut self, alias: &str, project_path: &std::path::Path) {
         let Some(state) = self.project_states.get(alias).cloned() else {
             return;
         };
-        // A gone folder or a missing `.planning/` has no owner state to read; the
-        // handler would refuse the empty digest anyway (WR-01).
+        // A gone folder or `.planning/` has no owner state; the handler would refuse the empty
+        // digest anyway.
         if state.presence != crate::state_reader::ProjectPresence::Present {
             return;
         }
@@ -2271,13 +1320,8 @@ impl AppContext {
         }
     }
 
-    /// Run the owner reader `read` for `alias` behind `catch_unwind` (WR-04).
-    ///
-    /// The reader parses project-authored files, the same class of input the
-    /// agents scan and the session-location task already guard this way. Inside a
-    /// re-parse a panic would otherwise end the job before its send and
-    /// lose the freshly parsed `ProjectState` with it. `None` means the reader
-    /// panicked; the panic is logged.
+    /// The reader parses project-authored files; a panic inside a re-parse would lose the parsed
+    /// `ProjectState`. `None` means it panicked.
     pub(crate) fn guarded_owner_digest(
         alias: &str,
         read: impl FnOnce() -> crate::state_reader::owner_items::OwnerDigest,
@@ -2291,19 +1335,8 @@ impl AppContext {
         }
     }
 
-    /// This alias's [`attention_rank`], from the state this context holds.
-    ///
-    /// **`driven_and_live` is gated here as well as in `row_badge`, and the
-    /// duplication is deliberate** (260917-fko). Rank 2 is derived from the
-    /// launcher marker on this path, not from the badge, so gating only the badge
-    /// would have left the attention-first sort floating driven projects to the
-    /// top of the dashboard — an ordering that discloses "something is driving
-    /// this repo" just as plainly as the badge it was supposed to replace, and
-    /// does so without painting a single glyph the flag-off tests could look for.
-    ///
-    /// The marker scan keeps running with the flag off only as an empty map; it
-    /// is the surfaces that display its result that are gated, and a sort order
-    /// is such a surface.
+    /// `driven_and_live` is gated here too: with the flag off, a sort that floats driven projects
+    /// would disclose them.
     fn attention_rank_for(&self, alias: &str) -> u8 {
         let driven_and_live = self.experimental
             && self
@@ -2322,31 +1355,21 @@ impl AppContext {
         )
     }
 
-    /// Whether `alias`'s last parsed state says its folder or its `.planning/` is
-    /// gone. No state yet is not "unavailable": it is still loading.
+    /// No state yet is still loading, not unavailable.
     pub(crate) fn owner_state_unavailable(&self, alias: &str) -> bool {
         self.project_states
             .get(alias)
             .is_some_and(|state| state.presence != crate::state_reader::ProjectPresence::Present)
     }
 
-    /// Whether a digest for `alias` may be stored (WR-01): the alias is registered
-    /// and its folder and `.planning/` are not known to be gone.
-    ///
-    /// For a missing folder or a project without `.planning/` the reader finds
-    /// nothing and returns an empty digest, which every owner surface would read as
-    /// "nothing waits on you". Absent data must not read as clean (D-09), so such a
-    /// project holds no digest: its `You` cell stays empty, it has no owner rank,
-    /// `/y` never matches it, and the summary leaves it out.
+    /// Not for a gone folder or `.planning/`: the reader returns an empty digest there, which would
+    /// read as clean.
     pub(crate) fn owner_digest_storable(&self, alias: &str) -> bool {
         self.config.projects.contains_key(alias) && !self.owner_state_unavailable(alias)
     }
 
-    /// `alias`'s owner digest as every owner surface reads it (cell, summary, rank,
-    /// `/y`, Owner block): `None` while it loads, and `None` for a project whose
-    /// folder or `.planning/` is gone even if an older digest is still in the map
-    /// (WR-01). The store refuses such digests too; this is the read-side half, so a
-    /// state written by another path cannot leave a clean-looking digest showing.
+    /// `None` while loading or for a gone folder, even if an older digest is still mapped: a
+    /// clean-looking digest must not show.
     pub(crate) fn owner_digest(
         &self,
         alias: &str,
@@ -2357,10 +1380,8 @@ impl AppContext {
         self.owner_digests.get(alias)
     }
 
-    /// The visible rows the `You:` summary sums (D-11), each with its digest or
-    /// `None` while one is loading. A row whose folder or `.planning/` is gone, or
-    /// whose first load failed, has no owner state and is left out rather than
-    /// counted as loading forever or as a clean project (WR-01).
+    /// A `None` digest means loading; gone or failed rows are left out, not counted as loading or
+    /// clean.
     pub(crate) fn summary_owner_rows(
         &self,
     ) -> impl Iterator<Item = Option<&crate::state_reader::owner_items::OwnerDigest>> {
@@ -2373,8 +1394,7 @@ impl AppContext {
             .map(|alias| self.owner_digests.get(alias))
     }
 
-    /// Whether `alias` passes the `/y [lane]` filter (D-14): no digest never
-    /// matches; no lane means any owner work; a lane means its count is above 0.
+    /// No digest never matches; no lane means any owner work.
     pub(crate) fn owner_work_matches(&self, alias: &str, lane: Option<owner::OwnerLane>) -> bool {
         let Some(digest) = self.owner_digest(alias) else {
             return false;
@@ -2386,22 +1406,14 @@ impl AppContext {
         }
     }
 
-    /// Get the alias of the currently selected project, if any.
     pub fn selected_alias(&self) -> Option<String> {
         self.table_state
             .selected()
             .and_then(|i| self.filtered_aliases.get(i).cloned())
     }
 
-    /// Re-derive [`table_state`](AppContext::table_state) from the alias that
-    /// was selected before the row set changed.
-    ///
-    /// **Pinned to the alias, never to the index.** Under
-    /// [`SortMode::AttentionFirst`] a run finishing re-ranks its project, and an
-    /// index-preserving selection would move the row out from under the cursor
-    /// — so the next keystroke would act on a project the user never chose.
-    /// When the previously selected alias is gone the index is clamped into
-    /// range rather than left dangling, and an empty list selects nothing.
+    /// Pinned to the alias, never the index: a re-rank must not move another project under the
+    /// cursor.
     fn pin_selection_to_alias(&mut self, previous: Option<String>) {
         if self.filtered_aliases.is_empty() {
             self.table_state.select(None);
@@ -2414,12 +1426,8 @@ impl AppContext {
         self.table_state.select(Some(index));
     }
 
-    /// Start tracking a project that just entered the registry: watch its
-    /// `.planning/` directory, then have the loader read it. Its answer brings the state
-    /// and schedules the owner digest. No I/O here.
-    ///
-    /// The order matters: the watcher reports every change from the request on, so one
-    /// made while the loader reads is not missed.
+    /// The watch comes before the load request, so no change made while loading is missed. No I/O
+    /// here.
     pub(crate) fn track_project(&mut self, alias: &str, path: &std::path::Path) {
         let planning_dir = path.join(".planning");
         if let Some(ref mut watcher) = self.watcher {
@@ -2436,11 +1444,7 @@ impl AppContext {
         self.request_first_load(alias, path);
     }
 
-    /// Stop tracking a project that left the registry: unwatch its `.planning/`
-    /// directory and drop every per-alias map entry.
-    ///
-    /// The watch belongs to the folder and not to the alias, so it stays while another
-    /// alias in the registry, which is the new one by now, has the same folder.
+    /// The watch belongs to the folder, so it stays while another alias has the same folder.
     pub(crate) fn forget_project(&mut self, alias: &str, path: &std::path::Path) {
         let still_used = self.config.projects.values().any(|p| p.path == path);
         if let (Some(watcher), false) = (&mut self.watcher, still_used) {
@@ -2464,21 +1468,12 @@ impl AppContext {
         self.agents_scans.forget(alias);
         self.agent_views.remove(alias);
 
-        // `App::prune_driver_maps` is the backstop for a removal that does not come
-        // through here. It never fires for an alias that got another path, because that
-        // one is still registered, so for it only this function forgets.
+        // `App::prune_driver_maps` backstops removals, but never fires for an alias that got
+        // another path.
     }
 
-    /// Make `fresh` the registry the TUI works with and bring the per-project
-    /// state in line with it.
-    ///
-    /// The one way the TUI's registry changes after startup is by adopting a
-    /// config that was read from or written to disk (quick 261125-kfc): an alias
-    /// new to the TUI gets a `.planning/` watch and is loaded; an alias that vanished
-    /// (or now points elsewhere) loses both. Entries whose other fields changed (a
-    /// driver opt-in) are simply replaced.
-    ///
-    /// No I/O: a new project reads as loading until the loader has answered.
+    /// The only way the registry changes after startup: new aliases get a watch and load, vanished
+    /// or moved ones lose both. No I/O.
     pub fn adopt_config(&mut self, fresh: Config) {
         let old = std::mem::replace(&mut self.config, fresh);
 
@@ -2518,9 +1513,8 @@ impl AppContext {
         self.needs_redraw = true;
     }
 
-    /// The status and phase texts of `alias`'s dashboard row: from the full state,
-    /// else from the early summary, else what the row says while it has neither.
-    /// Raw third-party text: the row escapes it, the filter matches it.
+    /// From the full state, else the early summary. Raw third-party text: the row escapes it, the
+    /// filter matches it.
     pub(crate) fn row_texts(&self, alias: &str) -> RowTexts {
         use crate::loader::LoadPhase;
         if let Some(state) = self.project_states.get(alias) {
@@ -2541,13 +1535,9 @@ impl AppContext {
         }
     }
 
-    /// Apply `change` to `config.json` as it is on disk, off the UI thread and after
-    /// every write asked for earlier. The TUI then adopts the result, also when `change`
-    /// refused, and `done` runs with what it returned and says what the app does next. A
-    /// failure or a refusal becomes the error line instead.
-    ///
-    /// The returned action is for the caller to hand on
-    /// ([`AppContext::run_in_background`]).
+    /// Applies `change` to the on-disk `config.json` off the UI thread, after earlier writes; the
+    /// TUI adopts the result even on refusal. Hand the returned action to
+    /// [`AppContext::run_in_background`].
     pub(crate) fn update_registry<T: Send + 'static>(
         &mut self,
         job: Job,
@@ -2571,7 +1561,6 @@ impl AppContext {
                     }
                 };
                 ctx.error_message = Some(error);
-                // "Adding ..." and "Removing ..." are no longer true.
                 ctx.status_message = None;
                 ScreenAction::None
             })
@@ -2590,16 +1579,14 @@ impl AppContext {
         }
         let (term, column) = parse_filter(&self.filter_text);
         let term_lower = term.to_lowercase();
-        // One clock reading per recompute, like the dashboard's one per frame:
-        // the drawn workstream line (and so what the filter matches) depends on
-        // whether a milestone claim is live at this instant.
+        // One clock reading per recompute: whether a milestone claim is live decides what is drawn
+        // and matched.
         let now = chrono::Utc::now();
         self.filtered_aliases = all
             .into_iter()
             .filter(|alias| {
                 let state = self.project_states.get(alias);
-                // What the row draws, whichever source it draws from, so a project
-                // that is still loading matches what is on screen.
+                // Matches what the row draws, also while loading.
                 let shown = self.row_texts(alias);
                 let status_matches = || shown.status.to_lowercase().contains(&term_lower);
                 let phase_matches = || {
@@ -2609,9 +1596,7 @@ impl AppContext {
                         .is_some_and(|label| label.to_lowercase().contains(&term_lower))
                         || state.is_some_and(|s| workstream_text_matches(s, &term_lower, now))
                 };
-                // Every column at once: alias, root status, root phase label and
-                // workstream text. Shared by the All and NeedsHuman arms so the
-                // two cannot drift apart.
+                // Shared by the All and NeedsHuman arms so they cannot drift.
                 let matches_any_column = || {
                     alias.to_lowercase().contains(&term_lower)
                         || status_matches()
@@ -2624,16 +1609,13 @@ impl AppContext {
                     FilterColumn::Phase => phase_matches(),
                     FilterColumn::Status => status_matches(),
                     FilterColumn::All => matches_any_column(),
-                    // `term` still applies across every column, so `/term/h` is
-                    // "matches term AND needs a human". The all-rows form needs
-                    // no special case: an empty term makes `contains` true for
-                    // every alias, so `needs_human` alone decides (OBS-07).
+                    // The term still applies, so `/term/h` means term AND needs a human; an empty
+                    // term matches all.
                     FilterColumn::NeedsHuman => {
                         matches_any_column() && self.needs_attention_for(alias)
                     }
-                    // Same shape: the term narrows across every column and the
-                    // owner-work predicate (optionally one lane) decides alone
-                    // when the term is empty (OWN-18).
+                    // As above: the term narrows, and owner work (optionally one lane) decides
+                    // alone when it is empty.
                     FilterColumn::OwnerWork(lane) => {
                         matches_any_column() && self.owner_work_matches(alias, lane)
                     }
@@ -2644,28 +1626,14 @@ impl AppContext {
     }
 }
 
-/// See [`AppContext::row_texts`].
 pub(crate) struct RowTexts {
     pub(crate) status: String,
     /// `None` while the label is not decided yet.
     pub(crate) phase: Option<String>,
 }
 
-/// Does any parallel workstream of `state` match the already-lowercased filter
-/// term?
-///
-/// The haystack per workstream is what the dashboard draws plus the
-/// workstream's two identifying names: its directory name, its STATE.md
-/// milestone id and milestone name, and the drawn line itself
-/// ([`crate::app::format_workstream_display`]), which carries the marker, the
-/// milestone label and the *focus* phase as `P<n>: <name>`. Only the focus
-/// phase is searched, never every phase on the workstream's roadmap, so the
-/// filter finds exactly the words the user can see.
-///
-/// Every workstream is checked, including any past the dashboard's line cap.
-/// The match is raw and logic-only: the milestone name is read through
-/// `as_raw_for_logic_only` and nothing here is ever rendered, consistent with
-/// the existing filter matching the raw `filter_text`.
+/// Searches what the dashboard draws plus directory name and milestone, only the focus phase, every
+/// workstream including past the line cap. Raw and logic-only, never rendered.
 fn workstream_text_matches(
     state: &ProjectState,
     term_lower: &str,
@@ -2690,32 +1658,8 @@ mod tests {
     use super::*;
     use crate::state_reader::ProjectState;
 
-    // -----------------------------------------------------------------------
-    // WR-04: the certificate [`EditBuffer`]'s doc claimed and nothing checked
-    // -----------------------------------------------------------------------
-
-    /// Autoref specialization, asking the COMPILER whether a type implements a
-    /// trait and getting a `bool` back.
-    ///
-    /// `impl<T: Trait> Yes for &Wrap<T>` and `impl<T> No for Wrap<T>` both
-    /// apply to `&&Wrap(value)`; method resolution prefers the one needing
-    /// fewer autorefs, so the `Yes` arm wins exactly when the bound holds.
-    ///
-    /// **Replicated here rather than imported (D-21-58).** The identical
-    /// pattern lives at `src/text.rs`'s `mod trait_probe`, but that module is
-    /// private and `src/text.rs` belongs to `21-32` in this same wave, so
-    /// importing it would need a visibility change in a file this plan may not
-    /// edit. Forty test-only lines keep the wave parallel.
-    ///
-    /// # What it certifies, and its direction — disclosed
-    ///
-    /// It answers the question for the type **as the test binary sees it**, so
-    /// it certifies the absence of an inherent or in-crate impl. An impl added
-    /// behind a Cargo feature this test build does not enable would be
-    /// invisible to it. **Direction: under-detection, disclosed.** What bounds
-    /// it is coherence: [`EditBuffer`] is defined in this crate and all three
-    /// traits are foreign, so any impl of them for it MUST live in this crate
-    /// — the orphan rule leaves nowhere else to put one.
+    /// Autoref specialization: asks the compiler whether a type implements a trait. It sees only
+    /// impls in this test build (under-detection).
     mod trait_probe {
         pub struct Wrap<T>(pub T);
 
@@ -2771,7 +1715,6 @@ mod tests {
         }
     }
 
-    /// Does the value's type implement [`std::fmt::Display`]?
     macro_rules! implements_display {
         ($value:expr) => {{
             #[allow(unused_imports)]
@@ -2780,7 +1723,6 @@ mod tests {
         }};
     }
 
-    /// Does the value's type implement `AsRef<str>`?
     macro_rules! implements_as_ref_str {
         ($value:expr) => {{
             #[allow(unused_imports)]
@@ -2789,7 +1731,6 @@ mod tests {
         }};
     }
 
-    /// Does the value's type implement `Into<Cow<'static, str>>`?
     macro_rules! implements_into_cow_str {
         ($value:expr) => {{
             #[allow(unused_imports)]
@@ -2798,65 +1739,10 @@ mod tests {
         }};
     }
 
-    /// **`EditBuffer`'s three claimed absences, CERTIFIED — and three presences
-    /// for `String`, which is what stops the certificate going vacuous**
-    /// (WR-04, T-21-33-02).
-    ///
-    /// [`EditBuffer`]'s doc has claimed since 21-30 that the type has no
-    /// `Display`, no `AsRef<str>` and no `Into<Cow<'static, str>>`, and that
-    /// this is what makes the laundering round trip CR-03 closed impossible
-    /// rather than merely repaired. Verification pass 11 measured that claim as
-    /// **prose only**: `grep -c "implements_" src/ui/screens/mod.rs` returned
-    /// **0**. The identical standard had been applied to
-    /// [`crate::text::Untrusted`] in the same round (21-27, WR-01) and simply
-    /// was not applied here.
-    ///
-    /// That is not a theoretical gap. Adding `impl Display for EditBuffer`
-    /// tomorrow restores the laundering path — the value becomes interpolable
-    /// into a `format!`, a `Span`, a `Paragraph` — and **every existing test in
-    /// this repository stays green while it does**, because nothing asserts the
-    /// absence. A one-line addition, invisible in review as a "convenience
-    /// impl", reopens a closed defect class.
-    ///
-    /// # Why the `String` arms are not padding
-    ///
-    /// A probe can break silently: a wrong receiver, a bound that never
-    /// selects, a trait not in scope. Every one of those failure modes makes
-    /// the probe answer `false` to EVERYTHING, and a test asserting only the
-    /// absences would then pass forever while checking nothing. `String`
-    /// implements all three, so the presence arms fail if the mechanism is
-    /// broken. Three absences and three presences, driven through the same
-    /// macros.
-    ///
-    /// # Three committed REDs, each observed by planting the impl
-    ///
-    /// Captured by `21-33`'s executor, one trait at a time, each impl removed
-    /// and `git status --porcelain` confirmed clean before the next was
-    /// planted. Verbatim — note the panic line numbers are offset by the
-    /// planted impl's own lines, which is why they differ between the three
-    /// and from this file as committed:
-    ///
-    /// ```text
-    /// ---- 1. `impl std::fmt::Display for EditBuffer` planted ----
-    /// thread 'ui::screens::tests::an_edit_buffer_implements_none_of_the_string_conversions' (2968942) panicked at src/ui/screens/mod.rs:1857:9:
-    /// EditBuffer implements Display. That restores the round trip CR-03 closed: the value becomes interpolable into a format!, a Span or a Paragraph with no escape, which is exactly the laundering path the type exists to make impossible. If this impl is wanted, the type's doc and this control must both be revised deliberately — not left green.
-    ///
-    /// ---- 2. `impl AsRef<str> for EditBuffer` planted ----
-    /// thread 'ui::screens::tests::an_edit_buffer_implements_none_of_the_string_conversions' (2970294) panicked at src/ui/screens/mod.rs:1866:9:
-    /// EditBuffer implements AsRef<str>. Anything taking `impl AsRef<str>` then accepts the raw buffer directly, so the escape is bypassed at every such call site at once.
-    ///
-    /// ---- 3. `impl From<EditBuffer> for Cow<'static, str>` planted ----
-    /// thread 'ui::screens::tests::an_edit_buffer_implements_none_of_the_string_conversions' (2971327) panicked at src/ui/screens/mod.rs:1872:9:
-    /// EditBuffer implements Into<Cow<'static, str>>. ratatui's Span, Line and Paragraph constructors take exactly that bound, so this impl alone would let the raw buffer reach a terminal cell.
-    /// ```
-    ///
-    /// The third plant is written as `From<EditBuffer> for Cow` rather than as
-    /// `Into` directly, because the blanket `impl<T, U: From<T>> Into<U> for T`
-    /// is how such an impl would actually arrive in this crate — and the probe
-    /// caught it through the blanket, which is the arrival route that matters.
+    /// The `String` arms are the control: a broken probe answers `false` to everything and the
+    /// absences pass vacuously.
     #[test]
     fn an_edit_buffer_implements_none_of_the_string_conversions() {
-        // ---- The three ABSENCES, for the type that must not convert. ----
         assert!(
             !implements_display!(EditBuffer::default()),
             "EditBuffer implements Display. That restores the round trip CR-03 \
@@ -2879,7 +1765,7 @@ mod tests {
              impl alone would let the raw buffer reach a terminal cell."
         );
 
-        // ---- The three PRESENCES, so a broken probe cannot pass. ----
+        // Presences, so a broken probe cannot pass.
         assert!(
             implements_display!(String::new()),
             "String does not implement Display, which cannot be true. The probe \
@@ -2899,26 +1785,12 @@ mod tests {
         );
     }
 
-    /// **What the operator TYPES is what gets PERSISTED — byte-identical**
-    /// (21-30 T1, prohibition 1, T-21-30-02).
-    ///
-    /// The escape [`EditBuffer`] adds exists for READING. This is the assertion
-    /// that stops it reaching the operator's `.planning/config.json`: the
-    /// safest-looking implementation — escape once, keep the escaped form —
-    /// would write a `U+XXXX` spelling of the value into the user's config file,
-    /// silently rewriting it with a rendering of itself. That outcome is
-    /// strictly worse than the unescaped popup this round closed, and it would
-    /// pass every escaping assertion in this tree.
-    ///
-    /// The oracle is the PRE-TYPE formulation: the same edit applied to a plain
-    /// `String`, which is exactly what `defaults_text_buffer` was. Comparing the
-    /// new code to itself would prove nothing.
+    /// Typed text is persisted byte-identical: the escape is for reading and must never reach the
+    /// user's `config.json`. The oracle is the same edit on a plain `String`.
     #[test]
     fn what_the_operator_types_is_what_is_persisted() {
         for (clean, hostile) in crate::test_support::LOOK_ALIKE_PAIRS {
-            // NON-VACUITY FIRST. If the escaped form equalled the raw form, the
-            // byte-identity below would be an identity between two identical
-            // strings and would pass forever, for every implementation.
+            // Non-vacuity: the escaped form must differ from the raw one.
             let seeded = EditBuffer::seed_from_untrusted_source(hostile.to_string());
             let shown: String = seeded.shown().into();
             assert_ne!(
@@ -2929,15 +1801,12 @@ mod tests {
                  second member is supposed to be the hostile one."
             );
 
-            // The edit sequence: type two characters, take one back.
             let mut buffer = EditBuffer::seed_from_untrusted_source(hostile.to_string());
             type_char(&mut buffer, 'a');
             type_char(&mut buffer, 'b');
             assert!(buffer.edit(KeyCode::Backspace, KeyModifiers::NONE));
             let persisted = buffer.take_raw_for_persistence();
 
-            // THE ORACLE: the same edit on the plain `String` the field used to
-            // be. Not on `persisted`, and not through `EditBuffer` again.
             let mut oracle = hostile.to_string();
             oracle.push('a');
             oracle.push('b');
@@ -2959,8 +1828,6 @@ mod tests {
             );
             let _ = clean;
 
-            // And the take leaves the buffer empty, the way `std::mem::take`
-            // did — the Enter handler persists and closes in one step.
             let mut emptied = EditBuffer::seed_from_untrusted_source(hostile.to_string());
             let _ = emptied.take_raw_for_persistence();
             assert_eq!(
@@ -2972,24 +1839,8 @@ mod tests {
         }
     }
 
-    /// **IN-02: the Defaults edit popup is sized in CHARACTERS, not bytes**
-    /// (21-30 T2).
-    ///
-    /// `detail.rs`'s popup width read `.len()` on a value out of the project's
-    /// `.planning/config.json`. `str::len` is BYTES, so a CJK value (3 bytes per
-    /// character in UTF-8) sized the popup three times wider than its text, and
-    /// an emoji one four times. The measurement is now `chars().count()`,
-    /// matching `section_rule` here.
-    ///
-    /// This drives the same two expressions the render does, over a fixture that
-    /// makes the two DIFFER — a fixture where they agreed would assert nothing.
-    ///
-    /// **The residual, stated because it is real: a character count is still not
-    /// DISPLAY width.** A CJK character occupies two terminal cells and a
-    /// combining mark occupies none. Closing that needs `unicode-width`, a
-    /// transitive dependency of ratatui rather than a direct one; the residual is
-    /// recorded beside the existing IN-02/IN-03 entry in this phase's
-    /// `deferred-items.md` rather than closed with a new dependency.
+    /// The edit popup is sized in characters, not bytes. Still not display width: closing that
+    /// needs `unicode-width` as a direct dependency.
     #[test]
     fn the_edit_popup_is_measured_in_characters_not_bytes() {
         // Twelve characters; 36 bytes in UTF-8.
@@ -3011,9 +1862,6 @@ mod tests {
              DIFFER, or an assertion that the render uses the second is vacuous"
         );
 
-        // A clean ASCII value must be unaffected: the change is a no-op wherever
-        // the two measurements already agreed, which is every value that made
-        // the old arithmetic look correct for nine rounds.
         let ascii = EditBuffer::seed_from_untrusted_source("interactive".to_string());
         let ascii_rendered: String = ascii.shown().into();
         assert_eq!(
@@ -3027,13 +1875,7 @@ mod tests {
         assert!(buffer.edit(KeyCode::Char(c), KeyModifiers::NONE));
     }
 
-    /// **Push and pop are CHARACTER operations** (21-30 T1, T-21-30-03).
-    ///
-    /// A byte-indexed edit buffer is the same family as the `&sid[..8]` panic
-    /// round 9 replaced in `detail.rs`: it panics mid-character on any multibyte
-    /// edit, and a `.planning/config.json` value is exactly where a CJK or emoji
-    /// string comes from. `String::pop` is char-wise by documentation; this
-    /// asserts it over real multibyte input rather than inheriting the claim.
+    /// Push and pop must be character operations: a byte-indexed buffer panics mid-character.
     #[test]
     fn the_edit_buffer_pushes_and_pops_whole_characters() {
         // Two, three and four UTF-8 bytes, plus a combining mark: every width
@@ -3045,7 +1887,6 @@ mod tests {
                  confusion and this fixture proves nothing"
             );
 
-            // Round trip: push then pop returns the buffer to where it was.
             let seed = "\u{4e16}\u{754c}cfg";
             let mut buffer = EditBuffer::seed_from_untrusted_source(seed.to_string());
             type_char(&mut buffer, c);
@@ -3059,14 +1900,11 @@ mod tests {
                  character operation"
             );
 
-            // Popping a buffer whose LAST character is multibyte must not
-            // panic and must remove the whole character.
             let mut trailing = EditBuffer::seed_from_untrusted_source(format!("cfg{c}"));
             trailing.edit(KeyCode::Backspace, KeyModifiers::NONE);
             assert_eq!(trailing.take_raw_for_persistence(), "cfg");
         }
 
-        // Nothing to remove is not a panic.
         let mut empty = EditBuffer::default();
         empty.edit(KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(empty.take_raw_for_persistence(), String::new());
@@ -3084,8 +1922,7 @@ mod tests {
         }
     }
 
-    /// An `AppContext` with `aliases` registered, default state, nothing driven. The tests
-    /// of the screens take what they do not set from here with struct update syntax.
+    /// Screen tests take what they do not set from here with struct update syntax.
     pub(super) fn ctx_with_aliases(aliases: &[&str]) -> AppContext {
         use crate::config::{Config, RegisteredProject};
         use ratatui::widgets::TableState;
@@ -3139,9 +1976,6 @@ mod tests {
             active_sessions: Vec::new(),
             session_locations: Default::default(),
             archive_cache: crate::archive::ArchiveCache::default(),
-            // Fixtures default the experimental flag ON so every driver test
-            // written before 260917-fko keeps asserting what it always did;
-            // the flag-off tests call `with_experimental(false)`.
             experimental: true,
             background: Default::default(),
         };
@@ -3199,9 +2033,7 @@ mod tests {
         }
     }
 
-    /// Mark `alias` as driven by a live launcher run: its dashboard marker is
-    /// `Driven` and holds the run lock (the Phase 30 source of the driven badge and
-    /// of attention rank 2).
+    /// Marks `alias` driven: marker `Driven`, holding the run lock.
     fn drive(ctx: &mut AppContext, alias: &str) {
         ctx.view_cache
             .entry(alias.to_string())
@@ -3212,7 +2044,6 @@ mod tests {
         });
     }
 
-    /// Give `alias` an owner digest, as the reparse task would.
     pub(super) fn owe(
         ctx: &mut AppContext,
         alias: &str,
@@ -3221,7 +2052,6 @@ mod tests {
         ctx.owner_digests.insert(alias.to_string(), digest);
     }
 
-    /// Mark `alias` as paused, which is one of the needs-human sources.
     fn pause(ctx: &mut AppContext, alias: &str) {
         ctx.project_states
             .get_mut(alias)
@@ -3254,8 +2084,7 @@ mod tests {
             .next()
             .expect("the ring is at its cap, so it has a first line");
         assert_eq!(
-            // `as_raw_for_logic_only`: this asks WHICH line survived the ring's
-            // eviction, an append-time identity question, not what it renders as.
+            // `as_raw_for_logic_only`: asks which line survived eviction, not what it renders as.
             first.text.as_raw_for_logic_only(),
             "line 50",
             "the oldest lines are the ones dropped, so the survivor at the front \
@@ -3317,8 +2146,7 @@ mod tests {
 
     #[test]
     fn an_escape_bearing_string_never_reaches_the_buffer_with_its_escape() {
-        // A colour SGR, a cursor move, and an OSC window-title set — the three
-        // shapes that repaint, reposition, and retitle.
+        // Color SGR, cursor move and OSC title set: repaint, reposition, retitle.
         let hostile = "\u{1b}[31mred\u{1b}[0m \u{1b}[2J \u{1b}]0;pwned\u{7}";
 
         let out = sanitize_render_line(hostile);
@@ -3332,10 +2160,7 @@ mod tests {
         let mut buf = DriverOutput::default();
         buf.push_record(DriverLineKind::Output, hostile);
         assert!(
-            // `as_raw_for_logic_only` deliberately: the claim is that no ESC
-            // ENTERS the buffer. Asserting on `shown()` would let an ESC sit in
-            // the ring and pass because the render escaped it, which is a
-            // weaker property than the one this test is named for.
+            // Raw on purpose: no ESC may enter the buffer, even one the render would escape.
             buf.lines()
                 .all(|l| !l.text.as_raw_for_logic_only().contains(ESC)),
             "no ESC may enter the buffer through the append path either"
@@ -3368,15 +2193,8 @@ mod tests {
         );
     }
 
-    /// WR-06: the C1 block is a second spelling of the same capability.
-    ///
-    /// `U+009B` is the single-character CSI, `U+009D` is OSC and `U+0090` is
-    /// DCS. Each is a one-codepoint equivalent of an `ESC`-led introducer, so a
-    /// filter that strips `ESC` and passes C1 leaves the repaint-the-screen and
-    /// forge-a-status-line capability reachable by another route. ratatui writes
-    /// each grapheme's bytes straight to the terminal, so these arrive as
-    /// `0xC2 0x9B` and terminals that honour 8-bit controls decoded from UTF-8
-    /// act on what follows.
+    /// The C1 block is a second spelling of ESC sequences: terminals honoring 8-bit controls in
+    /// UTF-8 act on `U+009B` (CSI), `U+009D` (OSC) and `U+0090` (DCS).
     #[test]
     fn every_c1_control_becomes_the_replacement_glyph() {
         let raw: String = (0x80u32..=0x9f)
@@ -3390,7 +2208,6 @@ mod tests {
         );
         assert_eq!(out.chars().count(), raw.chars().count());
 
-        // The two sequences an attacker would actually write, whole.
         for hostile in ["\u{9b}31m", "\u{9d}0;title\u{9c}", "\u{90}payload\u{9c}"] {
             let out = sanitize_render_line(hostile);
             assert!(
@@ -3400,8 +2217,6 @@ mod tests {
             let mut buf = DriverOutput::default();
             buf.push_record(DriverLineKind::Output, hostile);
             assert!(
-                // `as_raw_for_logic_only` for the same reason as the ESC arm
-                // above: the claim is that no C1 introducer ENTERS the buffer.
                 buf.lines().all(|l| {
                     !l.text
                         .as_raw_for_logic_only()
@@ -3412,8 +2227,7 @@ mod tests {
             );
         }
 
-        // The control arm: printable non-ASCII above the C1 block is untouched,
-        // so the widened range did not become a mojibake filter.
+        // Control arm: printable non-ASCII above C1 is untouched.
         assert_eq!(
             sanitize_render_line("caf\u{e9} \u{4e2d}\u{6587} \u{1f680}"),
             "caf\u{e9} \u{4e2d}\u{6587} \u{1f680}"
@@ -3430,29 +2244,13 @@ mod tests {
         );
     }
 
-    /// **The difference between the two compositions is the CAP, and never the
-    /// CLASS** (D-21-9).
-    ///
-    /// [`sanitize_render_line`] is [`crate::text::strip_terminal_controls`] plus
-    /// the [`DRIVER_OUTPUT_LINE_CELLS`] display cap. That sentence is the entire
-    /// justification for `driver.rs` / `driver_confirm.rs` keeping their
-    /// `display_identity(&sanitize_render_line(..))` composition while every
-    /// other consumer moves to the uncapped
-    /// [`crate::text::render_for_terminal`] — so it is pinned rather than
-    /// asserted.
-    ///
-    /// **Both directions, because either alone is vacuous.** Agreement below the
-    /// cap alone would pass if the cap were removed entirely; divergence above
-    /// it alone would pass if the two functions disagreed about the class as
-    /// well. The corpus is drawn BY IMPORT from `LOOK_ALIKE_PAIRS` (D-21-6) plus
-    /// one value made of every control class this boundary judges, so a corpus
-    /// of clean ASCII could not make the agreement half pass by silence.
+    /// [`sanitize_render_line`] differs from [`crate::text::strip_terminal_controls`] only by the
+    /// [`DRIVER_OUTPUT_LINE_CELLS`] cap, never the class. Checked both ways, as either alone is
+    /// vacuous.
     #[test]
     fn the_capped_and_uncapped_compositions_agree_below_the_cap() {
         use crate::text::strip_terminal_controls;
 
-        // Every control class this boundary judges, in one value: ESC, a tab,
-        // the remaining C0, DEL and the whole C1 block.
         let every_control: String = std::iter::once('\u{1b}')
             .chain(std::iter::once('\t'))
             .chain((0u32..0x20).filter_map(char::from_u32))
@@ -3493,8 +2291,7 @@ mod tests {
              the agreement above is agreement about the identity function"
         );
 
-        // And the other direction: above the cap they MUST diverge, or the cap
-        // has quietly been removed and every CLI echo is now uncapped.
+        // They must diverge above the cap, or it is not applied.
         let over_long: String = std::iter::repeat_n('x', DRIVER_OUTPUT_LINE_CELLS + 10).collect();
         let capped = sanitize_render_line(&over_long);
         let uncapped = strip_terminal_controls(&over_long);
@@ -3522,8 +2319,6 @@ mod tests {
         assert_eq!(lines, vec!["first", "second", "third"]);
         assert!(!truncated);
 
-        // And a newline reaching the single-line sanitiser directly — a header
-        // interpolation, say — is a control character like any other.
         assert_eq!(
             sanitize_render_line("first\nsecond"),
             format!("first{CONTROL_REPLACEMENT}second"),
@@ -3532,10 +2327,7 @@ mod tests {
         );
     }
 
-    // ── needs_human, the sort mode, and the filter ────────────────────
-
-    /// quick 261023-05j: the paused / external-job evidence is read from every
-    /// workstream, not only the root. An empty `workstreams` vec is the flat case.
+    /// Also read from every workstream; an empty `workstreams` vec is the flat case.
     #[test]
     fn ws_aggregate_needs_human_reads_workstream_evidence() {
         use crate::state_reader::workstreams::WorkstreamState;
@@ -3637,7 +2429,6 @@ mod tests {
 
     use crate::state_reader::owner_items::{ArchivedCounts, OwnerDigest};
 
-    /// A counts-only digest for the owner-work tests.
     fn digest(test: usize, decide: usize, fix_phases: usize, fix_debug: usize) -> OwnerDigest {
         OwnerDigest {
             test,
@@ -3821,9 +2612,7 @@ mod tests {
             parse_filter("api/h"),
             ("api".to_string(), FilterColumn::NeedsHuman)
         );
-        // The all-rows form. The search prompt supplies its own leading `/`, so
-        // this renders as `//h` on screen. No special case in the grammar: an
-        // empty term makes the column match true for every row.
+        // The search prompt supplies its own leading `/`, so this shows as `//h`.
         assert_eq!(
             parse_filter("/h"),
             (String::new(), FilterColumn::NeedsHuman)
@@ -3935,7 +2724,6 @@ mod tests {
         ctx.recompute_filtered_aliases();
 
         assert_eq!(ctx.filtered_aliases, vec!["alpha", "bravo", "charlie"]);
-        // Now narrow to a set that no longer holds the selected alias.
         ctx.filter_text = "bravo".to_string();
         ctx.recompute_filtered_aliases();
         assert_eq!(ctx.filtered_aliases, vec!["bravo"]);
@@ -3945,10 +2733,6 @@ mod tests {
             "an index past the end of the new list must be clamped into range"
         );
     }
-
-    // -----------------------------------------------------------------------
-    // The git commit-detail pane: one Option, two methods (260916-vr1, QD-09)
-    // -----------------------------------------------------------------------
 
     fn log_entry(hash: &str) -> GitLogEntry {
         let field = |s: &str| crate::text::Untrusted::from_untrusted_source(s.to_string());
@@ -4068,12 +2852,7 @@ mod tests {
         assert_eq!(cache.pending_commit_detail, None);
     }
 
-    // -----------------------------------------------------------------------
-    // Dashboard `/` filter matches parallel-workstream text (261023-05k)
-    // -----------------------------------------------------------------------
-
-    /// A dashboard holding a flat control project and the sentriq-shaped
-    /// fixture (see `write_sentriq_workstreams_fixture`).
+    /// A dashboard with a flat control project and the workstreams fixture.
     fn sentriq_filter_ctx(
         td: &tempfile::TempDir,
         now: chrono::DateTime<chrono::Utc>,
@@ -4145,9 +2924,8 @@ mod tests {
     fn sentriq_dashboard_filter_column_forms_apply_workstream_text_to_phase_and_needs_human() {
         let td = tempfile::TempDir::new().unwrap();
         let mut ctx = sentriq_filter_ctx(&td, chrono::Utc::now());
-        // The fixture's v0.13 workstream carries a live HANDOFF, which since
-        // 261023-05j makes the whole project need a human. Clear every attention
-        // signal so the `/h` half of this test controls that input itself.
+        // The fixture's v0.13 HANDOFF makes the project need a human; clear it so this test
+        // controls that input.
         {
             let state = ctx.project_states.get_mut("sentriq").unwrap();
             assert!(
@@ -4243,10 +3021,6 @@ mod tests {
             }
         }
     }
-
-    // -----------------------------------------------------------------------
-    // adopt_config (quick 261125-kfc)
-    // -----------------------------------------------------------------------
 
     #[test]
     fn adopting_a_registry_tracks_new_aliases_and_forgets_vanished_ones() {

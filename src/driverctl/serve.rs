@@ -1,66 +1,7 @@
-//! `driverctl serve`: the standalone socket server over the library [`RunStore`]
-//! (Phase 27, plan 27-06; DCTL-01, D-03, D-20, D-21, D-26).
-//!
-//! This module is built for Linux and macOS, like the store. The server is
-//! synchronous: std threads for connections and the ticker, plus ONE thread that
-//! hosts a current-thread tokio runtime for nothing but the signal wait. No
-//! `async fn` here calls a blocking function.
-//!
-//! # Numbered facts
-//!
-//! 1. **It is a standalone entry point over the same library store the Phase 28
-//!    launcher embeds (D-03).** `serve` registers one launch
-//!    (`begin_launch`, launcher connection mode `standalone` plus a headless driver
-//!    connection `[inferred — audit]`) and answers the spike protocol on a 0600 unix
-//!    socket. It adds no second writer: every request is applied by
-//!    [`RunStore::handle_json`] under one mutex.
-//! 2. **Ordering invariant (D-20): the run lock comes first.** `serve` takes
-//!    `<run-dir>/launcher.lock` ([`acquire_at_with_retry`]) before it creates,
-//!    unlinks or binds any socket path and before it writes `running`. A refused
-//!    second `serve` therefore returns [`DriverctlError::Locked`] (exit code 3)
-//!    having touched nothing it did not create. On shutdown the terminal status is
-//!    written and the socket is unlinked while the lock is still held; the lock is
-//!    released LAST, when the store drops.
-//! 3. **No socket theft (D-21).** Only the lock holder unlinks a stale socket, only
-//!    a path that `symlink_metadata` says is a socket, and only after a probe
-//!    `connect` is refused (WR-05): a socket someone is listening on is refused and
-//!    left alone, as is any other file type at the path.
-//! 4. **The default socket path is private (D-21, T-27-22).** Without `--sock` it is
-//!    `$XDG_RUNTIME_DIR/gsdmm-driverctl/<run-id>-<sha256(canonical run dir)[:8]>.sock`.
-//!    That directory is created 0700 and must be a real directory owned by the
-//!    current uid with no group/other bits. A D-21 name over [`MAX_SUN_PATH`] bytes
-//!    falls back to a fixed-length `<16 hex of sha256(run id, NUL, canonical run
-//!    dir)>.sock` in the same private directory, which is what lets a stock macOS
-//!    `$TMPDIR` (about 49 bytes) take any valid run id `[inferred — audit]`. An
-//!    unset `XDG_RUNTIME_DIR`, or a base so long that even the fixed-length name is
-//!    over [`MAX_SUN_PATH`] bytes, is a typed refusal. There is deliberately no
-//!    `/tmp` fallback `[inferred — audit]`: a shared directory is exactly where a
-//!    squatter pre-creates the path. On macOS only, an unset `XDG_RUNTIME_DIR`
-//!    falls back to an absolute `$TMPDIR` (a per-user 0700 directory under
-//!    `/var/folders` on a stock host, D-31) `[inferred — audit]`; the
-//!    `gsdmm-driverctl` subdirectory must pass the same owner and no-group/other
-//!    checks whichever base is used. On Linux `TMPDIR` is never consulted.
-//! 5. **The run id is a path component and is validated as one (Pitfall 8,
-//!    T-27-23).** It must match [`RUN_ID_RE`] and the canonical run dir must sit
-//!    directly under the canonical `<project>/.planning/meta-manager/drivers/`.
-//!    Anything else is refused before the lock is touched.
-//! 6. **A stalled connection never blocks a gate hook (T-27-24).** Each connection
-//!    gets its own thread (at most [`MAX_CONNECTIONS`]; beyond that the reply is
-//!    `{ok:false,error:busy}`, which a gate client turns into a deny), with
-//!    a [`CONN_TIMEOUT`] TOTAL read deadline (WR-01), a write timeout and a 1 MiB
-//!    request cap. Reading
-//!    happens before the store mutex is taken, so a trickling client holds no lock.
-//!    A panic while handling one request is answered `internal: panic` and never
-//!    ends the server; a poisoned mutex is recovered.
-//! 7. **A 2 s ticker drives the launcher-side bookkeeping (D-26, D-11).** Every
-//!    [`TICK`] it scans `*-VERIFICATION.md` on disk WITHOUT the store mutex (CR-01),
-//!    then feeds the result to `observe_verifications` and calls `flush_heartbeat`
-//!    (the trailing heartbeat flush) under the store mutex.
-//! 8. **SIGTERM and SIGINT stop it gracefully.** The terminal status `stopped`
-//!    (reason `serve:signal`) is written and the frontmatter regenerated, then the
-//!    listener stops, the socket is unlinked and the lock is released. A run the
-//!    driver ended or paused itself (`RUN end`, other than `fresh-exit`) keeps its
-//!    status and reason.
+//! Socket server over [`RunStore`]. Take the run lock before any socket operation and release it
+//! last; only the holder unlinks a socket, and only a dead one.
+//! The default path is in a private 0700 directory, never `/tmp`, where a squatter could pre-create
+//! it. SIGTERM/SIGINT record `stopped` unless the driver ended or paused the run.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -92,26 +33,21 @@ use crate::state_reader::driver_frontmatter::RunStatus;
 /// `TMPDIR` on macOS) the default sockets live in.
 pub const SOCKET_DIR_NAME: &str = "gsdmm-driverctl";
 
-/// The longest socket path `sockaddr_un` holds on macOS (`sun_path` is 104
-/// bytes including the NUL).
+/// `sun_path` is 104 bytes on macOS, NUL included.
 pub const MACOS_MAX_SUN_PATH: usize = 103;
 
-/// The longest socket path `sockaddr_un` holds off macOS (`sun_path` is 108
-/// bytes including the NUL).
+/// `sun_path` is 108 bytes off macOS, NUL included.
 pub const LINUX_MAX_SUN_PATH: usize = 107;
 
-/// The socket path limit of the platform this build targets.
 #[cfg(target_os = "macos")]
 pub const MAX_SUN_PATH: usize = MACOS_MAX_SUN_PATH;
 
-/// The socket path limit of the platform this build targets.
 #[cfg(not(target_os = "macos"))]
 pub const MAX_SUN_PATH: usize = LINUX_MAX_SUN_PATH;
 
 /// How many connections may be in flight; the next one is answered `busy`.
 pub const MAX_CONNECTIONS: usize = 32;
 
-/// Read and write timeout of one connection.
 pub const CONN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the ticker scans for gap rounds and flushes a trailing heartbeat.
@@ -120,12 +56,10 @@ pub const TICK: Duration = Duration::from_secs(2);
 /// A `.DIRECTION.md.fm.*` temp older than this is swept at startup.
 pub const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
 
-/// What a run id must look like (Pitfall 8): one path component, no leading
-/// dash or dot, at most 80 characters.
+/// One path component, no leading dash or dot, at most 80 characters.
 pub const RUN_ID_RE: &str = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$";
 
-/// Where run directories live, relative to the project root: the one path constant,
-/// owned by the state reader (IN-04).
+/// Relative to the project root; owned by the state reader.
 pub(crate) const DRIVERS_REL: &str = crate::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
 
 /// How long the accept loop and the ticker sleep between checks of the stop flag.
@@ -133,7 +67,6 @@ const POLL: Duration = Duration::from_millis(50);
 
 static RUN_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(RUN_ID_RE).expect("static regex"));
 
-/// Whether `id` is acceptable as a run id.
 pub fn valid_run_id(id: &str) -> bool {
     RUN_ID.is_match(id)
 }
@@ -141,21 +74,27 @@ pub fn valid_run_id(id: &str) -> bool {
 /// Why `driverctl serve` did not run (or could not continue).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverctlError {
-    /// The run directory or the project is not a valid pair (Pitfall 8).
-    InvalidRunDir { detail: String },
-    /// The socket path could not be resolved, created or taken.
-    SocketPath { detail: String },
+    /// The run directory and the project are not a valid pair.
+    InvalidRunDir {
+        detail: String,
+    },
+    SocketPath {
+        detail: String,
+    },
     /// Another live serve or launcher holds the run lock.
-    Locked { detail: String },
-    /// A file-system or thread fault.
-    Io { detail: String },
-    /// The run store could not open or write.
-    Store { detail: String },
+    Locked {
+        detail: String,
+    },
+    Io {
+        detail: String,
+    },
+    Store {
+        detail: String,
+    },
 }
 
 impl DriverctlError {
-    /// The process exit code: `3` for a held lock (the spike launcher's refusal
-    /// code) `[inferred — audit]`, `1` for everything else.
+    /// `3` for a held lock (the spike launcher's refusal code), else `1`.
     pub fn exit_code(&self) -> i32 {
         match self {
             DriverctlError::Locked { .. } => 3,
@@ -192,25 +131,18 @@ fn io_error(context: &str, err: impl std::fmt::Display) -> DriverctlError {
     }
 }
 
-/// What `driverctl serve` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
     /// The run directory, `<project>/.planning/meta-manager/drivers/<run-id>`.
     pub run_dir: PathBuf,
-    /// The project root the run belongs to.
     pub project: PathBuf,
     /// An explicit socket path; `None` uses [`socket_path`].
     pub sock: Option<PathBuf>,
 }
 
-// ---------------------------------------------------------------- run dir
-
-/// Validate the run directory against the project (Pitfall 8, T-27-23) and return
-/// its canonical path and run id.
-///
-/// The basename must match [`RUN_ID_RE`] and the canonical directory must sit
-/// directly under the canonical `<project>/.planning/meta-manager/drivers/`. A
-/// symlinked run dir pointing elsewhere is therefore refused.
+/// The canonical dir must sit directly under the canonical
+/// `<project>/.planning/meta-manager/drivers/`, so a symlink elsewhere is refused, and its name
+/// must match [`RUN_ID_RE`].
 pub fn validate_run_dir(
     project: &Path,
     run_dir: &Path,
@@ -265,28 +197,15 @@ pub fn validate_run_dir(
     Ok((canonical_run, run_id))
 }
 
-// ---------------------------------------------------------------- socket path
-
-/// The first four bytes of `sha256(path)` as eight lowercase hex digits.
-///
-/// The one digest behind the default socket name ([`socket_path_in`]) and the
-/// Phase 28 launcher's scope unit and data-dir names (D-08, D-18): two projects
-/// that use the same run id never collide on any of them. `canonical` must
-/// already be canonical for the hash to be stable.
+/// Names the socket, scope unit and data dir, so equal run ids in two projects never collide.
+/// `canonical` must already be canonical.
 pub fn hash8(canonical: &Path) -> String {
     let digest = Sha256::digest(canonical.as_os_str().as_bytes());
     digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The default socket path for a run (D-21), from `XDG_RUNTIME_DIR`; on macOS
-/// only, an unset `XDG_RUNTIME_DIR` falls back to an absolute `$TMPDIR` (D-31).
-///
-/// `canonical_run_dir` must already be canonical: its hash keeps two projects
-/// that use the same run id from colliding on one socket (T-27-25). Phase 28
-/// passes this as `DRIVERCTL_SOCK`. `TMPDIR` is read from the environment
-/// variable only, never `std::env::temp_dir()`, which silently falls back to
-/// `/tmp` `[inferred — audit]`. The file name is the D-21 name when it fits the
-/// platform limit, else a fixed-length hashed one (see `default_socket_file`).
+/// macOS may fall back to `$TMPDIR`, read from the variable and never `std::env::temp_dir()`, which
+/// silently uses `/tmp`. `canonical_run_dir` must be canonical.
 pub fn socket_path(run_id: &str, canonical_run_dir: &Path) -> Result<PathBuf, DriverctlError> {
     let base = socket_base_dir(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
@@ -296,14 +215,8 @@ pub fn socket_path(run_id: &str, canonical_run_dir: &Path) -> Result<PathBuf, Dr
     socket_path_in(Some(&base), run_id, canonical_run_dir)
 }
 
-/// Pick the directory the private socket subdirectory is created under (the
-/// testable core of [`socket_path`]). An empty value counts as unset.
-///
-/// `XDG_RUNTIME_DIR` wins when set; a set-but-relative value is refused and
-/// never falls through to `TMPDIR` `[inferred — audit]`. Only when
-/// `allow_tmpdir` (macOS) is `true` and `XDG_RUNTIME_DIR` is unset is an
-/// absolute `TMPDIR` used; a relative `TMPDIR` is refused, not skipped
-/// `[inferred — audit]`. Nothing ever falls back to `/tmp`.
+/// A relative value is refused, never skipped; empty counts as unset. `TMPDIR` only with
+/// `allow_tmpdir` and no `XDG_RUNTIME_DIR`; never `/tmp`.
 fn socket_base_dir(
     xdg_runtime_dir: Option<&OsStr>,
     tmpdir: Option<&OsStr>,
@@ -344,11 +257,8 @@ fn socket_base_dir(
     ))
 }
 
-/// [`socket_path`] with the runtime directory passed in (the testable core).
-///
-/// The length is refused before the directory is created; both name shapes get
-/// the same private-directory checks (0700, a real directory, owned by the
-/// current uid, no group/other bits).
+/// [`socket_path`] with the runtime directory passed in. The directory must be real, 0700 and owned
+/// by the current uid.
 pub fn socket_path_in(
     runtime_dir: Option<&Path>,
     run_id: &str,
@@ -395,15 +305,8 @@ pub fn socket_path_in(
     Ok(path)
 }
 
-/// The first eight bytes of `sha256(run id, 0x00, canonical run dir)` as sixteen
-/// lowercase hex digits: the stem of the fixed-length default socket name.
-///
-/// Neither a run id (it matches [`RUN_ID_RE`]) nor a unix path holds a NUL byte,
-/// so the (id, NUL, dir) encoding is injective. SHA-256 and not a hasher from the
-/// standard library's hash module, whose output is unspecified across Rust
-/// releases: the name must be the same on every build and platform (a golden
-/// value pins it). [`hash8`] is deliberately a different, unchanged digest: it
-/// also names scope units, config dirs and mirrors.
+/// SHA-256, not the standard hasher, whose output may change between Rust releases. [`hash8`] stays
+/// as is: it also names scope units, config dirs and mirrors.
 fn socket_name_hash(run_id: &str, canonical_run_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(run_id.as_bytes());
@@ -417,19 +320,8 @@ fn socket_name_hash(run_id: &str, canonical_run_dir: &Path) -> String {
         .collect()
 }
 
-/// The default socket file for a run under `base`: pure, no I/O, `max_len` passed
-/// in so the result does not depend on the host OS.
-///
-/// The D-21 name `<base>/gsdmm-driverctl/<run-id>-<hash8(run dir)>.sock` is kept
-/// whenever it fits `max_len`, so every path that resolved before is
-/// byte-identical. Otherwise the name falls back to
-/// `<base>/gsdmm-driverctl/<socket_name_hash>.sock` in the SAME private
-/// directory: a constant 38 bytes past `base` (16 for `/gsdmm-driverctl`, 1 for
-/// `/`, 16 hex, 5 for `.sock`), so a base up to 65 bytes fits under the macOS
-/// limit regardless of the run id `[inferred — audit]`. The two name shapes
-/// cannot collide: the fixed stem has no `-`, a D-21 name always has one. Only
-/// when even the fixed-length name is over `max_len` is the base too long, a
-/// typed [`DriverctlError::SocketPath`].
+/// `<run-id>-<hash8>.sock` while it fits `max_len`, else a fixed-length hashed name in the same
+/// private directory (38 bytes past `base`). The two cannot collide: only the first has a `-`.
 fn default_socket_file(
     base: &Path,
     run_id: &str,
@@ -494,12 +386,8 @@ fn existing_socket(path: &Path) -> Result<bool, DriverctlError> {
 /// socket live (a full backlog blocks a connect; a dead socket refuses at once).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Whether something is listening on the socket file at `path` (WR-05).
-///
-/// Only an `ECONNREFUSED` (nobody is listening) or `ENOENT` (already gone) proves
-/// the file stale. A successful connect, a connect that does not finish in
-/// [`PROBE_TIMEOUT`], and any other error all count as live: when in doubt the
-/// socket is left alone.
+/// Only `ECONNREFUSED` or `ENOENT` proves it stale; anything else counts as live. When in doubt,
+/// leave it alone.
 fn socket_is_live(path: &Path) -> bool {
     let (tx, rx) = mpsc::channel();
     let target = path.to_owned();
@@ -520,12 +408,8 @@ fn socket_is_live(path: &Path) -> bool {
     }
 }
 
-/// Bind `path` with a private mode ([`bind_private`], T-27-26).
-///
-/// A socket file already at `path` is replaced only when no one is listening on it
-/// (WR-05). Holding THIS run's lock does not make the path this run's: an explicit
-/// `--sock` can name another live run's socket, and two runs can collide on the
-/// 32-bit default-path hash.
+/// A socket at `path` is replaced only when nobody listens: an explicit `--sock` or a 32-bit hash
+/// collision can make it another live run's.
 fn replace_and_bind(sock: &Path, stale: bool) -> Result<UnixListener, DriverctlError> {
     if stale {
         if socket_is_live(sock) {
@@ -550,20 +434,8 @@ fn replace_and_bind(sock: &Path, stale: bool) -> Result<UnixListener, DriverctlE
     bind_private(sock)
 }
 
-/// Bind `path` as a 0600 socket without ever touching the process-wide umask
-/// (CR-01: `umask(2)` is per process, so swapping it around a `bind` races every
-/// other thread's file creation and, with two binders, can leave it stuck).
-///
-/// The socket is bound inside a private 0700 staging directory next to `path`
-/// (nobody else can traverse it, so the socket's creation mode is unreachable),
-/// chmod-ed to 0600, then hard-linked into place, never renamed over anything
-/// (28 WR-01: `rename` would silently replace a file or live socket that appeared
-/// at `path` after vetting; `link` fails with EEXIST instead). A bound unix socket
-/// keeps working under its new name, because the listener is bound to the inode,
-/// not the name.
-///
-/// The staging-path length check stays: the bind itself needs the staged path to
-/// fit `sun_path`, so dropping it would only turn a clear refusal into EINVAL.
+/// Not via `umask(2)`, which is per process and races other threads: bind in a 0700 staging
+/// directory, chmod 0600, hard-link into place. The staged path must fit `sun_path` too.
 fn bind_private(path: &Path) -> Result<UnixListener, DriverctlError> {
     let parent = path
         .parent()
@@ -581,10 +453,8 @@ fn bind_private(path: &Path) -> Result<UnixListener, DriverctlError> {
         .map_err(|e| io_error(&format!("bind {}", staged.display()), e))?;
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))
         .map_err(|e| io_error("chmod the staged socket", e))?;
-    // A hard link never replaces an existing name: a file or a live socket that
-    // appeared at `path` after vetting makes this fail with EEXIST (28 WR-01).
-    // The staging directory's drop removes the staged name; the bound inode lives
-    // on at `path`.
+    // A hard link, unlike `rename`, fails with EEXIST instead of replacing a file or live socket
+    // that appeared at `path`.
     fs::hard_link(&staged, path)
         .map_err(|e| io_error(&format!("publish the socket at {}", path.display()), e))?;
     listener
@@ -593,25 +463,15 @@ fn bind_private(path: &Path) -> Result<UnixListener, DriverctlError> {
     Ok(listener)
 }
 
-/// Vet and bind the run's socket (Phase 28 embed entry, hand-off 4).
-///
-/// Length check, then refusal of anything at `sock` that is not a socket, then
-/// replacement of a stale socket nobody is listening on ([`replace_and_bind`]).
-/// **Call only while holding the run lock**: holding it is what makes unlinking a
-/// stale socket safe (D-21). [`serve`] splits these steps around `begin_launch`;
-/// the launcher binds first and records the launch afterwards, so a refusal here
-/// writes nothing.
+/// **Call only while holding the run lock**: that makes unlinking a stale socket safe. The launcher
+/// binds before recording the launch, so a refusal writes nothing.
 pub(crate) fn bind_run_socket(sock: &Path) -> Result<UnixListener, DriverctlError> {
     check_sun_len(sock)?;
     let stale = existing_socket(sock)?;
     replace_and_bind(sock, stale)
 }
 
-// ---------------------------------------------------------------- signals
-
-/// Set once a SECOND SIGTERM/SIGINT arrives while the first stop is still being
-/// carried out (WR-07): the operator is impatient, so teardown must skip its
-/// grace periods. Process-wide, like the signals themselves.
+/// Set by a second SIGTERM/SIGINT: teardown must then skip its grace periods.
 static STOP_ESCALATED: AtomicBool = AtomicBool::new(false);
 
 /// True after a second stop signal: waits for a graceful stop should be cut short.
@@ -626,10 +486,8 @@ fn note_stop_signal(stop: &AtomicBool, escalated: &AtomicBool) {
     }
 }
 
-/// Wait for SIGTERM or SIGINT for the life of the process: the first sets `stop`,
-/// a later one escalates ([`stop_escalated`]). tokio never uninstalls a `sigaction`
-/// it registered, so a one-shot wait would swallow every later signal (WR-07). An
-/// `async fn` with no blocking call in it (`tests/async_blocking_guard.rs`).
+/// Waits for the life of the process: tokio never uninstalls its `sigaction`, so a one-shot wait
+/// would swallow later signals. No blocking calls (`tests/async_blocking_guard.rs`).
 async fn wait_for_stop_signal(stop: Arc<AtomicBool>, ready: mpsc::Sender<Result<(), String>>) {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -678,8 +536,6 @@ pub(crate) fn install_signal_handlers(stop: &Arc<AtomicBool>) -> Result<(), Driv
     }
 }
 
-// ---------------------------------------------------------------- connections
-
 /// Take the store mutex, recovering a poisoned one: a panic while handling one
 /// request must not end the server.
 pub(crate) fn lock_store(store: &Mutex<RunStore>) -> MutexGuard<'_, RunStore> {
@@ -699,13 +555,8 @@ enum ReadError {
     TimedOut,
 }
 
-/// Read one request: up to the first `\n` or EOF, at most [`MAX_REQUEST_BYTES`],
-/// within `total` of wall time.
-///
-/// WR-01: the bound is a TOTAL deadline, not a per-`read` socket timeout. Each read
-/// is given only the time that is left, so a client that trickles one byte every few
-/// seconds is timed out at the deadline instead of holding its handler slot for
-/// `MAX_REQUEST_BYTES` reads.
+/// Reads to `\n` or EOF, at most [`MAX_REQUEST_BYTES`]. `total` bounds the whole read, so a
+/// trickling client cannot hold its handler slot.
 fn read_request(stream: &mut UnixStream, total: Duration) -> Result<Vec<u8>, ReadError> {
     let deadline = Instant::now() + total;
     let mut buf: Vec<u8> = Vec::new();
@@ -826,15 +677,10 @@ fn accept_loop(
     }
 }
 
-// ---------------------------------------------------------------- ticker
-
-/// One tick of the launcher-side bookkeeping (D-26, D-11): scan the on-disk
-/// `*-VERIFICATION.md` writes, feed them to the store, flush a trailing
-/// heartbeat. [`serve`]'s ticker thread and the Phase 28 launcher's monitor loop
-/// both call it, about every [`TICK`].
+/// Shared by [`serve`]'s ticker and the launcher's monitor loop, about every [`TICK`].
 pub(crate) fn tick_once(store: &Mutex<RunStore>, project: &Path) {
-    // CR-01: the file scan runs BEFORE the store mutex is taken, so a slow
-    // read of a driver-plantable file can never stall `handle_json`.
+    // Scanned BEFORE taking the mutex, so a slow read of a driver-plantable file cannot stall
+    // `handle_json`.
     let writes = scan_verifications(project);
     let mut guard = lock_store(store);
     if let Err(e) = guard.observe_verifications(&writes) {
@@ -864,8 +710,8 @@ fn drain_in_flight(in_flight: &AtomicUsize) {
     }
 }
 
-/// An accept loop running on its own thread, for a process that embeds the store
-/// (the Phase 28 launcher, D-06). Built by [`spawn_accept_loop`].
+/// An accept loop on its own thread, for a process that embeds the store. Built by
+/// [`spawn_accept_loop`].
 pub(crate) struct EmbeddedServer {
     accept: JoinHandle<()>,
     in_flight: Arc<AtomicUsize>,
@@ -880,11 +726,8 @@ impl EmbeddedServer {
     }
 }
 
-/// Run [`accept_loop`] over `listener` on a thread named `driverctl-accept`.
-///
-/// The listener moves into the thread and is dropped when the loop sees `stop`.
-/// Hand-off 4: the launcher embeds the store instead of spawning `serve`, which
-/// its own run lock would refuse.
+/// The listener drops when the loop sees `stop`. The launcher embeds the store because its own run
+/// lock would refuse a spawned `serve`.
 pub(crate) fn spawn_accept_loop(
     listener: UnixListener,
     store: Arc<Mutex<RunStore>>,
@@ -900,11 +743,8 @@ pub(crate) fn spawn_accept_loop(
     Ok(EmbeddedServer { accept, in_flight })
 }
 
-// ---------------------------------------------------------------- serve
-
-/// Undo a start that got past `begin_launch` and the bind but cannot serve: record
-/// the stop with `reason` and unlink the socket this process bound (WR-04). Called
-/// while the run lock is still held (it is released when the store drops).
+/// Records the stop with `reason` and unlinks the socket this process bound, while the run lock is
+/// still held.
 fn abort_startup(store: &Mutex<RunStore>, sock: &Path, reason: &str) {
     if let Err(e) = lock_store(store).set_terminal(TerminalStatus::Stopped, reason) {
         eprintln!("driverctl serve: could not record the failed start: {e}");
@@ -912,10 +752,8 @@ fn abort_startup(store: &Mutex<RunStore>, sock: &Path, reason: &str) {
     let _ = fs::remove_file(sock);
 }
 
-/// Record that the server was stopped. A run the driver paused stays paused.
-///
-/// `set_terminal` does not make that exception itself, because the launcher's
-/// `stop:user` goes through it and must override a pause.
+/// A run the driver paused stays paused. Not in `set_terminal`: the launcher's `stop:user` must
+/// override a pause.
 fn record_stop(store: &mut RunStore) -> Result<(), StoreError> {
     let state = store.state();
     if state.ended_by_driver && state.status == RunStatus::Paused {
@@ -932,7 +770,7 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
     let project = fs::canonicalize(&opts.project)
         .map_err(|e| io_error(&format!("project {}", opts.project.display()), e))?;
 
-    // D-20: the run lock first. Nothing below touches a socket path before this.
+    // The run lock first: nothing below touches a socket path before this.
     let lock = acquire_at_with_retry(
         &run_lock_path(&run_dir),
         &run_id,
@@ -948,9 +786,8 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
         },
     })?;
 
-    // Both lock files exist from here on (Phase 28 masks them inside bwrap).
-    // Through the guarded open (27-REVIEW WR-03): a FIFO or a symlink planted at the
-    // name is a refused start, not a hang or a write through the link.
+    // Guarded open: a FIFO or symlink planted at the name refuses the start instead of hanging or
+    // writing through it.
     ensure_lock_file(&direction_lock_path(&run_dir))
         .map_err(|e| io_error("create DIRECTION.lock", e))?;
     if let Err(e) = sweep_stale_temps(&run_dir, STALE_TEMP_AGE) {
@@ -981,7 +818,7 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
         ..LaunchSpec::default()
     })?;
 
-    // We hold the lock: only now may a stale socket be replaced (D-21).
+    // We hold the lock: only now may a stale socket be replaced.
     let listener = replace_and_bind(&sock, stale);
     let listener = match listener {
         Ok(listener) => listener,
@@ -1003,9 +840,8 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
     let ticker_handle: JoinHandle<()> = match spawned {
         Ok(handle) => handle,
         Err(e) => {
-            // WR-04: `running` is already written and the socket is bound; undo
-            // both before returning so a run that never served is not left
-            // `running` (reader: `crashed`) with a stale socket file.
+            // `running` is written and the socket bound: undo both, so a run that never served is
+            // not left `running` with a stale socket.
             drop(listener);
             abort_startup(&store, &sock, "serve:startup-failed");
             return Err(io_error("spawn the ticker", e));
@@ -1016,8 +852,8 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
     let in_flight = Arc::new(AtomicUsize::new(0));
     accept_loop(&listener, &store, &stop, &in_flight);
 
-    // Shutdown (D-20): stop accepting, let handlers finish, write the terminal
-    // status, unlink the socket, and release the lock LAST.
+    // Stop accepting, let handlers finish, write the terminal status, unlink the socket, release
+    // the lock LAST.
     drop(listener);
     let _ = ticker_handle.join();
     drain_in_flight(&in_flight);
@@ -1054,8 +890,6 @@ mod tests {
     fn runtime_dir() -> TempDir {
         TempDir::new().unwrap()
     }
-
-    // ---------------------------------------------------------------- run ids
 
     #[test]
     fn run_id_pattern_accepts_ordinary_ids() {
@@ -1140,8 +974,6 @@ mod tests {
         assert!(validate_run_dir(&project2.join("absent"), &run_dir).is_err());
     }
 
-    // ---------------------------------------------------------------- socket path
-
     #[test]
     fn socket_path_names_the_run_and_a_stable_hash_of_the_run_dir() {
         let rt = runtime_dir();
@@ -1158,7 +990,7 @@ mod tests {
         assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash}");
         assert_eq!(first.parent().unwrap(), rt.path().join(SOCKET_DIR_NAME));
 
-        // The same run id in another project gets another socket (T-27-25).
+        // The same run id in another project gets another socket.
         let other = socket_path_in(
             Some(rt.path()),
             "r27",
@@ -1249,8 +1081,6 @@ mod tests {
         let over = PathBuf::from(format!("/{}", "a".repeat(MAX_SUN_PATH)));
         assert!(check_sun_len(&over).is_err());
     }
-
-    // ------------------------------------------------- socket base (D-31, D-21)
 
     fn base(
         xdg: Option<&str>,
@@ -1343,8 +1173,6 @@ mod tests {
         let err = socket_path_in(Some(&resolved2), "r27", Path::new("/p/r27")).unwrap_err();
         assert!(err.to_string().contains("group or others"), "{err}");
     }
-
-    // ------------------------------------- fixed-length fallback (quick 261021-1if)
 
     /// A stock-shaped macOS `$TMPDIR` (49 bytes, with the trailing slash).
     const STOCK_MACOS_TMPDIR: &str = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/";
@@ -1491,8 +1319,6 @@ mod tests {
         assert_eq!(meta.mode() & 0o777, 0o700);
     }
 
-    // ---------------------------------------------------------------- misc
-
     #[test]
     fn only_a_held_lock_exits_3() {
         let locked = DriverctlError::Locked {
@@ -1527,9 +1353,8 @@ mod tests {
     #[test]
     fn wr01_a_trickling_client_hits_the_total_deadline() {
         let (mut server, mut client) = UnixStream::pair().unwrap();
-        // One byte every 20 ms for up to ~3 s, never a newline. A per-read timeout
-        // of 200 ms is reset by every byte and would never fire; the writer then
-        // closes and the read would return Ok. Only a total deadline times out.
+        // One byte every 20 ms, never a newline: a 200 ms per-read timeout would never fire, only a
+        // total deadline does.
         let writer = std::thread::spawn(move || {
             for _ in 0..150 {
                 if client.write_all(b"x").is_err() {
@@ -1665,8 +1490,7 @@ mod tests {
     fn cr01_bind_private_never_touches_the_process_umask_and_binds_concurrently() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Read the umask from /proc instead of `umask(2)`: swapping it here would itself
-        // race every other test thread in this process, the very bug CR-01 removed.
+        // Read from /proc, not `umask(2)`: swapping it here would race every other test thread.
         fn read_umask() -> String {
             fs::read_to_string("/proc/self/status")
                 .unwrap()

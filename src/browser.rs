@@ -4,7 +4,6 @@ use crate::state_reader::disk_status::find_phase_dir_with;
 use crate::state_reader::ProjectState;
 use crate::text::Untrusted;
 
-/// Two-level state for the docs browser: listing a directory or viewing a file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum BrowserDepth {
     #[default]
@@ -12,19 +11,8 @@ pub enum BrowserDepth {
     View,
 }
 
-/// A single entry shown in the docs browser listing.
-///
-/// **`name` is [`Untrusted`]** (D-21-19). It is a directory listing entry from
-/// the project's `.planning/` — a repository the user cloned — and
-/// `detail.rs`'s Browse tab draws it through a `ListItem`, the widget family
-/// 21-23 measured as preserving the whole invisible class.
-///
-/// This site is T-21-25-06, and it is the one verification pass 9 could NOT
-/// see by reading: the Browse tab's cache is empty in the probe fixture, so the
-/// tab renders its `(empty directory)` branch and the raw `Span::raw(e.name)`
-/// below it was exercised by no committed control. It is named here by the
-/// COMPILER, which is the argument for retyping the carrier rather than
-/// patching the five sites a reader found.
+/// `name` comes from a cloned repository and is drawn in a `ListItem`, which keeps invisible
+/// characters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserEntry {
     pub name: Untrusted,
@@ -32,12 +20,8 @@ pub struct BrowserEntry {
     pub is_dir: bool,
 }
 
-/// List the contents of `dir` filtered for the docs browser: directories first
-/// (alphabetical), then `.md` files (alphabetical, case-insensitive extension
-/// check). Hidden entries (starting with `.`) are skipped.
-///
-/// Returns an empty vec on read errors — the caller renders that as an empty
-/// listing, which is the right UX when the path is missing or unreadable.
+/// Directories first, then `.md` files, each alphabetical; hidden entries are skipped. Empty on
+/// read errors, which the caller shows as an empty listing.
 pub fn list_dir(dir: &Path) -> Vec<BrowserEntry> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -91,25 +75,8 @@ pub fn list_dir(dir: &Path) -> Vec<BrowserEntry> {
     dirs
 }
 
-/// [`list_dir`] for the Docs › Files browser, plus one directory entry per
-/// parallel workstream when `dir` IS the planning root (`planning_root ==
-/// Some(dir)`).
-///
-/// Each group entry points at the real `<root>/workstreams/<name>/` directory,
-/// so entering it, opening a doc and editing it all resolve under
-/// `.planning/workstreams/<name>/` with no synthetic view. The groups sit after
-/// the root's own directories and before its files, so [`list_dir`]'s
-/// directories-first contract holds; they are in workstream-name order, the order
-/// `load_workstreams` (and so the Roadmap and Phases tabs) uses.
-///
-/// The root's raw `workstreams/` row stays: the groups are additions, and a root
-/// entry is never removed. Any other `dir`, a `None` root, or a root with no
-/// `workstreams/` directory returns exactly [`list_dir`]`(dir)`.
-///
-/// Closes the Docs-tab item of the `unresolved:` list in
-/// `.planning/debug/resolved/workstreams-not-surfaced.md` ("Docs tab and
-/// Docs > Milestones are still project-only"). Hidden and non-UTF-8 names, and
-/// anything that is not a directory, are skipped.
+/// [`list_dir`], plus at the planning root one entry per workstream pointing at the real
+/// `workstreams/<name>/`, so opening and editing need no synthetic view. Nothing is removed.
 pub fn list_docs_dir(dir: &Path, planning_root: Option<&Path>) -> Vec<BrowserEntry> {
     let mut entries = list_dir(dir);
     if planning_root != Some(dir) {
@@ -157,17 +124,8 @@ pub fn list_docs_dir(dir: &Path, planning_root: Option<&Path>) -> Vec<BrowserEnt
     entries
 }
 
-/// Compute the entry directory for the docs browser given the current project
-/// state.
-///
-/// - If the milestone is complete (`completed_phases >= total_phases > 0`),
-///   return the `.planning/` root — there is no active phase to open into.
-/// - Otherwise, find the active phase (`ProjectState::active_phase_id` — the
-///   disk-inferred frontier, falling back to `completed_phases + 1` for a
-///   numeric project; a custom or bracket id as the project declares it) and
-///   resolve its directory via `find_phase_dir_with` under the snapshot's
-///   identity (custom `CCM-AUTH-login`, bracket `GSD.02-05-real-work`). If
-///   lookup fails, fall back to the planning root.
+/// The `.planning/` root when the milestone is complete or the active phase's directory is not
+/// found, else that directory.
 pub fn resolve_active_phase_dir(planning_dir: &Path, state: &ProjectState) -> PathBuf {
     if state.total_phases > 0 && state.completed_phases >= state.total_phases {
         return planning_dir.to_path_buf();
@@ -183,8 +141,8 @@ pub fn resolve_active_phase_dir(planning_dir: &Path, state: &ProjectState) -> Pa
     }
 }
 
-/// Read a markdown file as a string. On any I/O error, return a human-readable
-/// fallback so the viewer renders the error instead of leaving an empty pane.
+/// On an I/O error returns a readable message, so the viewer shows the error instead of an empty
+/// pane.
 pub fn read_md_file(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| format!("Could not read file: {}\n\nError: {}", path.display(), e))
@@ -208,8 +166,7 @@ mod tests {
         let entries = list_dir(dir.path());
         let names: Vec<&str> = entries
             .iter()
-            // A test ORACLE comparing names, not a render: the raw bytes are
-            // what the ordering and filtering are over.
+            // A test ORACLE comparing names, not a render.
             .map(|e| e.name.as_raw_for_logic_only())
             .collect();
         assert_eq!(names, vec!["alpha-dir", "zeta-dir", "apple.md", "beta.md"]);
@@ -228,8 +185,7 @@ mod tests {
         let entries = list_dir(dir.path());
         let names: Vec<&str> = entries
             .iter()
-            // A test ORACLE comparing names, not a render: the raw bytes are
-            // what the ordering and filtering are over.
+            // A test ORACLE comparing names, not a render.
             .map(|e| e.name.as_raw_for_logic_only())
             .collect();
         assert_eq!(names, vec!["notes.md"]);
@@ -245,8 +201,7 @@ mod tests {
         let entries = list_dir(dir.path());
         let names: Vec<&str> = entries
             .iter()
-            // A test ORACLE comparing names, not a render: the raw bytes are
-            // what the ordering and filtering are over.
+            // A test ORACLE comparing names, not a render.
             .map(|e| e.name.as_raw_for_logic_only())
             .collect();
         assert_eq!(names, vec!["visible.md"]);
@@ -468,7 +423,7 @@ mod tests {
             assert!(entries[idx].is_dir);
             assert_eq!(entries[idx].path, planning.join("workstreams").join(name));
         }
-        // Every root entry from before is still listed.
+        // Every plain root entry is listed too.
         for before in list_dir(&planning) {
             assert!(entries.contains(&before), "lost {:?}", before.name);
         }

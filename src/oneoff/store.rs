@@ -1,18 +1,10 @@
-//! Where a one-off run lives and what the host records about it (C-06, C-13, C-14).
-//!
-//! Layout: `<data_local_dir>/gsd-meta-manager/oneoff/<hash8(canonical project)>/`
-//! holds one directory per run, `<run-id>/`, which holds `run.lock` (the per-run lock,
-//! [`super::RUN_LOCK_FILE`]), `run.json` (this module's [`RunRecord`]), `stream.jsonl`,
-//! `launch.log`, the clone `work/`, the agent's `report/` and the per-run config dir. Beside
-//! `work/`, here and in each `land/<n>/`, the launcher writes `own-git.json` (what may lead out
-//! of the clone's git data) and, when its history is cut, `own-shallow` (where).
-//! Any number of runs may be live at once (quick 261103-hx7). A run dir made before
-//! per-run locks has no `run.lock`; it is judged by the legacy per-project lock
-//! ([`super::LOCK_FILE`], probed only) exactly as before ([`live_seen`]).
-//!
-//! Everything in `run.json` is host-written. The commit range, the commit count, the
-//! changed files and the SUMMARY path are derived on the host from git
-//! ([`summary_path_from`]); the agent never supplies them.
+//! Where a one-off run lives (`<data_local_dir>/gsd-meta-manager/oneoff/<hash8(canonical
+//! project)>/<run-id>/`) and what the host records about it. A run dir without `run.lock` is judged
+//! by the legacy per-project lock ([`super::LOCK_FILE`], probed only; [`live_seen`]).
+//! `own-git.json` beside a clone holds what may lead out of its git data, `own-shallow` where its
+//! history is cut.
+//! Everything in `run.json` is host-written; commit range, changed files and SUMMARY path come from
+//! git ([`summary_path_from`]), never from the agent.
 
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -26,9 +18,7 @@ use super::merge::clean_text;
 use super::report::{Report, ReportStatus, MAX_HEADLINE};
 use super::{AgentOutcome, Mode, TaskSpec, ASIDE_SUFFIX, RUN_ID_PREFIX};
 
-/// The record schema version.
 pub const RECORD_SCHEMA: u32 = 1;
-/// The most changed file names recorded.
 pub const MAX_CHANGED_FILES: usize = 200;
 
 /// Where a run is in its life, as the host last recorded it.
@@ -40,7 +30,6 @@ pub enum RecordStatus {
     Finished,
 }
 
-/// Where the final report came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReportSource {
@@ -56,8 +45,8 @@ pub enum ReportSource {
 pub enum LandingKind {
     Merged,
     Pushed,
-    /// The run's head was already an ancestor of its target branch when the host looked
-    /// (a manual merge or fast-forward outside the tool; quick 261103-pd7, D-02).
+    /// A manual merge or fast-forward outside the tool: the head was already an ancestor of the
+    /// target branch when the host looked.
     #[serde(rename = "already-landed")]
     AlreadyLanded,
 }
@@ -79,7 +68,6 @@ impl LandingKind {
     }
 }
 
-/// How a merge landing got into the target branch (quick 261103-hx7, C-21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeHow {
@@ -102,8 +90,7 @@ impl MergeHow {
     }
 }
 
-/// The `tracking_note` words that say the branch existed and was removed (klf, I-06,
-/// I-07).
+/// The `tracking_note` words that say the branch existed and was removed.
 pub const NOTE_DELETED_AFTER_LANDING: &str = "deleted after landing";
 pub const NOTE_ALREADY_GONE: &str = "already gone at landing";
 pub const NOTE_DELETED_BY_DISCARD: &str = "deleted by discard";
@@ -113,7 +100,7 @@ const BRANCH_GONE_NOTES: &[&str] = &[
     NOTE_DELETED_BY_DISCARD,
 ];
 
-/// A run's tracked branch as it is displayed (quick 261103-klf, C-17, I-05).
+/// A run's tracked branch as it is displayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchState {
     /// `gsd-oneoff/<id>` (no `refs/heads/`) at the run's head. `note` says why the branch
@@ -129,15 +116,13 @@ pub enum BranchState {
     Untracked { note: String },
 }
 
-/// One landing of the run's work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Landing {
     pub kind: LandingKind,
     pub at: String,
     /// The branch merged into, or `<dest> <sha>` for a push.
     pub detail: String,
-    /// How a merge landed; `None` for a push and for a landing recorded before
-    /// quick 261103-hx7 (those were all fast-forwards).
+    /// `None` for a push and for a legacy record, whose landings were all fast-forwards.
     #[serde(default)]
     pub how: Option<MergeHow>,
     /// The commit the target branch was advanced to by a merge landing.
@@ -149,14 +134,12 @@ pub struct Landing {
     /// The resolver attempt dirs under the run dir (`land/<n>`).
     #[serde(default)]
     pub attempts: Vec<String>,
-    /// The git range the landing advanced the target over, `<old>..<new>`: for a
-    /// fast-forward `<checkout HEAD before>..<head>`, for a merge or resolved landing
-    /// `<target tip>..<merge_sha>` (quick 261103-klf, C-15). `None` for a push and for
-    /// a landing recorded before klf.
+    /// `<old>..<new>` of the target: `<checkout HEAD before>..<head>` for a fast-forward, `<target
+    /// tip>..<merge_sha>` for a merge. `None` for a push and for a legacy record.
     #[serde(default)]
     pub range: Option<String>,
-    /// The target branch's tip when an already-landed head was detected (quick
-    /// 261103-pd7); `None` for every other landing.
+    /// The target branch's tip when an already-landed head was detected; `None` for every other
+    /// landing.
     #[serde(default)]
     pub target_tip: Option<String>,
     /// The hooks of the project that a fast-forward of the checkout did not run, each with
@@ -166,7 +149,7 @@ pub struct Landing {
 }
 
 impl Landing {
-    /// A landing with no merge facts (a push, or a fast-forward before they were kept).
+    /// A landing with no merge facts (a push, or a legacy fast-forward).
     pub fn plain(kind: LandingKind, at: String, detail: String) -> Self {
         Landing {
             kind,
@@ -183,8 +166,8 @@ impl Landing {
     }
 }
 
-/// Why the latest merge landing of a run did not land (quick 261103-hx7, D-07, I-19).
-/// Only the latest failure is kept; a later success clears it.
+/// Why the latest merge landing did not land. Only the latest failure is kept; a later success
+/// clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandFailure {
     pub at: String,
@@ -194,15 +177,13 @@ pub struct LandFailure {
     /// Every attempt dir the landing made (`land/<n>`), kept on disk.
     #[serde(default)]
     pub attempts: Vec<String>,
-    /// Set when the landing ended because the user stopped, killed or paused it
-    /// (quick 261103-klf, I-15). The TUI's `u` and `task resume` read this, never the
-    /// reason text.
+    /// Set when the landing ended because the user stopped, killed or paused it. The TUI's `u` and
+    /// `task resume` read this, never the reason text.
     #[serde(default)]
     pub stop: Option<StopKind>,
 }
 
-/// The merge a `task resume --from master` made in the new run's clone before the agent
-/// session (quick 261103-klf, C-11, I-20).
+/// The merge a `task resume --from master` made in the new run's clone before the agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeMerge {
     /// `merge` (clean) or `resolved`; `None` when the merge could not be made.
@@ -223,9 +204,8 @@ pub struct ResumeMerge {
     pub failure: Option<String>,
 }
 
-/// That a run's clone and bulky files were removed, and why (quick 261103-o2r, D-A,
-/// I-03). Written to `run.json` BEFORE anything is deleted, so a record with it set
-/// always lands from the tracked branch and a later scan can finish an interrupted slim.
+/// Written to `run.json` BEFORE anything is deleted, so a record with it set always lands from the
+/// tracked branch and a later scan can finish an interrupted slim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pruned {
     pub at: String,
@@ -241,19 +221,17 @@ pub struct KeptClone {
     pub reason: String,
 }
 
-/// Where a run's work lands (quick 261103-o2r, D-C): the branch HEAD pointed at when it
-/// was dispatched, or what a record written before that says.
+/// Where a run's work lands: the branch HEAD pointed at on dispatch, or what a legacy record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandTarget {
     /// The branch the project's HEAD pointed at on dispatch.
     Branch(String),
     /// Dispatched on a detached HEAD at `tip`: landing needs `--into <branch>`.
     Detached { tip: String },
-    /// A record from before the target was recorded: the checkout's current branch.
+    /// A legacy record without a target: the checkout's current branch.
     Legacy,
 }
 
-/// The sandbox posture the run had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxRecord {
     pub posture: String,
@@ -305,43 +283,39 @@ pub struct RunRecord {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub landed: Vec<Landing>,
-    /// The soft spend cap in force when the run ended or as last set (quick 261103-gt1).
+    /// The soft spend cap in force when the run ended or as last set.
     #[serde(default)]
     pub soft_cap_usd: Option<f64>,
     /// When the spend estimate first reached the soft cap.
     #[serde(default)]
     pub soft_cap_hit_at: Option<String>,
-    /// The full ref (`refs/heads/gsd-oneoff/<run-id>`) the host tracks the run's work
-    /// under in the user's project, when it was made at finish or already matched
-    /// (quick 261103-hx7, C-05, C-06).
+    /// `refs/heads/gsd-oneoff/<run-id>` in the user's project, when it was made at finish or
+    /// already matched.
     #[serde(default)]
     pub tracked_branch: Option<String>,
     /// Why there is no tracked branch, why it was refused, or why it outlived a landing.
     #[serde(default)]
     pub tracking_note: Option<String>,
-    /// The run's spend in notional dollars: the session's estimate at finish plus every
-    /// conflict resolver's (quick 261103-hx7, C-23, I-17). `None` for a record written
-    /// before it was kept; the landing folds it once from `stream.jsonl`.
+    /// Notional dollars: the session's estimate plus every conflict resolver's. `None` for a legacy
+    /// record; the landing folds it once from `stream.jsonl`.
     #[serde(default)]
     pub spend_usd: Option<f64>,
-    /// Why the latest merge landing failed, if it did.
     #[serde(default)]
     pub land_failure: Option<LandFailure>,
-    /// How the user stopped, killed or paused the run, if they did (klf, C-07).
+    /// How the user stopped, killed or paused the run, if at all.
     #[serde(default)]
     pub stop: Option<StopRecord>,
-    /// The run this one continues (klf, C-09): set on the NEW record of a resume.
+    /// The run this one continues: set on the NEW record of a resume.
     #[serde(default)]
     pub resumed_from: Option<String>,
     /// The run that continues this one: set on the OLD record, under its land lock.
     #[serde(default)]
     pub resumed_by: Option<String>,
-    /// The master merge of a `--from master` resume (klf, C-11).
+    /// The master merge of a `--from master` resume.
     #[serde(default)]
     pub resume_merge: Option<ResumeMerge>,
-    /// The branch the project's HEAD pointed at when the run was dispatched (short name
-    /// from `symbolic-ref`); `None` on a detached HEAD and on a record from before
-    /// quick 261103-o2r. A resume inherits the old run's value.
+    /// Short name from `symbolic-ref`; `None` on a detached HEAD and on a legacy record. A resume
+    /// inherits the old run's value.
     #[serde(default)]
     pub dispatch_branch: Option<String>,
     /// The commit the clone started from at dispatch. `None` marks a legacy record.
@@ -350,7 +324,7 @@ pub struct RunRecord {
     /// The project's HEAD was detached at dispatch.
     #[serde(default)]
     pub dispatch_detached: bool,
-    /// Set once the clone and the bulky files were removed (o2r, D-A).
+    /// Set once the clone and the bulky files were removed.
     #[serde(default)]
     pub pruned: Option<Pruned>,
     /// The clones the last look at this run kept, because something in them is saved
@@ -426,9 +400,8 @@ impl RunRecord {
         }
     }
 
-    /// Why nobody knows yet what the run made, `None` when that is known. Whoever wants to
-    /// land, push, resume or delete its work waits for the next scan then. An older record of
-    /// a run that has not landed can have a head and a base without a count.
+    /// Land, push, resume and delete wait for the next scan while this is `Some`. A legacy record
+    /// of an unlanded run can have a head and a base without a count.
     pub fn unknown_work(&self) -> Option<String> {
         if let Some(why) = &self.unsettled {
             return Some(format!("git gave no answer: {why}"));
@@ -449,8 +422,7 @@ impl RunRecord {
         }
     }
 
-    /// Where this run's work lands (quick 261103-o2r, D-C). A record without a
-    /// `dispatch_tip` is legacy and lands into the checkout's branch as it always did.
+    /// A record without a `dispatch_tip` is legacy and lands into the checkout's branch.
     pub fn land_target(&self) -> LandTarget {
         match (&self.dispatch_tip, &self.dispatch_branch) {
             (None, _) => LandTarget::Legacy,
@@ -471,9 +443,8 @@ impl RunRecord {
         }
     }
 
-    /// The latest merge landing that made a merge commit (a clean `merge` or a
-    /// `resolved` one) and recorded its sha: the commit the TUI's `d` diffs against its
-    /// first parent (quick 261103-hx7, D-06, C-30).
+    /// A `merge` or `resolved` landing with a recorded sha: the commit the TUI's `d` diffs against
+    /// its first parent.
     pub fn last_merge_landing(&self) -> Option<&Landing> {
         self.landed.iter().rev().find(|l| {
             l.kind == LandingKind::Merged
@@ -482,12 +453,9 @@ impl RunRecord {
         })
     }
 
-    /// What the record says about the run's tracked branch, normalised for display
-    /// (quick 261103-klf, C-17, I-05). An old record whose merge landing deleted the
-    /// branch still carries the ref; that reads as gone here, so no migration rewrite
-    /// is needed. A landing that could not delete the branch leaves the ref with a note
-    /// that says why, and that reads as tracked. Every display uses this, never the raw
-    /// field.
+    /// Every display uses this, never the raw field. A legacy record can keep the ref of a branch
+    /// its merge landing deleted, which reads as gone; a failed delete leaves a note and reads as
+    /// tracked.
     pub fn branch_state(&self) -> BranchState {
         let landed = self.landed.iter().any(|l| l.kind.puts_work_on_target());
         if let (None, Some(why)) = (&self.tracked_branch, self.unknown_work()) {
@@ -524,7 +492,6 @@ impl RunRecord {
         }
     }
 
-    /// The sha of the latest push landing, if any.
     pub fn last_pushed_sha(&self) -> Option<String> {
         self.landed
             .iter()
@@ -551,10 +518,8 @@ static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static regex")
 });
 
-/// The SUMMARY path among `changes` (`(status letter, path)` from
-/// `git diff --name-status`), per I-5: a path `.planning/quick/<dir>/<id>-SUMMARY.md`
-/// whose `<dir>` starts with `<id>-`. Only added (`A`) and modified (`M`) paths count;
-/// an added one beats a modified one, and among equals the last in byte order wins.
+/// `.planning/quick/<dir>/<id>-SUMMARY.md` with `<dir>` starting `<id>-`, among `git diff
+/// --name-status` pairs. Only `A` and `M` count; `A` beats `M`, then the last in byte order wins.
 pub fn summary_path_from(changes: &[(char, String)]) -> Option<String> {
     changes
         .iter()
@@ -573,13 +538,12 @@ static RUN_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^oneoff-[0-9]{8}-[0-9]{6}(-[0-9]{1,4})?$").expect("static regex")
 });
 
-/// The run id minted at `now` (UTC): `oneoff-YYYYMMDD-HHMMSS` (I-2). The caller adds
-/// `-2`, `-3`... on a collision.
+/// `oneoff-YYYYMMDD-HHMMSS` (UTC). The caller adds `-2`, `-3`... on a collision.
 pub fn mint_run_id(now: DateTime<Utc>) -> String {
     format!("{RUN_ID_PREFIX}{}", now.format("%Y%m%d-%H%M%S"))
 }
 
-/// Whether `id` is a one-off run id (one safe path component, T-f5y-10).
+/// Whether `id` is a one-off run id (one safe path component).
 pub fn valid_oneoff_run_id(id: &str) -> bool {
     RUN_ID_RE.is_match(id)
 }
@@ -603,8 +567,7 @@ fn fit(text: &str, max: usize) -> String {
     cut
 }
 
-/// The report a run without a valid agent report ends with (C-14, I-6). It passes
-/// [`Report::validate`].
+/// The report a run without a valid agent report ends with. It passes [`Report::validate`].
 pub fn synthesize(outcome: &AgentOutcome, max_budget_usd: f64, cap_minutes: f64) -> Report {
     let (status, headline) = match outcome {
         AgentOutcome::Finished => (
@@ -718,16 +681,14 @@ pub struct OneoffView {
     pub record: RunRecord,
     pub live: LiveState,
     pub run_dir: PathBuf,
-    /// A landing of this run is in progress: its `land.lock` is held (or could not be
-    /// probed, which is never read as free) (quick 261103-hx7, I-21).
+    /// `land.lock` is held, or could not be probed, which is never read as free.
     pub landing: bool,
-    /// The resolver attempt dirs `land/<n>` that exist, ascending (D-08, C-25).
+    /// The resolver attempt dirs `land/<n>` that exist, ascending.
     pub land_attempts: Vec<u32>,
     /// The clones on disk, named as in [`KeptClone::clone`].
     pub clones: Vec<String>,
-    /// The SUMMARY.md the TUI may open (T-f5y-13): `<run-dir>/work/<summary_path>`,
-    /// checked off the render thread to be a regular file whose canonical path sits
-    /// under the clone. `None` when there is no such file.
+    /// `<run-dir>/work/<summary_path>`, checked off the render thread to be a regular file whose
+    /// canonical path is under the clone.
     pub summary_file: Option<PathBuf>,
     /// The run named by `resumed_by` still stands for this one, so this one is not resumed
     /// again. Judged by the loader, off the render thread.
@@ -812,7 +773,7 @@ pub fn discard_despite_command(alias: &str, run_id: &str, unrelated: &[String]) 
 /// still has a clone.
 pub const ONEOFF_RUNS_LISTED: usize = 20;
 
-/// What the Driver tab's one-off status line counts (quick 261103-hx7, C-26).
+/// What the Driver tab's one-off status line counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunCounts {
     /// Runs that may still be live.
@@ -821,7 +782,6 @@ pub struct RunCounts {
     pub landing: usize,
     /// Finished runs with commits that no merge has landed yet.
     pub to_land: usize,
-    /// Every run counted.
     pub total: usize,
 }
 
@@ -863,7 +823,7 @@ pub fn run_counts(runs: &[OneoffView]) -> RunCounts {
             counts.landing += 1;
         } else if (view.record.unknown_work().is_some()
             || view.record.head.is_some() && view.record.commits.is_some_and(|n| n > 0))
-            // klf C-09: a run another run continues is landed through its successor.
+            // A run another run continues is landed through its successor.
             && view.record.resumed_by.is_none()
             && !view
                 .record
@@ -877,10 +837,9 @@ pub fn run_counts(runs: &[OneoffView]) -> RunCounts {
     counts
 }
 
-/// Why a run could not be picked (quick 261103-hx7, I-03).
+/// Why a run could not be picked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunPick {
-    /// The project has no run at all.
     NoRuns,
     /// The id is not a run of this project (or is not a run id).
     NotFound(String),
@@ -969,14 +928,11 @@ mod fs_store {
         project_dir.join(LOCK_FILE)
     }
 
-    /// The per-run lock inside `run_dir` (quick 261103-hx7, C-01).
     pub fn run_lock_path(run_dir: &Path) -> PathBuf {
         run_dir.join(RUN_LOCK_FILE)
     }
 
-    /// What the lock that judges the run in `run_dir` says (I-02): its own `run.lock`
-    /// when that exists, otherwise the LEGACY per-project lock under `project_dir`, so a
-    /// run dir made before per-run locks reads exactly as it did.
+    /// The run's own `run.lock`, else the legacy per-project lock under `project_dir`.
     pub fn live_seen(project_dir: &Path, run_dir: &Path) -> LockSeen {
         let own = run_lock_path(run_dir);
         if fs::symlink_metadata(&own).is_ok() {
@@ -1024,7 +980,6 @@ mod fs_store {
         (base, n)
     }
 
-    /// What the lock at `lock` says.
     pub fn probe(lock: &Path) -> LockSeen {
         match probe_at(lock) {
             LockProbe::Held => match read_holder_at(lock) {
@@ -1050,7 +1005,7 @@ mod fs_store {
         summary_path_from(&[('A', rel.to_owned())])?;
         let candidate = work.join(rel);
         let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            // o2r D-A: with the clone gone the slimmed run keeps a copy of its SUMMARY.
+            // With the clone gone, the slimmed run keeps a copy of its SUMMARY.
             return kept_summary(run_dir);
         };
         if !meta.file_type().is_file() {
@@ -1061,8 +1016,8 @@ mod fs_store {
         canonical.starts_with(&root).then_some(candidate)
     }
 
-    /// The SUMMARY copy a slimmed run keeps (`<run-dir>/summary.md`): a regular file,
-    /// never a symlink (quick 261103-o2r, D-A).
+    /// The SUMMARY copy a slimmed run keeps (`<run-dir>/summary.md`): a regular file, never a
+    /// symlink.
     pub fn kept_summary(run_dir: &Path) -> Option<PathBuf> {
         let path = run_dir.join(KEPT_SUMMARY_FILE);
         fs::symlink_metadata(&path)
@@ -1107,19 +1062,11 @@ mod fs_store {
         })
     }
 
-    /// Whether the run that `old` was resumed as still stands for it, so that `old` cannot
-    /// be resumed again (I-18). It does while it starts, runs or holds work. It does not
-    /// once it is gone, failed its resume merge or finished without a recorded head: such
-    /// a run can be neither landed nor resumed, and must not strand its predecessor. While
-    /// git has yet to say whether there is a head, it does.
-    ///
-    /// A successor whose record cannot be read blocks as long as its directory exists,
-    /// because a new run claims its directory before it writes the record. That ends by
-    /// itself: a start that fails clears `resumed_by`, and the scan removes the directory
-    /// a killed starter left behind.
-    ///
-    /// Reads the one record only, never a view, so a chain or a cycle of resumed runs is
-    /// not followed.
+    /// Blocks while the successor starts, runs, holds work or git has yet to say whether it has a
+    /// head; not once it is gone, failed its resume merge or finished without one, which must not
+    /// strand `old`.
+    /// An unreadable record blocks while its directory exists (claimed before the record is
+    /// written). Reads one record only, so cycles are not followed.
     fn successor_blocks(project_dir: &Path, old: &RunRecord) -> bool {
         let Some(id) = old
             .resumed_by
@@ -1149,15 +1096,13 @@ mod fs_store {
         load_view(project_dir, run_id).ok()
     }
 
-    /// How many links a walk over a resume chain follows at most (quick 261103-qqm, I-07).
+    /// How many links a walk over a resume chain follows at most.
     pub const MAX_RESUME_CHAIN: usize = 32;
 
-    /// The runs that continue `record`, in chain order (qqm, I-07): `resumed_by`, then
-    /// that run's `resumed_by`, and so on. Each link is confirmed from both sides (the
-    /// next record's `resumed_from` names the run it was reached from). The walk stops at
-    /// a missing or unreadable record (a discarded successor), at a link that is not
-    /// confirmed, at an id seen before and after [`MAX_RESUME_CHAIN`] links. Ids reach
-    /// the filesystem only through [`read_view`], which validates them.
+    /// `resumed_by` in chain order, each link confirmed by the next record's `resumed_from`. Stops
+    /// at a missing or unreadable record, an unconfirmed link, a seen id and after
+    /// [`MAX_RESUME_CHAIN`]. Ids reach the filesystem only through [`read_view`], which validates
+    /// them.
     pub fn resume_successors(project_dir: &Path, record: &RunRecord) -> Vec<RunRecord> {
         let mut seen: Vec<String> = vec![record.run_id.clone()];
         let mut found: Vec<RunRecord> = Vec::new();
@@ -1181,9 +1126,8 @@ mod fs_store {
         found
     }
 
-    /// The runs `record` continues, the immediate predecessor first (qqm, I-07): the
-    /// same bounded walk through `resumed_from`, each predecessor's `resumed_by` naming
-    /// the run it was reached from.
+    /// Immediate predecessor first: the same bounded walk through `resumed_from`, confirmed by
+    /// `resumed_by`.
     pub fn resume_predecessors(project_dir: &Path, record: &RunRecord) -> Vec<OneoffView> {
         let mut seen: Vec<String> = vec![record.run_id.clone()];
         let mut found: Vec<OneoffView> = Vec::new();
@@ -1316,11 +1260,8 @@ mod fs_store {
         }
     }
 
-    /// The run a verb acts on (quick 261103-hx7, I-03). `Some(id)` is that run, or
-    /// `NotFound` or `Unreadable`. `None` is the newest run, except when `refuse_several_live` is set:
-    /// then exactly one live run is that run (even when a newer one has finished), and
-    /// more than one run that may be live is `SeveralLive` (newest first), never a
-    /// guess `[inferred — audit]`.
+    /// `None` is the newest run. With `refuse_several_live`, exactly one live run wins even over a
+    /// newer finished one, and several are `SeveralLive`, never a guess.
     pub fn resolve_run(
         project_dir: &Path,
         run_id: Option<&str>,
@@ -1962,7 +1903,7 @@ pub(crate) mod tests {
             reason: "1 file".to_owned(),
         }];
         assert_eq!(reasons(&view), ["1 file", "the run has not landed yet"]);
-        // A version that kept no reasons may have landed it.
+        // A landing without reasons may have landed it.
         view.record.landed.push(Landing::plain(
             LandingKind::Merged,
             "t".to_owned(),
@@ -2151,8 +2092,8 @@ pub(crate) mod tests {
         assert_eq!(run_counts(&done).text(), "one-offs: 3 finished (T)");
     }
 
-    /// A literal `run.json` as hx7 wrote it: a Merged `merge` landing with its sha and
-    /// no `range`, `tracked_branch` still set, none of the klf fields.
+    /// A legacy `run.json`: a Merged `merge` landing with its sha and no `range`, `tracked_branch`
+    /// still set.
     const PRE_KLF_RECORD: &str = r#"{
         "schema": 1, "run_id": "oneoff-20261103-142233", "alias": "p",
         "project": "/p", "mode": "quick",
@@ -2192,7 +2133,7 @@ pub(crate) mod tests {
         r.dispatch_detached = true;
         assert!(matches!(r.land_target(), LandTarget::Detached { .. }));
         assert_eq!(r.land_target_text(), "detached @0123456");
-        // An old run.json without the fields deserializes as legacy.
+        // A run.json without the fields deserializes as legacy.
         let old: RunRecord = serde_json::from_str(PRE_KLF_RECORD).expect("parses");
         assert_eq!(old.land_target(), LandTarget::Legacy);
         assert!(old.pruned.is_none() && !old.dispatch_detached);
@@ -2278,7 +2219,7 @@ pub(crate) mod tests {
         let why = "its commits were not counted";
         assert_eq!(view.record.unknown_work().as_deref(), Some(why));
         assert_eq!(run_counts(std::slice::from_ref(&view)).to_land, 1);
-        // An older settling wrote that there were none.
+        // A note that says there were none.
         view.record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
         let note = format!("{why}; the next `task list` asks again");
         let shown = BranchState::Untracked { note };

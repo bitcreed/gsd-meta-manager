@@ -1,8 +1,5 @@
-// STATE-05: GSD hooks could push state updates via FIFO, signal, or socket.
-// However, file-watching already covers all state change scenarios since GSD
-// writes to .planning/ files on every state transition. Hook-based push adds
-// complexity without meaningful benefit. The EventBus architecture supports
-// adding additional event sources if hooks are ever needed.
+// GSD writes `.planning/` on every state transition, so file watching suffices: deliberately no
+// hook-based push (FIFO, signal, socket).
 
 use crate::action::Action;
 use crate::journal::{classify_change, ChangeKind};
@@ -24,13 +21,9 @@ const MISSING_CHECK: Duration = Duration::from_secs(2);
 /// watch, and tries to watch it again.
 pub(crate) const UNWATCHED_CHECK: Duration = Duration::from_secs(10);
 
-/// Watches `.planning/` directories for filesystem changes and sends
-/// `Action::FileChanged` events through the EventBus channel.
-///
-/// This is only a handle: a thread of its own owns the debouncer and does the work.
-/// notify's `watch()` waits for the one thread that also walks every new tree and
-/// handles every event, so a caller on the UI thread froze for as long as that thread
-/// was busy. [`Self::watch`] and [`Self::unwatch`] only send a request.
+/// A handle to a thread that owns the debouncer: notify's `watch()` waits on the thread that
+/// handles every event and would freeze a UI caller. [`Self::watch`] and [`Self::unwatch`] only
+/// send a request.
 pub struct FileWatcher {
     requests: mpsc::Sender<Request>,
 }
@@ -152,7 +145,6 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// Take up the wanted directories that have appeared.
     fn look_for_missing(&mut self) {
         for dir in std::mem::take(&mut self.missing) {
             if self.start(&dir, just_now()) {
@@ -162,9 +154,7 @@ impl<B: Backend> Worker<B> {
         self.next_check = Instant::now() + self.check_every;
     }
 
-    /// Report the refused directories that changed or are gone, and try to watch each
-    /// one again. The new time is taken before the look, so no change falls between two
-    /// of them.
+    /// The new time is taken before the look, so no change falls between two looks.
     fn poll_unwatched(&mut self) {
         for (dir, since) in self.unwatched.clone() {
             if !self.start(&dir, just_now()) || changed_since(&dir, since) {
@@ -174,9 +164,8 @@ impl<B: Backend> Worker<B> {
         self.next_poll = Instant::now() + self.poll_every;
     }
 
-    /// Take care of `dir` from `now` on: watched, or checked by hand when the system
-    /// refuses that. `false` when it does not exist and is remembered as missing. The
-    /// caller sees to changes made before `now`.
+    /// `false` when `dir` does not exist and is remembered as missing. The caller sees to changes
+    /// made before `now`.
     fn start(&mut self, dir: &Path, now: SystemTime) -> bool {
         if dir.is_dir() {
             match self.backend.watch(dir) {
@@ -237,9 +226,8 @@ impl<B: Backend> Worker<B> {
     }
 }
 
-/// Send a `FileChanged`, first dropping the owner reader's parsed files of that project
-/// (D-16). That resolves the project's path on the disk, so it is done here and not by
-/// the app when it takes the action.
+/// First drops the owner reader's parsed files of that project. That resolves the path on disk, so
+/// it is done here, not by the app.
 fn send_change(tx: &UnboundedSender<Action>, action: Action) {
     if let Action::FileChanged { project_path, .. } = &action {
         crate::state_reader::owner_items::evict_project(project_path);
@@ -296,13 +284,8 @@ fn changed_since(dir: &Path, since: SystemTime) -> bool {
     })
 }
 
-/// Whether an event of this kind can have changed anything.
-///
-/// notify's inotify mask is fixed and contains `IN_OPEN`, so every read of a
-/// watched file arrives here too, the app's own reads included. Counting those made
-/// one re-parse trigger the next one for as long as the app ran. Every access event is
-/// therefore ignored except the close after writing; permission and time changes,
-/// and kinds a backend cannot name, count.
+/// notify's inotify mask is fixed and includes `IN_OPEN`, so the app's own reads arrive too and
+/// would re-trigger re-parses forever. Access events count only on close after write.
 fn changes_something(kind: &EventKind) -> bool {
     match kind {
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
@@ -311,14 +294,9 @@ fn changes_something(kind: &EventKind) -> bool {
     }
 }
 
-/// What one debounce batch means: the actions for the app, and the requests for the
-/// worker thread.
-///
-/// When the kernel's event queue overflowed, events are missing and nobody knows
-/// which. So the worker watches every directory anew and compares the file times.
-/// Without that a missed write would never be repaired: nothing re-parses an
-/// unchanged project. Reporting every directory instead would not end on a busy
-/// machine: reading all projects makes enough events to fill the queue again.
+/// After a kernel queue overflow nobody knows what was missed, so every directory is watched anew
+/// and file times are compared. Reporting all of them would not end: re-reading fills the queue
+/// again.
 fn sort_batch(events: &[DebouncedEvent]) -> (Vec<Action>, Vec<Request>) {
     if events.iter().any(|event| event.need_rescan()) {
         return (Vec::new(), vec![Request::Rescan]);
@@ -359,30 +337,10 @@ fn extract_project_root(path: &Path) -> Option<&Path> {
     }
 }
 
-/// Fold one debounce batch of changed paths into the actions to send.
-///
-/// **The dedup key is `(project_root, classification)`, not `project_root`,
-/// and that is a correctness fix rather than a tidy-up (D-10).** With a
-/// per-root key the *first* path for a project in a batch wins and every later
-/// path for that root is silently dropped. Once driver writes start arriving
-/// (a launcher run's `DIRECTION.md` and `LOG.md`), a single 200 ms batch routinely
-/// carries a driver write **and** a `STATE.md` write — and if the driver write
-/// comes first, the state write is
-/// swallowed and the project never re-parses. Dedup on the pair and each root
-/// emits at most one driver-path event and one planning-path event per batch.
-/// Do not simplify this back to a set of roots.
-///
-/// This lives outside the debouncer closure so the fold is reachable from a
-/// test without a live debouncer; without that extraction the regression above
-/// would ship silently.
-///
-/// A path classified [`ChangeKind::Ignored`] emits nothing, and a
-/// [`ChangeKind::DriverRun`] path dedups per run (30-01, D-24).
-///
-/// [`classify_change`] is a **pure** function with no filesystem access (D-11),
-/// which is precisely what lets it run here: this body executes on the
-/// debouncer's callback thread, which has no runtime, no `App`, and no business
-/// stat-ing anything.
+/// Dedup on `(project_root, classification)`, never the root alone: a driver write first in a 200
+/// ms batch would swallow the `STATE.md` write. [`ChangeKind::Ignored`] emits nothing,
+/// [`ChangeKind::DriverRun`] dedups per run. [`classify_change`] is pure: the debouncer thread must
+/// not stat.
 fn batch_actions<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<Action> {
     let mut seen: HashSet<(PathBuf, ChangeKind)> = HashSet::new();
     let mut actions = Vec::new();
@@ -392,9 +350,7 @@ fn batch_actions<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<Action> {
             continue;
         };
         let kind = classify_change(root, path);
-        // Nothing reads an `Ignored` path (the launcher's splice temps, `state.json`,
-        // the locks), so no action is built for it at all (T-30-03). Dropping it
-        // here, before the dedup set, also means it cannot occupy a dedup slot.
+        // Dropped before the dedup set, so it cannot occupy a slot.
         if kind == ChangeKind::Ignored {
             continue;
         }
@@ -410,17 +366,8 @@ fn batch_actions<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<Action> {
 }
 
 impl FileWatcher {
-    /// Create a new FileWatcher that sends `Action::FileChanged` events
-    /// through the given `tx` channel. Uses a 200ms debounce window.
-    ///
-    /// No new watcher registration is needed for the driver's run directories:
-    /// [`FileWatcher::watch`] is already `RecursiveMode::Recursive` and
-    /// [`extract_project_root`] already resolves arbitrarily deep `.planning/`
-    /// paths. That is the entire reason "free watching" was free in the first
-    /// place — and why the only cost of the driver is on the consumer side.
-    ///
-    /// The debouncer is created here, so a failure (no inotify instance left)
-    /// still surfaces to the caller.
+    /// 200ms debounce. The driver's run directories need no extra watch: watching is recursive. A
+    /// failure (no inotify instance left) reaches the caller.
     pub fn new(tx: UnboundedSender<Action>) -> anyhow::Result<Self> {
         let (requests, inbox) = mpsc::channel();
         let (to_app, to_worker) = (tx.clone(), requests.clone());
@@ -453,7 +400,6 @@ impl FileWatcher {
         )?)
     }
 
-    /// Start the worker thread on `backend`.
     fn start(
         backend: impl Backend,
         (requests, inbox): (mpsc::Sender<Request>, mpsc::Receiver<Request>),
@@ -479,19 +425,13 @@ impl FileWatcher {
         Ok(Self { requests })
     }
 
-    /// Watch a `.planning/` directory recursively. Returns at once.
-    ///
-    /// Every change from this call on is reported, also one made before the kernel
-    /// watch exists. A directory that is already watched stays as it is. One that does
-    /// not exist is remembered, and is watched and reported as changed when it
-    /// appears; the same goes for a watched one that is deleted or renamed away. One the
-    /// system refuses to watch is announced once ([`Action::WatchFailed`]), then
-    /// checked for changes every [`UNWATCHED_CHECK`] and watched when that is possible.
+    /// Recursive; returns at once, and reports every change from this call on. A missing directory
+    /// (also after delete or rename) is watched when it appears; a refused one is announced once
+    /// ([`Action::WatchFailed`]) and checked every [`UNWATCHED_CHECK`].
     pub fn watch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
         self.request(Request::Watch(planning_dir.to_path_buf(), just_now()))
     }
 
-    /// Stop watching a `.planning/` directory. Returns at once.
     pub fn unwatch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
         self.request(Request::Unwatch(planning_dir.to_path_buf()))
     }
@@ -557,12 +497,8 @@ mod tests {
 
     #[test]
     fn a_batch_with_a_driver_run_path_first_still_emits_the_planning_event() {
-        // The ordering is the whole point. Under the old per-root dedup the
-        // FIRST path for a root won and every later path was dropped, so a
-        // batch shaped like this one — a driver write at index 0, state write
-        // at index 1 — silently lost the state write and the project never
-        // re-parsed (D-10, RESEARCH Pitfall 6). Reordering this assertion to
-        // accept a single action would re-admit that bug.
+        // A driver write ahead of a state write in one batch must not lose the state write: never
+        // accept a single action here.
         let root = PathBuf::from(ROOT);
         let journal = root.join(format!(".planning/meta-manager/drivers/{RUN}/DIRECTION.md"));
         let state_md = root.join(".planning/STATE.md");
@@ -598,9 +534,8 @@ mod tests {
         );
     }
 
-    /// Phase 31 (D-03): a write under the legacy `meta-manager/runs/` directory emits
-    /// nothing, at any depth, so a run a previous version left on disk cannot cause a
-    /// tail or a re-parse.
+    /// A write under the legacy `meta-manager/runs/` directory emits nothing, so a leftover run
+    /// cannot cause a tail or re-parse.
     #[test]
     fn a_legacy_runs_path_emits_no_event() {
         let root = PathBuf::from(ROOT);
@@ -625,7 +560,6 @@ mod tests {
         let state_md = root.join(".planning/STATE.md");
         let journal = root.join(format!(".planning/meta-manager/drivers/{RUN}/DIRECTION.md"));
 
-        // Planning first — the ordering the old shape happened to survive.
         let actions = fold(&[state_md.clone(), journal.clone()]);
         assert_eq!(
             changed_paths(&actions),
@@ -642,8 +576,7 @@ mod tests {
             );
         }
 
-        // Two planning writes for one root still collapse to one, which is the
-        // half of the old behaviour worth keeping.
+        // Two planning writes for one root still collapse to one.
         let collapsed = fold(&[state_md, root.join(".planning/ROADMAP.md")]);
         assert_eq!(collapsed.len(), 1);
     }
@@ -745,9 +678,8 @@ mod tests {
         )
     }
 
-    /// The queue overflow arrives without a path, so the paths beside it cannot say
-    /// what else was lost: every root is watched anew, and reported when a file in it
-    /// has changed. Reading a file is no change.
+    /// An overflow carries no path, so every root is watched anew and reported when a file in it
+    /// changed. Reading is no change.
     #[test]
     fn an_overflow_reports_the_roots_that_changed() {
         let overflow = DebouncedEvent::new(
@@ -1213,8 +1145,8 @@ mod tests {
             }
         }
 
-        /// The app's own reads must not come back as changes: that loop re-parsed an
-        /// untouched project 47 times in 30 s.
+        /// The app's own reads must not come back as changes: that loop re-parses an untouched
+        /// project endlessly (measured: 47 times in 30 s).
         #[test]
         fn reading_a_watched_tree_sends_nothing() {
             let (_dir, planning) = tree();

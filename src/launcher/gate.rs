@@ -1,30 +1,5 @@
-//! The dispatch and gap-round gate (Phase 28; LNCH-03, D-12, D-14).
-//!
-//! [`decide_dispatch`] is the pure decision the launcher installs on the embedded
-//! store with `RunStore::set_gate`. The store calls it, under its own mutex, for
-//! every driver-level `PreToolUse Agent|Task` payload (no `agent_id`), and the
-//! answer is `Allow` or a `Deny` whose reason the hook client prefixes with
-//! `LAUNCHER CAP:` and hands back to Claude Code. Ported from the spike-003
-//! launcher's `gate`, in the spike's order:
-//!
-//! 1. a tripped cap denies everything (`run stopped by launcher cap <cap>`), from
-//!    the instant the monitor decided to kill, before the scope has even exited;
-//! 2. the human's DIRECTION `control` word (Phase 29, D-18): `pause` and `stop`
-//!    deny a new dispatch (`control=<word>; dispatch nothing new; ...`) so the
-//!    run is honoured *before the next dispatch* [operator-confirmed 2026-10-19].
-//!    The word is read by the store and passed in, which keeps this pure;
-//! 3. the gap-round rule: with limit `gl`, a dispatch whose prompt names a phase
-//!    `P` ([`mentions_phase`]) is denied once `per_phase[P] >= gl + 1`. The kill at
-//!    `gl + 2` is the monitor's (`run.rs`), not this module's;
-//! 4. the dispatch cap: with limit `lim`, the dispatch is denied once
-//!    `hook_dispatches >= lim`, so dispatches `1..=lim` pass and `lim + 1` is the
-//!    first denied.
-//!
-//! **Nothing here counts.** The gate reads only the [`RunState`] the store holds:
-//! `hook_dispatches` is incremented by the store for a dispatch the gate allowed
-//! (never from anything the driver reports) and `caps.gap_rounds.per_phase` is
-//! the Phase 27 counter, fed by the on-disk VERIFICATION.md scan (T-28-14, the
-//! plan's prohibition).
+//! The pure dispatch and gap-round gate.
+//! Nothing here counts: it reads only the store's [`RunState`], never what the driver reports.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -34,28 +9,19 @@ use crate::driver::direction::control_hold;
 use crate::driverctl::protocol::HookPayload;
 use crate::driverctl::store::{CapLimits, Gate, GateDecision, RunState};
 
-/// The dispatch prompt is cut to this many characters before it reaches the
-/// store (`driverctl_cli::HOOK_PROMPT_CHARS`, the spike's `[:4000]`). Applied again
-/// here so the rule means the same thing whoever built the payload.
+/// `driverctl_cli::HOOK_PROMPT_CHARS`, applied again so the rule holds whoever built the payload.
 const PROMPT_CHARS: usize = 4000;
 
-/// Whether a dispatch `prompt` names phase `phase` (port of the spike's
-/// `mentions_phase`): `phase 1`, `phase 01`, `phase-1`, `phase_1`, `-phase 1` and
-/// `1 --gaps` all name phase `1`; `phase 10` does not. Case-insensitive.
-///
-/// `phase` is a phase key as `phase_key` writes it (`1`, `26.1`): it is escaped, so
-/// its `.` is a literal dot, and a decimal phase is never mistaken for its integer
-/// parent or the reverse (`26.1` is not `26`, `26.10` is not `26.1`, `260` is not `26`). An empty `phase` or an empty prompt never matches.
+/// Whether `prompt` names phase `phase` (`phase 1`, `phase-01`, `1 --gaps`; case-insensitive). The
+/// key is literal: `26.1` is not `26` or `26.10`.
 pub fn mentions_phase(prompt: &str, phase: &str) -> bool {
     if prompt.is_empty() || phase.is_empty() {
         return false;
     }
     let prompt: String = prompt.chars().take(PROMPT_CHARS).collect();
     let ph = regex::escape(phase);
-    // The key must stand alone: a following `.<digit>` makes it a decimal phase (26.1
-    // is not phase 26 and 26 is not phase 26.1), and the `--gaps` form must not start
-    // inside a longer number (`26.1 --gaps` is not `1 --gaps`). The regex crate has no
-    // lookaround, so the neighbouring character is consumed.
+    // A following `.<digit>` makes a decimal phase, and `--gaps` must not start inside a longer
+    // number. No lookaround in the regex crate, so a neighbour is consumed.
     let end = r"(?:$|[^0-9A-Za-z_.]|\.(?:$|[^0-9]))";
     let pattern = format!(
         r"(?i)(?:phase[\s_-]*0*{ph}{end}|-phase\s+0*{ph}{end}|(?:^|[^0-9A-Za-z_.])0*{ph}\s+--gaps)"
@@ -63,11 +29,8 @@ pub fn mentions_phase(prompt: &str, phase: &str) -> bool {
     Regex::new(&pattern).is_ok_and(|re| re.is_match(&prompt))
 }
 
-/// Decide one driver-level dispatch. Pure; see the module header for the order.
-///
-/// `tripped` is the cap the monitor has already tripped, if any; `control` is the
-/// `control` word `DIRECTION.md` reads right now (`run`, `pause`, `stop`, or none).
-/// The order is tripped, control, gap rule, dispatch cap.
+/// Order: tripped cap, `control` (`DIRECTION.md`'s current word), gap-round rule, dispatch cap.
+/// Pure.
 pub fn decide_dispatch(
     payload: &HookPayload,
     state: &RunState,
@@ -86,8 +49,7 @@ pub fn decide_dispatch(
     }
     let prompt = payload.prompt.as_deref().unwrap_or("");
     if let Some(gl) = limits.gap_rounds {
-        // `per_phase` is a BTreeMap: with two phases over the cap the first key in
-        // sorted order is named, deterministically.
+        // BTreeMap: the first over-cap key in sorted order is named, deterministically.
         for (phase, &count) in &state.caps.gap_rounds.per_phase {
             if count > gl && mentions_phase(prompt, phase) {
                 return GateDecision::Deny(format!(
@@ -109,17 +71,13 @@ pub fn decide_dispatch(
     GateDecision::Allow
 }
 
-/// The cap that has been tripped for this run, shared between the gate (which
-/// reads it under the store mutex) and the monitor (which sets it first, then
-/// writes the trip and kills the scope).
+/// Shared with the monitor, which sets it first, then records the trip and kills the scope.
 pub type Tripped = Arc<Mutex<Option<String>>>;
 
-/// A fresh, untripped marker.
 pub fn new_tripped() -> Tripped {
     Arc::new(Mutex::new(None))
 }
 
-/// The cap that was tripped, if any.
 pub fn tripped_cap(tripped: &Tripped) -> Option<String> {
     tripped
         .lock()
@@ -127,8 +85,7 @@ pub fn tripped_cap(tripped: &Tripped) -> Option<String> {
         .clone()
 }
 
-/// Mark `cap` as tripped. Returns `false` (and changes nothing) when a cap had
-/// already tripped: a cap trips at most once per run.
+/// A cap trips at most once per run: `false` if one already had.
 pub fn trip(tripped: &Tripped, cap: &str) -> bool {
     let mut slot = tripped.lock().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
@@ -138,7 +95,6 @@ pub fn trip(tripped: &Tripped, cap: &str) -> bool {
     true
 }
 
-/// [`decide_dispatch`] as the store's [`Gate`].
 pub struct CapGate {
     limits: CapLimits,
     tripped: Tripped,
@@ -149,11 +105,8 @@ impl CapGate {
         CapGate { limits, tripped }
     }
 
-    /// The closure `RunStore::set_gate` takes.
-    ///
-    /// The `tripped` lock is taken inside the store's mutex (the gate runs from
-    /// `handle_hook`) and only ever briefly; the monitor never holds it while it
-    /// asks for the store, so the two cannot deadlock.
+    /// The `tripped` lock is taken briefly inside the store's mutex; the monitor never holds it
+    /// while asking for the store, so no deadlock.
     pub fn into_gate(self) -> Gate {
         let CapGate { limits, tripped } = self;
         Box::new(move |payload, state, control| {
@@ -206,8 +159,6 @@ mod tests {
         }
     }
 
-    // -- encoding
-
     #[test]
     fn the_phase_forms_the_spike_accepts_all_name_phase_1() {
         for prompt in [
@@ -259,7 +210,6 @@ mod tests {
 
     #[test]
     fn a_decimal_phase_is_not_its_integer_parent_and_the_reverse() {
-        // WR-04: the gap-round gate must deny the right phase's dispatch.
         let key = |prompt: &str, phase: &str| mentions_phase(prompt, phase);
         for prompt in [
             "verify phase 26.1 again",
@@ -336,8 +286,6 @@ mod tests {
         assert!(mentions_phase(&format!("{}phase 1", "é".repeat(100)), "1"));
     }
 
-    // -- empty
-
     #[test]
     fn an_empty_prompt_or_phase_never_matches() {
         assert!(!mentions_phase("", "1"));
@@ -371,8 +319,6 @@ mod tests {
             "a payload with no prompt names no phase"
         );
     }
-
-    // -- boundary
 
     #[test]
     fn the_dispatch_cap_allows_dispatch_l_and_denies_l_plus_1() {
@@ -466,8 +412,6 @@ mod tests {
         assert!(denied(&decision).starts_with("phase 1 has failed verification"));
     }
 
-    // -- tripped
-
     #[test]
     fn a_tripped_cap_denies_everything_first() {
         let decision = decide_dispatch(
@@ -495,8 +439,6 @@ mod tests {
             GateDecision::Deny("run stopped by launcher cap wall_clock_min".to_owned())
         );
     }
-
-    // -- control (D-18)
 
     #[test]
     fn control_pause_and_stop_deny_a_dispatch_with_the_exact_reason() {

@@ -1,33 +1,6 @@
-//! The code-review fix-run estimate (AGENT-07, D-C12): while parallel
-//! `gsd-code-fixer` agents work through a phase's `NN-REVIEW.md`, roughly how
-//! many of its findings are fixed out of the total.
-//!
-//! **An estimate, never a count of record.** The numerator is the number of
-//! distinct finding ids (`CR-`, `BL-`, `WR-`, `IN-` plus digits) named in `fix(NN): …`
-//! commit subjects — a fixer that fixes two findings in one commit naming only
-//! one, or names an id it did not fix, moves it. Every rendering therefore
-//! carries `~`, and the widest one keeps the word `fixed`
-//! ([`super::waves::AgentView::summary_forms`]).
-//!
-//! What it reads, and nothing else:
-//!
-//! * the phase's `NN-REVIEW.md` leading frontmatter, through the existing nested
-//!   reader [`disk_status::leading_frontmatter_nested_value`] (no second YAML
-//!   reader, D-C11), capped at [`REVIEW_READ_CAP`] bytes;
-//! * the finding headings of that review and of the phase's `NN-REVIEW-CARRIED.md`,
-//!   which holds the open findings of earlier review passes for the same fixers;
-//! * the entry NAMES of that phase's directory in the main worktree, the project's or a
-//!   workstream's;
-//! * commit subjects, through [`git_ops::worktree_log_subjects`] for a fixer's worktree
-//!   and [`git_ops::log_subjects`] for the main one — whose range is `HEAD` or
-//!   `<hex>..HEAD` and is refused otherwise (D-B02).
-//!
-//! It runs only while a running (Live or Idle) fixer exists — a run whose
-//! fixers have all finished or aged out is over (CR-01) — and it writes
-//! nothing (D-B01).
-//! Agent-authored text (a description, a commit subject) only ever selects a
-//! phase number or a finding id by regex; it never reaches argv or a path
-//! other than through `find_phase_dir` over main's own listing.
+//! Estimates how many review findings parallel `gsd-code-fixer` agents have fixed, from ids named
+//! in `fix(NN): …` subjects; approximate, so always drawn with `~`.
+//! Writes nothing; agent text only selects a phase or id by regex, never reaching argv or a path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -52,33 +25,22 @@ const FIXER_SUBJECTS: u32 = 200;
 /// At most this many of the main worktree's commit subjects are read.
 const MAIN_SUBJECTS: u32 = 300;
 
-/// At most this many bytes of a `*-REVIEW.md` are read (T-25-27). The leading
-/// frontmatter is at the top, so a truncated tail loses nothing that counts. A
-/// `*-REVIEW-CARRIED.md` has no total to go by, so a larger one is not read at all.
+/// The frontmatter is at the top, so truncation loses nothing; a `*-REVIEW-CARRIED.md` over this is
+/// not read at all.
 pub const REVIEW_READ_CAP: u64 = 256 * 1024;
 
-/// One project's fix-run estimate, as of one scan.
-///
-/// `fixed` and `total` are shown only when BOTH are `Some`; either is `None`
-/// when no phase was determined, when it is unclear which scope's phase it is,
-/// when the phase has no readable `findings.total`, or when git could not give the
-/// commits the fixes are counted in.
+/// `fixed` and `total` are shown only when both are `Some`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FixerEstimate {
-    /// Active (`Live`, `Idle` or `Finished`) unattributed fixer agents working
-    /// on `phase` (or on no known phase): the run's size. An estimate exists
-    /// only while at least one of them is running (`Live` or `Idle`);
-    /// `Finished` fixers count inside such a run but never start one (CR-01),
-    /// and a fixer of another phase is not in the run (WR-06).
+    /// Active (`Live`, `Idle`, `Finished`) unattributed fixers of this or no known phase;
+    /// `Finished` ones never start an estimate.
     pub fixers: u32,
     /// The phase whose REVIEW.md the fixers are working through.
     pub phase: Option<PhaseNum>,
-    /// Distinct finding ids named in that phase's `fix(NN…)` subjects that are
-    /// findings of its current REVIEW.md or carried over from an earlier pass, never
-    /// more than `total` (WR-04).
+    /// Distinct ids from that phase's fix subjects that the review or carried file lists, at most
+    /// `total`.
     pub fixed: Option<u32>,
-    /// `findings.total` from the phase's REVIEW.md frontmatter, plus the findings that
-    /// only its REVIEW-CARRIED.md lists.
+    /// `findings.total` plus the findings only REVIEW-CARRIED.md lists.
     pub total: Option<u32>,
 }
 
@@ -89,8 +51,7 @@ fn fix_subject_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^fix\((\d+(?:\.\d+)*)(?:-[^)]*)?\):").expect("static regex"))
 }
 
-/// A GSD review finding id: `CR-01`, `WR-8`, `IN-003`. A review may label its
-/// critical findings `BL` instead of `CR`.
+/// `CR-01`, `WR-8`, `IN-003`; a review may label critical findings `BL` instead of `CR`.
 fn finding_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b(?:CR|BL|WR|IN)-\d+\b").expect("static regex"))
@@ -103,8 +64,7 @@ fn finding_heading_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^###\s+(CR|BL|WR|IN)-(\d+)\b").expect("static regex"))
 }
 
-/// A finding id with its number's padding dropped, so `WR-1` and `WR-01` are
-/// one finding. `None` for anything [`finding_id_re`] would not match.
+/// Padding is dropped, so `WR-1` and `WR-01` are one finding.
 fn id_key(id: &str) -> Option<(String, u32)> {
     let (kind, number) = id.split_once('-')?;
     Some((kind.to_string(), number.parse().ok()?))
@@ -116,13 +76,7 @@ fn description_phase_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bphase (\d+(?:\.\d+)*)\b").expect("static regex"))
 }
 
-/// The distinct finding ids named in `subjects` that are `fix` commits of
-/// `phase`.
-///
-/// Only a subject opening `fix(NN…):` whose `NN` is the same phase
-/// (pad-insensitively: `05` and `5` are one) counts; ids are collected from the
-/// rest of the subject, verbatim. `feat(12): WR-03`, `fix(13): WR-02` and
-/// `fix(12): XX-01` add nothing for phase 12.
+/// Ids from subjects opening `fix(NN…):` for this phase only (`05` equals `5`).
 pub fn finding_ids(subjects: &[String], phase: &PhaseNum) -> BTreeSet<String> {
     let target = phase.to_string();
     let mut ids = BTreeSet::new();
@@ -143,12 +97,7 @@ pub fn finding_ids(subjects: &[String], phase: &PhaseNum) -> BTreeSet<String> {
     ids
 }
 
-/// The phase one fixer works on: `phase NN` in its description
-/// (case-insensitive), else the scope phase of the first `fix(NN…)` subject
-/// among its own commits, newest first. `None` when neither names one — the
-/// fixer then shows `N fixers` without a count until its first commit
-/// [inferred — replaces RESEARCH's "else the active phase", which the blocking
-/// scan cannot see].
+/// `phase NN` from the description, else the scope of the newest own `fix(NN…)` subject.
 pub fn fixer_phase(description: Option<&str>, own_subjects: &[String]) -> Option<PhaseNum> {
     description
         .and_then(|d| description_phase_re().captures(d))
@@ -162,7 +111,6 @@ pub fn fixer_phase(description: Option<&str>, own_subjects: &[String]) -> Option
         })
 }
 
-/// Whether `row` is an active, unattributed code fixer.
 fn is_active_fixer(row: &AgentRow) -> bool {
     row.plan.is_none()
         && matches!(
@@ -175,24 +123,15 @@ fn is_active_fixer(row: &AgentRow) -> bool {
             .is_some_and(|t| t.as_raw_for_logic_only() == FIXER_AGENT_TYPE)
 }
 
-/// Whether `name` is the code review of `phase`: exactly `<NN>-REVIEW.md`,
-/// where `<NN>` is that phase in any padding (`05-REVIEW.md` and
-/// `5-REVIEW.md` for phase 5).
-///
-/// WR-03: a bare `ends_with("-REVIEW.md")` also took `NN-EVAL-REVIEW.md` and
-/// `NN-UI-REVIEW.md`, and the eval review sorts first (`E` < `R`), so an
-/// eval-reviewed phase read its denominator from the wrong file.
+/// Exactly `<NN>-REVIEW.md`: a suffix match would take `NN-EVAL-REVIEW.md` or `NN-UI-REVIEW.md`.
 fn is_code_review_name(name: &str, phase: &PhaseNum) -> bool {
     is_phase_file(name, "-REVIEW.md", phase)
 }
 
-/// Whether `name` holds the findings that `phase` carries over from earlier review
-/// passes: exactly `<NN>-REVIEW-CARRIED.md`.
 fn is_carried_name(name: &str, phase: &PhaseNum) -> bool {
     is_phase_file(name, "-REVIEW-CARRIED.md", phase)
 }
 
-/// Whether `name` is `<NN><suffix>` for `phase`, in any padding of `<NN>`.
 fn is_phase_file(name: &str, suffix: &str, phase: &PhaseNum) -> bool {
     name.strip_suffix(suffix)
         .is_some_and(|stem| PhaseNum::parse(stem).is_some() && same_phase(stem, &phase.to_string()))
@@ -212,11 +151,8 @@ fn phase_files(phase_dir: &Path, wanted: impl Fn(&str) -> bool) -> Option<Vec<Pa
     Some(files)
 }
 
-/// Which REVIEW.md in the phase directory to read. Entry names only.
-///
-/// A `*-REVIEW-FIX.md` beside it no longer ends the estimate (WR-04): one left
-/// by an earlier run, or by `--auto` iteration 1, hid the count for every later
-/// iteration. Whether the run is over is the running-fixer gate's call alone.
+/// A `*-REVIEW-FIX.md` beside it does not end the estimate, as an earlier iteration may have left
+/// one; only the running-fixer gate decides.
 fn review_file(phase_dir: &Path, phase: &PhaseNum) -> Option<PathBuf> {
     phase_files(phase_dir, |name| is_code_review_name(name, phase))?
         .into_iter()
@@ -225,16 +161,14 @@ fn review_file(phase_dir: &Path, phase: &PhaseNum) -> Option<PathBuf> {
 
 /// What the run is working through: one REVIEW.md and the findings carried over to it.
 struct Review {
-    /// `findings.total` from the leading frontmatter, plus the carried findings that the
-    /// review does not list.
+    /// `findings.total` plus carried findings the review does not list.
     total: u32,
-    /// The ids of its `### CR-/BL-/WR-/IN-NN` finding headings, padding dropped.
+    /// Finding heading ids, padding dropped.
     findings: BTreeSet<(String, u32)>,
 }
 
 impl Review {
-    /// Add the findings of `content`, a REVIEW-CARRIED.md: gsd-core gives it to the same
-    /// fixers beside the review, so the run works through both (gsd-core #6699).
+    /// gsd-core gives the carried file to the same fixers (gsd-core #6699).
     fn carry(&mut self, content: &str) {
         for id in listed_findings(content) {
             if self.findings.insert(id) {
@@ -244,8 +178,7 @@ impl Review {
     }
 }
 
-/// The ids of the finding headings of `content` outside code fences: a finding's text may
-/// quote another report.
+/// Headings outside code fences only: a finding may quote another report.
 fn listed_findings(content: &str) -> BTreeSet<(String, u32)> {
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
@@ -258,9 +191,7 @@ fn listed_findings(content: &str) -> BTreeSet<(String, u32)> {
         .collect()
 }
 
-/// `findings.total` and the finding headings of `content`. A trailing
-/// ` # comment` and surrounding quotes are dropped from the total; anything
-/// that is not a `u32` is `None`.
+/// A trailing ` # comment` and quotes are dropped; a non-`u32` total is `None`.
 fn parse_review(content: &str) -> Option<Review> {
     let value = disk_status::leading_frontmatter_nested_value(content, "findings", "total")?;
     let value = value.split(" #").next().unwrap_or_default().trim();
@@ -271,7 +202,6 @@ fn parse_review(content: &str) -> Option<Review> {
     })
 }
 
-/// The REVIEW.md at `path`, read through a [`REVIEW_READ_CAP`]-byte cap.
 fn read_review(path: &Path) -> Option<Review> {
     let file = disk_status::open_regular_file(path).ok()?;
     let mut bytes = Vec::new();
@@ -279,11 +209,8 @@ fn read_review(path: &Path) -> Option<Review> {
     parse_review(&String::from_utf8_lossy(&bytes))
 }
 
-/// The review that the fixers of `phase` work through, with its carried findings.
-///
-/// `None` when there is no readable review, and also when a carried file is there but
-/// cannot be read whole: a total without its findings would be too small. gsd-core never
-/// writes that file as a link, so a link counts as unreadable.
+/// `None` also when a carried file exists but cannot be read whole (or is a link, which gsd-core
+/// never writes): the total would be too small.
 fn phase_review(phase_dir: &Path, phase: &PhaseNum) -> Option<Review> {
     let mut review = read_review(&review_file(phase_dir, phase)?)?;
     for path in phase_files(phase_dir, |name| is_carried_name(name, phase))? {
@@ -295,15 +222,8 @@ fn phase_review(phase_dir: &Path, phase: &PhaseNum) -> Option<Review> {
     Some(review)
 }
 
-/// How many of the collected `ids` count as fixed findings of `review`.
-///
-/// WR-04: the ids come from up to 300 of main's subjects with no lower bound, so they
-/// include the ones an earlier pass fixed. gsd-core numbers a later pass onward from the
-/// earlier ones, but a review of a version before that starts at `CR-01`/`WR-01` again,
-/// and its ids repeat. Only the findings that `review` lists count, padding-insensitively;
-/// and the answer never exceeds `total`, so `~52/48` cannot reach the Status cell. A
-/// review whose headings the cap cut off, or that has none, falls back to every collected
-/// id, still clamped [inferred].
+/// Only ids the review lists count, as ids of earlier passes repeat; never above `total`. With no
+/// readable headings all ids count, still clamped.
 fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
     let keys: BTreeSet<(String, u32)> = ids.iter().filter_map(|id| id_key(id)).collect();
     let counted = if review.findings.is_empty() {
@@ -314,13 +234,8 @@ fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
     u32::try_from(counted).unwrap_or(u32::MAX).min(review.total)
 }
 
-/// The directory of `phase` in the scope that `fixers` work in; `None` when no scope
-/// has the phase or when it is unclear which one is meant.
-///
-/// The number is looked up under each scope's identity, so a bracket project
-/// (`GSD.02-05-real-work`) resolves. The regexes above read only the number before a
-/// dash, so the phase of a milestone-prefixed project (`03-01`) does not, and a custom
-/// project's fixer names no numeric phase and never gets here.
+/// `None` when no scope has the phase or it is unclear which. Milestone-prefixed and custom phases
+/// are not resolved, as the regexes read only a number.
 fn phase_dir(
     planning: &Path,
     phase: &PhaseNum,
@@ -351,50 +266,11 @@ fn phase_dir(
     Some(dirs.swap_remove(index))
 }
 
-/// The fix-run estimate for one project's scanned rows, or `None` when no
-/// running (`Live` or `Idle`) unattributed `gsd-code-fixer` row exists — in
-/// which case no git call and no file read is made at all.
-///
-/// 1. The active fixers are rows whose raw agent type is `gsd-code-fixer`,
-///    whose `plan` is `None`, and whose liveness is `Live`, `Idle` or
-///    `Finished`. Unless at least one of them is running
-///    ([`AgentLiveness::is_running`]), there is no estimate: a finished fixer
-///    counts inside a running run — its size and its unmerged commits — but
-///    never switches the estimate on by itself (CR-01, the rule
-///    [`super::waves::AgentView::is_active`] follows).
-/// 2. Each one's own subjects are `base_sha..HEAD` (at most 200), read only
-///    when `base_sha` is known and the worktree is not prunable. A prunable one has none,
-///    and without a base they are unknown.
-/// 3. The phase is the one most RUNNING fixers yield ([`fixer_phase`]); only
-///    when no running fixer names a phase do all of them vote. Ties go to the
-///    higher phase. The run is then the fixers of that phase or of none: a
-///    finished fixer of another phase — an aborted run's orphan — adds neither
-///    to `fixers` nor to `fixed` (WR-06, the tiering `waves::derive` gives the
-///    active phase). With no phase, only the fixer count is returned.
-/// 4. The phase directory is that of the scope the run works in ([`phase_dir`]): the
-///    project or the workstream in `workstreams` that alone has the phase, else the
-///    one workstream among them that a description or branch of the run names. When
-///    neither says which, only the fixers and the phase are returned: the review of
-///    the wrong scope would give a wrong count.
-/// 5. `total` is `findings.total` from that directory's `NN-REVIEW.md` —
-///    the code review itself, never `NN-EVAL-REVIEW.md` or `NN-UI-REVIEW.md`
-///    ([`is_code_review_name`], WR-03). A `*-REVIEW-FIX.md` beside it does not
-///    matter: the gate in step 1 already says whether the run is over (WR-04). The
-///    findings that only `NN-REVIEW-CARRIED.md` lists are added ([`phase_review`]).
-/// 6. `fixed` is the size of the union of [`finding_ids`] over every fixer's
-///    subjects plus the main worktree's last 300 — an id fixed twice, on two
-///    worktrees or on a worktree and main, counts once — kept to the findings
-///    that those files list and clamped to `total` ([`fixed_count`], WR-04).
-/// 7. `fixed` and `total` are `Some` only when the total parsed, and `fixed` only when
-///    git gave the subjects of every counted fixer and of the main worktree.
-///
-/// `scopes` holds the identity of the project and of each workstream, as the scan
-/// loaded it.
-///
-/// **Assumption A7 (flagged for audit, not changed).** The denominator is
-/// `findings.total` verbatim (D-C12), plus the carried findings. It includes the `info` findings fixers
-/// often leave alone, so the estimate can read low — ttbook's run fixed 30 of
-/// 48 — where `critical + warning` might read truer.
+/// `None`, with no git or file read, unless a running unattributed fixer exists. The phase is the
+/// running fixers' majority (ties to the higher); `fixed` unites the ids of every fixer and of
+/// main's last 300 subjects.
+/// `fixed`/`total` are absent when the scope is ambiguous or git or the total cannot be read.
+/// `total` includes `info` findings that fixers often skip, so the estimate can read low.
 pub fn estimate(
     project_root: &Path,
     main_worktree: Option<&Path>,
@@ -404,8 +280,7 @@ pub fn estimate(
     scopes: &ScopeIdentities,
 ) -> Option<FixerEstimate> {
     let fixers: Vec<&AgentRow> = rows.iter().filter(|r| is_active_fixer(r)).collect();
-    // CR-01: a finished fixer counts inside a running run, but never switches
-    // the estimate on — an orphaned fix run is over.
+    // A finished fixer never switches the estimate on: an orphaned run is over.
     if !fixers.iter().any(|r| r.liveness.is_running()) {
         return None;
     }
@@ -432,10 +307,8 @@ pub fn estimate(
         })
         .collect();
 
-    // WR-06: the vote is tiered the way `waves::derive` tiers the active-phase
-    // vote (WR-01) — running fixers vote first, and every fixer only when no
-    // running one names a phase. Finished orphans of an aborted run on another
-    // phase can no longer outvote the fixer that is actually working.
+    // Running fixers vote first, so finished orphans on another phase cannot outvote the working
+    // one.
     let vote_over = |counts: fn(AgentLiveness) -> bool| -> Option<PhaseNum> {
         let mut votes: BTreeMap<&PhaseNum, u32> = BTreeMap::new();
         for (row, phase) in fixers.iter().zip(&phases) {
@@ -443,8 +316,7 @@ pub fn estimate(
                 *votes.entry(phase).or_default() += 1;
             }
         }
-        // BTreeMap iterates ascending and `max_by_key` keeps the LAST maximum,
-        // so a tie goes to the higher phase.
+        // `max_by_key` keeps the last maximum of an ascending map: ties go to the higher phase.
         votes
             .into_iter()
             .max_by_key(|(_, count)| *count)
@@ -452,8 +324,7 @@ pub fn estimate(
     };
     let phase = vote_over(AgentLiveness::is_running).or_else(|| vote_over(|_| true));
 
-    // WR-06: only the fixers of the chosen phase — or of no known phase — are
-    // this run: its size, and the commits whose ids it counts.
+    // Only the fixers of the chosen or an unknown phase are this run.
     let (fixers, own_subjects): (Vec<&AgentRow>, Vec<Option<Vec<String>>>) = fixers
         .into_iter()
         .zip(own_subjects)
@@ -492,9 +363,8 @@ pub fn estimate(
     Some(estimate)
 }
 
-// Pure tests only: every input is a string literal — no git, no file, no
-// process. This directory is not on the spawn allowlist, and that holds for
-// test code too. The git-backed proofs live in `tests/agents_fixers.rs`.
+// Pure tests only: this directory is not on the spawn allowlist; git-backed proofs are in
+// `tests/agents_fixers.rs`.
 #[cfg(test)]
 mod tests {
     use super::*;

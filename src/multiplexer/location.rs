@@ -1,16 +1,5 @@
-//! Where a session lives: the read-only twin of focus (quick 261111-h9f).
-//!
-//! The Sessions tab shows each session's multiplexer location
-//! (`tmux 0:1.2`, `herdr w2:p1 (via tmux 0:0.0)`). This module resolves it with
-//! the SAME routing focus uses (`ProcFs::session_context` + [`plan_focus`]) and
-//! the same per-backend joins ([`MultiplexerBackend::locate_session`] is the join
-//! `focus` runs, minus the act), and it never selects or focuses anything. There
-//! is no second detector: a backend that focus would not ask is not asked here.
-//!
-//! Resolution is **blocking** (it runs the tmux and herdr CLIs) and therefore
-//! runs only off the render path: `app.rs` calls [`locate_sessions`] on a
-//! background thread and stores the result in a PID-keyed
-//! [`SessionLocationCache`]. The Sessions tab only reads that cache.
+//! The read-only twin of focus for the Sessions tab's location column: same routing and joins,
+//! never selecting anything. Blocking (tmux and herdr CLIs), so never on the render path.
 
 use super::{
     plan_focus, reveal_targets, Detected, EnvSnapshot, MatchedBy, MultiplexerBackend, MuxError,
@@ -21,16 +10,8 @@ use crate::text::Untrusted;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// What the multiplexers and `/proc` answered so far in ONE run.
-///
-/// Every session of one server asks for the same listing and the same process scan,
-/// and [`locate_sessions`] runs every few seconds, so one run asks once and reads the
-/// answers from here. An error is an answer too: a server that does not reply is waited
-/// for once, not once per session.
-///
-/// A memo never outlives the run it was made for. A user's focus takes a fresh one, so
-/// it cannot act on an old listing. Only reads go through it, never a call that selects,
-/// switches or opens something.
+/// One run's answers, errors included, so many sessions on one server cost one listing. Never
+/// outlives the run (focus takes a fresh one), and only reads go through it.
 #[derive(Default)]
 pub struct ReadMemo {
     reads: RefCell<HashMap<ReadKey, Result<String, MuxError>>>,
@@ -77,17 +58,13 @@ impl ReadMemo {
     }
 }
 
-/// One pane a session was found in. The target is tool output (a tmux session
-/// name is whatever its owner typed), so it is [`Untrusted`] and only ever drawn
-/// through [`Untrusted::shown`] (T-261111-h9f-01).
+/// The target is tool output (a tmux session name is user-typed), so it is [`Untrusted`] and only
+/// drawn through [`Untrusted::shown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneLocation {
-    /// The backend that found it (`"tmux"`, `"herdr"`).
     pub backend: &'static str,
-    /// The backend's own address for the pane: tmux's `session:window.pane`,
-    /// herdr's pane id.
+    /// tmux's `session:window.pane`, herdr's pane id.
     pub target: Untrusted,
-    /// How the backend joined the session to the pane.
     pub by: MatchedBy,
 }
 
@@ -103,15 +80,13 @@ impl PaneLocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLocation {
     pub pane: PaneLocation,
-    /// The pane of another multiplexer that shows `pane`'s client (the reveal
-    /// step's lookup, without the select).
+    /// The reveal step's lookup, without the select.
     pub via: Option<PaneLocation>,
 }
 
 impl SessionLocation {
-    /// The text of the Sessions row's location cell: `tmux 0:1.2`,
-    /// `herdr w2:p1 (via tmux 0:0.0)`. A herdr pane matched by working directory
-    /// only is a guess (focus says so in a note) and gets a trailing `?`.
+    /// `tmux 0:1.2`, `herdr w2:p1 (via tmux 0:0.0)`; a directory-only herdr match is a guess and
+    /// gets a trailing `?`.
     pub fn label(&self) -> String {
         let mut label = self.pane.shown();
         if self.pane.by == MatchedBy::Cwd {
@@ -136,19 +111,16 @@ pub struct LocatedEntry {
 /// One resolution run's output, keyed by session PID.
 pub type ResolvedLocations = HashMap<u32, LocatedEntry>;
 
-/// What the cache knows about one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationLookup<'a> {
     /// No resolution for this PID and start time has landed yet.
     Pending,
     /// Resolved, and no multiplexer finds the session.
     Absent,
-    /// Resolved.
     At(&'a SessionLocation),
 }
 
-/// The PID-keyed cache the Sessions tab reads. Written only by the
-/// `SessionLocationsResolved` handler; never resolved at render time.
+/// Written only by the `SessionLocationsResolved` handler; never resolved at render time.
 #[derive(Debug, Clone, Default)]
 pub struct SessionLocationCache {
     pub entries: ResolvedLocations,
@@ -158,9 +130,8 @@ pub struct SessionLocationCache {
 }
 
 impl SessionLocationCache {
-    /// The cached answer for `session`. An entry whose start time differs from
-    /// the session's belongs to an earlier process that had the same PID, so it
-    /// reads as [`LocationLookup::Pending`], never as a stale location.
+    /// A differing start time means an earlier process with the same PID: it reads as
+    /// [`LocationLookup::Pending`], never as a stale location.
     pub fn lookup(&self, session: &ClaudeSession) -> LocationLookup<'_> {
         match self.entries.get(&session.pid) {
             Some(entry) if entry.start_time == session.start_time => match &entry.location {
@@ -172,9 +143,8 @@ impl SessionLocationCache {
     }
 }
 
-/// Where `session` lives, asked of `backends` in order (the first answer wins),
-/// like `focus_with_procs` minus the act. A detection that is `inside` but not
-/// `reachable` is skipped with its reason. Failures go to the `debug` log only.
+/// The first answer wins; an `inside` but unreachable detection is skipped. Failures go to the
+/// `debug` log only.
 pub(crate) fn locate_with_procs(
     backends: &[Detected],
     env: &EnvSnapshot,
@@ -201,10 +171,7 @@ pub(crate) fn locate_with_procs(
     None
 }
 
-/// The pane of ANOTHER multiplexer that shows the `winner`'s client: the reveal
-/// step's lookup, without the select. The same `reveal_targets` head, then the
-/// first other backend (plan order) whose `locate_tty` answers. No client
-/// terminal, no other backend, or no pane showing it: no `via`.
+/// The same `reveal_targets` head, then the first other backend whose `locate_tty` answers.
 fn locate_via(
     winner: &Detected,
     backends: &[Detected],
@@ -235,9 +202,7 @@ fn locate_via(
         })
 }
 
-/// [`locate_sessions`] with its inputs explicit: the `/proc` to read, the
-/// registry, the TUI's own environment and pid. Per session it builds the same
-/// plan `focus_message_in` builds. All sessions share one [`ReadMemo`].
+/// All sessions share one [`ReadMemo`].
 pub(crate) fn locate_sessions_in(
     procfs: &ProcFs,
     registry: &[&'static dyn MultiplexerBackend],
@@ -264,9 +229,7 @@ pub(crate) fn locate_sessions_in(
         .collect()
 }
 
-/// Resolve the location of every session over the real environment. **The
-/// real-environment entry: blocking, called only from `app.rs` on a
-/// background thread** (`tests/focus_entry_guard.rs` pins that).
+/// Blocking: call only from `app.rs` on a background thread (`tests/focus_entry_guard.rs`).
 pub fn locate_sessions(sessions: &[ClaudeSession]) -> ResolvedLocations {
     if sessions.is_empty() {
         return ResolvedLocations::new();
@@ -541,8 +504,6 @@ mod tests {
         assert_eq!(ask("herdr", Some("/a"), &["list-panes"]), "4");
         assert_eq!(ask("tmux", Some("/a"), &["list-panes", "-a"]), "5");
     }
-
-    // ---- one run asks once ------------------------------------------------
 
     #[cfg(unix)]
     mod one_run {

@@ -1,19 +1,8 @@
-//! The global-settings screen, reached from the project overview with `G`
-//! (todo 2026-09-23, global settings editor).
-//!
-//! Two kinds of "global" exist and they are kept visibly apart:
-//!
-//! * **Manager preferences** (`config.json`): the live keys are shown with the
-//!   values in effect and are edited in the file only. Hooks and
-//!   `gsd_integration` are named without a value, because a hook command can hold
-//!   a secret. Keys of older configs that select nothing still load and are
-//!   written back, but are left out here: a row for them would promise an effect.
-//! * **GSD global template** (`$GSD_HOME/.gsd/defaults.json`; `GSD_HOME`
-//!   defaults to the home directory): reached with `g` from
-//!   here; it seeds NEW projects, and since gsd-core v1.23.0 it also fills the
-//!   model and gate keys an existing project leaves unset.
-//!
-//! The screen holds no unsaved state and writes nothing itself.
+//! The global settings screen (`G`); writes nothing. Hooks and `gsd_integration` are named without
+//! a value, since a hook command can hold a secret. Keys that select nothing get no row: it would
+//! promise an effect.
+//! `g` opens GSD's global template (`$GSD_HOME/.gsd/defaults.json`, default the home directory): it
+//! seeds new projects and, from gsd-core v1.23.0, fills model and gate keys a project leaves unset.
 
 use super::{AppContext, Screen, ScreenAction};
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -151,7 +140,6 @@ mod tests {
     use super::super::tests::drawn;
     use super::*;
 
-    /// Render the screen into a 100x16 buffer and return its text.
     fn rendered() -> String {
         let ctx = super::super::tests::ctx_with_aliases(&["a"]);
         let backend = ratatui::backend::TestBackend::new(100, 16);
@@ -209,8 +197,7 @@ mod tests {
 
     #[test]
     fn no_key_edits_or_writes_a_preference() {
-        // The steppers are gone. Every key the old screen used to act on is now
-        // inert: no state changes, nothing is written, no "saved" status appears.
+        // Every key is inert: no state change, nothing written, no "saved" status.
         let dir = tempfile::TempDir::new().unwrap();
         let mut ctx = super::super::tests::ctx_with_aliases(&["a"]);
         ctx.config_path = dir.path().join("config.json");
@@ -251,8 +238,7 @@ mod tests {
         assert!(text.contains("leave unset"));
         assert!(text.contains("GSD GLOBAL TEMPLATE"));
         assert!(text.contains("$GSD_HOME/.gsd/defaults.json"));
-        // The second name is assembled so this file's own text does not name the
-        // retired knob (the plan's acceptance grep counts it at zero).
+        // Assembled so this file's own text does not hold the name.
         let retired_cap = ["driver_max", "_concurrent"].concat();
         for dead in ["default_runtime", retired_cap.as_str(), "j/k select"] {
             assert!(
@@ -309,8 +295,7 @@ mod tests {
 
     #[test]
     fn old_preference_keys_still_load_from_a_config_file() {
-        // Only the editing surface went. A config.json written by an older build
-        // keeps parsing, and the keys survive a load/save round trip.
+        // Keys without an editing surface still parse and survive a load/save round trip.
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.json");
         let cap_key = ["driver_max", "_concurrent"].concat();

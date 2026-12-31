@@ -1,13 +1,5 @@
-//! Whether the systemd scope of a run is gone.
-//!
-//! A scope holds every process an agent started, also one that left its process group. As long
-//! as it is up, or nobody can say that it is not, those processes may still write in the
-//! checkout or clone the run worked in. So the program reads git data there only after
-//! [`end`] or [`gone`] said that it is over. A run without a sandbox has no scope: nothing can
-//! be asked about it, and it passes.
-//!
-//! `driver stop` reads the same words for another question, whether there is something to end
-//! ([`super::stop`]).
+//! A scope holds every process an agent started: until [`end`] or [`gone`] says it is over, the
+//! program reads no git data where the run worked. An unsandboxed run has no scope and passes.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -19,20 +11,15 @@ use crate::oneoff::cancel::grace_with_default;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use crate::text::render_for_terminal;
 
-/// How long `systemctl --user is-active` may take.
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 
-/// How long the scope of a run that ended may take to go.
 const SCOPE_STOP_BUDGET: Duration = Duration::from_secs(30);
 
-/// Seconds a scope may take to go: the environment variable that shortens it (tests only;
-/// 1..=600). A shorter one only refuses earlier.
+/// Shortens the wait for a scope (tests only; 1..=600 seconds); a shorter one only refuses earlier.
 pub const SCOPE_STOP_ENV: &str = "GSDMM_SCOPE_STOP_SECS";
 
-/// The pause between two questions.
 const POLL: Duration = Duration::from_millis(100);
 
-/// What systemd says about a scope unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScopeState {
     /// There is no unit to ask about (an unsandboxed run, or one that died before it).
@@ -113,9 +100,8 @@ fn refuse(unit: &str, state: ScopeState) -> Result<(), String> {
 /// Whether `unit` is a scope the driver launcher could have created: the name goes to
 /// `systemctl` as an argument, so nothing option-shaped may reach it.
 pub(crate) fn plausible_scope(unit: &str) -> bool {
-    // A string rather than char arms: `crate::text` owns the one executable
-    // spelling of the identity alphabet's punctuation clause, and this is a
-    // different (systemd unit name) alphabet.
+    // A string, not char arms: `crate::text` owns the one spelling of the identity alphabet's
+    // punctuation, and this is the systemd unit alphabet.
     const UNIT_PUNCTUATION: &str = "-_.";
     unit.starts_with("gsdmm-driver-")
         && unit.ends_with(".scope")
@@ -124,12 +110,8 @@ pub(crate) fn plausible_scope(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || UNIT_PUNCTUATION.contains(c))
 }
 
-/// The scopes the launches of the driver run in `run_dir` had. None when no driver was ever
-/// launched for it. A state that cannot be read is an error, and so is a unit that no launcher
-/// made.
-///
-/// A connection of either side names the scope of its launch. The list keeps only the last few
-/// of them; a launch ends the scope of the one before it.
+/// None when never launched; an unreadable state or a unit no launcher made is an error. The list
+/// keeps only the last few: each launch ends the previous scope.
 pub(crate) fn units_of_driver_run(run_dir: &Path) -> Result<Vec<String>, String> {
     let path = run_dir.join(STATE_FILE);
     let unreadable = |why: String| {

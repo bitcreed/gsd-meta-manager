@@ -1,23 +1,9 @@
-//! The runtime-agnostic core of the agent observer (D-A01a): which of a
-//! project's git worktrees belong to agents, and what git alone can say about
-//! each of them.
-//!
-//! **Read-only, and every git call goes through `git_ops`.** This file builds
-//! no git command of its own; it asks [`git_ops::worktree_list_porcelain`],
-//! [`git_ops::commits_ahead`], [`git_ops::dirty_count`] and
-//! [`git_ops::worktree_log_subjects`]. All of them carry `--no-optional-locks` plus
-//! `GIT_OPTIONAL_LOCKS=0` (D-B02), and the last three read only a worktree that belongs
-//! to the project's own repository (`git_ops::git_worktree_read`). A live agent owns these worktrees; a read
-//! that refreshed one of their indexes would be the observer perturbing the run
-//! it observes.
-//!
-//! Nothing here knows about Claude, Codex or any other runtime. Runtime facts
-//! arrive later, through [`crate::agents::adapters`].
-//!
-//! Every text value git reports about a worktree — its path aside — is
-//! attacker-controllable (a hostile clone names its own branches and lock
-//! reasons), so branch names and lock reasons leave this module wrapped in
-//! [`Untrusted`], and no branch name is ever placed into git's argv (D-C04).
+//! The runtime-agnostic core of the agent observer: which git worktrees belong to agents.
+//! Read-only: every git call goes through `git_ops` with no optional locks, as a live agent owns
+//! these worktrees and an index refresh would perturb it. Runtime facts come from
+//! [`crate::agents::adapters`].
+//! Branch names and lock reasons are attacker-controllable (hostile clone): they leave as
+//! [`Untrusted`] and no branch name reaches git's argv.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -27,32 +13,25 @@ use regex::Regex;
 use crate::state_reader::git_ops;
 use crate::text::{is_identity_char, Untrusted};
 
-/// One worktree block of `git worktree list --porcelain`, as git reported it.
-///
-/// Plain strings rather than [`Untrusted`]: this is the parser's output, and it
-/// is consumed only by [`scan_worktrees`] and tests, which wrap before anything
-/// leaves the module.
+/// One block of `git worktree list --porcelain`; plain strings, wrapped before anything leaves the
+/// module.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawWorktree {
     /// The worktree's path, verbatim (C-unquoted in the non-`-z` fallback).
     pub path: PathBuf,
-    /// The `HEAD` sha, when git reported one (a bare main has none).
+    /// `None` for a bare main.
     pub head: Option<String>,
     /// The checked-out branch with `refs/heads/` stripped; `None` when detached.
     pub branch: Option<String>,
-    /// Whether git reported `detached`.
     pub detached: bool,
     /// `None` = not locked; `Some(None)` = locked without a reason;
     /// `Some(Some(r))` = locked with reason `r`.
     pub locked: Option<Option<String>>,
-    /// Whether git reported `prunable` (typically: the directory is gone).
     pub prunable: bool,
-    /// Whether git reported `bare` (main worktree of a bare repository only).
     pub bare: bool,
 }
 
-/// A plan id and spawn time read from a Codex-style agent branch name,
-/// `worktree-agent-p{plan}-{unix_ts}` (D-A06).
+/// From a Codex-style branch, `worktree-agent-p{plan}-{unix_ts}`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BranchPlan {
     /// The plan id, e.g. `13-13` or `07.1-02`.
@@ -61,41 +40,35 @@ pub struct BranchPlan {
     pub spawned_unix: u64,
 }
 
-/// One NON-main worktree, as the core found it. Read-only to adapters.
+/// One non-main worktree. Read-only to adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoreWorktree {
-    /// The worktree's path, as git reported it.
     pub path: PathBuf,
-    /// The branch short name, wrapped because a hostile clone chooses it.
+    /// Wrapped because a hostile clone chooses it.
     pub branch: Option<Untrusted>,
     /// `None` = not locked; `Some(None)` = locked without a reason;
     /// `Some(Some(r))` = locked with reason `r`.
     pub locked: Option<Option<Untrusted>>,
-    /// Whether git reported the worktree `prunable`. Such a worktree keeps its
-    /// row and is never pruned from here (D-C16, D-B02).
+    /// A prunable worktree keeps its row and is never pruned from here.
     pub prunable: bool,
-    /// The D-C03 predicate: under `<project>/.claude/worktrees/`, or on a
-    /// branch in GSD's agent families. See [`is_agent_worktree`].
+    /// Under `<project>/.claude/worktrees/`, or on a branch of GSD's agent families; see
+    /// [`is_agent_worktree`].
     pub agent_pattern: bool,
-    /// The agent id from the path (`agent-<id>`) or branch, kept only when it
-    /// passes [`valid_agent_id`].
+    /// From the path (`agent-<id>`) or branch, kept only if [`valid_agent_id`].
     pub agent_id: Option<String>,
-    /// The plan id and spawn time from a Codex-style branch name (D-A06).
+    /// From a Codex-style branch name.
     pub branch_plan: Option<BranchPlan>,
-    /// The names of GSD's `gsd-plan-head-before-<name>` ledger files in the
-    /// worktree's admin dir, sorted. Confirmation only and usually empty; the
-    /// attribution decides which of them is a plan.
+    /// Names of GSD's `gsd-plan-head-before-<name>` files in the worktree's admin dir, sorted;
+    /// confirmation only, usually empty.
     pub ledger_plans: Vec<String>,
 }
 
-/// Everything [`scan_worktrees`] learned about one project.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoreScan {
     /// The main worktree's path, from the first porcelain block.
     pub main_worktree: Option<PathBuf>,
     /// The main worktree's HEAD, kept only when it is a full lowercase hex sha.
     pub base_sha: Option<String>,
-    /// Every non-main worktree, agent or not, in git's order.
     pub worktrees: Vec<CoreWorktree>,
     /// The project's folder inside its checkout: empty when it is the checkout, `app`
     /// for a project in that subdirectory of the repository. Always relative.
@@ -123,10 +96,7 @@ fn path_in_checkout<'a>(project: &Path, checkouts: impl Iterator<Item = &'a Path
         .unwrap_or_default()
 }
 
-/// Apply one porcelain record to the block being built.
-///
-/// Unknown keys are ignored, so a newer git's additional attributes do not
-/// break the parse.
+/// Unknown keys are ignored, so a newer git does not break the parse.
 fn apply_record(current: &mut RawWorktree, record: &str) {
     let (key, value) = match record.split_once(' ') {
         Some((key, value)) => (key, Some(value)),
@@ -145,10 +115,8 @@ fn apply_record(current: &mut RawWorktree, record: &str) {
     }
 }
 
-/// Parse a sequence of porcelain records into worktree blocks.
-///
-/// A `worktree <path>` record opens a block and an empty record closes it. The
-/// first block is the main worktree. `unquote` is applied to the path only.
+/// A `worktree <path>` record opens a block, an empty one closes it; the first is the main
+/// worktree.
 fn parse_records<'a>(
     records: impl Iterator<Item = &'a str>,
     unquote: fn(&str) -> String,
@@ -182,21 +150,13 @@ fn parse_records<'a>(
     out
 }
 
-/// Parse `git worktree list --porcelain -z` output. The first block is the
-/// main worktree. Paths with spaces or other unusual bytes arrive verbatim
-/// under `-z`. Empty input yields an empty vec.
+/// `--porcelain -z` output: the first block is the main worktree, paths arrive verbatim.
 pub fn parse_porcelain_z(raw: &str) -> Vec<RawWorktree> {
     parse_records(raw.split('\0'), str::to_string)
 }
 
-/// Parse the newline-separated `git worktree list --porcelain` output older git
-/// produces (no `-z` before 2.36). A blank line ends a block.
-///
-/// Without `-z`, git C-quotes an unusual path: surrounding `"`, with `\\`,
-/// `\"`, `\t`, `\n` and three-digit octal byte escapes (how git spells
-/// non-ASCII bytes under the default `core.quotePath`). Those are undone; a
-/// path with any other escape, or whose bytes are not UTF-8 once unescaped, is
-/// kept as the raw string — best effort, never a failed scan.
+/// For git before 2.36 (no `-z`): git C-quotes unusual paths. Those are undone; a path that cannot
+/// be unescaped stays raw, never a failed scan.
 pub fn parse_porcelain_lines(raw: &str) -> Vec<RawWorktree> {
     parse_records(raw.lines(), unquote_c_style)
 }
@@ -245,13 +205,13 @@ fn try_unquote_c_style(quoted: &str) -> Option<String> {
 }
 
 /// GSD's own agent-branch regex, `WORKTREE_AGENT_BRANCH_RE` in
-/// `gsd-core/bin/lib/worktree-safety.cjs` (RESEARCH Pattern 1).
+/// `gsd-core/bin/lib/worktree-safety.cjs`.
 fn agent_branch_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^((worktree-)?agent-|worktree-wf_)[A-Za-z0-9._/-]+$").unwrap())
 }
 
-/// A Codex-style branch: `(worktree-)agent-p{plan}-{unix_ts}` (D-A06).
+/// A Codex-style branch: `(worktree-)agent-p{plan}-{unix_ts}`.
 fn plan_branch_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -262,14 +222,8 @@ fn plan_branch_re() -> &'static Regex {
     })
 }
 
-/// A plan id: `13`, `13-02`, `07.1`, `07.1-02`, `12A-01`, `23A.1.2-03`.
-///
-/// The phase part is gsd-core 1.15.0's phase token `\d+[A-Z]?(?:\.\d+)*`
-/// (`src/phase-id.cts:65`, #2128 / #4830): digits, one optional **uppercase**
-/// letter (the canonical spelling GSD writes — `init.cts` `normalizePhaseNumber`
-/// uppercases it), then any number of `.N` segments. Anchored, so the id can
-/// never contain `/`, and `..` is impossible because every dot must be
-/// followed by digits.
+/// The phase part is gsd-core 1.15.0's token `\d+[A-Z]?(?:\.\d+)*` (gsd-core #2128 / #4830).
+/// Anchored, so the id never holds `/` or `..`.
 fn plan_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-9]+[A-Z]?(\.[0-9]+)*(-[0-9]+)?$").unwrap())
@@ -280,37 +234,23 @@ pub(crate) fn valid_plan_id(id: &str) -> bool {
     plan_id_re().is_match(id)
 }
 
-/// Whether `raw` is the directory `.claude/worktrees/<something>` under `root`.
 fn under_claude_worktrees(root: &Path, raw: &RawWorktree) -> bool {
     path_under_claude_worktrees(root, &raw.path)
 }
 
-/// Whether `path` is `.claude/worktrees/<something>` (or deeper) under `root`.
-///
-/// The one spelling of the D-C03 path half, shared with the registry's
-/// auto-discovery skip and stale-entry prune (quick 260925-x0v).
+/// Shared with the registry's auto-discovery skip and stale-entry prune.
 pub(crate) fn path_under_claude_worktrees(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root.join(".claude").join("worktrees"))
         .is_ok_and(|rest| rest.components().next().is_some())
 }
 
-/// Whether `path` contains the three consecutive components `.claude`,
-/// `worktrees`, `agent-*` — the shape a GSD/Claude executor worktree has,
-/// regardless of which project it sits under.
+/// Three consecutive components `.claude`, `worktrees`, `agent-*`, under whatever project.
 pub(crate) fn has_claude_agent_worktree_segment(path: &Path) -> bool {
     claude_agent_worktree_prefix(path).is_some()
 }
 
-/// The path built from the components BEFORE the first (outermost) window of
-/// three consecutive components `.claude`, `worktrees`, `agent-*`, or `None`
-/// when `path` has no such window. The result may be empty for a relative
-/// input.
-///
-/// The prefix-derivation half of the auto-discovery path heuristic (quick
-/// 260926-0u3, UD-3): a session cwd shaped like an agent worktree that git no
-/// longer (or never) recognises resolves to the project it sits under. The
-/// OUTERMOST window wins [inferred]: a worktree created from inside a worktree
-/// still belongs to the outer repository.
+/// The path before the outermost `.claude/worktrees/agent-*` window (it may be empty when
+/// relative): a session cwd there belongs to that project even when git does not know the worktree.
 pub(crate) fn claude_agent_worktree_prefix(path: &Path) -> Option<PathBuf> {
     let comps: Vec<_> = path.components().collect();
     let start = comps.windows(3).position(|w| {
@@ -324,11 +264,8 @@ pub(crate) fn claude_agent_worktree_prefix(path: &Path) -> Option<PathBuf> {
     Some(comps[..start].iter().collect())
 }
 
-/// The D-C03 agent-worktree predicate, widened to GSD's branch families.
-///
-/// True when the worktree's path is under `<project_root>/.claude/worktrees/`,
-/// or its branch matches `^((worktree-)?agent-|worktree-wf_)[A-Za-z0-9._/-]+$`.
-/// A path that merely contains `.claude` elsewhere does not qualify.
+/// Path under `<project_root>/.claude/worktrees/`, or branch matching
+/// `^((worktree-)?agent-|worktree-wf_)[A-Za-z0-9._/-]+$`; `.claude` elsewhere does not qualify.
 pub fn is_agent_worktree(project_root: &Path, raw: &RawWorktree) -> bool {
     under_claude_worktrees(project_root, raw)
         || raw
@@ -337,11 +274,8 @@ pub fn is_agent_worktree(project_root: &Path, raw: &RawWorktree) -> bool {
             .is_some_and(|branch| agent_branch_re().is_match(branch))
 }
 
-/// The plan id and spawn time a Codex-style agent branch carries (D-A06).
-///
-/// Runtime-agnostic: the branch shape is what counts, not who created it.
-/// Claude's `agent-a<16 hex>` ids never parse, because the plan must start
-/// with a digit and satisfy the plan-id rule.
+/// The branch shape counts, not who created it. Claude's `agent-a<16 hex>` ids never parse, as a
+/// plan starts with a digit.
 pub fn parse_agent_branch(branch: &str) -> Option<BranchPlan> {
     let caps = plan_branch_re().captures(branch)?;
     let plan = caps.name("plan")?.as_str();
@@ -355,8 +289,7 @@ pub fn parse_agent_branch(branch: &str) -> Option<BranchPlan> {
     })
 }
 
-/// Whether `id` may be used as an agent id — and therefore, later, as a path
-/// component: `^[A-Za-z0-9_-]{1,64}$`, so no separator, no dot, no traversal.
+/// May later be a path component: `^[A-Za-z0-9_-]{1,64}$`, no separator, dot or traversal.
 pub fn valid_agent_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -364,9 +297,8 @@ pub fn valid_agent_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// The agent id: from a path component `agent-<id>` directly under
-/// `.claude/worktrees/`, else from a branch `worktree-agent-<id>` or
-/// `agent-<id>`; kept only when [`valid_agent_id`].
+/// From `.claude/worktrees/agent-<id>`, else branch `(worktree-)agent-<id>`; kept only if
+/// [`valid_agent_id`].
 fn agent_id_of(roots: &[&Path], raw: &RawWorktree) -> Option<String> {
     let from_path = roots.iter().find_map(|root| {
         let rest = raw
@@ -388,25 +320,16 @@ fn agent_id_of(roots: &[&Path], raw: &RawWorktree) -> Option<String> {
         .or_else(|| from_branch().filter(|id| valid_agent_id(id)))
 }
 
-/// The prefix of GSD's per-plan commit ledger in a worktree's admin dir
-/// (`gsd-plan-head-before-<phase>-<plan>`, written by GSD's executor).
+/// GSD's executor writes `gsd-plan-head-before-<phase>-<plan>` into the worktree's admin dir.
 const LEDGER_PREFIX: &str = "gsd-plan-head-before-";
 
-/// The longest ledger name that is kept.
 const LEDGER_NAME_MAX: usize = 64;
 
-/// How much of a worktree's `.git` file is read. The file is one
-/// `gitdir: <path>` line; a larger one is not a worktree pointer.
+/// The file is one `gitdir: <path>` line; a larger one is not a worktree pointer.
 const DOT_GIT_FILE_CAP: u64 = 4096;
 
-/// The names GSD's commit ledgers carry, sorted.
-///
-/// Confirmation only, and usually absent (it was missing on 9 of 13 live
-/// agents measured), so absence is normal and yields an empty list. The
-/// worktree's `.git` must be a FILE reading `gitdir: <admin dir>`; git may write
-/// that path relative to the worktree, and it must be an existing directory. A name
-/// is kept when it has 1 to [`LEDGER_NAME_MAX`] identity characters. It never becomes
-/// a path, and the attribution decides whether it is a plan of the project.
+/// Usually absent, which is normal. `.git` must be a file naming an existing admin dir; names are
+/// never turned into paths.
 fn read_ledger_plans(worktree: &Path) -> Vec<String> {
     ledger_names(worktree).unwrap_or_default()
 }
@@ -444,22 +367,9 @@ fn ledger_names(worktree: &Path) -> Option<Vec<String>> {
     Some(ids)
 }
 
-/// Enumerate a project's worktrees, classify each against the agent predicate,
-/// and resolve the base the commit counts are measured from.
-///
-/// The base is the main worktree's HEAD from the first porcelain block of the
-/// same listing, kept only when it is a full lowercase hex sha (D-C04).
-///
-/// Any failure — not a repository, no git, unparseable output — yields an
-/// empty [`CoreScan`], never an error.
-///
-/// **Prefilter (D-C09 cost bound) [inferred].** When `<project_root>/.git` is
-/// a directory with no `worktrees/` inside it, the repository has no linked
-/// worktree and git is not run at all: the scan reports `project_root` as the
-/// main worktree, no base, and no worktrees. Most registered projects are in
-/// this state most of the time. A `.git` file (the project is itself a linked
-/// worktree or a submodule) or a missing `.git` goes through the listing as
-/// usual.
+/// The base is the main HEAD, only if a full lowercase hex sha. Any failure gives an empty
+/// [`CoreScan`].
+/// With `<project_root>/.git` a directory without `worktrees/`, git is not run at all.
 pub fn scan_worktrees(project_root: &Path) -> CoreScan {
     let dot_git = project_root.join(".git");
     if dot_git.is_dir() && !dot_git.join("worktrees").exists() {
@@ -521,12 +431,8 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
     }
 }
 
-/// Commits ahead of `base_sha` and the dirty-file count for one worktree.
-///
-/// Both `None` for a `prunable` worktree, whose directory git already says is
-/// gone — the helpers are not called for it (D-C16) — and for a worktree that is not
-/// `project_root`'s own, which git is never run in. A git failure for one worktree
-/// affects only that worktree's counts.
+/// Both `None` for a `prunable` worktree or one that is not `project_root`'s own, which git is
+/// never run in.
 pub(crate) fn worktree_counts(
     project_root: &Path,
     worktree: &CoreWorktree,
@@ -544,14 +450,8 @@ pub(crate) fn worktree_counts(
 /// How many of a worktree's own commit subjects the commit-scope tier reads.
 const COMMIT_SCOPE_SUBJECTS: u32 = 50;
 
-/// The subjects of the commits `worktree`'s HEAD carries beyond `base_sha`,
-/// newest first — the input to the commit-scope attribution tier
-/// (`waves::commit_scope_plan`).
-///
-/// `None` for a `prunable` worktree (its directory is gone), and whenever
-/// `git_ops::worktree_log_subjects` refuses the worktree (it is not `project_root`'s
-/// own) or the range (a base that is not a full hex sha never reaches argv), or git
-/// fails.
+/// Newest first, for the commit-scope attribution tier. `None` for a prunable or foreign worktree,
+/// a base that is not a full hex sha (never reaches argv), or a git failure.
 pub(crate) fn commit_subjects(
     project_root: &Path,
     worktree: &CoreWorktree,
@@ -568,8 +468,7 @@ pub(crate) fn commit_subjects(
     )
 }
 
-// Pure tests only: string fixtures, no git, no process of any kind. This
-// directory is not on the spawn allowlist, and that holds for test code too.
+// Pure tests only: this directory is not on the spawn allowlist.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,8 +650,7 @@ mod tests {
         );
     }
 
-    /// quick 260926-gtl: gsd-core 1.15.0's phase token `\d+[A-Z]?(?:\.\d+)*`
-    /// (#2128 / #4830) reaches Codex branches and ledger ids.
+    /// gsd-core's phase token (gsd-core #2128 / #4830) reaches Codex branches and ledger ids.
     #[test]
     fn letter_suffixed_plan_ids_parse_from_agent_branches() {
         let plan = |plan: &str| {

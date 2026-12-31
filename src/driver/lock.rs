@@ -1,64 +1,6 @@
-//! The single-execution lock: one driver per project, enforced by the kernel.
-//!
-//! This module is declared `#[cfg(unix)]` by its parent, so it carries no inner
-//! attribute of its own — the portable surface lives in
-//! [`crate::driver`](super) and only the implementation is gated (D-05).
-//!
-//! It is the **first and only file locking in this repository**. There is no
-//! `nix`, no `libc`, no `fs4`, no `fs2` and no other `flock` anywhere in `src/`;
-//! `NamedTempFile` + `persist` was the only on-disk concurrency primitive that
-//! existed before this file. So there is no local idiom to follow, and the seven
-//! facts below are each a way the naive version silently fails.
-//!
-//! 1. **It is `flock(2)`, never a PID file and never an in-memory flag (D-19).**
-//!    An advisory lock is process-death-safe: the kernel releases it when the
-//!    last descriptor referring to that open file description closes, *including*
-//!    when the holder is `SIGKILL`ed. A PID file survives its owner and then
-//!    either refuses forever or has to guess whether a recycled pid is the same
-//!    process. An in-memory flag in the TUI is worse still, because the TUI is
-//!    the process that is *expected* to exit while the run continues.
-//! 2. **The driver acquires it, in its own process, after exec (D-20.1).** Not
-//!    the TUI. The TUI can exit; the lock must not.
-//! 3. **The descriptor is held for the run's duration (D-20.2).** `flock` is per
-//!    *open file description*, so dropping the [`std::fs::File`] releases the
-//!    lock — which is why [`acquire_at`] returns a guard that owns the file rather
-//!    than a `()` that would release before it returned, and why [`RunLock`]
-//!    must be stored in the driver's run state and not in a local that falls out
-//!    of scope. Rust opens files `O_CLOEXEC`, so the descriptor is **not**
-//!    inherited by the spawned agent; if it were, the lock would outlive a
-//!    `SIGKILL`ed driver for as long as its grandchildren lived, and fact 1
-//!    would quietly stop being true. `O_CLOEXEC` closes the copy at the child's
-//!    exec, though, not before: between a fork and that exec (any thread's
-//!    spawn) the forked child holds a copy of every descriptor, the [`RunLock`]'s
-//!    included, so the lock outlives a drop until that child execs. Readers that
-//!    must see a release wait for it: `stop` polls, `recycle` treats anything but
-//!    `Free` as busy, acquirers retry (fact 7), and tests use `probe_after_release`.
-//! 4. **The loser opens read-only and never truncates (D-20.3).** An `O_TRUNC`
-//!    on the losing path destroys the very information it came to read. A
-//!    partial or empty read is reported as held by an *unknown* run and never as
-//!    *not held*, because the alternative converts a lost race into a second
-//!    concurrent run — see [`crate::error::LockError::HeldByUnknownRun`].
-//! 5. **The acquire is non-blocking (D-20.4).** A blocking acquire turns a
-//!    duplicate start into a hang, and a hang is the failure mode a user cannot
-//!    diagnose. There is exactly one operation used here and it is
-//!    [`FlockOperation::NonBlockingLockExclusive`] per *attempt* — see fact 7 for
-//!    why an acquirer may nonetheless make several bounded attempts.
-//! 6. **Readers probe with `LOCK_SH` (D-20, 27-RESEARCH E3).** A liveness probe
-//!    that took `LOCK_EX` would make two concurrent readers see each other as a
-//!    holder. [`probe_at`] opens read-only (never creating the file) and takes
-//!    [`FlockOperation::NonBlockingLockShared`], so any number of readers agree
-//!    the file is free while an exclusive holder still shows as held. That open is
-//!    the guarded one every lock-file open in this module shares (`O_NOFOLLOW |
-//!    O_NONBLOCK`, a single-link regular file checked on the handle), so a symlink,
-//!    hard link or FIFO planted at the name is `Unknown`, not a hang and not a
-//!    verdict from a file the run does not own.
-//! 7. **The acquirer retries for a bounded budget (D-20, 27-RESEARCH E6).** A
-//!    probe's shared hold is momentary but real: an acquirer that happens to land
-//!    inside it would be refused and report a false "already running" naming a
-//!    stale pgid. [`acquire_at_with_retry`] therefore re-attempts with a
-//!    doubling, capped backoff until a budget elapses. Each attempt is still
-//!    non-blocking and the loop is bounded, so it never hangs; a real holder is
-//!    still refused, just after the budget instead of instantly.
+//! The launcher's run lock: `flock(2)`, so the kernel releases it even on `SIGKILL`, unlike a PID
+//! file. A forked child holds a copy of the descriptor until its exec, so a release can lag.
+//! A loser never truncates, and an unreadable record means held by an unknown run, never free.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -71,70 +13,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LockError;
 
-/// The per-RUN lock file's name inside a run directory (D-20).
-///
-/// A run directory's `launcher.lock` guards one launcher. (Until Phase 31 a
-/// per-project `run.lock` under `.planning/meta-manager/runs/` guarded the legacy
-/// `drive`; that file is no longer written or read, and an old one is left on
-/// disk untouched.)
+/// Guards one launcher per run directory.
 pub const RUN_LOCK_FILE: &str = "launcher.lock";
 
-/// How long [`acquire_at_with_retry`] keeps trying before it reports the refusal.
-///
-/// `[inferred — audit]`: 500 ms. The worst measured probe-induced refusal window
-/// was 63 ms (27-RESEARCH E6), so 500 ms covers it by a wide margin while a real
-/// holder is still reported within half a second.
+/// The worst measured probe-induced refusal window was 63 ms; a real holder is still reported
+/// within half a second.
 pub const ACQUIRE_RETRY_BUDGET: Duration = Duration::from_millis(500);
 
-/// Where a run directory's launcher lock lives (D-20).
 pub fn run_lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join(RUN_LOCK_FILE)
 }
 
-/// Who holds the lock, as the holder itself recorded it.
-///
-/// **Advisory metadata only, and it must never be promoted to an authority.**
-/// The kernel's `flock` is the enforcement; this record exists so a loser can
-/// answer *which* run holds the lock, which is the entire content of this
-/// phase's success criterion #5. A forged or hand-edited record can change the
-/// refusal *message* and can never grant a second lock, so the worst outcome of
-/// tampering is a misleading string (T-17-08).
-///
-/// Serialised as pretty JSON, by the same argument
-/// the legacy journal writer made for `run.json`: it is a document read by a
-/// human at least as often as by the program.
+/// Advisory only: `flock` enforces, this says which run holds it. Tampering changes a message and
+/// never grants a second lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockHolder {
-    /// The holding run's id.
     pub run_id: String,
-    /// The holding driver's process group id. Equal to its pid, because
-    /// `setpgid(0, 0)` ran at run entry (D-04).
+    /// Equal to the driver's pid, because `setpgid(0, 0)` ran at run entry.
     pub pgid: u32,
     /// When the lock was acquired, RFC3339 to second precision.
     pub started_at: String,
 }
 
-/// An acquired lock, alive while this value is, and after a drop until any child
-/// forked in the meantime has exec'd (fact 3).
-///
-/// **This type exists because of D-20.2 and for no other reason.** `flock` is
-/// per open file description: the lock lasts until the last descriptor for that
-/// description closes. A function that locked and returned `()` would release
-/// the lock before it returned, and a guard bound to a local that falls out of
-/// scope is the same bug one line later. The guard must be stored in the
-/// launcher's run state (`launcher::run`).
-///
-/// There is deliberately **no `impl Drop`**. Closing the descriptor is what
-/// releases the lock and the kernel does that when the [`File`] is dropped; an
-/// explicit unlock would add a second release path with no third property to
-/// buy, and two release paths for one resource is how a release comes to happen
-/// twice or not at all. Please do not add one.
+/// Keep it in the launcher's run state: dropping it releases the lock. Deliberately no `impl Drop`:
+/// closing the file is the one release path.
 pub struct RunLock {
-    /// The held descriptor. **Its job is to stay open**: the lock is alive for
-    /// as long as this file is open (and any forked child's copy, fact 3), so
-    /// this field is the mechanism rather than bookkeeping. The only thing read from it is its identity
-    /// ([`RunLock::is_at`]). It is not renamed to `_file`, because an underscore
-    /// reads as "leftover" and would invite the next reader to delete it.
+    /// Its job is to stay open; only [`RunLock::is_at`] reads it. Not named `_file`, which would
+    /// invite deleting it.
     file: File,
     /// The record this run wrote into the lock file after winning.
     holder: LockHolder,
@@ -146,11 +51,8 @@ impl RunLock {
         &self.holder
     }
 
-    /// Whether the descriptor this lock holds is the file `path` names right now:
-    /// the same device and inode. `false` when the path is absent, is another
-    /// file (it was unlinked and recreated) or cannot be inspected. A holder that
-    /// unlinks its lock file asks this first, so it never removes somebody
-    /// else's (quick 261103-pd7, D-05).
+    /// Compares device and inode. A holder that unlinks its lock file asks first, so it never
+    /// removes somebody else's.
     pub fn is_at(&self, path: &Path) -> bool {
         let (Ok(held), Ok(named)) = (self.file.metadata(), std::fs::symlink_metadata(path)) else {
             return false;
@@ -159,37 +61,11 @@ impl RunLock {
     }
 }
 
-/// The largest holder record [`read_holder_at`] will read (27-REVIEW WR-04).
-///
-/// A record is a three-field JSON document of under 200 bytes, so anything larger
-/// is not one and reads as no holder.
+/// A record is under 200 bytes; anything larger reads as no holder.
 const HOLDER_READ_MAX_BYTES: u64 = 4096;
 
-/// Open a lock file: never follow a link, never block, and check the type on the
-/// open handle. The one open every function in this module uses.
-///
-/// `options` carries the caller's intent (read-only for a probe; create, read and
-/// write for an acquire); this adds `O_NOFOLLOW | O_NONBLOCK`.
-///
-/// * `O_NOFOLLOW` makes a symlink at the name (live or dangling) fail with ELOOP
-///   instead of being truncated, chmodded, created through or read through. Read
-///   through, a symlink to a lock held elsewhere would answer a liveness question
-///   from a file the run does not own.
-/// * `O_NONBLOCK` keeps a planted FIFO from parking the caller in `open`; it does
-///   nothing to a regular file, so the `flock` that follows is still the one
-///   non-blocking operation.
-/// * The type check runs on the **open handle**, before anything can touch the
-///   file. A name that is not a regular file is [`std::io::ErrorKind::InvalidData`]
-///   "is not a regular file" (a symlink says "is a symbolic link, not a regular
-///   file"). A hard link is a regular file, so only the link count stops a
-///   truncate through one hitting a user's file, and a probe from reading a foreign
-///   inode: more or fewer than one link is `InvalidData` "has N hard links, not
-///   exactly one" [inferred — cleanup 2026-10-28]. A link added after this check
-///   only aliases the inode this process opened; the danger is a pre-planted one.
-///
-/// A missing name (`NotFound`) and every other errno pass through untouched
-/// (30-REVIEW WR-08, quick 261028-n0z; extended to the read side by quick
-/// 261028-t3d).
+/// The one open of every lock file: no symlink, no blocking on a FIFO, and only a regular file with
+/// exactly one link, so nothing planted is truncated or read as this run's lock.
 fn open_lock_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     let flags = rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::NONBLOCK.bits();
     let custom = i32::try_from(flags)
@@ -224,55 +100,19 @@ fn open_lock_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<Fil
     Ok(file)
 }
 
-/// Create the lock file at `path` if it is absent, through the same guarded open
-/// as [`acquire_at`] (27-REVIEW WR-03).
-///
-/// The one create path `driverctl serve` and `driver launch` use for
-/// `DIRECTION.lock`: it never truncates, never follows a link and never blocks. A
-/// symlink (live or dangling), a hard link, a FIFO or a directory at the name is
-/// [`std::io::ErrorKind::InvalidData`], and a dangling link's target is never
-/// created.
-///
-/// The open is read+write rather than write-only on purpose: a write-only
-/// nonblocking open of a reader-less FIFO fails with ENXIO, while read+write
-/// reaches the type check and names the problem [inferred — cleanup 2026-10-28].
+/// Creates a missing lock file without truncating. Read+write on purpose: a write-only nonblocking
+/// open of a reader-less FIFO fails with ENXIO before the type check.
 pub fn ensure_lock_file(path: &Path) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     open_lock_file(path, &mut options).map(drop)
 }
 
-/// Take the lock at `path`, or say who has it: one non-blocking attempt, no retry.
-///
-/// The order of the body is the decision:
-///
-/// 1. Open the lock path read-write, creating it if absent, and **never** with
-///    truncate. Truncating on open would destroy the holder's record the moment
-///    a second process merely *tried*; forbidding truncate-on-open on both the
-///    winning and the losing path is cheaper than remembering which is which.
-///    The open also carries `O_NOFOLLOW | O_NONBLOCK`, and the handle must be a
-///    regular file with exactly one link before anything else happens: a symlink,
-///    a FIFO or a hard link planted at the name is
-///    [`LockError::Unavailable`] and is never truncated, chmodded or created
-///    through (30-REVIEW WR-08, quick 261028-n0z). Every open of a lock file in
-///    this module ([`acquire_at`], [`ensure_lock_file`], [`probe_at`] and
-///    [`read_holder_at`]) goes through the one private `open_lock_file`, so
-///    `launcher.lock` and `DIRECTION.lock` get the same protection on the write
-///    side and the read side alike (27-REVIEW WR-03 and WR-04, 30-REVIEW WR-11,
-///    31-REVIEW WR-01, quick 261028-t3d).
-/// 2. `flock` with the **non-blocking** exclusive operation. A blocking acquire
-///    is explicitly wrong here: it would turn a duplicate start into a hang
-///    (D-20.4). On `EWOULDBLOCK` the losing path reads the holder's record and
-///    reports it; any other errno is a real I/O fault and is reported as such.
-/// 3. Only **after** winning, write the holder record.
-/// 4. Return the guard holding the descriptor.
-///
-/// The caller owns making sure the directory exists.
+/// One non-blocking attempt. Never truncate on open, which would destroy the holder's record; write
+/// it only after winning. The caller makes sure the directory exists.
 pub fn acquire_at(path: &Path, run_id: &str, pgid: u32) -> Result<RunLock, LockError> {
-    // `.truncate(false)` is written out rather than omitted: it is the explicit
-    // form of "never `.truncate(true)` here" (step 1 above), and clippy's
-    // `suspicious_open_options` asks for a truncate decision beside `create`
-    // anyway — so the one place the answer matters states it.
+    // `.truncate(false)` is explicit: never truncate on open, and clippy's
+    // `suspicious_open_options` wants the choice.
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true).truncate(false);
     let mut file = open_lock_file(path, &mut options).map_err(|err| {
@@ -291,9 +131,7 @@ pub fn acquire_at(path: &Path, run_id: &str, pgid: u32) -> Result<RunLock, LockE
 
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {}
-        // The one errno that means "somebody else has it". `EAGAIN` is the same
-        // value as `EWOULDBLOCK` on every platform this binary targets; rustix
-        // spells the constant the way `flock(2)` documents it.
+        // Somebody else has it; `EAGAIN` is the same value on every targeted platform.
         Err(errno) if errno == rustix::io::Errno::WOULDBLOCK => {
             return Err(match read_holder_at(path) {
                 Some(holder) => LockError::HeldBy {
@@ -301,7 +139,7 @@ pub fn acquire_at(path: &Path, run_id: &str, pgid: u32) -> Result<RunLock, LockE
                     pgid: holder.pgid,
                     started_at: holder.started_at,
                 },
-                // Held, with an unreadable record. Never "not held" (D-20.3).
+                // Held, with an unreadable record. Never "not held".
                 None => LockError::HeldByUnknownRun,
             });
         }
@@ -318,16 +156,8 @@ pub fn acquire_at(path: &Path, run_id: &str, pgid: u32) -> Result<RunLock, LockE
         started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
 
-    // Truncate-then-write **through the descriptor already held**. This looks
-    // like opening with truncate and is not the same act: the lock is already
-    // ours and no other process's record is being destroyed, only our own
-    // predecessor's stale bytes.
-    //
-    // And emphatically NOT a temp file plus `persist`, which is the idiom
-    // `write_run_record` uses two modules away and the single most likely way a
-    // reader of it gets this wrong: a rename replaces the *inode*, so the lock
-    // this process holds would go on protecting a file nobody can see while the
-    // path it names is unlocked — silently handing the lock away.
+    // Truncating through the held descriptor drops only a predecessor's bytes. Never a temp file
+    // plus `persist`: a rename replaces the inode and leaves the path unlocked.
     write_holder(&mut file, &holder).map_err(|err| LockError::Unavailable {
         detail: format!(
             "could not record the lock holder in {}: {err}",
@@ -349,10 +179,8 @@ fn write_holder(file: &mut File, holder: &LockHolder) -> std::io::Result<()> {
     file.write_all(b"\n")?;
     file.flush()?;
 
-    // 0644 for the same reason `write_run_record` sets it: the loser may be a
-    // different uid on the same host — a container mount, a shared CI runner —
-    // and the one file whose whole purpose is being read by somebody else must
-    // be readable by them.
+    // 0644: a loser may be another uid (container mount, shared CI runner) and must be able to read
+    // it.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -362,24 +190,8 @@ fn write_holder(file: &mut File, holder: &LockHolder) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Read whoever wrote the lock file last, for a caller that just lost the race.
-///
-/// **This function never opens for writing and never truncates.** It is the
-/// losing path, and an `O_TRUNC` here would destroy the very information it came
-/// to read (D-20.3) — after which every subsequent loser would be told the
-/// holder is unknown.
-///
-/// The open is [`open_lock_file`]'s read-only form (27-REVIEW WR-04, 30-REVIEW
-/// WR-11, 31-REVIEW WR-01, quick 261028-t3d): a symlink, a hard link, a FIFO or a
-/// directory at the name reads as `None` without blocking, and a record over
-/// [`HOLDER_READ_MAX_BYTES`] is not a record. A holder record names the pgid
-/// `driver stop` signals, so a file outside the run directory must not be able to
-/// supply one.
-///
-/// Every failure — an absent file, an empty file, a short read, invalid JSON —
-/// answers `None`. The **caller** turns `None` into
-/// [`LockError::HeldByUnknownRun`], never into "not held": this function
-/// answers "who", and the kernel has already answered "whether".
+/// Never writes or truncates. A link or FIFO reads as `None`, since the record names the pgid
+/// `driver stop` signals. `None` means holder unknown, never not held.
 pub fn read_holder_at(path: &Path) -> Option<LockHolder> {
     let file = open_lock_file(path, OpenOptions::new().read(true)).ok()?;
     let mut raw = String::new();
@@ -392,12 +204,8 @@ pub fn read_holder_at(path: &Path) -> Option<LockHolder> {
     serde_json::from_str(&raw).ok()
 }
 
-/// [`acquire_at`] with a bounded retry (fact 7, D-20).
-///
-/// Re-attempts on `HeldBy` / `HeldByUnknownRun` with a sleep that starts at 1 ms,
-/// doubles, and is capped at 50 ms per sleep, until `budget` has elapsed; the
-/// last refusal is then returned. `Unavailable` is a real fault and returns
-/// immediately. Always makes at least one attempt, even for a zero budget.
+/// A probe's shared hold is momentary, so retry refusals with doubling sleeps (1 to 50 ms) until
+/// `budget`. `Unavailable` returns at once; there is always one attempt.
 pub fn acquire_at_with_retry(
     path: &Path,
     run_id: &str,
@@ -426,11 +234,7 @@ pub fn acquire_at_with_retry(
     }
 }
 
-/// What a read-only probe of a lock file found.
-///
-/// `Unknown` is an honest "could not tell" and **is never a synonym for `Free`**.
-/// A caller that cannot distinguish `Unknown` from `Free` has converted an I/O
-/// fault into a claim that nothing is running.
+/// `Unknown` is never a synonym for `Free`: that turns an I/O fault into a claim that nothing runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockProbe {
     /// An exclusive holder is alive.
@@ -443,17 +247,8 @@ pub enum LockProbe {
     Unknown(rustix::io::Errno),
 }
 
-/// Probe whether `path` is exclusively held, without ever disturbing it (fact 6).
-///
-/// The open is [`open_lock_file`]'s read-only form, so it never creates the file
-/// and `NotFound` is `Absent`. A symlink, a hard link, a FIFO or a directory at the
-/// name is `Unknown(EINVAL)`: never `Free`, and never `Held` on the strength of a
-/// foreign inode and without blocking (27-REVIEW WR-04, 30-REVIEW WR-11, 31-REVIEW
-/// WR-01, quick 261028-t3d). A `LOCK_SH | LOCK_NB` that succeeds means `Free` (the
-/// shared lock is released when the `File` drops at the end of this function, but a
-/// child forked during the probe holds that shared lock until its exec, which is one
-/// source of the probe-induced refusals that fact 7 retries through);
-/// `EWOULDBLOCK` means `Held`; any other errno means `Unknown`.
+/// Never creates the file. A link, FIFO or directory is `Unknown(EINVAL)`. A child forked during
+/// the probe keeps the shared lock until its exec; acquirers retry through that.
 pub fn probe_at(path: &Path) -> LockProbe {
     let file = match open_lock_file(path, OpenOptions::new().read(true)) {
         Ok(file) => file,
@@ -474,25 +269,13 @@ pub fn probe_at(path: &Path) -> LockProbe {
     }
 }
 
-/// How long [`probe_after_release`] and the tests' acquires wait out a sibling
-/// test thread's forked child (fact 3). A hang bound, not a timing expectation.
+/// How long tests wait out a sibling test thread's forked child. A hang bound, not a timing
+/// expectation.
 #[cfg(test)]
 pub(crate) const FORK_WINDOW_BUDGET: Duration = Duration::from_secs(30);
 
-/// [`probe_at`], but waits out the fork-to-exec window after a release (test-only).
-///
-/// When a sibling test thread spawns a process, the forked child gets a copy of
-/// every descriptor the test process has open, a just-dropped [`RunLock`]'s
-/// included. `O_CLOEXEC` closes that copy at the child's exec and not before, and
-/// `flock` state belongs to the open file description, so a guard dropped inside
-/// that window stays held until the child execs. This polls every 25 ms while the
-/// probe reads `Held`, until [`FORK_WINDOW_BUDGET`] has elapsed since the first
-/// probe.
-///
-/// Only `Held` is retried: `Free`, `Absent` and `Unknown` return on the first
-/// probe, and a lock that never releases still comes back `Held` after the
-/// budget. It is test-only; production readers already tolerate the window
-/// (fact 3).
+/// Test-only [`probe_at`] that polls while `Held`: a sibling test's forked child holds a dropped
+/// guard's descriptor until its exec.
 #[cfg(test)]
 pub(crate) fn probe_after_release(path: &Path) -> LockProbe {
     let started = Instant::now();
@@ -559,10 +342,8 @@ mod tests {
         let path = run_lock_path(dir.path());
         std::fs::write(&path, b"").expect("an empty lock file");
 
-        // There is a real window in which the lock is held and the file is still
-        // empty: the holder writes its record in a second step after winning.
-        // `None` here becomes `HeldByUnknownRun` at the call site, never "not
-        // held" — that mapping is what stops a lost race becoming a second run.
+        // The lock is held before the record is written; `None` becomes `HeldByUnknownRun`, never
+        // "not held".
         assert_eq!(
             read_holder_at(&path),
             None,
@@ -605,8 +386,8 @@ mod tests {
         std::fs::write(&path, b"").expect("an unheld lock file");
         assert_eq!(probe_at(&path), LockProbe::Free, "an unheld file is Free");
 
-        // A sibling test's forked child can still hold the Free probe's shared
-        // lock; acquirers retry through that by contract (fact 7).
+        // A sibling test's forked child can still hold the Free probe's shared lock; acquirers
+        // retry through that.
         let guard =
             acquire_at_with_retry(&path, "r1", 1, FORK_WINDOW_BUDGET).expect("uncontended acquire");
         assert_eq!(
@@ -659,7 +440,7 @@ mod tests {
         }
     }
 
-    /// WR-08: a symlink at the lock path is never followed.
+    /// A symlink at the lock path is never followed.
     #[test]
     fn a_symlinked_lock_path_is_refused_and_its_target_is_untouched() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -674,7 +455,7 @@ mod tests {
         assert_sentinel_untouched(&sentinel);
     }
 
-    /// WR-08: O_CREAT must not create a dangling symlink's target.
+    /// `O_CREAT` must not create a dangling symlink's target.
     #[test]
     fn a_dangling_symlinked_lock_path_creates_nothing() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -688,8 +469,8 @@ mod tests {
         assert!(!target.exists(), "the dangling target is never created");
     }
 
-    /// WR-08 [inferred, cleanup 2026-10-28]: a hard link is a regular file, so
-    /// only the link count stops `set_len(0)` truncating the user's file.
+    /// A hard link is a regular file, so only the link count stops `set_len(0)` truncating the
+    /// user's file.
     #[test]
     fn a_hard_linked_lock_file_is_refused_and_its_other_name_is_untouched() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -704,8 +485,7 @@ mod tests {
         assert_sentinel_untouched(&sentinel);
     }
 
-    /// 27-REVIEW WR-03: `ensure_lock_file` creates a missing file and never
-    /// truncates an existing one.
+    /// A missing file is created, an existing one never truncated.
     #[test]
     fn ensure_lock_file_creates_a_missing_file_and_never_truncates_an_existing_one() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -724,7 +504,7 @@ mod tests {
         );
     }
 
-    /// 27-REVIEW WR-03: no link is followed or written through.
+    /// No link is followed or written through.
     #[test]
     fn ensure_lock_file_refuses_symlinks_and_hard_links_and_leaves_their_targets_alone() {
         let kind_and_message = |result: std::io::Result<()>| match result {
@@ -761,7 +541,7 @@ mod tests {
         assert_sentinel_untouched(&sentinel);
     }
 
-    /// 27-REVIEW WR-03: a FIFO is refused as not a regular file, without blocking.
+    /// A FIFO is refused as not a regular file, without blocking.
     #[cfg(target_os = "linux")]
     #[test]
     fn ensure_lock_file_refuses_a_fifo_without_blocking() {
@@ -779,7 +559,7 @@ mod tests {
         );
     }
 
-    /// WR-08: a FIFO is refused as not a regular file, without blocking.
+    /// A FIFO is refused as not a regular file, without blocking.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fifo_at_the_lock_path_is_refused_without_blocking() {
@@ -793,8 +573,7 @@ mod tests {
         assert!(detail.contains("not a regular file"), "detail: {detail}");
     }
 
-    /// 27-REVIEW WR-04, 30-REVIEW WR-11, 31-REVIEW WR-01: a symlink to a lock that
-    /// is HELD elsewhere must not make this run's lock read as Held.
+    /// A symlink to a lock held elsewhere must not make this run's lock read as `Held`.
     #[test]
     fn probe_at_reads_a_symlink_to_a_held_lock_as_unknown_not_held() {
         let dir = tempfile::TempDir::new().expect("temp dir");

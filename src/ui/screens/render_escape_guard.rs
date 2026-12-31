@@ -1,103 +1,12 @@
-//! The TUI's render surface, checked by **derivation** rather than by a list.
-//!
-//! Untrusted text (registry keys, everything read from a project's `.planning/`, session
-//! and tool output) must reach a terminal cell through
-//! [`crate::text::render_for_terminal`] or [`display_identity`]. A list of render sites
-//! kept by hand is always a subset of the sites that exist, so this module answers one
-//! question: **what performs the enumeration?**
-//!
-//! # The mechanisms, and the job of each
-//!
-//! * **The compiler makes adjudication mandatory.**
-//!   [`RenderAdjudicated`](super::RenderAdjudicated) is a sealed supertrait of
-//!   [`Screen`](super::Screen), so a screen that does not declare what it draws is
-//!   `error[E0277]`. This is a property of the type, so no source spelling escapes it.
-//! * **The walk finds adjudicated screens without a probe fixture.**
-//!   [`screen_implementors_from_source`] derives the implementors from `src/`, and
-//!   `the_screen_census_matches_the_tree` compares them with the fixture map
-//!   [`SCREEN_IDENTITY_DISPOSITIONS`] in both directions: a member without a row has no
-//!   fixture, a row without a member is stale. It reads source text, so it is weaker than
-//!   the compiler; LIMIT 6 says where.
-//! * **The probe checks each disposition.** `the_screen_renders_identity_escaped` renders
-//!   every screen through the real [`Screen::render`](super::Screen::render) into a
-//!   ratatui `Buffer` and inspects the cells. It reads the disposition off the constructed
-//!   instance, so what it checks and what the screen declares cannot drift apart.
-//!
-//! **The probe looks at cells, not at source text, on purpose.** A new render site in an
-//! existing screen is caught whether it is written `Span::raw`, `Line::from`,
-//! `Paragraph::new`, `.title(format!(…))` or with a constructor nobody has invented yet. A
-//! scan of the source would have to judge every sink call under `src/ui/`, and each one is
-//! a place to be one spelling short.
-//!
-//! # LIMITS: what this module does NOT bound, each with its failure direction
-//!
-//! Every bound names the control that certifies it; every residual names the direction it
-//! fails in.
-//!
-//! 1. **The probe sees only what a screen renders under the states its fixture
-//!    constructs.** A render path that needs another state is invisible to it.
-//!    **Under-detection, and silent.**
-//!
-//!    What is bounded: [`probe_ctx`] fills every cache the detail tabs read, so each tab
-//!    renders a populated branch, and further states select the other branches of a tab.
-//!    [`DETAIL_TAB_ARRIVAL`] records per state whether the identity arrives, measured
-//!    against the chrome that [`chrome_ctx`] renders and asserted as a set equality in
-//!    both directions, so a filled cache that no render reads is reported by name.
-//!
-//!    What remains: states no fixture builds. One is the **dropdown** of the Defaults tab,
-//!    open when `defaults_editing` is at a row with `dropdown_options` (booleans and
-//!    enum-valued keys); `detail::first_string_entry` skips those rows. It draws
-//!    `entry.key` in its title. Its options are strings this build wrote.
-//!
-//!    A value held by a type is safe also where no state reaches it: a field of type
-//!    [`crate::text::Untrusted`] or [`super::EditBuffer`] does not compile into a `Span`
-//!    until it goes through `shown()`. A new render of a bare `String` compiles, and is
-//!    caught only when a probe state draws it.
-//! 2. **The probe judges the invisible class, not homoglyphs.** A Cyrillic `а` renders
-//!    like a Latin `a` and is accepted here, exactly as
-//!    [`crate::text::carries_invisible_formatting`] records for its own class.
-//!    **Under-detection, and by design**: Unicode TR39 confusables are a separate topic,
-//!    and at identity seams the finite alphabet ([`crate::text::is_identity_char`]) admits
-//!    no Cyrillic at all.
-//! 3. **A render surface not reached through `Screen::render` is invisible to the
-//!    probe**: a widget drawn from somewhere else, or a second entry point beside
-//!    `ui::render`. **Under-detection, silent.** A new entry point that is a `Screen` is
-//!    reported by `the_screen_census_matches_the_tree`; one that is not is reported by
-//!    nothing here.
-//! 4. **The raw-absence assertion (assertion 4) has power per widget family.** ratatui
-//!    0.30 drops zero-width graphemes before a cell exists in a `Paragraph`, also inside a
-//!    `Block`; `Block::title` and `ListItem` preserve them. The table is in the doc of
-//!    `the_screen_renders_identity_escaped`. For the two preserving families the assertion
-//!    is a bound, gated on arrival like assertion 2.
-//!
-//!    At a `Paragraph` site it passes whether or not the site escapes.
-//!    **Under-detection there, silent.** What bounds that is assertion 2 (the escaped form
-//!    is present) and assertion 3 (no invisible-class character reaches a cell, which the
-//!    tag block triggers through every family). The three have different blind spots, which
-//!    is why all three are kept.
-//! 5. **Assertion 3's teeth are a property of the FIXTURE, and that property is checked.**
-//!    `TAG_PAIR` is a hand-maintained index into `LOOK_ALIKE_PAIRS`; a reorder that puts a
-//!    pair there whose characters are dropped before a cell exists would leave assertion 3
-//!    green and empty. Assertion 0 renders `hostile_identity()` through a `ListItem` and
-//!    requires an invisible-class character to arrive, so the probe refuses to run without
-//!    teeth and names the fixture. The index is deliberately not pinned: an equality on it
-//!    is red on a harmless reorder and green on a harmful change of the content. The
-//!    `false` direction is certified by
-//!    `the_teeth_precondition_answers_false_when_the_class_cannot_reach_a_cell`.
-//! 6. **The walk answers only for screens it can NAME**, because it reads source text:
-//!
-//!    * A **wrapped `impl` header** is one unit: [`join_logical_impl_header`] joins the
-//!      physical lines first. Control: `a_wrapped_impl_header_is_one_logical_unit`.
-//!    * An **`impl` whose type name cannot be extracted** (macro-generated or generic) is
-//!      an `UNNAMEABLE IMPLEMENTATION` offence with file and line.
-//!    * **Two implementors of one name in two files** stay apart, because the derived set
-//!      and the map hold `(type name, path)` pairs. Control:
-//!      `the_census_reports_an_unadjudicated_screen_and_a_stale_row`.
-//!
-//!    What remains: an implementation without any `impl` token in the source, such as one
-//!    emitted by a procedural macro, and a header wrapped across more than
-//!    [`IMPL_HEADER_JOIN_LINES`] lines. Such a screen still cannot ship unadjudicated, but
-//!    nothing here reports that it has no fixture. **Under-detection, silent.**
+//! The TUI's render surface, checked by derivation: untrusted text must reach a cell through
+//! [`crate::text::render_for_terminal`] or [`display_identity`]. The compiler forces every
+//! [`Screen`](super::Screen) to be adjudicated ([`RenderAdjudicated`](super::RenderAdjudicated)), a
+//! source walk finds screens without a probe fixture, and the probe inspects rendered cells, not
+//! source.
+//! Not bounded (silent under-detection): states no fixture builds (e.g. the Defaults dropdown),
+//! homoglyphs, surfaces not drawn through `Screen::render`, screens from a proc macro or with an
+//! `impl` header over [`IMPL_HEADER_JOIN_LINES`] lines. A `Paragraph` drops zero-width graphemes,
+//! so the raw-absence assertion has no power there.
 
 use super::{
     AppContext, RenderDisposition, Screen, RENDERS_ATTACKER_INFLUENCED_IDENTITY,
@@ -110,17 +19,8 @@ use ratatui::Terminal;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-// ---------------------------------------------------------------------------
-// The fixture map
-// ---------------------------------------------------------------------------
-
-/// `(type name, file relative to the crate root)` of an adjudicated screen that has a probe
-/// fixture.
-///
-/// What a screen draws and why is declared on the screen itself
-/// ([`RenderAdjudicated`](super::RenderAdjudicated)), beside the `render` it describes. This
-/// map answers a different question: a screen that compiles and is adjudicated, but has no
-/// row here, is rendered by no committed control.
+/// An adjudicated screen with no row here is rendered by no committed control; what it draws is
+/// declared on the screen ([`RenderAdjudicated`](super::RenderAdjudicated)).
 type FixtureRow = (&'static str, &'static str);
 
 const SCREEN_IDENTITY_DISPOSITIONS: &[FixtureRow] = &[
@@ -165,84 +65,40 @@ const SCREEN_IDENTITY_DISPOSITIONS: &[FixtureRow] = &[
     ),
 ];
 
-// ---------------------------------------------------------------------------
-// The walk — the second, weaker mechanism, with a narrowed job
-// ---------------------------------------------------------------------------
-
 const SRC_ROOT: &str = "src";
 
-/// The needle is assembled at RUNTIME from two halves that are meaningless
-/// apart, following `tests/spawn_seam_guard.rs:216`. Spelled as one literal,
-/// this file's own source would match the walk and the census would start
-/// reporting itself.
+/// Assembled at runtime from two halves, so this file's own source does not match the walk.
 const IMPL_HEAD: &str = "Screen";
 const IMPL_TAIL: &str = " for ";
 
-/// The second census's needle halves (WR-02, 21-30), assembled at runtime for
-/// the same reason [`IMPL_HEAD`]'s are: spelled as one literal, the line
-/// spelling it would itself be an `impl`-shaped match and the census would
-/// report its own definition.
+/// Split for the same reason as [`IMPL_HEAD`].
 const ADJ_HEAD: &str = "RenderAdj";
 const ADJ_MID: &str = "udicated";
 
-/// How the macro's OWN definition site is recognised — **structurally, not by
-/// path and line**.
-///
-/// `adjudicate_screen!`'s body contains `impl $crate::ui::screens::RenderAdjudicated
-/// for $type`, which is a legitimate match and the only one. Exempting it by
-/// `src/ui/screens/mod.rs:NNN` would go stale the first time a line moved above
-/// it, and exempting the whole file would blind the census to a hand-written
-/// impl added there. `$crate` is valid ONLY inside a macro body, so it
-/// identifies the one legitimate site and cannot be spelled by a hand-written
-/// impl anywhere.
+/// The macro's own body is the one legitimate match, recognised by `$crate`, which is valid only
+/// there. Exempting a line or the whole file would go stale or blind the census.
 const MACRO_BODY_MARKER: &str = "$crate";
 
 /// One source file: its path relative to the crate root, and its numbered lines.
 type SourceFile = (String, Vec<(usize, String)>);
 
-/// One implementation site the walk could NAME: `(type name, path)`.
-///
-/// **The key is the pair and not the bare type name** (IN-01). Keyed by name
-/// alone, two `Screen`s with the same type name in two different files collapse
-/// to one entry — on BOTH sides, since the table was keyed the same way — and one
-/// implementor goes silently unchecked while the census reports clean. Observed
-/// by planting exactly that: see
-/// [`the_census_reports_an_unadjudicated_screen_and_a_stale_row`](tests::the_census_reports_an_unadjudicated_screen_and_a_stale_row).
+/// `(type name, path)`: keyed by name alone, two screens of one name would collapse and one go
+/// unchecked.
 type ScreenSite = (String, String);
 
-/// What the walk found: the sites it could name, and the ones it could not.
-///
-/// **The second field is the point of this struct.** The walk used to
-/// `continue` past an `impl` line whose type name it could not extract, which
-/// is a census being silently short — the exact harm it exists to prevent, one
-/// level down. Those sites are now carried out and reported as their own
-/// offence.
+/// The sites the walk could name and those it could not, which are reported rather than skipped.
 struct SourceCensus {
     implementors: std::collections::BTreeSet<ScreenSite>,
     /// `path:line` for every `impl` whose type name the scan could not extract.
     unnameable: Vec<String>,
 }
 
-/// How many physical lines a wrapped `impl` header may span before the join
-/// gives up.
-///
-/// Four is generous for a header — the longest in this tree is one line — and
-/// bounded so a file with an unclosed brace cannot make the join swallow the
-/// rest of the file.
+/// Bounded so an unclosed brace cannot make the join swallow the file.
 const IMPL_HEADER_JOIN_LINES: usize = 4;
 
-/// Join physical lines from `start` into ONE logical `impl` header.
-///
-/// **A wrapped header is not two lines to the compiler and must not be two
-/// lines here** (CR-05). `impl Screen for\n    NormalScreen {` was invisible to
-/// the old single-line scan, and that invisibility was one of the two spellings
-/// that let the census report ELEVEN while thirteen implementors existed.
-///
-/// The accumulation stops at the body opener `{`, at a blank line, or after
-/// [`IMPL_HEADER_JOIN_LINES`] physical lines. Comment-only continuation lines
-/// are dropped, preserving the property that a doc comment naming the trait
-/// cannot forge a member. The caller keeps the FIRST physical line's number, so
-/// an offence names where a reader should look.
+/// A wrapped header is one unit to the compiler and must be one here. Stops at `{`, a blank line or
+/// [`IMPL_HEADER_JOIN_LINES`] lines; comment lines are dropped so a doc comment cannot forge a
+/// member.
 fn join_logical_impl_header(lines: &[(usize, String)], start: usize) -> String {
     let mut logical = lines[start].1.trim().to_string();
     let mut taken = 1;
@@ -293,13 +149,7 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<SourceFile>) {
     }
 }
 
-/// Every Rust source file under `src/`, numbered, sorted, with the non-vacuity
-/// floor asserted.
-///
-/// Extracted in 21-30 so the two censuses that walk `src/` — the screen-
-/// implementor walk and the hand-written-adjudication census — enumerate the
-/// SAME set by construction rather than by two copies of the same six lines
-/// that can drift apart.
+/// Every Rust file under `src/`, sorted, asserted non-empty; both censuses walk this one set.
 fn walked_source_files() -> Vec<SourceFile> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
@@ -314,22 +164,8 @@ fn walked_source_files() -> Vec<SourceFile> {
     files
 }
 
-/// **Every hand-written `impl .. RenderAdjudicated for` outside the macro's own
-/// definition site** (WR-02, 21-30).
-///
-/// This is the control for the half of WR-02 that is NOT a type property. The
-/// `sealed` doc used to claim the macro is the only in-crate route to an
-/// adjudication; it is not, because `mod sealed` is `pub(crate)` so any module
-/// of this crate can satisfy the supertrait by hand. That half is CONVENTION,
-/// and this turns the convention into something that can go red.
-///
-/// It judges the same logical unit [`screen_implementors_from_source`] does —
-/// physical lines joined by [`join_logical_impl_header`], comment lines dropped
-/// — so a wrapped header is one unit here exactly as it is to the compiler. The
-/// one legitimate match is recognised by [`MACRO_BODY_MARKER`].
-///
-/// Pure over its input so the live assertion and its self-match control drive
-/// THIS function rather than two spellings of it.
+/// `mod sealed` is `pub(crate)`, so any module could hand-write the adjudication impl; going
+/// through the macro is convention, which this turns red.
 fn adjudication_impl_offences(files: &[SourceFile]) -> Vec<String> {
     let needle = format!("{ADJ_HEAD}{ADJ_MID}{IMPL_TAIL}");
     let mut out = Vec::new();
@@ -352,21 +188,9 @@ fn adjudication_impl_offences(files: &[SourceFile]) -> Vec<String> {
     out
 }
 
-/// Every type under `src/` that implements the [`Screen`](super::Screen) trait, with the
-/// file it lives in. The compiler makes adjudication mandatory; this walk finds the
-/// adjudicated screens that have no probe FIXTURE.
-///
-/// The recursive shape follows `tests/spawn_seam_guard.rs`: an unreadable entry is skipped
-/// rather than panicked on, paths are relative to `CARGO_MANIFEST_DIR`, and a line that
-/// opens a comment is dropped, so a doc comment naming the trait cannot forge a member.
-///
-/// Physical lines are joined by [`join_logical_impl_header`], so a wrapped header is one
-/// unit, and an `impl` whose type name cannot be extracted goes into
-/// [`SourceCensus::unnameable`] and is REPORTED. LIMIT 6 of the module doc states what
-/// still gets past it and in which direction.
-///
-/// It asserts that it found an implementor at all, and [`walked_source_files`] that it
-/// found source at all, so a walk that looked at nothing cannot report clean.
+/// The [`Screen`](super::Screen) implementors under `src/` with their files. Unreadable entries are
+/// skipped, unnameable `impl`s reported, and an empty result fails, so a walk that saw nothing
+/// cannot report clean.
 fn screen_implementors_from_source() -> SourceCensus {
     let files = walked_source_files();
 
@@ -380,8 +204,6 @@ fn screen_implementors_from_source() -> SourceCensus {
             if trimmed.starts_with("//") || !trimmed.starts_with("impl") {
                 continue;
             }
-            // JOINED, not the physical line (CR-05). A header wrapped across two
-            // lines is one logical unit here exactly as it is to the compiler.
             let logical = join_logical_impl_header(lines, index);
             let Some(at) = logical.find(&needle) else {
                 continue;
@@ -391,9 +213,7 @@ fn screen_implementors_from_source() -> SourceCensus {
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
             if name.is_empty() {
-                // REPORTED, never skipped. `continue` here is a census going
-                // quietly short, which is the harm this module exists to
-                // prevent.
+                // Reported, never skipped: a silently short census is the harm this prevents.
                 unnameable.push(format!("{path}:{number}"));
                 continue;
             }
@@ -413,18 +233,7 @@ fn screen_implementors_from_source() -> SourceCensus {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The comparison — extracted pure, so a synthetic pair can drive it
-// ---------------------------------------------------------------------------
-
-/// Every way the derived set and the disposition table can disagree, each named
-/// as its own harm.
-///
-/// Extracted from the live assertion on purpose: a comparison that only ever
-/// runs against a clean tree is a comparison whose clean result is
-/// indistinguishable from a comparison that stopped comparing.
-/// `the_census_reports_an_unadjudicated_screen_and_a_stale_row` drives this same
-/// function with synthetic pairs in both directions.
+/// Pure, so synthetic pairs can prove that it still compares.
 fn census_offences(
     derived: &std::collections::BTreeSet<ScreenSite>,
     table: &std::collections::BTreeSet<ScreenSite>,
@@ -508,31 +317,9 @@ fn disposition_table() -> std::collections::BTreeSet<ScreenSite> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// The probe fixtures
-// ---------------------------------------------------------------------------
-
-/// The identity a probe run hands to a screen, in a form the screen will draw.
-///
-/// Every fixture is drawn **by import** from
-/// [`LOOK_ALIKE_PAIRS`](crate::test_support::LOOK_ALIKE_PAIRS) and never
-/// respelled as a literal here (D-21-6): a hand copy can silently disagree with
-/// the const, and new witness literals in this file would collide with the
-/// `DEGENERATE` uniqueness scan.
-///
-/// The two members are the concatenation of two imported pairs:
-///
-/// * `clean` — `LOOK_ALIKE_PAIRS[4].0` + `LOOK_ALIKE_PAIRS[5].0`. All-ASCII, so
-///   a screen that draws it draws it verbatim and nothing can drop it.
-/// * `hostile` — `LOOK_ALIKE_PAIRS[4].1` + `LOOK_ALIKE_PAIRS[5].1`. Carries one
-///   tag character (`U+E0041`, the LLM ASCII-smuggling carrier, which ratatui
-///   passes through intact) and one `U+00AD` (SOFT HYPHEN, which ratatui drops).
-///   Both are from OUTSIDE the pre-round-7 literal ranges, so a probe cannot
-///   pass by re-confirming the old class.
-///
-/// The concatenation matters: the clean stem is a token no screen's authored
-/// text contains, which is what makes both the arrival assertion and the
-/// absence assertion mean something.
+/// Imported from [`LOOK_ALIKE_PAIRS`](crate::test_support::LOOK_ALIKE_PAIRS), never respelled (the
+/// `DEGENERATE` uniqueness scan). `hostile` carries `U+E0041` (tag character, ratatui passes it)
+/// and `U+00AD` (ratatui drops it); the ASCII `clean` stem occurs in no authored text.
 const TAG_PAIR: usize = 4;
 const SOFT_HYPHEN_PAIR: usize = 5;
 
@@ -550,20 +337,8 @@ fn hostile_identity() -> String {
     )
 }
 
-/// An identity whose every invisible-class member is one a `Paragraph` DROPS
-/// before a cell exists — `U+200B`, `U+FEFF` and `U+00AD`, and no tag character.
-///
-/// Drawn BY IMPORT from three pairs of [`LOOK_ALIKE_PAIRS`] (D-21-6), never
-/// respelled: a hand copy can silently disagree with the const, and a new
-/// invisible literal in this file would collide with the `DEGENERATE` uniqueness
-/// scan.
-///
-/// It exists for exactly one purpose — the `false` direction of
-/// [`survives_a_rendered_buffer`]. Through [`ProbeSink::Paragraph`] this value's
-/// class members never reach a cell, so the helper must answer `false`; through
-/// [`ProbeSink::ListItem`] every one of them does, so it must answer `true`. One
-/// value, two answers, is what proves the helper is measuring the RENDER rather
-/// than the string.
+/// Every invisible member is one a `Paragraph` drops (`U+200B`, `U+FEFF`, `U+00AD`): the `false`
+/// direction of [`survives_a_rendered_buffer`]. Imported from [`LOOK_ALIKE_PAIRS`].
 const ZERO_WIDTH_PAIRS: [usize; 3] = [0, 2, SOFT_HYPHEN_PAIR];
 
 fn zero_width_only_identity() -> String {
@@ -573,34 +348,20 @@ fn zero_width_only_identity() -> String {
         .collect()
 }
 
-/// One render state a probe run puts a screen in.
-///
-/// A screen is not one picture. `DetailScreen` has nine tabs, one of which
-/// (Docs) has two sub-views, so ten sub-view renders;
-/// `DriverConfirmScreen` has three prompts.
-/// The probe renders EACH, and the `label` is what a failure names — so a
-/// failure says which state leaked rather than only which screen.
+/// One render state of a screen; `label` names it in a failure.
 struct ProbeState {
     label: String,
     ctx: AppContext,
     screen: Box<dyn Screen>,
 }
 
-/// Build every render state for one implementor.
 type Fixture = fn(&str) -> Vec<ProbeState>;
 
-/// The id of `hostile_project_state`'s one planned build phase — an id no GSD
-/// phase in that fixture uses. Not third-party text: the fixture authored it.
+/// An id no GSD phase in that fixture uses; authored, not third-party text.
 const PROBE_PLANNED_PHASE_ID: &str = "90";
 
-/// A `ProjectState` whose every `.planning/`-read field carries `identity`.
-///
-/// **This is what widens the probe past aliases.** SAFE-07's trust boundary is
-/// `.planning/` file content, so a workspace name, a phase name, a milestone, a
-/// status, a HANDOFF context line and a queued command are attacker-influenced
-/// in exactly the way a registry key is. Putting the identity in all of them at
-/// once means the probe's invisible-class assertion goes red for whichever one a
-/// screen renders raw, without the probe having to know which.
+/// Every `.planning/`-read field carries `identity`: all of it is attacker-influenced, so a raw
+/// render of any one turns the probe red.
 fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
     use crate::state_reader::disk_status::{DiskInference, DiskStatus, PlanMeta, PlanTokens};
     use crate::state_reader::plan_waves::PlanWave;
@@ -618,13 +379,8 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
         depends_on: vec![identity.to_string()],
     }];
 
-    // Filled for the right pane of the Pipeline tab, which looks its inference up by the
-    // selected phase's `number` and draws a plan identifier out of a project's
-    // `.planning/` filename. With an empty map it draws only `No disk data`, and the
-    // arrival check would not tell: the phase list on the left also draws the identity.
-    //
-    // The key is DERIVED from the fixture's own phase entry rather than respelling `"1"`:
-    // two spellings of one key can drift apart.
+    // Without this the right pane draws only `No disk data`, and the arrival check would not tell,
+    // since the phase list draws the identity too.
     let phase_disk_statuses = phases
         .iter()
         .map(|phase| {
@@ -636,17 +392,14 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
                     summary_count: 1,
                     has_plans: true,
                     has_summaries: true,
-                    // The plan id is a filename stem out of a foreign
-                    // `.planning/` directory — the newest third-party-text sink
-                    // on this tab, and the reason this fixture edit exists.
+                    // The plan id is a filename stem from a foreign `.planning/`: third-party text.
                     plan_tokens: vec![PlanTokens {
                         id: identity.to_string(),
                         estimate: Some(95_000),
                         actual: Some(12_846),
                     }],
-                    // The Waves pane (quick 260926-2l4): the plan's id AND its
-                    // PLAN.md title are both third-party text, and one wave
-                    // holds the plan so the default state draws its row.
+                    // The Waves pane draws the plan's id and PLAN.md title, both third-party; one
+                    // wave holds the plan so the default state draws its row.
                     plans: vec![PlanMeta {
                         id: identity.to_string(),
                         title: Some(crate::text::Untrusted::from_untrusted_source(
@@ -665,12 +418,8 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
         })
         .collect();
 
-    // Phase 24's three new reader fields (24-01), each a text path the
-    // Roadmap tab draws: the goal in the detail pane, a planned build phase's
-    // name as a list row and a detail-pane head, and `milestone_name` in the
-    // header and the synthetic STATE.md band (the "RoadmapViz tab, synthetic
-    // band" sub-state reaches that one). The build phase's id is one no GSD
-    // phase uses, so the adapter keeps it as its own row.
+    // Reader fields the Roadmap tab draws: the goal, a planned phase's name and `milestone_name`.
+    // The build phase's id is one no GSD phase uses, so it stays its own row.
     let planned_phases = vec![RoadmapPhase {
         number: PROBE_PLANNED_PHASE_ID.to_string(),
         name: identity.to_string(),
@@ -701,9 +450,7 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
         milestone: identity.to_string(),
         backlog_count: 1,
         phases,
-        // The Roadmap graph's header band and row-end label (quick
-        // 260923-md1). Covering phase 1, and active because `milestone`
-        // above names it, so both decorations draw the label.
+        // Covers phase 1 and is active, so the graph's header band and row-end label draw it.
         milestones: vec![crate::state_reader::roadmap_md::RoadmapMilestone {
             label: crate::text::Untrusted::from_untrusted_source(identity.to_string()),
             first: crate::state_reader::phase_num::PhaseNum::parse("1"),
@@ -727,10 +474,8 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
     }
 }
 
-/// A digest whose every free-text field carries `identity`, the hostile string
-/// the guard probes with (OWN-11). Counts are non-zero in every lane, so the
-/// `You` column and the summary row draw numbers next to the hostile alias. The
-/// detail screens (36-03, 36-04) reuse it.
+/// Every free-text field carries `identity`; counts are non-zero in every lane, so the `You` column
+/// and summary row draw numbers.
 fn hostile_owner_digest(identity: &str) -> crate::state_reader::owner_items::OwnerDigest {
     use crate::state_reader::owner_items::{
         ArchivedCounts, Category, ClosesAfter, GroupCounts, Kind, Lane, LanePhases, OwnerDigest,
@@ -778,12 +523,11 @@ fn hostile_owner_digest(identity: &str) -> crate::state_reader::owner_items::Own
         items: vec![item()],
     };
     let hostile = || vec![identity.to_string()];
-    // A VERIFICATION of the first group's phase, workstream and lane: the inbox
-    // draws the two as one merged row with `file` sub-headings (38, D-08).
+    // Same phase, workstream and lane as the first group: the inbox draws one merged row with
+    // `file` sub-headings.
     let mut verification = group(Lane::Test, Scope::Current, None);
     verification.kind = Kind::Verification;
-    // A group older than the default fold: the inbox lists it in the Stale fold,
-    // its item name reading like a decision (a label, D-11).
+    // Older than the default fold, so in the Stale fold; its item name reads like a decision.
     let mut stale = OwnerGroup {
         age_days: Some(120),
         ..group(
@@ -841,8 +585,7 @@ fn hostile_owner_digest(identity: &str) -> crate::state_reader::owner_items::Own
     }
 }
 
-/// A settle draft whose every text field carries `identity` (39-01): the alias,
-/// the phase token, the workstream, the check file, number and name.
+/// Every text field carries `identity`.
 fn hostile_settle_draft(identity: &str) -> super::owner_settle::SettleDraft {
     use super::owner_block::GroupKey;
     use super::owner_settle::{CheckRef, SettleDraft, SettleScope, SettleTarget};
@@ -877,30 +620,8 @@ fn hostile_settle_draft(identity: &str) -> super::owner_settle::SettleDraft {
     }
 }
 
-/// An `AppContext` with `identity` registered as a key AND as every
-/// `.planning`-read value the dashboard and detail views draw.
-///
-/// Built on `super::tests::ctx_with_aliases` rather than beside it: a second
-/// full-field `AppContext` literal is a second thing to keep in step with the
-/// struct.
-///
-/// # Every cache is filled
-///
-/// `ctx_with_aliases` does no I/O and `view_cache.entry(..).or_default()` leaves every
-/// vector empty, so a tab would return at its empty-state text and no render site below
-/// that branch would be probed (LIMIT 1). So this fills each cache a tab reads with the
-/// identity. A filled cache that no render reads is no coverage: [`DETAIL_TAB_ARRIVAL`]
-/// records per state whether the identity arrives.
-///
-/// The probe was observed red with the git log filled and its `List` row drawn raw:
-///
-/// ```text
-/// DetailScreen (src/ui/screens/detail.rs) [GitHistory tab] rendered ['\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}'] into the terminal buffer. Those characters render as nothing, so what the operator reads is not what the value is.
-/// ```
-///
-/// `U+00AD` cannot reach a cell through a `Paragraph` and does through a `ListItem` (see
-/// [`the_screen_renders_identity_escaped`](tests::the_screen_renders_identity_escaped)),
-/// so the character list itself says that the leak was a `List` row.
+/// Fills every cache a tab reads with `identity`, else the tab renders empty-state text and nothing
+/// is probed. See [`DETAIL_TAB_ARRIVAL`] for where it arrives.
 fn probe_ctx(identity: &str) -> AppContext {
     use crate::browser::{BrowserDepth, BrowserEntry};
     use crate::state_reader::backlog::BacklogItem;
@@ -911,9 +632,7 @@ fn probe_ctx(identity: &str) -> AppContext {
     ctx.project_states
         .insert(identity.to_string(), hostile_project_state(identity));
 
-    // `ctx_with_aliases` registers the project at this path; the Sessions tab
-    // filters on equality with it and the Browse tab's breadcrumb is computed
-    // relative to it, so both are derived from it rather than respelled.
+    // Derived from the registered path: the Sessions filter and the Browse breadcrumb depend on it.
     let project_path = ctx
         .config
         .projects
@@ -922,9 +641,7 @@ fn probe_ctx(identity: &str) -> AppContext {
         .unwrap_or_else(|| PathBuf::from("/nonexistent").join(identity));
     let planning_root = project_path.join(".planning");
 
-    // The Sessions tab: a session whose `working_dir` matches the registered
-    // project, or the tab's filter drops it and it renders "No active Claude
-    // or Codex sessions" — the empty branch this fixture exists to leave.
+    // `working_dir` must match the project, or the tab renders its empty branch.
     ctx.active_sessions = vec![crate::session_detector::ClaudeSession {
         pid: 4242,
         kind: crate::session_detector::SessionKind::Claude,
@@ -933,9 +650,8 @@ fn probe_ctx(identity: &str) -> AppContext {
         start_time: Some(1),
         tty: None,
     }];
-    // The Sessions row's location cell draws tool output (a tmux session name, a
-    // herdr pane id): both targets carry the hostile identity so the guard
-    // checks the cells that draw them (T-261111-h9f-01).
+    // The location cell draws tool output (tmux session name, herdr pane id), so both targets carry
+    // the hostile identity.
     let hostile_pane = |backend: &'static str| crate::multiplexer::PaneLocation {
         backend,
         target: Untrusted::from_untrusted_source(identity.to_string()),
@@ -952,11 +668,8 @@ fn probe_ctx(identity: &str) -> AppContext {
         },
     );
 
-    // The Archive tab at its PhaseList and FileList depths: both read
-    // `ctx.archive_cache`, which is keyed by the project's alias and then the
-    // RAW milestone string, because that is what the navigation key is. Both
-    // are `identity` here: the screen is opened on alias `identity` and the
-    // depth names milestone `identity`.
+    // The Archive PhaseList and FileList depths read `ctx.archive_cache`, keyed by alias, then the
+    // raw milestone string; both are `identity` here.
     ctx.archive_cache.insert(
         identity.to_string(),
         identity.to_string(),
@@ -967,10 +680,7 @@ fn probe_ctx(identity: &str) -> AppContext {
     cache.git_entries = vec![hostile_git_entry(identity)];
     cache.git_selected = 0;
 
-    // The Backlog tab, in its COLLAPSED state here. The expanded split pane —
-    // whose `Block::title` draws `item.dir_name` — is a separate probe state
-    // built by `states_over_sub_views`, because `backlog_expanded` selects
-    // between two different renders of two different values.
+    // Collapsed here; the expanded split pane is a separate state from `states_over_sub_views`.
     cache.backlog_items = vec![BacklogItem {
         dir_name: Untrusted::from_untrusted_source(identity.to_string()),
         number: Untrusted::from_untrusted_source(identity.to_string()),
@@ -985,9 +695,8 @@ fn probe_ctx(identity: &str) -> AppContext {
     cache.archive_milestones = vec![Untrusted::from_untrusted_source(identity.to_string())];
     cache.archive_file_name = Some(Untrusted::from_untrusted_source(identity.to_string()));
 
-    // The Browse tab. `browser_root` and `browser_current_dir` are BOTH needed:
-    // the breadcrumb draws the path of the second relative to the first, and
-    // `browser_entries` is what the list below it draws.
+    // The breadcrumb needs both `browser_root` and `browser_current_dir`; the list draws
+    // `browser_entries`.
     cache.browser_depth = BrowserDepth::List;
     cache.browser_root = Some(planning_root.clone());
     cache.browser_current_dir = Some(planning_root.join(identity));
@@ -1007,44 +716,32 @@ fn probe_ctx(identity: &str) -> AppContext {
     cache.browser_selected = 0;
     cache.browser_file_name = Some(Untrusted::from_untrusted_source(format!("{identity}.md")));
 
-    // The Defaults tab. It renders `entry.value` for every key of a parsed
-    // `.planning/config.json`, and the string-valued keys are the ones a
-    // fixture can influence — `mode`, `granularity`, `project_code`. If the
-    // config is `None` the tab paints "No config loaded" and nothing else,
-    // which is the empty branch.
+    // `None` would paint only "No config loaded"; the string-valued keys are the ones a fixture can
+    // make hostile.
     cache.defaults_config = Some(hostile_gsd_config(identity));
-    // The cursor is moved onto the first PASS-THROUGH row (260916-vqw). Those
-    // rows sit after every authored category, so at this probe's 60-row
-    // terminal a 130-row list would never draw one with the cursor at zero —
-    // the fixture above would be populated, unrendered, and counted as
-    // coverage. The index is DERIVED from the config the fixture built, never
-    // spelled; `chrome_ctx` has no config, so the baseline keeps its zero.
+    // Pass-through rows follow all authored ones, so with the cursor at zero a 60-row terminal
+    // never draws one. The index is derived, never spelled.
     if let Some(idx) = super::detail::first_passthrough_entry(cache) {
         cache.defaults_selected = idx;
     }
 
-    // The Driver tab's LAUNCHER RUNS section (28-07). The row key is a directory
-    // name and the status word comes out of a `DIRECTION.md` the driver's own
-    // tooling wrote, so both are third-party text; `sandbox: degraded` takes the
-    // badge branch as well.
+    // The row key (a directory name) and the status word from `DIRECTION.md` are third-party text;
+    // `sandbox: degraded` takes the badge branch.
     let mut launcher_frontmatter =
         crate::state_reader::driver_frontmatter::parse_driver_frontmatter(include_str!(
             "../../../tests/fixtures/driverctl/direction/s003-run1b.md"
         ))
         .expect("the spike fixture parses");
     launcher_frontmatter.sandbox = Some("degraded".to_string());
-    // The selected-run view's sites (30-02, D-09, T-30-05): header rows 2-6, the
-    // caps' gap phase, the connection rows and the item rows all draw text the
-    // driver, or a sibling run directory forging it, wrote.
+    // The selected-run view draws text the driver, or a sibling run directory forging it, wrote.
     launcher_frontmatter.status_reason = Some(identity.to_string());
     launcher_frontmatter.current_item = Some(identity.to_string());
     launcher_frontmatter.current_phase = Some(identity.to_string());
     launcher_frontmatter.current_step = Some(identity.to_string());
     launcher_frontmatter.sandbox_missing = Some(vec![identity.to_string()]);
     launcher_frontmatter.prompt_version = Some(identity.to_string());
-    // 28.1 posture sites (T-28.1-25): header row 4 draws `auth`, `protections_absent`
-    // and `planted` (`driver_run::push_posture_28_1`); `egress_allow` is drawn as a
-    // count only, so its hostile entry is covered by never reaching the screen raw.
+    // Header row 4 draws `auth`, `protections_absent` and `planted`; `egress_allow` only as a
+    // count.
     launcher_frontmatter.auth = Some(identity.to_string());
     launcher_frontmatter.protections_absent = Some(vec![identity.to_string()]);
     launcher_frontmatter.egress_allow = Some(vec![identity.to_string()]);
@@ -1094,9 +791,8 @@ fn probe_ctx(identity: &str) -> AppContext {
     cache.launcher_selected_id = Some(identity.to_string());
     cache.launcher_item_cursor = Some(identity.to_string());
     cache.launcher_selected = 0;
-    // The LOG.md tail (30-02, D-23, T-30-05): an event header whose value carries the
-    // identity, a worker-report detail line, and a line that is no event at all, all
-    // fed through the production reader's apply path (`push_record`).
+    // An event with the identity, a worker-report detail and a non-event line, fed through the
+    // production apply path (`push_record`).
     super::driver_run::apply_log_read(
         cache,
         super::driver_run::LogRead {
@@ -1116,12 +812,10 @@ fn probe_ctx(identity: &str) -> AppContext {
             error: Some(identity.to_string()),
         },
     );
-    // Without this the detail pane reads `Loading...` and the list and header rows
-    // that draw the hostile identity are never reached (30-01).
+    // Without this the detail pane reads `Loading...` and the hostile rows are never reached.
     cache.launcher_listed = true;
 
-    // The Sessions tab's Agents sub-view (25-05, D-C13). Every agent-authored
-    // field the sub-view draws carries the identity; see `hostile_agent_view`.
+    // Every agent-authored field carries the identity; see `hostile_agent_view`.
     ctx.agent_views.insert(
         identity.to_string(),
         hostile_agent_view(identity, &project_path),
@@ -1132,17 +826,8 @@ fn probe_ctx(identity: &str) -> AppContext {
     ctx
 }
 
-/// One project's running agents whose every agent-authored string carries
-/// `identity` (T-25-22): a `Live` row with no plan — so the list draws its
-/// description, not a plan label — whose description, agent type and branch
-/// carry it, plus a child whose description carries it; a row with no adapter
-/// metadata whose branch and path's final component carry it; and one
-/// worktree-less agent whose description carries it.
-///
-/// Built as a literal with `..Default::default()`, so a field a sibling plan
-/// adds to `AgentView` does not break it. Shared by `probe_ctx` and
-/// `the_dashboard_agent_summary_draws_no_identity`, so the view the Agents
-/// sub-view is probed with is the view the dashboard summary is checked on.
+/// Every agent-authored string carries `identity`. `..Default::default()`, so new `AgentView`
+/// fields don't break it. Shared by `probe_ctx` and the dashboard summary test.
 fn hostile_agent_view(
     identity: &str,
     project_path: &std::path::Path,
@@ -1190,54 +875,19 @@ fn hostile_agent_view(
     }
 }
 
-/// The authored half of the status footer's message, spelled exactly as
-/// the legacy `App::start_driver_run` built it (Phase 31 removed that builder; the
-/// token stays as a fixed fixture string).
-///
-/// **A token only the status branch can produce.** `render_footer` dispatches
-/// on `searching` first and `status_message` second; the alternative branch,
-/// `render_normal_footer`, draws counts and keybinding hints and nothing
-/// containing this. Asserting on it is what tells a reached branch apart from a
-/// state that set a field the render never looks at — the failure the
-/// `searching: true` note in this module records, where an assertion passed by
-/// silence until somebody noticed.
+/// A token only the status branch of `render_footer` draws, so asserting it tells a reached branch
+/// apart from a field the render never reads.
 const STATUS_BRANCH_TOKEN: &str = "Driving ";
 
-/// A status message with the untrusted value INSIDE a sentence.
-///
-/// Any screen can set the message, through `ctx.status_message` or
-/// `ScreenAction::SetStatusMessage`, and it arrives as one composed `String`. So there is
-/// no field to give a type that would force the escape, and the render site is what is
-/// probed. The wording is the fixture's own.
+/// The message arrives as one composed `String`, so no field type can force the escape: the render
+/// site is what is probed.
 fn status_message_like_app_builds_it(identity: &str) -> String {
     format!("{STATUS_BRANCH_TOKEN}{identity} \u{2014} run {identity}")
 }
 
-/// The SAME `AppContext` as [`probe_ctx`] with every tab-body source emptied —
-/// the chrome baseline against which per-tab arrival is measured (D-21-23).
-///
-/// # Why a baseline is needed at all, and what it caught
-///
-/// `DetailScreen` draws the registry key into its bordered block's title on
-/// EVERY tab. So `clean_text.contains(clean)` is true for every probe state
-/// whatever the tab body renders, and a per-tab arrival record built on it
-/// would be a table of nothing but `true`s that stays green when a cache is
-/// emptied. **That was measured, not reasoned about**: with
-/// `probe_ctx`'s `backlog_items` cleared and nothing else changed, the naive
-/// containment check still reported the Backlog tab as arriving.
-///
-/// The alias is deliberately left registered here, because the chrome that
-/// draws it is exactly what this baseline is measuring. Everything a TAB reads
-/// is emptied: the project state, the sessions, the archive cache and the whole
-/// `ProjectViewCache`.
-///
-/// Measured chrome counts at the time this landed, so a future reader can see
-/// the size of the effect rather than take it on trust: 1 occurrence for the
-/// Backlog, GitHistory, Pipeline, Queue, Sessions, Archive, Defaults and Browse
-/// tabs; 2 for RoadmapViz, Driver, the since-removed phase-list tab (D-B02) and
-/// the three states whose breadcrumb draws a depth-derived milestone. Against populated counts of 2 to
-/// 7. **These numbers are NOT pinned** — the assertion compares against the
-/// baseline it measures on the same run, so a chrome change moves both sides.
+/// [`probe_ctx`] with every tab-body source emptied but the alias kept: the baseline for per-tab
+/// arrival. The block title draws the alias on every tab, so plain containment holds even with an
+/// empty cache.
 fn chrome_ctx(identity: &str) -> AppContext {
     let mut ctx = super::tests::ctx_with_aliases(&[identity]);
     ctx.recompute_filtered_aliases();
@@ -1245,13 +895,8 @@ fn chrome_ctx(identity: &str) -> AppContext {
     ctx
 }
 
-/// One milestone archive whose every name carries `identity`.
-///
-/// A top-level file AND a phase (with its own file), because the Archive tab
-/// renders those two through different code paths at different depths: the
-/// `PhaseList` depth draws `top_level_files[..].name` and
-/// `phases[..].display_name`, the `FileList` depth draws
-/// `phases[..].files[..].name`.
+/// A top-level file and a phase with a file: `PhaseList` and `FileList` draw them through different
+/// code paths.
 fn hostile_milestone_archive(identity: &str) -> crate::archive::MilestoneArchive {
     use crate::archive::{ArchiveFile, MilestoneArchive, PhaseArchive};
     use crate::text::Untrusted;
@@ -1274,21 +919,8 @@ fn hostile_milestone_archive(identity: &str) -> crate::archive::MilestoneArchive
     }
 }
 
-/// A parsed `.planning/config.json` whose string-valued keys carry `identity`
-/// — and, since 260916-vqw, whose unmodelled KEY carries it too.
-///
-/// The Defaults tab draws `entry.value` for every key it knows about. Most of
-/// those values are booleans and numbers, which a fixture cannot make hostile;
-/// the three below are the free-form strings a project's own config supplies,
-/// and they are what makes the tab render identity at all.
-///
-/// **The `extra` entry is a different SITE, not more of the same one.** Before
-/// quick task 260916-vqw every `ConfigEntry::key` was a `&'static str` this
-/// build authored, and the tab's own comment said so. Pass-through rows put a
-/// key read out of the project's config.json on screen, so the KEY became
-/// attacker-influenced text for the first time. Putting the identity in the key
-/// AND the value means the probe goes red for whichever of the two a future
-/// edit forgets to escape.
+/// The free-form strings carry `identity`, and so does an unmodelled key: pass-through rows put a
+/// project's key on screen, so the key is untrusted too.
 fn hostile_gsd_config(identity: &str) -> crate::state_reader::config_json::GsdConfig {
     use crate::state_reader::config_json::{ExtraKeys, GsdConfig};
 
@@ -1307,16 +939,8 @@ fn hostile_gsd_config(identity: &str) -> crate::state_reader::config_json::GsdCo
     }
 }
 
-/// One `git log` row whose every field carries `identity`.
-///
-/// All FIVE fields, not just `message`: `%h`, `%ad`, `%an`, the
-/// `Co-authored-by` trailer and `%s` are five `splitn` slices of one line of a
-/// third-party repository's `git log` output, and the render draws all five
-/// into the same `ListItem`. A fixture that put the identity in only one of
-/// them would leave the others' render unasserted while looking like coverage.
-///
-/// `co_authors` is filled for the same reason: left empty, its render site would be one the
-/// probe never reaches (LIMIT 1).
+/// All five fields carry `identity`, each a slice of a third-party `git log` line; `co_authors` is
+/// filled so its render site is reached.
 fn hostile_git_entry(identity: &str) -> crate::state_reader::git_ops::GitLogEntry {
     use crate::state_reader::git_ops::GitLogEntry;
     use crate::text::Untrusted;
@@ -1331,18 +955,8 @@ fn hostile_git_entry(identity: &str) -> crate::state_reader::git_ops::GitLogEntr
     }
 }
 
-/// Every detail sub-view, so a tab is a render state rather than a place the
-/// probe never looked.
-///
-/// In tab order since Phase 24 (D-B01): nine tabs, eight plus the Driver. The
-/// PhaseList tab is gone (D-B02), and `Archive` stays a sub-view state of its
-/// own — the Docs tab's Milestones sub-view (D-B04), which shares Docs' index
-/// with `Browse` (Files) but is a different render, so both are probed.
-///
-/// `Agents` is the same case on the Sessions tab (D-C15, 25-05): the Sessions
-/// tab's Agents sub-view shares Sessions' index but is a different render of
-/// different values — agent descriptions, types, branches and paths — so it is
-/// probed as a state of its own, after `Sessions`.
+/// Every sub-view is a render state. `Archive` (Docs' Milestones) and `Agents` share another tab's
+/// index but render different values, so both are probed.
 pub(super) const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
     use crate::app::DetailSubView::*;
     [
@@ -1351,25 +965,9 @@ pub(super) const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
     ]
 };
 
-/// **Per-state arrival for `DetailScreen`, RECORDED rather than assumed**
-/// (D-21-23).
-///
-/// A populated cache the render path never reads makes every assertion about
-/// that tab pass by silence — the tab renders nothing of the identity, so
-/// assertion 2 is skipped (it is gated on arrival) and assertion 3 is trivially
-/// satisfied. That is the sharpest failure shape this phase has, one level up
-/// from where round 8 found it, and the only defence is to state per state
-/// whether the clean identity ARRIVED and check it.
-///
-/// The `bool` is the claim; the string is the reason a reader inherits. For a
-/// `false` row the reason must say WHICH of the two causes applies — the
-/// fixture does not reach that render, or the tab genuinely draws no identity —
-/// and how that was determined, because those two are fixed in different places
-/// and confusing them sends the reader to the wrong file.
-///
-/// The set equality runs in both directions: an unexpected arrival is reported
-/// too, since a tab that starts drawing identity is a tab whose row must be
-/// re-read rather than a happy accident.
+/// Per-state arrival, recorded: a cache the render never reads makes a tab's assertions pass by
+/// silence. A `false` row says whether the fixture misses the render or the tab draws no identity.
+/// Checked in both directions.
 const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
     (
         "RoadmapViz tab",
@@ -1612,13 +1210,8 @@ const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
     ),
 ];
 
-/// How many times `clean` appears in each `DetailScreen` state rendered with
-/// every tab-body source emptied — the chrome contribution, MEASURED on this
-/// run rather than pinned as a number somebody wrote down.
-///
-/// `None` for every screen but `DetailScreen`: the per-state arrival equality
-/// is scoped to that one, and building its extra renders for screens the
-/// equality does not consult would cost time for nothing.
+/// Chrome occurrences of `clean` per state, measured on this run; `None` for screens other than
+/// `DetailScreen`.
 fn detail_chrome_baseline(type_name: &str, clean: &str) -> Option<BTreeMap<String, usize>> {
     if type_name != "DetailScreen" {
         return None;
@@ -1637,7 +1230,6 @@ fn detail_chrome_baseline(type_name: &str, clean: &str) -> Option<BTreeMap<Strin
     )
 }
 
-/// Which of [`DETAIL_TAB_ARRIVAL`]'s states claim the identity arrives.
 fn detail_tabs_expected_to_arrive() -> std::collections::BTreeSet<String> {
     DETAIL_TAB_ARRIVAL
         .iter()
@@ -1663,12 +1255,7 @@ fn sub_view_label(view: &crate::app::DetailSubView) -> &'static str {
     }
 }
 
-/// One state per detail sub-view, for every screen whose body is a detail view.
-///
-/// `EnqueueScreen` and `QueueDeleteConfirmScreen` both paint their body with
-/// `DetailScreen::render_main_only`, so each of them renders whatever the active
-/// tab renders. Sharing this helper is what stops the probe covering the detail
-/// body for one of them and not the others.
+/// `EnqueueScreen` and `QueueDeleteConfirmScreen` paint the detail body too, so all share this.
 fn states_over_sub_views(
     identity: &str,
     build: &dyn Fn(&str, &mut AppContext) -> Box<dyn Screen>,
@@ -1676,14 +1263,8 @@ fn states_over_sub_views(
     states_over_sub_views_with(identity, probe_ctx, build)
 }
 
-/// [`states_over_sub_views`] with the context builder made a parameter, so the
-/// SAME states can be built against [`chrome_ctx`] to measure the
-/// baseline the per-tab arrival record is compared against.
-///
-/// Parameterised rather than duplicated: a second copy of this walk could
-/// silently drift from the one the live probe uses, and a baseline measured
-/// through a different set of states is a baseline that answers a different
-/// question.
+/// The context builder is a parameter, so the [`chrome_ctx`] baseline is built through the very
+/// same states.
 fn states_over_sub_views_with(
     identity: &str,
     make_ctx: fn(&str) -> AppContext,
@@ -1704,10 +1285,8 @@ fn states_over_sub_views_with(
         })
         .collect();
 
-    // A TAB IS NOT ONE PICTURE EITHER (21-25). Several tabs dispatch on
-    // a second field to a genuinely different render of a genuinely different
-    // value, and probing only the default value of that field is the same hole
-    // one level down from the one this fixture just closed.
+    // Tabs dispatch on a second field to a different render of different values; each needs its own
+    // state.
     for (label, arrange) in DETAIL_SUB_STATES {
         let mut ctx = make_ctx(identity);
         arrange(identity, &mut ctx);
@@ -1722,35 +1301,12 @@ fn states_over_sub_views_with(
     states
 }
 
-/// How one extra render state within a sub-view is arranged.
 type SubStateArrange = fn(&str, &mut AppContext);
 
-/// The extra within-tab states, each named after the field it dispatches on.
-///
-/// * **Backlog, expanded** — `backlog_expanded` selects between a full-height
-///   list and a split pane whose `Block::title` draws `item.dir_name` and whose
-///   `Paragraph` draws `item.content`. Neither of those two values is drawn at
-///   all in the collapsed state.
-/// * **GitHistory, commit pane / log failure / failed reload / unreadable commit** —
-///   `git_commit_detail` opens the message and Files panes below the log, or a pane with
-///   git's reason; `git_error` stands in place of the rows, or beside them.
-/// * **Archive, phase list / file list** — `archive_depth` selects between
-///   three different renders of three different names:
-///   `archive_milestones` (MilestoneList), `top_level_files[..].name` plus
-///   `phases[..].display_name` (PhaseList), and `phases[..].files[..].name`
-///   (FileList).
-/// * **Browse, file view** — `browser_depth` selects between the entry list and
-///   the file view, and only the file view draws `browser_file_name`.
-/// * **RoadmapViz, cursor on the planned phase / synthetic band** —
-///   `roadmap_cursor` selects
-///   whose detail pane draws (the planned build phase's name and goal are
-///   drawn whole only there); and an absent active roadmap milestone is the
-///   only render of `milestone_name` (header and synthetic band row).
+/// Extra within-tab states, named after the field each dispatches on; each draws values no default
+/// state does.
 const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
-    // The Phases tab's Waves pane with a toggle-expanded done wave (quick
-    // 260926-2l4). The plan id, the phase key and the wave are all DERIVED
-    // from the fixture's own state, never spelled; `chrome_ctx` has no project
-    // state, so the arrange returns early there.
+    // Derived from the fixture's state; `chrome_ctx` has none, so it returns early there.
     ("Pipeline tab, waves pane expanded", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Pipeline);
@@ -1772,19 +1328,15 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
             cache.waves_toggles.insert((key.clone(), wave));
         }
     }),
-    // OWN-11 (36-03): the Phases tab with an Owner block. The hostile digest sits
-    // behind the hostile alias, so the header, the group rows (every column,
-    // the command included at 200 columns) and the fold line all draw digest
-    // strings. `chrome_ctx` has no project state, so there the block is not drawn.
+    // Header, group rows and fold line draw digest strings (the command at 200 columns).
+    // `chrome_ctx` draws no block.
     ("Phases tab with an Owner block", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Pipeline);
         ctx.owner_digests
             .insert(identity.to_string(), hostile_owner_digest(identity));
     }),
-    // OWN-11 (36-04): the same block with every group expanded and Old debt
-    // open, so the item, detail, gap, file, sub-header and archived-row lines
-    // draw. The keys are DERIVED from the digest, never respelled.
+    // Everything expanded and Old debt open, so item, gap, file and archived rows draw.
     (
         "Phases tab with an expanded Owner block",
         |identity, ctx| {
@@ -1806,10 +1358,8 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 .owner_block = view;
         },
     ),
-    // Quick 261119-f5b: the Owner block focused with its action menu open on the
-    // first row of the hostile digest. Only `DetailScreen`'s builder opens the
-    // menu (it reads the parked cursor); the screens that paint the detail body
-    // through `render_main_only` draw the same block without the overlay.
+    // Only `DetailScreen`'s builder opens the menu (it reads the parked cursor); `render_main_only`
+    // screens draw no overlay.
     (
         "Phases tab with the Owner action menu open",
         |identity, ctx| {
@@ -1829,8 +1379,7 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 .owner_block = view;
         },
     ),
-    // Both take the log entries as their sign of a populated context: `chrome_ctx` has
-    // none, so its baseline draws neither the pane nor the reason.
+    // `chrome_ctx` has no log entries, so its baseline draws neither pane nor reason.
     ("GitHistory tab, commit pane", |identity, ctx| {
         use crate::state_reader::git_ops::{GitCommitDetail, GitDiffStat};
         ctx.detail_sub_view_per_project
@@ -1891,11 +1440,8 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         let cache = ctx.view_cache.entry(identity.to_string()).or_default();
         cache.backlog_expanded = true;
     }),
-    // The planned build phase's detail pane (24-06). The default cursor rests
-    // on the active phase, so without this state the planned phase's name is
-    // drawn only as a truncatable list row and its goal not at all. The key is
-    // DERIVED from the fixture's own planned phase, never respelled;
-    // `chrome_ctx` has no project state, so the arrange returns early there.
+    // The default cursor is on the active phase, so only here is the planned phase's name drawn
+    // whole and its goal at all.
     (
         "RoadmapViz tab, cursor on the planned phase",
         |identity, ctx| {
@@ -1915,9 +1461,7 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 .roadmap_cursor = Some(crate::ui::roadmap_graph::CursorTarget::Phase(key));
         },
     ),
-    // The synthetic STATE.md band (24-05's adapter, sentriq's shape): only a
-    // project with no active roadmap milestone draws `milestone_name`, so the
-    // arrange removes the fixture's milestones. Nothing is spelled here.
+    // Only a project without an active roadmap milestone draws `milestone_name`.
     ("RoadmapViz tab, synthetic band", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::RoadmapViz);
@@ -1949,14 +1493,8 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         cache.browser_depth = crate::browser::BrowserDepth::View;
         cache.browser_file_content = Some(format!("# {identity}\n"));
     }),
-    // The string-edit overlay of the Defaults tab: `render_defaults_tab` draws it when
-    // `defaults_editing` is at a `ConfigValueKind::String` row. `defaults_text_buffer` is a
-    // copy of the `entry.value` that the list draws, so it needs the same escape.
-    //
-    // **Both the index and the seed are DERIVED from the config the fixture populated,
-    // never spelled from `identity`** (see `detail::first_string_entry`). `chrome_ctx` has
-    // no `defaults_config`, so the helper returns `None` there and the baseline draws
-    // chrome only.
+    // The string-edit overlay draws a copy of `entry.value`, so it needs the same escape. Index and
+    // seed are derived from the config; `chrome_ctx` has none.
     ("Defaults tab, string edit", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Defaults);
@@ -1972,9 +1510,8 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
             .insert(identity.to_string(), crate::app::DetailSubView::Queue);
         ctx.error_message = Some(status_message_like_app_builds_it(identity));
     }),
-    // The detail tab bar's status title (quick 260926-dyf, [inferred I-4]): a
-    // new surface for `ctx.status_message`, whose producer set is not closed —
-    // the same WR-03 hazard as the dashboard footer, drawn at a second site.
+    // The detail tab bar's status title: a second site for `ctx.status_message`, whose producers
+    // are open-ended.
     ("Detail view with a status message", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Queue);
@@ -2006,27 +1543,10 @@ fn one_state(label: &str, ctx: AppContext, screen: Box<dyn Screen>) -> ProbeStat
     }
 }
 
-/// The constructor for each adjudicated implementor.
-///
-/// This is a mapping from a derived name to a way of building the thing — it is
-/// **not** an enumeration, and it cannot become one: every disposition row must
-/// have an arm here (`every_adjudicated_screen_has_a_probe_fixture`), and every
-/// disposition row must have come from the walk. A screen with no arm is a red
-/// test, not a silent skip.
+/// A mapping from derived names to constructors, not an enumeration: a disposition row without an
+/// arm is a red test.
 fn fixture_for(type_name: &str) -> Option<Fixture> {
     match type_name {
-        // The fixture puts the screen in the state its disposition names: the
-        // project is registered, and the screen is the destructive confirm for
-        // that exact key.
-        //
-        // The arrival assertion is load-bearing here, measured by emptying this
-        // fixture (`ctx_with_aliases(&[])`, `DeleteConfirmScreen::new(String::new())`)
-        // and re-running the probe:
-        //
-        // ```text
-        // panicked at src/ui/screens/render_escape_guard.rs:511:21:
-        // DeleteConfirmScreen (src/ui/screens/delete_confirm.rs) is adjudicated as rendering identity, but a clean identity handed to its fixture never reached the buffer. Either the disposition is wrong or the fixture does not put the screen in a state that renders it — and until this passes, every assertion below it would pass by silence.
-        // ```
         "DeleteConfirmScreen" => Some(|identity| {
             vec![one_state(
                 "confirm prompt",
@@ -2037,15 +1557,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             )]
         }),
 
-        // The dashboard, in both footer modes: the normal footer and the
-        // filter/search footer, because the second one echoes the filter text
-        // the operator typed.
-        //
-        // `probe_ctx` also populates `agent_views` (25-05), so every dashboard
-        // state below renders the Status-cell agent summary for the probed
-        // project. That summary draws NO agent-authored text — only counts,
-        // wave numbers and authored words — which is pinned separately by
-        // `the_dashboard_agent_summary_draws_no_identity` (D-C13).
+        // Both footer modes, since the search footer echoes the typed filter. The agent summary
+        // draws no agent-authored text (pinned by `the_dashboard_agent_summary_draws_no_identity`).
         "NormalScreen" => Some(|identity| {
             let plain = probe_ctx(identity);
             let mut filtering = probe_ctx(identity);
@@ -2057,8 +1570,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             let mut no_match = probe_ctx(identity);
             no_match.filter_text = format!("{identity} matches nothing");
             no_match.recompute_filtered_aliases();
-            // OWN-11: a hostile digest behind the hostile alias. At 200x60 the
-            // `You` column and the summary row both draw.
+            // At 200x60 the `You` column and the summary row both draw.
             let mut with_owner = probe_ctx(identity);
             with_owner
                 .owner_digests
@@ -2074,14 +1586,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     plain,
                     Box::new(super::normal::NormalScreen::new()),
                 ),
-                // WR-03. `render_footer` dispatches on `searching` FIRST and on
-                // `status_message` second, so this state must set the message
-                // AND leave `searching` false — `NormalScreen::new()` does, and
-                // the `searching: true` note below records what happens when a
-                // state sets a field without the field the render dispatches
-                // on. That the branch is actually reached is asserted by
-                // `the_status_footer_state_reaches_the_status_branch` rather
-                // than assumed here.
+                // `render_footer` dispatches on `searching` first, so this state sets the message
+                // and leaves `searching` false.
                 one_state(
                     "dashboard with owner work",
                     with_owner,
@@ -2107,10 +1613,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     no_match,
                     Box::new(super::normal::NormalScreen::new()),
                 ),
-                // `searching: true` is not decoration. `render_footer`
-                // dispatches on that field, so a state that sets `filter_text`
-                // without it draws the filter as the normal footer does and
-                // never reaches the search footer.
+                // `render_footer` dispatches on `searching`: without it the filter never reaches
+                // the search footer.
                 one_state(
                     "dashboard with filter footer",
                     filtering,
@@ -2123,9 +1627,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // A pure overlay over authored text. Its disposition is CHECKED: the
-        // fixture registers the identity and puts a hostile project state behind
-        // it, and the probe asserts the clean stem never reaches the buffer.
+        // An overlay of authored text, checked: a hostile project state is behind it and the clean
+        // stem must not reach the buffer.
         "HelpScreen" => Some(|identity| {
             vec![one_state(
                 "help overlay",
@@ -2134,10 +1637,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             )]
         }),
 
-        // The acknowledge popup (37-06): the hostile identity is the registered
-        // alias, the project-relative file, the milestone, the archived label, the
-        // phase token, the workstream and the whole argv (the gsd-tools path
-        // included). Drawn over the inbox and over the detail view.
+        // The identity is every value the popup shows, the whole argv included; drawn over the
+        // inbox and the detail view.
         "AckConfirmScreen" => Some(|identity| {
             use super::ack_confirm::{AckConfirmScreen, AckHost};
             use super::owner_actions::{AckRequest, AckTarget};
@@ -2205,10 +1706,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The settle screens (39-01): the hostile identity is the alias, the phase
-        // token, the workstream, the check file and name, the check number and (on
-        // the reason field) the buffer. Each is drawn over the inbox and over the
-        // detail view.
+        // The identity is every value of the draft and, on the reason field, the buffer; drawn over
+        // the inbox and the detail view.
         "SettleChooserScreen" => Some(|identity| {
             use super::ack_confirm::AckHost;
             use super::settle_popup::SettleChooserScreen;
@@ -2357,8 +1856,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The stop-waiting confirm (quick 261125-khh, D-04): the alias and the badge
-        // words carry the identity, and the row comes from the hostile digest.
+        // The alias and badge words carry the identity; the row comes from the hostile digest.
         "SettleStopScreen" => Some(|identity| {
             use super::ack_confirm::AckHost;
             use super::owner_block::{self, GroupKey};
@@ -2463,12 +1961,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The Owner inbox (37-03): the hostile identity is the registered alias AND
-        // every digest string behind it (phase, phase name, file, file status,
-        // workstream, command). The group rows draw the alias, the phase cell
-        // (with the workstream prefix), the name and the phrase; the header draws
-        // the fleet numbers. A second state adds a status message that carries the
-        // identity, as `v`'s refusals do with a phase token or workstream name.
+        // The identity is the alias and every digest string behind it; a second state adds a status
+        // message carrying it, as `v`'s refusals do.
         "InboxScreen" => Some(|identity| {
             let mut with_owner = probe_ctx(identity);
             with_owner
@@ -2482,15 +1976,14 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 status_message_like_app_builds_it(identity),
                 std::time::Instant::now(),
             ));
-            // 37-05: every row expanded (items, details, gaps, file and run lines),
-            // Old debt open (rows under the hostile milestone sub-header), the
-            // cursor on the fold line, and a status message from the `o` refusals.
+            // Every row expanded, Old debt open, cursor on the fold line, plus a status message
+            // from the `o` refusals.
             let mut drilled = probe_ctx(identity);
             drilled
                 .owner_digests
                 .insert(identity.to_string(), hostile_owner_digest(identity));
-            // 38: the merged same-phase row expands to its `file` sub-headings and
-            // labels, and the Stale fold is open with its hostile row expanded.
+            // The merged row expands to its `file` sub-headings; the Stale fold is open with its
+            // hostile row expanded.
             drilled
                 .inbox_view
                 .open_folds
@@ -2510,8 +2003,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 format!("Cannot open {identity}: not readable"),
                 std::time::Instant::now(),
             ));
-            // 37-06: the status line after a failed acknowledge, which carries
-            // gsd-core's own output line and the file name.
+            // A failed acknowledge carries gsd-core's output line and the file name.
             let mut acknowledge_failed = probe_ctx(identity);
             acknowledge_failed
                 .owner_digests
@@ -2520,9 +2012,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 format!("Acknowledge failed: {identity}"),
                 std::time::Instant::now(),
             ));
-            // Quick 261119-f5b: Enter on the first (hostile) row opens its action
-            // menu, whose entries draw the command, the file name, the alias and
-            // the reasons of blocked actions.
+            // The action menu draws the command, file name, alias and blocked reasons.
             let mut menu_open = probe_ctx(identity);
             menu_open
                 .owner_digests
@@ -2567,9 +2057,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The read-only file viewer behind `o` (37-05): the identity is the
-        // alias, the project-relative path and every line of the file, in a
-        // markdown and in a plain-text state.
+        // The identity is the alias, the path and every line, as markdown and as plain text.
         "OwnerFileViewScreen" => Some(|identity| {
             let text = format!("{identity}\n```\n{identity}\n```\n- {identity}");
             vec![
@@ -2610,10 +2098,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
         "DetailScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, ctx| {
                 let screen = super::detail::DetailScreen::new(identity.to_string());
-                // The state "Phases tab with the Owner action menu open" parks the
-                // Owner block's cursor on a row; only then is the menu opened, and
-                // only where the block is drawn at all (the chrome baseline has no
-                // project state, so it is measured without the overlay too).
+                // The menu opens only once the cursor is parked on a row, which needs a project
+                // state: the chrome baseline has none.
                 let parked = ctx.project_states.contains_key(identity)
                     && ctx
                         .view_cache
@@ -2665,9 +2151,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The control chooser (30-04): the hostile identity is the control word the
-        // body holds now, which is the one value its footer draws from file content.
-        // The run id rides along for the dispatch and is never drawn.
+        // The only file content its footer draws is the control word; the run id is never drawn.
         "ControlChooserScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, _ctx| {
                 Box::new(super::driver_steer::ControlChooserScreen::new(
@@ -2678,10 +2162,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The edit chooser (30-04): the stale-temp footer is the one that draws a path,
-        // so the hostile identity is the temp's path there. Every reason is probed over
-        // the Driver tab's body; the three fixed-copy reasons draw nothing hostile of
-        // their own, and the arrival check is satisfied by the stale state and the body.
+        // The stale-temp footer draws a path, so the identity is that path; the fixed-copy reasons
+        // draw nothing hostile.
         "EditChooserScreen" => Some(|identity| {
             use super::driver_steer::{ChooserReason, EditChooserScreen};
             let mut states = states_over_sub_views(identity, &|identity, _ctx| {
@@ -2711,8 +2193,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             states
         }),
 
-        // The lint confirmation (30-04): the hostile identity is a finding, as it is
-        // when an edited body quotes it.
+        // A finding quotes the edited body, so it carries the identity.
         "EditLintConfirmScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, _ctx| {
                 Box::new(super::driver_steer::EditLintConfirmScreen::new(
@@ -2724,10 +2205,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The launch form (30-05): the hostile identity is the run id, the alias, the
-        // model, a missing sandbox piece, the live control word and a lint finding, over
-        // every detail tab. Extra states draw the claude refusal and a field being
-        // typed into, which echoes the buffer.
+        // The identity is every run-derived value the form draws; extra states draw the claude
+        // refusal and a field being typed, which echoes the buffer.
         "LaunchFormScreen" => Some(|identity| {
             use super::driver_launch::{LaunchForm, LaunchFormScreen, LaunchKind, LaunchPreflight};
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -2779,8 +2258,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     hostile_form(identity),
                 )),
             ));
-            // A host that can sandbox but lacks a protection (28.1-06, D-27): the form's
-            // `; absent: ..` suffix draws `protections_absent`.
+            // The form's `; absent: ..` suffix draws `protections_absent`.
             let mut absent_ctx = probe_ctx(identity);
             seed(
                 identity,
@@ -2816,10 +2294,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             states
         }),
 
-        // The one-off popup (quick 261103-f5y): the picker with hostile todo titles and
-        // file names, the input with the identity typed, the confirm popup with a hostile
-        // todo, the run list, the result with a hostile agent report and an agent-resolved
-        // landing, and the merge diff (loaded and failed) (quick 261103-hx7).
+        // Every sub-state of the popup, with hostile todo titles, file names, input, agent report
+        // and merge diff.
         "OneoffScreen" => Some(|identity| {
             use super::oneoff::OneoffScreen;
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -2832,12 +2308,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     }],
                     older: 1,
                 }));
-                // A finished run an agent resolved a merge for, with the hostile
-                // identity in every run-derived field: its id, the conflicted file
-                // names and the land-failure reason; and a second, live one.
+                // A finished, agent-resolved run with the identity in every run-derived field, and
+                // a live one.
                 let mut view = super::oneoff::tests::finished_view(identity);
                 view.record.run_id = identity.to_string();
-                // o2r: the recorded dispatch branch and the prune note are run-derived.
+                // The dispatch branch and the prune note are run-derived.
                 view.record.dispatch_branch = Some(identity.to_string());
                 view.record.dispatch_tip = Some("a".repeat(40));
                 view.record.pruned = Some(crate::oneoff::store::Pruned {
@@ -2848,7 +2323,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 // A tracked branch that outlived the landing, with git's reason.
                 view.record.tracked_branch = Some(format!("refs/heads/gsd-oneoff/{identity}"));
                 view.record.tracking_note = Some(identity.to_string());
-                // pd7: an already-landed record, every field run-derived.
+                // An already-landed record, every field run-derived.
                 view.record.landed.push(crate::oneoff::store::Landing {
                     merge_sha: Some(identity.to_string()),
                     target_tip: Some(identity.to_string()),
@@ -2947,7 +2422,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 list_ctx,
                 Box::new(OneoffScreen::list(identity.to_string())),
             ));
-            // klf: the resume question for a resumable run with the hostile identity.
+            // The resume question for a resumable run.
             let mut resume_ctx = probe_ctx(identity);
             seed(identity, &mut resume_ctx);
             {
@@ -2969,7 +2444,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             resume.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut resume_ctx);
             resume.handle_key(KeyCode::Char('u'), KeyModifiers::NONE, &mut resume_ctx);
             states.push(one_state("resume ask", resume_ctx, Box::new(resume)));
-            // o2r: the merge question names the hostile dispatch branch.
+            // The merge question names the hostile dispatch branch.
             let mut merge_ctx = probe_ctx(identity);
             seed(identity, &mut merge_ctx);
             {
@@ -2995,7 +2470,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 discard_ask.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut discard_ctx);
             }
             states.push(one_state("discard ask", discard_ctx, Box::new(discard_ask)));
-            // klf: the stop / kill / pause confirmations name the hostile run id.
+            // The stop, kill and pause confirmations name the hostile run id.
             for (key, name) in [('x', "ask stop"), ('X', "ask kill"), ('z', "ask pause")] {
                 let mut ask_ctx = probe_ctx(identity);
                 seed(identity, &mut ask_ctx);
@@ -3075,9 +2550,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The new-run slug input: the hostile identity is the typed buffer (typed
-        // through the real key handler, so the state is one the keyboard can produce) and,
-        // in a second set of states, the id the App says already exists.
+        // The identity is the typed buffer (through the real key handler, so a reachable state) and
+        // the id the App says already exists.
         "SlugInputScreen" => Some(|identity| {
             use super::driver_launch::{NewRunStatus, SlugInputScreen};
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -3101,8 +2575,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             states
         }),
 
-        // The `Check DIRECTION.md` popup (30-05): the hostile identity is a finding, as
-        // it is when the edited body quotes it. The run id is dispatched, never drawn.
+        // A finding quotes the edited body; the run id is dispatched, never drawn.
         "LintPopupScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, _ctx| {
                 Box::new(super::driver_launch::LintPopupScreen::new(
@@ -3113,8 +2586,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The unsandboxed-launch confirmation (30-05): the hostile identity is the run
-        // id, the alias and a missing sandbox piece, over every detail tab.
+        // The identity is the run id, the alias and a missing sandbox piece, over every detail tab.
         "UnsandboxedConfirmScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, _ctx| {
                 Box::new(super::driver_launch::UnsandboxedConfirmScreen::new(
@@ -3127,8 +2599,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The polite-stop confirmation (30-04): the hostile identity is the run id its
-        // prompt names, over every detail tab.
+        // The identity is the run id the prompt names, over every detail tab.
         "PoliteStopScreen" => Some(|identity| {
             states_over_sub_views(identity, &|identity, _ctx| {
                 Box::new(super::driver_steer::PoliteStopScreen::new(
@@ -3138,11 +2609,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             })
         }),
 
-        // The answer input (30-04): the hostile identity is the item id, the park rule
-        // (so the Yellow OQ-R1 row draws it) and the typed buffer. The buffer is typed
-        // through the real key handler, so what the probe renders is a state the
-        // keyboard can produce. A second set of states presses Enter on a refused
-        // buffer, so the error row is drawn too.
+        // The identity is the item id, park rule and typed buffer (through the real key handler); a
+        // second set presses Enter on a refused buffer for the error row.
         "AnswerScreen" => Some(|identity| {
             use crossterm::event::{KeyCode, KeyModifiers};
             let build = |identity: &str, ctx: &mut AppContext, refused: bool| -> Box<dyn Screen> {
@@ -3212,9 +2680,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
-        // The alias field, with and without a refusal beside it. The refusal
-        // path is the one that carries an identity this build did not author:
-        // `AliasRefusal`'s own `Display` embeds the alias it refused.
+        // The refusal path carries an identity this build did not author: `AliasRefusal`'s
+        // `Display` embeds the refused alias.
         "AddProjectScreen" => Some(|identity| {
             let mut refused = probe_ctx(identity);
             refused.input_buffer = identity.to_string();
@@ -3273,27 +2740,16 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The render harness
-// ---------------------------------------------------------------------------
-
 /// Wide and tall enough that nothing under probe is clipped or wrapped.
 const PROBE_WIDTH: u16 = 200;
 const PROBE_HEIGHT: u16 = 60;
 
-/// Render `screen` through the real [`Screen::render`](super::Screen::render)
-/// and join the resulting buffer's cell symbols, one line per terminal row.
 fn render_to_text(screen: &dyn Screen, ctx: &AppContext) -> String {
     render_into_probe_buffer(|frame, area| screen.render(frame, area, ctx))
 }
 
-/// Draw through a `TestBackend` at the probe's dimensions and join the resulting
-/// buffer's cell symbols, one line per terminal row.
-///
-/// Extracted so [`survives_a_rendered_buffer`] inspects cells by exactly the
-/// same route the live probe does. A precondition that measured survivorship
-/// through a *different* harness could disagree with the assertion it is meant
-/// to protect, which is the shape of defect this module exists to remove.
+/// Shared with [`survives_a_rendered_buffer`], so the precondition and the assertions measure
+/// through the same harness.
 fn render_into_probe_buffer(
     draw: impl FnOnce(&mut ratatui::Frame, ratatui::layout::Rect),
 ) -> String {
@@ -3328,32 +2784,19 @@ fn invisible_chars(text: &str) -> Vec<char> {
         .collect()
 }
 
-/// Which widget family a survivorship measurement goes through.
-///
-/// The two are not interchangeable and that is the whole point: measured against
-/// ratatui 0.30.2 in a scratch crate outside this tree, `Paragraph` DROPS
-/// `U+202E`, `U+200B`, `U+00AD`, `U+2062`, `U+2065` and `U+FEFF` before a cell
-/// exists, while `ListItem` preserves every one of them. Both preserve the tag
-/// block. See `the_screen_renders_identity_escaped`'s doc for the full table.
+/// ratatui 0.30.2: `Paragraph` drops `U+202E`, `U+200B`, `U+00AD`, `U+2062`, `U+2065` and `U+FEFF`,
+/// `ListItem` keeps them all; both keep the tag block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeSink {
-    /// The family the live leak used, and the one that preserves most.
+    /// Keeps every invisible character.
     ListItem,
     /// The family that drops zero-width graphemes before a cell exists.
     Paragraph,
 }
 
-/// Whether any character of `value` that is in the invisible class SURVIVES all
-/// the way to a rendered cell through `sink`.
-///
-/// **This is a property of the fixture's rendered BEHAVIOUR, not of an index**
-/// (D-21-12). `TAG_PAIR: usize = 4` silently decides whether assertion 3 has
-/// teeth: reorder [`LOOK_ALIKE_PAIRS`] so index 4 holds a pair whose hostile
-/// member is dropped before a cell exists, and assertion 3 goes on passing while
-/// asserting nothing. Pinning `TAG_PAIR == 4` would be the wrong instrument in
-/// both directions — red on a harmless reorder, green on a harmful content
-/// change. Rendering the fixture and asking whether the class arrives is red
-/// exactly when the teeth are gone and green exactly when they are there.
+/// Whether an invisible-class character of `value` reaches a cell through `sink`. Measured by
+/// rendering: pinning `TAG_PAIR` would be red on a harmless reorder and green on a harmful content
+/// change.
 fn survives_a_rendered_buffer(sink: ProbeSink, value: &str) -> bool {
     use ratatui::text::Line;
     use ratatui::widgets::{List, ListItem, Paragraph};
@@ -3367,10 +2810,6 @@ fn survives_a_rendered_buffer(sink: ProbeSink, value: &str) -> bool {
     });
     !invisible_chars(&rendered).is_empty()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 /// Every fixture state, as (screen, state, takes text).
 fn text_entry_states() -> Vec<(&'static str, String, bool)> {
@@ -3448,16 +2887,8 @@ fn text_entry_is_not_claimed_by_other_screens() {
 mod tests {
     use super::*;
 
-    /// The census's permanent non-vacuity control.
-    ///
-    /// It drives the SAME [`census_offences`] the live assertion consumes, with
-    /// two synthetic pairs — one derived set carrying a member the table lacks,
-    /// one table carrying a member the tree lacks — and asserts each is reported
-    /// with its own message.
-    ///
-    /// Without this, the live census's clean result would be indistinguishable
-    /// from a comparison that stopped comparing, which is the exact shape of
-    /// every failure this phase has found.
+    /// Drives [`census_offences`] with a missing member on each side, so a clean live census cannot
+    /// mean it stopped comparing.
     #[test]
     fn the_census_reports_an_unadjudicated_screen_and_a_stale_row() {
         use std::collections::BTreeSet;
@@ -3467,9 +2898,7 @@ mod tests {
         let derived: BTreeSet<ScreenSite> = [
             site("Fixtured", "src/a.rs"),
             site("NobodyFixturedMe", "src/b.rs"),
-            // IN-01: the SAME type name in a SECOND file. Keyed on the bare name
-            // this pair collapsed into the row below and the census reported
-            // clean; keyed on the pair it is reported.
+            // One type name in a second file: keyed on the pair, it is reported.
             site("Fixtured", "src/twin.rs"),
         ]
         .into_iter()
@@ -3527,9 +2956,7 @@ mod tests {
              this module exists to prevent one level down. Got: {offences:#?}"
         );
 
-        // The clean direction, so "reports something" is not mistaken for
-        // "reports everything". Note the empty `unnameable`: a walk that named
-        // everything it found must report nothing on that axis either.
+        // The clean direction, so "reports something" is not mistaken for "reports everything".
         assert!(
             census_offences(&derived, &derived, &[]).is_empty(),
             "a set compared against itself, with nothing unnameable, must report \
@@ -3537,13 +2964,8 @@ mod tests {
         );
     }
 
-    /// A wrapped `impl` header is ONE logical unit (CR-05).
-    ///
-    /// This drives the same [`join_logical_impl_header`] the live walk consumes,
-    /// with the header split at each of the three places it can wrap, and
-    /// asserts the needle is found in the joined form and absent from the first
-    /// physical line. The `false` direction is the point: without it the test
-    /// would pass against a join that simply concatenated the whole file.
+    /// The `false` direction (absent from the first physical line) keeps a join that concatenates
+    /// the whole file from passing.
     #[test]
     fn a_wrapped_impl_header_is_one_logical_unit() {
         let needle = format!("{IMPL_HEAD}{IMPL_TAIL}");
@@ -3597,40 +3019,9 @@ mod tests {
         );
     }
 
-    /// The teeth precondition's permanent non-vacuity control, in **both**
-    /// directions and through **both** widget families.
-    ///
-    /// [`survives_a_rendered_buffer`] is a precondition, and a precondition that
-    /// only ever answers `true` is indistinguishable from `fn f() -> bool { true }`.
-    /// So this drives the SAME helper the live probe consumes and asserts it
-    /// answers `false` where it must.
-    ///
-    /// **A note on how the `false` direction is built, because the obvious
-    /// construction does not exist.** The plan for this task asked for an
-    /// identity "made only of characters the measurement shows are dropped by
-    /// every family under probe". No such identity exists for the invisible
-    /// class: the per-widget measurement shows `ListItem` preserving every one
-    /// of `U+202E`, `U+200B`, `U+00AD`, `U+2062`, `U+2065`, `U+FEFF` and
-    /// `U+E0041`. The only code points dropped by every family are C0 controls,
-    /// and those are `Cc` — outside the class this helper measures — so an
-    /// identity built from them would answer `false` for two reasons at once and
-    /// certify neither. The `false` direction is therefore delivered by the two
-    /// mechanisms that actually make the precondition fire, both asserted here:
-    ///
-    /// 1. **The fixture carries no class member at all** — the shape a reorder
-    ///    of `LOOK_ALIKE_PAIRS` toward all-clean pairs would produce.
-    ///    [`clean_identity`] is all-ASCII, so nothing can arrive.
-    /// 2. **The fixture's class members are DROPPED by the family under
-    ///    measurement** — the case LIMIT 4 describes for a `Paragraph`.
-    ///    [`zero_width_only_identity`] answers `false` through
-    ///    [`ProbeSink::Paragraph`] and `true` through [`ProbeSink::ListItem`],
-    ///    which is one value giving two answers and is the strongest available
-    ///    proof that the helper measures the RENDER rather than the string.
-    ///
-    /// Arm 2 doubles as this tree's own in-repo re-derivation of the per-widget
-    /// correction: if a future ratatui made `ListItem` drop zero-width
-    /// graphemes, or `Paragraph` preserve them, this test goes red and the
-    /// STANDING obligation in `deferred-items.md` is what it points at.
+    /// The precondition's control in both directions: all-ASCII [`clean_identity`] and
+    /// [`zero_width_only_identity`] through [`ProbeSink::Paragraph`] answer `false`, the latter
+    /// through [`ProbeSink::ListItem`] `true`. Red if ratatui changes what either drops.
     #[test]
     fn the_teeth_precondition_answers_false_when_the_class_cannot_reach_a_cell() {
         assert!(
@@ -3688,18 +3079,8 @@ mod tests {
         );
     }
 
-    /// **WR-02's convention half, given a control instead of a claim** (21-30).
-    ///
-    /// `RenderDisposition` makes the VOCABULARY a type property. The other half
-    /// of `sealed`'s corrected doc — that an in-crate screen goes through
-    /// `adjudicate_screen!` rather than hand-writing `impl Sealed` and `impl
-    /// RenderAdjudicated` — is genuinely convention, because `mod sealed` is
-    /// `pub(crate)` by design. This is what makes that convention able to go
-    /// red.
-    ///
-    /// Observed RED by planting a compiling hand-written impl in
-    /// `src/driver/liveness.rs`, a file this plan does not otherwise touch; the
-    /// panic named it by path and line, and the plant was removed.
+    /// The macro being the only route to an adjudication is convention (`mod sealed` is
+    /// `pub(crate)`); this goes red on a hand-written impl.
     #[test]
     fn no_hand_written_render_adjudicated_impl_skips_the_macro() {
         let files = walked_source_files();
@@ -3718,9 +3099,7 @@ mod tests {
              widen this census deliberately."
         );
 
-        // NON-VACUITY, two ways. The walk must have looked at something, and
-        // the needle must match the one legitimate site — otherwise a needle
-        // that matches nothing at all would report zero forever.
+        // Non-vacuity: the walk saw files and the needle matches the one legitimate site.
         assert!(!files.is_empty());
         let needle = format!("{ADJ_HEAD}{ADJ_MID}{IMPL_TAIL}");
         let macro_sites = files
@@ -3766,14 +3145,8 @@ mod tests {
         );
     }
 
-    /// **`Screen` is still object-safe after `disposition()`'s return type
-    /// changed** (21-30, WR-02), proven at RUNTIME rather than by argument.
-    ///
-    /// Round 9's design note says methods returning `&'static str` keep the
-    /// vtable and an associated const would not. Changing a return type is
-    /// exactly the change that could break that, so it is re-proven rather than
-    /// assumed: two implementors stored as `Box<dyn Screen>` in a `Vec`, both
-    /// supertrait methods called through `&dyn Screen`.
+    /// `Screen` is object-safe with `disposition()`: proven by calling both supertrait methods
+    /// through `Box<dyn Screen>`.
     #[test]
     fn the_screen_stays_object_safe_after_the_return_type_change() {
         let alias = clean_identity();
@@ -3784,7 +3157,6 @@ mod tests {
         assert_eq!(screens.len(), 2);
 
         for boxed in &screens {
-            // THE CALL SITE, through the trait object's vtable.
             let as_dyn: &dyn Screen = boxed.as_ref();
             let disposition: RenderDisposition = as_dyn.disposition();
             let reason: &'static str = as_dyn.adjudication_reason();
@@ -3802,50 +3174,19 @@ mod tests {
                 "{} adjudicated itself with an empty reason",
                 as_dyn.name()
             );
-            // And the snake_case mapping is reachable through the object too.
             assert!(disposition.as_str().starts_with("renders_"));
         }
     }
 
-    /// **WR-03: `adjudication_reason` gets a CONTROL, so a trait method promoted
-    /// as what a future reader inherits stops being a claim nothing consumes**
-    /// (21-30).
-    ///
-    /// Before this, `adjudication_reason()` had ZERO readers in the tree: it was
-    /// asserted by nothing and quoted by nothing, while its own doc told the
-    /// next author what to write in it. A rule with no reader is a rule that
-    /// drifts silently.
-    ///
-    /// Two things are checked, both from that doc's own words — *"never
-    /// 'escaped' or 'safe'"*. A reason naming what a value IS sends a reader to
-    /// the render; a reason asserting the value is safe tells them not to look.
-    ///
-    /// **Measured before it was asserted.** Every reason in the tree was
-    /// collected and checked first; the result is recorded in this plan's
-    /// SUMMARY. Had one contained a forbidden word, that would itself have been
-    /// the finding WR-03 predicts and it would have been reported by screen name
-    /// and rewritten to name values and sources — not quietly reworded into
-    /// compliance.
+    /// A reason names what a value is, never that it is "escaped" or "safe": that would tell a
+    /// reader not to look at the render.
     #[test]
     fn every_adjudication_reason_is_non_empty_and_names_values_not_verdicts() {
         // From `RenderAdjudicated::adjudication_reason`'s own doc.
         const FORBIDDEN: [&str; 2] = ["escaped", "safe"];
 
-        // WHOLE TOKENS, never substrings — and this is not a nicety, it is a
-        // defect this control had and shed.
-        //
-        // The first formulation asked `reason.to_lowercase().contains("safe")`
-        // and went RED against `DetailScreen`, whose reason ends *"All of it is
-        // third-party text under SAFE-07"*. `SAFE-07` is a REQUIREMENT ID. The
-        // implementation was right and the control was wrong — the exact shape
-        // WR-08 reports one file over, and the shape 21-29's first backlog
-        // assertion had. A control that goes red for a correct implementation is
-        // worse than no control, so the check was fixed rather than the reason
-        // reworded into compliance.
-        //
-        // A token is a maximal run of alphanumerics, `-` and `_`, so `safe-07`
-        // is one token and does not equal `safe`, while a bare `safe` or a
-        // `safe,` still does.
+        // Whole tokens (alphanumerics, `-`, `_`), not substrings, so a hyphenated id that starts
+        // with `safe` does not count.
         fn forbidden_tokens(reason: &str) -> Vec<String> {
             reason
                 .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
@@ -3854,8 +3195,7 @@ mod tests {
                 .collect()
         }
 
-        // The control's own control: the check must still FIRE for a bare
-        // verdict word, or the pass below would be a pass by construction.
+        // The control's own control: a bare verdict word must still fire.
         assert_eq!(
             forbidden_tokens("every value here is escaped before it reaches a cell"),
             vec!["escaped".to_string()],
@@ -3900,8 +3240,7 @@ mod tests {
                  to look. Reason: {reason:?}"
             );
 
-            // The MEASUREMENT this control was written to make, printed rather
-            // than only asserted, so a `--nocapture` run is the record.
+            // Printed too, so a `--nocapture` run is the record.
             println!(
                 "ADJUDICATION REASON: {name} ({path}) — {} chars, forbidden \
                  tokens: {found:?}",
@@ -3937,99 +3276,17 @@ mod tests {
         );
     }
 
-    /// The behavioural probe: each disposition is CHECKED against a real render.
-    ///
-    /// # Why assertion 2 is "the escaped form is PRESENT" and not "the raw form is ABSENT"
-    ///
-    /// **Measured here, in this tree, rather than inherited** — the probe was
-    /// run against the UNESCAPED `delete_confirm.rs` at HEAD with a scratch
-    /// reporter and it printed:
-    ///
-    /// ```text
-    /// HOSTILE INPUT   : "demo\u{e0041}r\u{ad}un"
-    /// ESCAPED FORM    : "demoU+E0041rU+00ADun"
-    /// RENDERED ROW    : "Remove \"demo\u{e0041}run\"? This only unregisters it — project files are not deleted. [y/n]"
-    /// INVISIBLE CHARS : ['\u{e0041}']
-    /// CONTAINS RAW    : false
-    /// CONTAINS ESCAPED: false
-    /// CONTAINS CLEAN  : false
-    /// ```
-    ///
-    /// Two facts, both load-bearing:
-    ///
-    /// 1. **A `Paragraph` drops zero-width graphemes before a cell exists.**
-    ///    `U+00AD` is simply gone from the rendered row above. So at a
-    ///    `Paragraph` site the TUI does not *reorder* a hostile key — it
-    ///    silently *deletes* bytes, and the legacy key renders as a DIFFERENT
-    ///    string that can collide with a real project of that name.
-    /// 2. **The tag block SURVIVES.** `U+E0041` — the LLM ASCII-smuggling
-    ///    carrier — reached a terminal cell intact. That is the one class that
-    ///    arrives whole through every family, and it is what assertion 3 catches.
-    ///
-    /// # Fact 1 is a property of the `Paragraph` family, NOT of every `Buffer`
-    ///
-    /// `Block::title` and `ListItem` reach a cell by a different route and PRESERVE the
-    /// class. Measured with ratatui 0.30.2 in a crate outside this repository, rendering
-    /// `a<CP>b` through four sinks into a `TestBackend` buffer. Verbatim:
-    ///
-    /// ```text
-    /// cp          width | Paragraph   Block::title  ListItem    Paragraph-in-Block
-    /// U+202E     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+200B     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+00AD     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+2062     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+2065     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+FEFF     2 | dropped     SURVIVES      SURVIVES    dropped
-    /// U+E0041    2 | SURVIVES    SURVIVES      SURVIVES    SURVIVES
-    /// ```
-    ///
-    /// So the raw-absence assertion (assertion 4 below) has power for the two preserving
-    /// families and none for a `Paragraph`; LIMIT 4 of the module doc says what bounds that.
-    ///
-    /// # The RED assertion 4 was observed at, verbatim
-    ///
-    /// Against the tree with EXACTLY ONE `shown()` reverted — the git-history
-    /// `List` row's `message` span — and nothing else changed:
-    ///
-    /// ```text
-    /// thread 'ui::screens::render_escape_guard::tests::the_screen_renders_identity_escaped' (432171) panicked at src/ui/screens/render_escape_guard.rs:1399:29:
-    /// DetailScreen (src/ui/screens/detail.rs) [GitHistory tab] rendered the RAW hostile identity "demo\u{e0041}r\u{ad}un" into the terminal buffer. What the operator reads is therefore a value the terminal may reorder, hide characters in, or render as a different string entirely — this is Trojan Source (CVE-2021-42574) in a cell. Route what a human READS through crate::text::render_for_terminal; the raw value belongs only in lookups, map keys, path segments, subprocess arguments and persistence.
-    /// ```
-    ///
-    /// The site was restored immediately and `git status --porcelain` confirmed
-    /// clean. Note that assertion 4 fires BEFORE assertion 3 here: the raw form
-    /// arriving is the more specific finding, and reporting it first tells the
-    /// reader which value leaked rather than only which characters did.
-    ///
-    /// What makes this probe non-vacuous is therefore assertion 1 plus
-    /// assertion 2: the clean stem must ARRIVE (proving the screen renders
-    /// identity at all — `CONTAINS CLEAN: false` above shows an unescaped
-    /// render does not supply it by accident), and the ESCAPED form must then be
-    /// what a hostile identity produces.
-    ///
-    /// # The RED this probe was observed at, verbatim, before any screen was edited
-    ///
-    /// ```text
-    /// thread 'ui::screens::render_escape_guard::tests::the_screen_renders_identity_escaped' (1346161) panicked at src/ui/screens/render_escape_guard.rs:516:21:
-    /// DeleteConfirmScreen (src/ui/screens/delete_confirm.rs) did not render "demoU+E0041rU+00ADun". Route what a human READS through crate::text::display_identity; the value used for lookups, map keys, path segments, comparisons and persistence stays RAW.
-    /// ```
-    ///
-    /// A guard never observed red is not certified. This one was.
+    /// Requires the escaped form, not just no raw one: ratatui 0.30.2's `Paragraph` drops
+    /// zero-width characters (`U+00AD`, `U+202E`), turning a hostile key into another name.
+    /// `Block::title` and `ListItem` keep them; tag characters survive everywhere.
     #[test]
     fn the_screen_renders_identity_escaped() {
         let clean = clean_identity();
         let hostile = hostile_identity();
         let escaped = display_identity(&hostile);
 
-        // 0. THE TEETH, checked before any screen is probed (D-21-12, pass-9
-        //    Warning). Assertion 3 asserts that no invisible-class character
-        //    reaches a cell. That is only a claim about anything if the hostile
-        //    fixture CAN put one there. `TAG_PAIR: usize = 4` is a hand-
-        //    maintained index into `LOOK_ALIKE_PAIRS`, and a reorder that made
-        //    index 4 a zero-width pair would leave assertion 3 green and empty.
-        //    Deciding this by RENDERING rather than by pinning the index is what
-        //    makes it red on a harmful content change and quiet on a harmless
-        //    reorder.
+        // 0. Teeth first: assertion 3 means nothing unless the hostile fixture can put an invisible
+        // character in a cell. Checked by rendering, not by pinning `TAG_PAIR`.
         assert!(
             survives_a_rendered_buffer(ProbeSink::ListItem, &hostile),
             "assertion 3 has lost its teeth: no character of the hostile \
@@ -4064,35 +3321,22 @@ mod tests {
 
             let mut arrived_anywhere = false;
             let mut drew_anything = false;
-            // The per-state arrival record (D-21-23), measured against the
-            // CHROME BASELINE rather than by containment — see `chrome_ctx`
-            // for why containment cannot tell a tab body from a block title.
+            // Measured against the chrome baseline: see `chrome_ctx` for why containment cannot
+            // tell a tab body from a block title.
             let baseline = detail_chrome_baseline(name, &clean);
             let mut arrived_labels: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut all_labels: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
 
-            // THE DISPOSITION, READ OFF THE CONSTRUCTED INSTANCE (21-26, CR-05).
-            // Not off a row in this file that restates what the screen does: one
-            // statement of a fact cannot disagree with itself, and the both-ways
-            // set equality below could only ever check MEMBERSHIP, never
-            // CONTENT. `clean_states[0].screen` is a `Box<dyn Screen>`, so this
-            // is a virtual call through the supertrait's vtable — which is also
-            // the runtime proof that `Screen` stayed object-safe.
+            // Read off the constructed instance, so declaration and behaviour cannot drift apart.
             let screen_disposition: RenderDisposition = {
                 let as_dyn: &dyn Screen = clean_states[0].screen.as_ref();
                 as_dyn.disposition()
             };
 
-            // THE REASON, READ OFF THE SAME INSTANCE (WR-03, 21-30). It is
-            // quoted in assertions 2, 3 and 4's failure messages below, so a
-            // red names what the screen CLAIMS to draw beside what it actually
-            // drew — which is the difference between "this screen leaked
-            // something" and "this screen leaked something it told you it
-            // draws". Before this, `adjudication_reason` had no readers at all:
-            // a trait method promoted as what a future reader inherits,
-            // consumed by nothing and asserted by nothing.
+            // Quoted in the failure messages below, so a red shows what the screen claims beside
+            // what it drew.
             let screen_reason: &'static str = {
                 let as_dyn: &dyn Screen = clean_states[0].screen.as_ref();
                 as_dyn.adjudication_reason()
@@ -4117,10 +3361,8 @@ mod tests {
                 arrived_anywhere |= arrived;
                 drew_anything |= clean_text.chars().any(|c| !c.is_whitespace());
                 all_labels.insert(clean_state.label.clone());
-                // ARRIVAL IN THE TAB BODY: strictly more occurrences of the
-                // clean stem than the same state renders with every tab-body
-                // source emptied. Plain containment would count the block
-                // title, which draws the registry key on every tab.
+                // Strictly more occurrences than the chrome baseline: the block title draws the
+                // alias on every tab.
                 if let Some(baseline) = baseline.as_ref() {
                     let occurrences = clean_text.matches(clean.as_str()).count();
                     let chrome = baseline.get(&clean_state.label).copied().unwrap_or(0);
@@ -4133,11 +3375,8 @@ mod tests {
 
                 match disposition {
                     RENDERS_ATTACKER_INFLUENCED_IDENTITY => {
-                        // 2. PER STATE, and gated on arrival: wherever the clean
-                        //    identity DID reach the buffer, the hostile one must
-                        //    reach it escaped. A state that draws no identity is
-                        //    not asserted about here — it is covered by the
-                        //    whole-screen arrival assertion below and by 3.
+                        // 2. Per state, gated on arrival: where the clean identity arrived, the
+                        // hostile one must arrive escaped.
                         if arrived {
                             assert!(
                                 hostile_text.contains(escaped.as_str()),
@@ -4152,14 +3391,8 @@ mod tests {
                                  (adjudication_reason): {screen_reason}"
                             );
 
-                            // 4. The raw form is ABSENT. This has power for
-                            //    `Block::title` and `ListItem`, which preserve
-                            //    zero-width graphemes. At a `Paragraph` site it
-                            //    passes whether or not the site escapes, and
-                            //    assertions 2 and 3 bound that (LIMIT 4). Gated
-                            //    on `arrived` exactly as assertion 2 is, so a
-                            //    state that draws no identity cannot pass by
-                            //    silence.
+                            // 4. The raw form is absent. Has power for `Block::title` and
+                            // `ListItem` only; gated on arrival.
                             assert!(
                                 !hostile_text.contains(hostile.as_str()),
                                 "{where_} rendered the RAW hostile identity \
@@ -4179,10 +3412,8 @@ mod tests {
                         }
                     }
                     RENDERS_NO_ATTACKER_INFLUENCED_IDENTITY => {
-                        // The disposition is CHECKED, not claimed: if the screen
-                        // really draws no identity, the clean stem — which is
-                        // all-ASCII and cannot be dropped — cannot be in its
-                        // buffer.
+                        // Checked, not claimed: the ASCII clean stem cannot be dropped, so it must
+                        // not be in the buffer.
                         assert!(
                             !arrived,
                             "{where_} is adjudicated as rendering no identity, \
@@ -4190,31 +3421,11 @@ mod tests {
                              render, re-state the adjudication, and escape what \
                              a human reads."
                         );
-                    } // NO WILDCARD ARM, and its removal is a STRENGTHENING.
-                      //
-                      // Round 9's prohibition on this file required, verbatim:
-                      // "the probe must `panic!` on any third value" — a runtime
-                      // backstop for a hole `&'static str` left open. Since 21-30
-                      // (WR-02) `disposition()` returns `RenderDisposition`, an
-                      // enum with exactly two variants declared in a `pub(crate)`
-                      // module. A third value is not EXPRESSIBLE, so there is
-                      // nothing left for the arm to catch, and the compiler now
-                      // enforces exhaustiveness here: adding a third variant
-                      // would make THIS match fail to compile, which is a louder
-                      // and earlier signal than a panic in one test run.
-                      //
-                      // A reader who finds the arm gone must not read it as a
-                      // weakening. It was removed because its job moved into the
-                      // type, not because the check was dropped.
+                    }
                 }
 
-                // 3. Applies to EVERY state of EVERY implementor whatever its
-                //    disposition: the tag block U+E0000-U+E007F reaches a
-                //    terminal cell INTACT (measured — see this test's doc), and
-                //    a cell holding it is a cell the operator cannot see
-                //    (T-21-21-02). This is the assertion that forces BREADTH:
-                //    it goes red for whichever value a state renders raw,
-                //    without the probe having to know which value that is.
+                // 3. Every state of every screen: the tag block reaches a cell intact, where the
+                // operator cannot see it. This forces breadth: any raw value goes red.
                 assert!(
                     invisible_chars(&hostile_text).is_empty(),
                     "{where_} rendered {:?} into the terminal buffer. Those \
@@ -4227,19 +3438,9 @@ mod tests {
                 );
             }
 
-            // 1b. ARRIVAL, PER STATE, for `DetailScreen` (D-21-23). The
-            //     whole-screen arrival check below passes as soon as ONE of
-            //     the states draws the identity, so it cannot tell a
-            //     fixture that reaches every tab from one that reaches one. A
-            //     populated cache the render path never reads would otherwise
-            //     make every assertion about that tab pass by silence, which is
-            //     the vacuity hazard the ROADMAP names as this phase's sharpest
-            //     risk.
-            //
-            //     Scoped to `DetailScreen` deliberately: the four screens that
-            //     paint their body with `render_main_only` render the same tabs
-            //     PLUS their own footer, so the identity arrives in all of their
-            //     states for a reason that says nothing about the tab.
+            // 1b. The whole-screen check passes when any one state draws the identity, so each
+            // `DetailScreen` state is checked alone. Other screens painting the detail body draw it
+            // in their own footer regardless.
             if *name == "DetailScreen" {
                 let expected = detail_tabs_expected_to_arrive();
                 let missing: Vec<&String> = expected.difference(&arrived_labels).collect();
@@ -4286,9 +3487,8 @@ mod tests {
                 );
             }
 
-            // 1. ARRIVAL, for the screen as a whole. A screen that rendered
-            //    nothing, or that was built in states showing no identity, fails
-            //    HERE rather than passing by silence.
+            // 1. Arrival for the screen as a whole, so one that draws nothing fails instead of
+            // passing by silence.
             match screen_disposition {
                 RENDERS_ATTACKER_INFLUENCED_IDENTITY => assert!(
                     arrived_anywhere,
@@ -4309,14 +3509,8 @@ mod tests {
         }
     }
 
-    /// **The dashboard's agent summary draws no agent-authored text** (D-C13,
-    /// T-25-22). The Status-cell summary (25-04) is `AgentView::summary_forms`,
-    /// built from counts, wave numbers, the phase number and authored words
-    /// only. This pins that: over the SAME hostile view `probe_ctx` hands the
-    /// Agents sub-view — every description, agent type, branch, path, child and
-    /// worktree-less description carrying the identity — no form contains the
-    /// identity, clean or hostile. A later edit that puts a description or an
-    /// agent type into the summary turns this red.
+    /// The dashboard's agent summary is built from counts, numbers and authored words only: over
+    /// the hostile view no form carries the identity.
     #[test]
     fn the_dashboard_agent_summary_draws_no_identity() {
         for identity in [clean_identity(), hostile_identity()] {
@@ -4335,28 +3529,8 @@ mod tests {
         }
     }
 
-    /// **The `NormalScreen` status-message state is proven to REACH the status
-    /// branch** (WR-03).
-    ///
-    /// This module already records what happens when a probe state sets a field
-    /// without setting the field the render dispatches on: the
-    /// `dashboard with filter footer` state set `filter_text` and left
-    /// `searching` false, `render_footer` took the NORMAL footer, and the
-    /// assertion about the filter passed by silence while the search footer
-    /// drew `ctx.filter_text` raw the whole time. The new
-    /// `dashboard with a status message` state has the same hazard one branch
-    /// along — `render_footer` dispatches on `searching` FIRST and only then on
-    /// `status_message` — so the branch is asserted rather than assumed.
-    ///
-    /// [`STATUS_BRANCH_TOKEN`] is drawn by nothing else on this screen: the
-    /// alternative branch, `render_normal_footer`, paints a kept filter, counts, a
-    /// sort indicator and keybinding hints.
-    ///
-    /// **The `searching: true` direction is asserted too**, because a token that
-    /// arrives under BOTH branches would prove nothing. With `searching` set,
-    /// the same context renders the search footer and the token is absent —
-    /// which is exactly what the probe would report if the fixture state were
-    /// written that way, and is the failure this test exists to make loud.
+    /// `render_footer` dispatches on `searching` before `status_message`, so the branch is
+    /// asserted, and with `searching` set the token must be absent.
     #[test]
     fn the_status_footer_state_reaches_the_status_branch() {
         let clean = clean_identity();
@@ -4437,12 +3611,8 @@ mod tests {
         }
     }
 
-    /// **The detail tab bar's status title is reached** (quick 260926-dyf).
-    ///
-    /// The `Detail view with a status message` state must render the message
-    /// in the tab bar's title row — asserted with [`STATUS_BRANCH_TOKEN`], which
-    /// nothing else on the Queue tab draws — and the same state without the
-    /// message must not, so the token proves which render ran.
+    /// The status message must render in the tab bar's title row, and the token must be absent
+    /// without it.
     #[test]
     fn mouse_status_title_state_reaches_the_title() {
         let clean = clean_identity();
@@ -4490,13 +3660,7 @@ mod tests {
         assert!(first_row.contains(&clean), "{first_row:?}\n{text}");
     }
 
-    /// **The selected-run view's sites are REACHED** (30-02, T-30-05).
-    ///
-    /// Same discipline as the two states above: a site the probe never draws is a
-    /// site the escape assertions pass over in silence. The default `Driver tab`
-    /// state selects a launcher run whose frontmatter and body `probe_ctx` filled
-    /// with the hostile identity, so each section must be drawn, and the row each
-    /// string lands in must carry a token only it produces.
+    /// Each section must be drawn, or the escape assertions pass over it in silence.
     #[test]
     fn the_selected_run_view_sites_are_reached() {
         let clean = clean_identity();
@@ -4511,13 +3675,12 @@ mod tests {
             .expect("the Driver tab state exists");
         let text = render_to_text(state.screen.as_ref(), &state.ctx);
         for token in [
-            // The section rules.
             "\u{2500}\u{2500} items ",
             "\u{2500}\u{2500} caps ",
             "\u{2500}\u{2500} connected ",
             // Header rows 3-6, each by its label.
             "control ",
-            // WR-09: the list follows the security groups when the run has any.
+            // The list follows the security groups when the run has any.
             "UNSANDBOXED",
             "missing: ",
             "prompt ",
@@ -4551,16 +3714,8 @@ mod tests {
         );
     }
 
-    /// **The SUMMARY row and the MEDIUM token row are REACHED and ESCAPED** (30-03,
-    /// D-10, T-30-05).
-    ///
-    /// The default `Driver tab` state draws the FULL tier at the probe's height, so the
-    /// two shorter tiers' sites (`summary_row`'s run id and status word, `token_row`'s
-    /// `ctl {word}`) would pass the escape assertions by silence. The same state is
-    /// drawn here into a shorter area: 14 rows is the SUMMARY tier (tab area of 10) and
-    /// 22 rows the MEDIUM one (tab area of 18). The clean identity must arrive on the row
-    /// each tier adds, and the hostile one must arrive escaped: neither raw nor with an
-    /// invisible-class character in a cell.
+    /// The default `Driver tab` state draws only the FULL tier; 14 rows give the SUMMARY tier and
+    /// 22 the MEDIUM one, whose rows must arrive escaped.
     #[test]
     fn the_summary_row_and_the_medium_token_row_render_escaped() {
         let clean = clean_identity();
@@ -4627,21 +3782,9 @@ mod tests {
         }
     }
 
-    /// **The Defaults string-edit state reaches the POPUP BRANCH, not merely
-    /// the field** (21-30 T1).
-    ///
-    /// This module records a near-miss where a state set a field the render
-    /// never dispatched on and every assertion about that state passed by
-    /// silence. `defaults_editing = Some(idx)` is exactly that shape: the popup
-    /// is drawn only if `entries.get(idx)` resolves AND that entry's kind is
-    /// `ConfigValueKind::String`, so an index pointing at a `Bool` row would set
-    /// the field, render the dropdown instead, and leave the escaping assertion
-    /// asserting nothing.
-    ///
-    /// `detail::DEFAULTS_EDIT_BRANCH_TOKEN` is the popup's own title
-    /// suffix and is drawn by no other branch of this screen — which the second
-    /// half measures rather than asserts, by rendering the SAME tab with
-    /// `defaults_editing` left `None`.
+    /// Reaches the popup, not just the field: an index on a non-`String` row would set
+    /// `defaults_editing` and render something else. `detail::DEFAULTS_EDIT_BRANCH_TOKEN` is drawn
+    /// only by the popup.
     #[test]
     fn the_defaults_string_edit_state_reaches_the_popup_branch() {
         let clean = clean_identity();
@@ -4669,8 +3812,7 @@ mod tests {
              Rendered:\n{edited}"
         );
 
-        // THE OTHER DIRECTION: the same tab with the overlay closed. If the
-        // token appeared here too it would say nothing about which branch ran.
+        // The other direction: with the overlay closed the token must be absent.
         let mut closed = probe_ctx(&clean);
         closed
             .detail_sub_view_per_project
@@ -4692,22 +3834,13 @@ mod tests {
         );
     }
 
-    /// The alias the S1 spot-check registers its project under.
-    ///
-    /// **Deliberately shares no substring with either member of the fixture
-    /// pair.** The arrival assertion below looks for the clean value in the
-    /// rendered buffer; if the alias contained it, the alias's own render would
-    /// satisfy that assertion and the echo could stop arriving entirely without
-    /// anything going red.
+    /// Shares no substring with the fixture pair, or the alias's own render would satisfy the
+    /// arrival assertion.
     const ECHO_SPOT_CHECK_ALIAS: &str = "s1-spot-check-project";
 
     /// Type `typed` into the Enqueue screen and return the rendered buffer's
     /// cell symbols, through the real [`super::super::Screen::render`].
     fn enqueue_echo_text(typed: &str) -> String {
-        // `super::super::tests` — this nested module's grandparent is
-        // `ui::screens`, so the same `pub(super) fn ctx_with_aliases` the
-        // module level reaches at :982 and :1191 is reachable here too, with
-        // no visibility change anywhere (F3, D-21-60).
         let mut ctx = super::super::tests::ctx_with_aliases(&[ECHO_SPOT_CHECK_ALIAS]);
         ctx.input_buffer = typed.to_string();
         let screen =
@@ -4715,80 +3848,12 @@ mod tests {
         render_to_text(&screen, &ctx)
     }
 
-    /// **21-29's S1, delivered: two directions at an INPUT-ECHO screen.**
-    ///
-    /// # Why this screen, and why S1 needed it
-    ///
-    /// `21-29` asked for a two-direction spot-check on a screen whose rendered
-    /// value is **what the operator TYPED**, and both spot-checks it delivered
-    /// landed on `.planning/`-derived values instead (the since-deleted
-    /// Roadmap boxes widget's phase name, `queue_delete_confirm.rs`'s queued command). `21-29`
-    /// self-disclosed that as not met; `21-30` deferred it. The subject here is
-    /// [`EnqueueScreen`](crate::ui::screens::enqueue::EnqueueScreen), whose
-    /// echo is the footer of `EnqueueScreen::render`. It draws `ctx.input_buffer`
-    /// — the characters the operator pressed, arriving through no file at all.
-    ///
-    /// # The widget family, NAMED — and why it decides the fixture
-    ///
-    /// That footer is a **`Paragraph`**. This module has already measured
-    /// (see [`ProbeSink`]) that against ratatui 0.30.2 a `Paragraph` **DROPS**
-    /// `U+200B`, `U+FEFF`, `U+00AD`, `U+202E`, `U+2062` and `U+2065` before a
-    /// cell exists, while both families preserve the **tag block**.
-    ///
-    /// That measurement is not a footnote here, it is what makes this control
-    /// able to fail at all. Had this test used a zero-width pair, the hostile
-    /// direction would assert the absence of characters the widget discards on
-    /// its own, and it would pass identically **whether or not the escape ran**
-    /// — a control that cannot go red, which is precisely this round's own
-    /// subject. So the fixture is [`TAG_PAIR`], whose hostile member carries
-    /// `U+E0041`: a character this family PRESERVES, so its absence from the
-    /// cells is evidence that the escape acted rather than that ratatui
-    /// swallowed it.
-    ///
-    /// # Arrival before property
-    ///
-    /// The clean direction runs first and does double duty: it proves the
-    /// fixture reaches the buffer at all, and it proves the escape did not
-    /// rewrite a value that needed no rewriting. A fixture that never arrives
-    /// would otherwise satisfy the hostile assertion trivially and be counted
-    /// as coverage — the failure mode this whole module exists to remove.
-    ///
-    /// # The committed RED, verbatim
-    ///
-    /// Captured by `21-33`'s executor by temporarily reverting the escape at
-    /// the echo — `Span::raw(ctx.input_buffer.clone())` in place of
-    /// `Span::raw(crate::text::render_for_terminal(&ctx.input_buffer))` at
-    /// the footer of `EnqueueScreen::render` — then restoring it, with
-    /// `git status --porcelain` clean afterwards:
-    ///
-    /// ```text
-    /// thread 'ui::screens::render_escape_guard::tests::an_input_echo_screen_escapes_a_hostile_value_and_leaves_a_clean_one_alone' (3019460) panicked at src/ui/screens/render_escape_guard.rs:3252:9:
-    /// EnqueueScreen rendered 1 invisible-formatting character(s) into the buffer: ['\u{e0041}']. What the operator typed reached a terminal cell unescaped, through the Paragraph footer at src/ui/screens/enqueue.rs:126-133.
-    /// ```
-    ///
-    /// Note what that red proves beyond "the escape ran": the surviving
-    /// character is `U+E0041`, a **tag** character, which is exactly the class
-    /// the `Paragraph` family preserves. Had the fixture been a zero-width
-    /// pair, the reverted escape would have produced no red at all — the
-    /// widget would have dropped the character itself and the control would
-    /// have been green against broken code.
-    ///
-    /// # What this does NOT cover, with its direction
-    ///
-    /// **One screen and one fixture pair.** `EnqueueScreen` was chosen because
-    /// S1 named the input-echo CLASS, not because one screen stands for several:
-    /// `AddProjectScreen` and `CreateProjectScreen`
-    /// are covered only by this module's per-screen
-    /// behavioural probes, which assert arrival and escaping but not this
-    /// test's clean-value no-over-escaping direction. **Direction:
-    /// under-detection, silent, bounded by those probes and not by this test.**
-    /// A single spot-check must not acquire a class-wide claim — that is this
-    /// round's own subject, one level down.
+    /// The footer is a `Paragraph`, which drops zero-width characters itself, so only
+    /// [`TAG_PAIR`]'s `U+E0041` shows the escape ran.
+    /// Covers `EnqueueScreen` only; other input screens get no clean-value check.
     #[test]
     fn an_input_echo_screen_escapes_a_hostile_value_and_leaves_a_clean_one_alone() {
-        // Imported BY INDEX, never respelled (D-21-6): a hand copy can drift
-        // from the const, and this module's DEGENERATE uniqueness scan would
-        // collide with a new invisible literal in this file.
+        // Imported by index, never respelled (the `DEGENERATE` uniqueness scan).
         let (clean, hostile) = LOOK_ALIKE_PAIRS[TAG_PAIR];
 
         // The fixture is only meaningful if the hostile member actually carries
@@ -4802,11 +3867,8 @@ mod tests {
              to cause this."
         );
 
-        // ---- Direction 1: ARRIVAL, and no over-escaping. ----
-        //
-        // Asserted FIRST. A clean value must reach the cells byte-identical:
-        // the escape is for hostile input, and a version that rewrote ordinary
-        // typing would be a regression the hostile direction alone cannot see.
+        // Arrival first: a clean value must reach the cells unchanged, or the escape rewrites
+        // ordinary typing.
         let clean_text = enqueue_echo_text(clean);
         assert!(
             clean_text.contains(clean),
@@ -4818,7 +3880,6 @@ mod tests {
              failures; check the buffer to tell them apart."
         );
 
-        // ---- Direction 2: the hostile property. ----
         let hostile_text = enqueue_echo_text(hostile);
         let survivors = invisible_chars(&hostile_text);
         assert!(
@@ -4830,10 +3891,7 @@ mod tests {
             survivors.len()
         );
 
-        // The escape must have ACTED, not merely produced a clean buffer. The
-        // expected escaped form is computed with the same `display_identity`
-        // this module already uses as its oracle, rather than by a second
-        // spelling that could disagree with it.
+        // The escape must have acted; `display_identity` is the oracle.
         let expected = display_identity(hostile);
         assert!(
             hostile_text.contains(&expected),
@@ -4849,11 +3907,7 @@ mod tests {
         );
     }
 
-    /// The planned-phase sub-state's detail pane draws the planned phase's
-    /// name and goal WHOLE at the probe's width, clean and hostile alike — the
-    /// arrival the "RoadmapViz tab, cursor on the planned phase" row claims.
-    /// The escaped hostile form is narrower than the side-by-side pane's name
-    /// line at 200 columns, so the name line needs no wrap there (24-06).
+    /// The escaped hostile form is narrow enough that the name line needs no wrap at 200 columns.
     #[test]
     fn the_planned_phase_arrives_whole_in_the_roadmap_detail_pane() {
         let arrange = DETAIL_SUB_STATES

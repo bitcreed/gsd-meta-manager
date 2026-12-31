@@ -1,50 +1,9 @@
-//! Which gsd-core a project would load, and how that version relates to the
-//! gsd-core this build is synced against (quick task 260926-j0a).
-//!
-//! # Where an install lives
-//!
-//! gsd-core's installer writes `<targetDir>/gsd-core/VERSION` (the bare
-//! `package.json` version, no trailing newline) for every runtime it installs
-//! into (`bin/install.js` of `release-1.15.0`). Its own "is it installed?"
-//! signal is that file's existence, so it is this module's signal too.
-//!
-//! [`install_candidates`] lists the `gsd-core` directories in the SAME order
-//! gsd-core's runtime resolver probes them
-//! (`gsd-core/references/gsd-run-resolver.md`):
-//!
-//! 1. `<root>/gsd-core` (a Cline-style local install, labelled `(root)`)
-//! 2. `<root>/.claude/gsd-core`
-//! 3. `<root>/.codex/gsd-core`
-//! 4. `${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core`
-//! 5. `${CODEX_HOME:-~/.codex}/gsd-core`
-//!
-//! The first candidate whose `VERSION` is a regular file is the EFFECTIVE
-//! install, so a project-local install overrides a global one and Claude beats
-//! Codex at the same scope. An override (items 4 and 5) counts only when it is
-//! non-blank and absolute after `~` expansion; otherwise the home default
-//! applies. The gsd-tools resolver in
-//! [`super::queue_md`] walks the same list, projected onto
-//! `bin/gsd-tools.cjs`, so the two can never disagree about the order.
-//!
-//! # The comparison rule (inferred I-1, audit)
-//!
-//! The in-sync range runs from [`GSD_CORE_SYNCED_VERSION`] (the conformance
-//! oracle pin, the newest npm release) to [`GSD_CORE_SYNCED_TREE_VERSION`]
-//! (the synced tree's own `package.json` version), inclusive:
-//!
-//! * above the ceiling -> [`SyncRelation::Newer`] (a warning: formats this
-//!   build does not model may be unread);
-//! * inside the range -> [`SyncRelation::InRange`] (no note);
-//! * below the floor -> [`SyncRelation::Older`] (an informational note).
-//!
-//! Semver precedence applies: a prerelease sorts below its release and build
-//! metadata is ignored.
-//!
-//! # No process is spawned
-//!
-//! Detection is a handful of `stat`s and at most one bounded read per project.
-//! Nothing here runs `node` or `gsd-tools`. [`InstallRoots::from_env`] is the
-//! only process-environment read, so every test injects its roots.
+//! Which gsd-core a project would load, and how it compares to the synced version.
+//! An install is a `gsd-core/VERSION` file. Candidates follow gsd-core's resolver order
+//! (`gsd-run-resolver.md`), the first wins; [`super::queue_md`] walks the same list.
+//! In range is [`GSD_CORE_SYNCED_VERSION`] to [`GSD_CORE_SYNCED_TREE_VERSION`]: above warns, below
+//! notes.
+//! No process is spawned.
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
@@ -53,26 +12,19 @@ use std::path::{Path, PathBuf};
 
 use super::config_json::{GSD_CORE_SYNCED_TREE_VERSION, GSD_CORE_SYNCED_VERSION};
 
-/// The most bytes of a `VERSION` file that are ever read. A real one is a
-/// handful of bytes; anything longer is not a version and is reported as
-/// [`InstalledVersion::Unrecognised`] after reading one byte past the cap.
+/// A longer file is [`InstalledVersion::Unrecognised`]; only one byte past the cap is read.
 pub const VERSION_READ_CAP: u64 = 256;
 
-/// The home directory and the two runtime-home overrides detection resolves
-/// against. Injected everywhere so no test depends on the real environment.
+/// Injected so no test depends on the real environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallRoots {
-    /// The user's home directory, when known.
     pub home: Option<PathBuf>,
-    /// `CLAUDE_CONFIG_DIR`, as the process saw it.
     pub claude_config_dir: Option<OsString>,
-    /// `CODEX_HOME`, as the process saw it.
     pub codex_home: Option<OsString>,
 }
 
 impl InstallRoots {
-    /// Read the home directory, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` from the
-    /// process. The ONLY environment read of the feature.
+    /// The only environment read of install detection.
     pub fn from_env() -> Self {
         Self {
             home: dirs::home_dir(),
@@ -91,20 +43,8 @@ impl InstallRoots {
         self.config_home(self.codex_home.as_ref(), ".codex")
     }
 
-    /// Upstream `runtime-homes.cts` `dot-home`: a NON-BLANK override wins
-    /// (`hasNonBlankOverride`, whitespace-only counts as unset) and has a
-    /// leading `~` expanded against home (`expandTilde`); otherwise
-    /// `<home>/<name>`. Inferred I-5.
-    ///
-    /// Unlike upstream, the expanded override must also be ABSOLUTE; a relative
-    /// one counts as unset. The TUI checks a candidate's existence in its own
-    /// cwd but runs node with `current_dir(project_root)` (`smart_entry_command`
-    /// in `queue_md.rs`), and the conformance oracle runs it with
-    /// `current_dir(fixture)`, so a relative candidate can never be the one that
-    /// runs. Claude Code itself refuses a relative `CLAUDE_CONFIG_DIR`, and
-    /// `agents::adapters::claude::resolve_config_root` applies the same rule
-    /// (T-25-12). One helper serves both overrides, so `CODEX_HOME` gets it too.
-    /// [inferred 261113-dcl I-1/I-2]
+    /// A non-blank, `~`-expanded override, else `<home>/<name>`. Unlike upstream it must be
+    /// absolute: node runs in another cwd, so a relative one is never what runs.
     fn config_home(&self, override_: Option<&OsString>, name: &str) -> Option<PathBuf> {
         let explicit = override_
             .filter(|v| !v.to_string_lossy().trim().is_empty())
@@ -117,11 +57,8 @@ impl InstallRoots {
     }
 }
 
-/// `~` and `~/rest` expand against `home`; anything else (including `~user`)
-/// is taken literally, as upstream's `expandTilde` does. Without a home the
-/// value stays literal and simply will not exist; a literal `~` value is
-/// relative, so [`InstallRoots::claude_home`] / [`InstallRoots::codex_home_dir`]
-/// count it as unset. [inferred 261113-dcl I-3]
+/// Only `~` and `~/rest` expand (not `~user`), as upstream; a literal `~` value is relative and
+/// counts as unset.
 fn expand_tilde(value: &OsString, home: Option<&Path>) -> PathBuf {
     if let (Some(home), Some(s)) = (home, value.to_str()) {
         if s == "~" {
@@ -134,7 +71,6 @@ fn expand_tilde(value: &OsString, home: Option<&Path>) -> PathBuf {
     PathBuf::from(value)
 }
 
-/// Which runtime's layout a candidate belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallRuntime {
     /// `<root>/gsd-core`: the project root itself is the install target.
@@ -145,31 +81,22 @@ pub enum InstallRuntime {
     Codex,
 }
 
-/// Whether a candidate is inside the project or in the user's home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallScope {
-    /// Inside the project root.
     ProjectLocal,
-    /// In a runtime home shared by every project.
     Global,
 }
 
-/// One place a gsd-core install may live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallCandidate {
-    /// The `gsd-core` directory itself (holds `VERSION` and `bin/`).
+    /// Holds `VERSION` and `bin/`.
     pub gsd_core_dir: PathBuf,
-    /// Which runtime's layout it is.
     pub runtime: InstallRuntime,
-    /// Project-local or global.
     pub scope: InstallScope,
 }
 
-/// Every `gsd-core` directory that may hold the effective install, in the
-/// resolver's order (see the module doc). Pure.
-///
-/// Without a project root only the two global candidates are returned; without
-/// a home and without overrides only the project-local ones.
+/// In resolver order (see the module doc). Without a project root only the global candidates;
+/// without home or overrides only the local ones.
 pub fn install_candidates(
     project_root: Option<&Path>,
     roots: &InstallRoots,
@@ -213,12 +140,8 @@ pub fn install_candidates(
     out
 }
 
-/// A validated semver version.
-///
-/// **`pre` is safe to display.** [`GsdVersion::parse`] only accepts
-/// dot-separated identifiers of `[0-9A-Za-z-]`, so a prerelease can carry no
-/// control character, escape or invisible code point. Build metadata is
-/// validated the same way and then dropped.
+/// `pre` is safe to display: [`GsdVersion::parse`] accepts only `[0-9A-Za-z-]` identifiers. Build
+/// metadata is dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GsdVersion {
     pub major: u64,
@@ -271,10 +194,7 @@ impl GsdVersion {
         })
     }
 
-    /// Semver precedence (build metadata already dropped): the numeric triple
-    /// first, then a release above any of its prereleases, then prerelease
-    /// identifiers left to right — numeric by value, numeric below
-    /// alphanumeric, alphanumeric by ASCII, and a shorter prefix lower.
+    /// Semver precedence; build metadata is ignored.
     pub fn precedence_cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
@@ -293,7 +213,7 @@ fn valid_identifiers(s: &str) -> bool {
         .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-/// The semver order of two pre-release texts (`rc.2` before `rc.10`).
+/// `rc.2` sorts before `rc.10`.
 pub(crate) fn compare_prerelease(a: &str, b: &str) -> Ordering {
     fn numeric(id: &str) -> bool {
         id.bytes().all(|b| b.is_ascii_digit())
@@ -334,7 +254,6 @@ impl fmt::Display for GsdVersion {
     }
 }
 
-/// How an installed version relates to the synced range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncRelation {
     /// Above the synced tree's version.
@@ -345,7 +264,6 @@ pub enum SyncRelation {
     Older,
 }
 
-/// `v` against an explicit `[floor, ceiling]` range.
 pub fn relation_between(v: &GsdVersion, floor: &GsdVersion, ceiling: &GsdVersion) -> SyncRelation {
     if v.precedence_cmp(ceiling) == Ordering::Greater {
         SyncRelation::Newer
@@ -356,41 +274,30 @@ pub fn relation_between(v: &GsdVersion, floor: &GsdVersion, ceiling: &GsdVersion
     }
 }
 
-/// The synced floor ([`GSD_CORE_SYNCED_VERSION`]).
 fn synced_floor() -> GsdVersion {
     GsdVersion::parse(GSD_CORE_SYNCED_VERSION)
         .expect("GSD_CORE_SYNCED_VERSION parses — pinned by the_gsd_core_sync_baseline_is_recorded")
 }
 
-/// The synced ceiling ([`GSD_CORE_SYNCED_TREE_VERSION`]).
 fn synced_ceiling() -> GsdVersion {
     GsdVersion::parse(GSD_CORE_SYNCED_TREE_VERSION).expect(
         "GSD_CORE_SYNCED_TREE_VERSION parses — pinned by the_gsd_core_sync_baseline_is_recorded",
     )
 }
 
-/// `v` against [`GSD_CORE_SYNCED_VERSION`] (floor) and
-/// [`GSD_CORE_SYNCED_TREE_VERSION`] (ceiling) — the rule of inferred I-1.
 pub fn relation_to_synced(v: &GsdVersion) -> SyncRelation {
     relation_between(v, &synced_floor(), &synced_ceiling())
 }
 
-/// What a `VERSION` file said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstalledVersion {
-    /// A valid semver version.
     Parsed(GsdVersion),
-    /// Present but not a version (too long, not UTF-8, or unparseable). Its
-    /// content is never displayed.
+    /// Present but not a version; its content is never displayed.
     Unrecognised,
 }
 
-/// Read `path` as a gsd-core `VERSION` file. `None` unless it is a regular
-/// file.
-///
-/// The `is_file` gate runs first, so a FIFO or device is never opened
-/// (T-j0a-02), and at most [`VERSION_READ_CAP`] + 1 bytes are read, so a huge
-/// file costs a handful of bytes.
+/// `None` unless a regular file, checked first so a FIFO or device is never opened; reads at most
+/// [`VERSION_READ_CAP`] + 1 bytes.
 fn read_version_file(path: &Path) -> Option<InstalledVersion> {
     use std::io::Read;
     if !path.is_file() {
@@ -410,17 +317,15 @@ fn read_version_file(path: &Path) -> Option<InstalledVersion> {
     )
 }
 
-/// The effective install [`detect_gsd_install`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedInstall {
     pub runtime: InstallRuntime,
     pub scope: InstallScope,
-    /// Where it lives. Logged, never drawn.
+    /// Logged, never drawn.
     pub gsd_core_dir: PathBuf,
     pub version: InstalledVersion,
 }
 
-/// The effective gsd-core install for a project (or globally).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum GsdInstallStatus {
     /// No candidate holds a `VERSION` file.
@@ -430,12 +335,7 @@ pub enum GsdInstallStatus {
     Found(DetectedInstall),
 }
 
-/// Walk [`install_candidates`] and return the first one whose `VERSION` is a
-/// regular file. File reads only.
-///
-/// A garbage `VERSION` still wins and reports
-/// [`InstalledVersion::Unrecognised`]: falling through to the next candidate
-/// would misreport which install GSD would actually load (inferred I-3).
+/// A garbage `VERSION` still wins: falling through would misreport which install GSD loads.
 pub fn detect_gsd_install(project_root: Option<&Path>, roots: &InstallRoots) -> GsdInstallStatus {
     install_candidates(project_root, roots)
         .into_iter()
@@ -451,8 +351,7 @@ pub fn detect_gsd_install(project_root: Option<&Path>, roots: &InstallRoots) -> 
 }
 
 impl DetectedInstall {
-    /// `project-local Claude`, `global Codex`, `project-local (root)`, ...
-    /// Built from the enums only, never from the path (inferred I-10).
+    /// Built from the enums only, never from the path.
     pub fn source_label(&self) -> &'static str {
         match (self.scope, self.runtime) {
             (InstallScope::ProjectLocal, InstallRuntime::ProjectRoot) => "project-local (root)",
@@ -465,7 +364,6 @@ impl DetectedInstall {
     }
 }
 
-/// How loudly a label should be drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Ok,
@@ -473,10 +371,8 @@ pub enum Severity {
     Warning,
 }
 
-/// The one-line label for `status`, and its severity.
-///
-/// Every piece is an enum word, a validated [`GsdVersion`] or a constant, so
-/// no byte of a `VERSION` file that failed to parse can reach it.
+/// Built from enum words, a validated [`GsdVersion`] and constants, so no unparsed `VERSION` byte
+/// reaches it.
 pub fn install_label(status: &GsdInstallStatus) -> (String, Severity) {
     let GsdInstallStatus::Found(install) = status else {
         return (
@@ -504,9 +400,8 @@ pub fn install_label(status: &GsdInstallStatus) -> (String, Severity) {
     }
 }
 
-/// The one startup status line: the global install against the synced
-/// version, plus how many projects use a project-local install (and how many
-/// of those are newer). Source words come from the enums only.
+/// The startup line: the global install against the synced version, plus counts of project-local
+/// installs.
 pub fn startup_summary<'a>(
     global: &GsdInstallStatus,
     projects: impl IntoIterator<Item = &'a GsdInstallStatus>,
@@ -564,7 +459,6 @@ pub fn startup_summary<'a>(
     text
 }
 
-/// The relation of a detected install's version, `None` when unrecognised.
 fn install_relation(install: &DetectedInstall) -> Option<SyncRelation> {
     match &install.version {
         InstalledVersion::Parsed(v) => Some(relation_to_synced(v)),
@@ -572,9 +466,7 @@ fn install_relation(install: &DetectedInstall) -> Option<SyncRelation> {
     }
 }
 
-/// The highest installed version among `statuses` that is newer than the
-/// synced ceiling, if any. An in-memory scan — no I/O — for the dashboard's
-/// border indicator.
+/// In memory, no I/O: feeds the dashboard's border indicator.
 pub fn newest_newer_than_synced<'a>(
     statuses: impl IntoIterator<Item = &'a GsdInstallStatus>,
 ) -> Option<GsdVersion> {
@@ -605,8 +497,7 @@ mod tests {
         GsdVersion::parse(GSD_CORE_SYNCED_TREE_VERSION).expect("ceiling parses")
     }
 
-    /// A version above the ceiling, derived from the constant so a future
-    /// sync cannot silently flip the fixture.
+    /// Derived from the constant so a sync cannot silently flip the fixture.
     fn newer_str() -> String {
         format!("{}.0.0", ceiling().major + 1)
     }
@@ -642,8 +533,6 @@ mod tests {
             .map(|c| (c.gsd_core_dir.clone(), c.runtime, c.scope))
             .collect()
     }
-
-    // ── candidates ─────────────────────────────────────────────────────
 
     #[test]
     fn install_candidates_follow_the_resolver_order() {
@@ -768,8 +657,7 @@ mod tests {
                 "override {relative:?} is relative and must count as unset"
             );
         }
-        // Without a home a `~` override cannot expand, stays relative, and so
-        // yields no global candidate at all.
+        // Without a home `~` stays relative, so there is no global candidate.
         let no_home = InstallRoots {
             home: None,
             claude_config_dir: Some(OsString::from("~/x")),
@@ -777,8 +665,6 @@ mod tests {
         };
         assert!(install_candidates(None, &no_home).is_empty());
     }
-
-    // ── detection ──────────────────────────────────────────────────────
 
     #[test]
     fn a_project_local_install_overrides_a_global_one() {
@@ -922,8 +808,6 @@ mod tests {
         assert_eq!(found(&status).version, InstalledVersion::Unrecognised);
     }
 
-    // ── parsing and precedence ─────────────────────────────────────────
-
     #[test]
     fn version_parse_accepts_semver_forms() {
         assert_eq!(
@@ -1025,8 +909,6 @@ mod tests {
         assert_eq!(relation_to_synced(&v(OLDER)), SyncRelation::Older);
     }
 
-    // ── labels ─────────────────────────────────────────────────────────
-
     fn install(
         runtime: InstallRuntime,
         scope: InstallScope,
@@ -1091,8 +973,6 @@ mod tests {
             );
         }
     }
-
-    // ── startup summary and dashboard scan ─────────────────────────────
 
     #[test]
     fn startup_summary_names_the_global_gsd_install_against_the_synced_version() {
@@ -1181,8 +1061,7 @@ mod tests {
         assert_eq!(newest_newer_than_synced(&statuses[2..]), None);
     }
 
-    /// T-j0a-01: an ESC-prefixed VERSION is unrecognised, and nothing of it
-    /// reaches a label.
+    /// An ESC-prefixed VERSION is unrecognised, and nothing of it reaches a label.
     #[test]
     fn an_escape_in_a_version_file_never_reaches_the_label() {
         let root = TempDir::new().unwrap();

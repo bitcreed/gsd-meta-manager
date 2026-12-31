@@ -1,10 +1,6 @@
-//! The runtime-neutral view of a one-off's `stream.jsonl` (quick 261103-gt1).
-//!
-//! The agent runtime ([`super::runtime`]) classifies each raw line into a
-//! [`StreamEvent`]; everything here works on those events and never on the agent's own
-//! wire format: the byte-cursor tail, and (for the viewer) the renderer and the spend
-//! fold. One classifier drives both the daemon (session lifecycle, soft cap) and the
-//! viewer, so they cannot disagree about what a line means.
+//! The runtime-neutral view of `stream.jsonl`: all works on the [`StreamEvent`]s that
+//! [`super::runtime`] classifies, never the agent's wire format, so daemon and viewer cannot
+//! disagree about a line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -48,7 +44,6 @@ pub enum StreamEvent {
     UserReplay {
         text: String,
     },
-    /// The end of a turn.
     TurnResult {
         subtype: String,
         cost_usd: Option<f64>,
@@ -77,11 +72,9 @@ pub enum StreamEvent {
     BackgroundTasks {
         count: u32,
     },
-    /// A background task started.
     TaskStarted {
         task_id: String,
     },
-    /// A background task reached a terminal status.
     TaskEnded {
         task_id: String,
     },
@@ -109,7 +102,6 @@ pub struct StreamTail {
 }
 
 impl StreamTail {
-    /// A tail that starts at offset 0.
     pub fn new(path: &Path) -> Self {
         Self::with_max_line(path, MAX_EVENT_LINE)
     }
@@ -206,21 +198,12 @@ struct PendingMessage {
     cost: f64,
 }
 
-/// A running estimate of a session's spend, in notional dollars (C-15, I-9, mnr D-06).
-///
-/// The last `total_cost_usd` the agent reported (cumulative for the whole session and
-/// including subagents), plus the notional cost of the assistant `usage` seen since,
-/// deduplicated by message id (a message repeats its usage once per content block).
-/// Subagent messages are forwarded in the stream and folded like any other.
-///
-/// Streamed `output_tokens` are a message-START snapshot, and thinking text is not
-/// visible, so the live figure undercounts: each message's output is estimated as the
-/// larger of the reported count and the visible characters / 4. It is therefore a LOWER
-/// BOUND until a `result` snaps it to the reported cumulative total
-/// ([`is_exact`](Self::is_exact)), which may be below what was estimated. A message id
-/// already folded into a result's baseline is ignored if it repeats. One pure fold,
-/// shared by the daemon and the viewer: the spend that is shown and stored is
-/// [`usd`](Self::usd), the soft cap is judged against [`peak_usd`](Self::peak_usd).
+/// The last reported `total_cost_usd` (cumulative, subagents included) plus the notional cost of
+/// `usage` seen since, deduplicated by message id.
+/// Streamed `output_tokens` is a message-START snapshot and thinking is invisible, so output is the
+/// larger of it and visible characters / 4: a LOWER BOUND until a `result` snaps to the reported
+/// total ([`is_exact`](Self::is_exact)).
+/// Shown and stored is [`usd`](Self::usd); the soft cap judges [`peak_usd`](Self::peak_usd).
 #[derive(Debug, Clone, Default)]
 pub struct SpendEstimate {
     baseline: f64,
@@ -238,7 +221,6 @@ impl SpendEstimate {
         self.per_message.values().map(|m| m.cost).sum()
     }
 
-    /// Move every pending message into the folded set.
     fn fold_pending_ids(&mut self) {
         let ids: Vec<String> = std::mem::take(&mut self.per_message).into_keys().collect();
         self.folded.extend(ids);
@@ -247,7 +229,6 @@ impl SpendEstimate {
         }
     }
 
-    /// Fold one classified event in.
     pub fn apply(&mut self, event: &StreamEvent) {
         match event {
             StreamEvent::Usage {
@@ -313,7 +294,6 @@ impl SpendEstimate {
     }
 }
 
-/// A rate-limit status the stream reported.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RateLimitSeen {
     pub status: String,
@@ -398,10 +378,8 @@ pub fn soft_cap_text(usd: f64, hit_at: Option<&str>) -> String {
     text
 }
 
-/// The meter line: `spend ≥ $1.23 (lower bound) / soft $5.00 (hit 14:05) / hard $10.00
-/// (notional) | rate: ...`. `soft` is `off` without a cap. `lower_bound` says the figure
-/// is a live estimate that undercounts (`spend ≥ $X (lower bound)`); false renders the
-/// exact `spend $X`.
+/// `spend ≥ $1.23 (lower bound) / soft $5.00 (hit 14:05) / hard $10.00 (notional)`, then the rate.
+/// `soft` is `off` without a cap; without `lower_bound` the figure reads as the exact `spend $X`.
 pub fn meter_text(
     meter: &Meter,
     hard_usd: f64,
@@ -447,8 +425,8 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// Turns events into plain display lines, ASCII-marked (C-23). The lines are
-/// agent-influenced: the screen draws them through `render_for_terminal`.
+/// Turns events into plain display lines, ASCII-marked. They are agent-influenced: the screen draws
+/// them through `render_for_terminal`.
 #[derive(Debug, Clone, Default)]
 pub struct Renderer {
     replays_seen: usize,
@@ -559,8 +537,8 @@ impl Renderer {
         }
     }
 
-    /// A refused injection as one line, so the refusal is visible where the operator
-    /// typed (I-10). Delivered ones show as their replay.
+    /// A refused injection as one line, so the refusal is visible where the operator typed.
+    /// Delivered ones show as their replay.
     pub fn render_injection(&self, record: &InjectionRecord) -> Vec<String> {
         if record.outcome != InjectionOutcome::Refused {
             return Vec::new();
@@ -629,17 +607,15 @@ impl Follower {
     }
 }
 
-/// The spend estimate of a whole stream file: the same tail, classifier and
-/// [`SpendEstimate`] fold the daemon and the viewer use (quick 261103-hx7, I-17). A
-/// missing or unreadable file is `0.0`. Used for a run recorded before `spend_usd` was
-/// kept, and after a session ends (the capture pump writes the last lines late).
+/// Same tail, classifier and [`SpendEstimate`] fold as daemon and viewer; a missing or unreadable
+/// file is `0.0`. For a legacy record without `spend_usd`, and after a session ends (the pump
+/// writes the last lines late).
 pub fn spend_of_file(path: &Path) -> f64 {
     meter_of_file(path).estimate
 }
 
-/// The whole-file fold of [`spend_of_file`], plus whether the figure is exact and the
-/// latest rate-limit event (quick 261103-mnr, D-05). A missing or unreadable file is the
-/// default meter.
+/// The fold of [`spend_of_file`], plus whether the figure is exact and the latest rate-limit event.
+/// A missing or unreadable file is the default meter.
 pub fn meter_of_file(path: &Path) -> Meter {
     let runtime = AgentRuntime::default();
     let mut tail = StreamTail::new(path);

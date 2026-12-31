@@ -1,17 +1,5 @@
-//! The `driver` subcommand: the launcher's command line (Phase 28; D-01, D-02).
-//!
-//! `driver launch <alias|path> <run-id> --prompt-file <file>` resolves the project
-//! through the registry exactly as the positional launch target does
-//! ([`launch_target::resolve_launch_target`](gsd_meta_manager::launch_target)),
-//! then hands the project root to [`gsd_meta_manager::launcher::run::launch`],
-//! which blocks for the run's life when `--foreground` is given. Without it the
-//! launcher re-executes itself as a daemon (D-04): the hidden `--daemon-child`
-//! flag marks that re-executed process, whose first act is `setsid`.
-//!
-//! It runs synchronously in `main`, after tracing is initialised and before the
-//! tokio runtime exists: the launcher is std threads and blocking I/O, and must
-//! never run inside an `async fn`. The return value is the process exit code
-//! (`3` for a run that is already launched, `1` for every other refusal).
+//! Synchronous, run in `main` before the tokio runtime: the launcher is std threads and blocking
+//! I/O. Exit code `3` for an already launched run, `1` for other refusals.
 
 use std::path::PathBuf;
 
@@ -27,7 +15,6 @@ use gsd_meta_manager::launcher::LauncherError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gsd_meta_manager::text::render_for_terminal;
 
-/// Run one `driver` verb and return the process exit code.
 pub fn run(action: DriverAction, config: Option<PathBuf>) -> i32 {
     match action {
         DriverAction::Launch(args) => launch_main(&args, config),
@@ -47,7 +34,6 @@ pub fn run(action: DriverAction, config: Option<PathBuf>) -> i32 {
     }
 }
 
-/// `driver auth setup|status` (D-21).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn auth_main(action: AuthAction) -> i32 {
     match action {
@@ -61,8 +47,7 @@ fn auth_main(_action: AuthAction) -> i32 {
     report("auth", &LauncherError::UnsupportedPlatform)
 }
 
-/// Explain, run `claude setup-token` on the user's terminal, read the pasted
-/// token from one line of stdin and store it. The value is never printed.
+/// Runs `claude setup-token`, reads the pasted token from stdin and stores it; it is never printed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn auth_setup() -> i32 {
     use gsd_meta_manager::launcher::auth::{
@@ -156,16 +141,8 @@ fn auth_setup() -> i32 {
     }
 }
 
-/// Whether stdin already holds more than whitespace after the line just read.
-///
-/// A multi-line paste arrives as several lines, and `read_line` takes only the
-/// first; storing that first line silently would store half of whatever was
-/// pasted.
-///
-/// A terminal reads line by line (canonical mode), and a line without its newline is
-/// not readable yet. So the end of a paste that lacks the final newline is seen only
-/// with that mode off. What was pasted beyond the first line is thrown away, or the
-/// shell would get it, and the terminal's modes are put back on every path.
+/// A multi-line paste must not store half a token. An unterminated line is only readable outside
+/// canonical mode. The rest is discarded so the shell does not get it; modes are always restored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn more_input_pending(stdin: &std::io::Stdin) -> bool {
     use rustix::termios::{
@@ -191,9 +168,8 @@ fn more_input_pending(stdin: &std::io::Stdin) -> bool {
     pending
 }
 
-/// Whether more than whitespace can be read from stdin right now. This must not block
-/// (a terminal has nothing more to give until the user types), so stdin goes
-/// non-blocking for the one `fill_buf` and its flags are restored on every path.
+/// Must not block, so stdin goes non-blocking for one `fill_buf`; its flags are restored on every
+/// path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn holds_more(stdin: &std::io::Stdin) -> bool {
     use std::io::BufRead;
@@ -300,9 +276,7 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
             .get(&alias)
             .and_then(|p| p.driver_opt_in.as_ref()),
     );
-    // D-07: the project's egress allowlist, resolved here so a malformed value
-    // refuses the launch before anything is written. The detached child runs this
-    // same code with the same `--config`.
+    // Resolved here so a malformed egress value refuses the launch before anything is written.
     let egress_allow = match registry.egress_allowlist_for(&alias) {
         Ok(hosts) => hosts,
         Err(e) => {
@@ -327,8 +301,7 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
             gap_rounds: Some(args.cap_gap_rounds),
         },
         unsandboxed: args.unsandboxed,
-        // D-26: read from the registry here, and again by the detached child, which
-        // runs this same function with the same `--config`.
+        // The detached child reads it again with the same `--config`.
         open_pr: registry.preferences.driver_open_pr(),
         pr_policy,
         egress_allow,
@@ -362,9 +335,8 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
     }
 }
 
-/// `driver stop`: signal the launcher (or stop an orphaned scope) and say what
-/// happened. `1` when the run may still be working: the launcher was signalled but still
-/// holds it, or it ran unsandboxed and lost its launcher.
+/// `1` when the run may still be working: the launcher still holds it, or it ran unsandboxed and
+/// lost its launcher.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stop_main(target: &str, run_id: &str, wait_secs: u64, config: Option<PathBuf>) -> i32 {
     use gsd_meta_manager::launcher::stop::{stop_run, StopReport};
@@ -388,10 +360,7 @@ fn stop_main(target: &str, run_id: &str, wait_secs: u64, config: Option<PathBuf>
     }
 }
 
-/// `driver new`: mint a run directory from the embedded templates (D-08 .. D-10).
-///
-/// Prints where DIRECTION.md is and the exact next commands; opens no editor.
-/// `1` for every refusal, and nothing is created on a refusal.
+/// `1` for every refusal, and nothing is created on one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn new_main(target: &str, slug: &str, config: Option<PathBuf>) -> i32 {
     use gsd_meta_manager::driver_templates::create_run_dir;
@@ -430,11 +399,7 @@ fn new_main(_target: &str, _slug: &str, _config: Option<PathBuf>) -> i32 {
     report("new", &LauncherError::UnsupportedPlatform)
 }
 
-/// `driver check`: lint a run's DIRECTION.md and print every problem (D-11, DRIVE-03).
-///
-/// Read-only. Problems then warnings, one `DIRECTION.md:<line>: ...` line each;
-/// nothing is printed for a clean file. `0` without problems, `1` with any, and `1`
-/// for a run that cannot be read.
+/// Read-only. `0` without problems, `1` with any or for a run that cannot be read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_main(target: &str, run_id: &str, config: Option<PathBuf>) -> i32 {
     use gsd_meta_manager::driver_templates::lint::lint_direction;
@@ -464,7 +429,7 @@ fn check_main(target: &str, run_id: &str, config: Option<PathBuf>) -> i32 {
         }
     };
     let direction = run_dir.join("DIRECTION.md");
-    // 28 WR-03: capped and guarded (FIFO, symlink, over 1 MiB), then UTF-8.
+    // Capped and guarded read (FIFO, symlink, over 1 MiB), then UTF-8.
     let read = read_run_file_capped(&direction).and_then(|bytes| {
         String::from_utf8(bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -501,9 +466,8 @@ fn check_main(_target: &str, _run_id: &str, _config: Option<PathBuf>) -> i32 {
     report("check", &LauncherError::UnsupportedPlatform)
 }
 
-/// `driver push`: the push step for a finished run whose launcher is gone.
-/// `0` for a push, an already-done push or nothing to push; `1` for a refusal or
-/// a failure.
+/// For a finished run whose launcher is gone. `0` for pushed, already pushed or nothing to push;
+/// `1` for a refusal or failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn push_main(target: &str, run_id: &str, ack_planted: bool, config: Option<PathBuf>) -> i32 {
     use gsd_meta_manager::launcher::config_dir::driver_root;
@@ -556,12 +520,8 @@ fn stop_main(_target: &str, _run_id: &str, _wait_secs: u64, _config: Option<Path
     report("stop", &LauncherError::UnsupportedPlatform)
 }
 
-/// The launcher is supported on Linux and macOS only; this stub is every other
-/// platform (Windows).
-///
-/// D-31: without `--unsandboxed` the refusal names what a sandboxed run needs
-/// (`bwrap` and `systemd-run`); with it the platform itself is what is missing,
-/// because the degraded mode runs on Linux and macOS only. Both exit 1.
+/// Stub for unsupported platforms: without `--unsandboxed` the refusal names `bwrap` and
+/// `systemd-run`, with it the platform. Both exit 1.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn launch_main(args: &LaunchArgs, _config: Option<PathBuf>) -> i32 {
     if args.unsandboxed {
@@ -578,8 +538,7 @@ fn launch_main(args: &LaunchArgs, _config: Option<PathBuf>) -> i32 {
 
 fn report(verb: &str, error: &LauncherError) -> i32 {
     match error {
-        // Already `DIRECTION.md:<line>: <message>` lines: a verb prefix would make the
-        // first one a different shape from the rest.
+        // Already `DIRECTION.md:<line>: <message>` lines; a verb prefix would misshape the first.
         LauncherError::DirectionInvalid { .. } => err_line(&error.to_string()),
         _ => err_line(&format!("driver {verb}: {error}")),
     }

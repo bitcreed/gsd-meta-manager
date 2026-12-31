@@ -1,28 +1,7 @@
-//! The OAuth token a launch hands the driver (Phase 28; D-22, LNCH-05, T-28-03).
-//!
-//! Resolution order is fixed (D-22): the token `claude setup-token` printed and
-//! the operator stored (0600, owner-checked), else the host's current
-//! `claudeAiOauth.accessToken` from `${CLAUDE_CONFIG_DIR:-~/.claude}/.credentials.json`
-//! (an absolute `CLAUDE_CONFIG_DIR` only, quick 261113-dck), refused under
-//! [`MIN_TOKEN_LIFETIME`] to expiry.
-//! Nothing else is consulted.
-//!
-//! **Only the access token (and its expiry) is ever extracted from the host
-//! file.** Spike 002 (A2.4) measured that a copied refresh token logs the host
-//! out the first time either side refreshes, so [`host_access_token`] parses the
-//! whole file, keeps `accessToken` and `expiresAt`, and drops the parsed
-//! document, refresh token included, before it returns.
-//!
-//! **A token reaches the child only as `CLAUDE_CODE_OAUTH_TOKEN` in its
-//! environment** (T-28-03): not argv (world-readable in `/proc`), not a file, not
-//! the run state. [`LaunchToken`]'s `Debug` prints `<redacted>`, so a stray
-//! `{:?}` cannot leak it either. This module has no `Debug` derive on any type
-//! that holds a value.
-//!
-//! The write path (28-06, D-21) is [`validate_pasted_token`] and [`store_token`]
-//! behind `driver auth setup`, and [`auth_status`] behind `driver auth status`,
-//! which reports presence, path, mode and the host token's expiry and never a
-//! value (T-28-07).
+//! The OAuth token a launch hands the driver: the stored `setup-token` one, else the host's access
+//! token. Never copy the host refresh token: a copy logs the host out at the first refresh.
+//! The token reaches the child only as `CLAUDE_CODE_OAUTH_TOKEN` in its environment, never argv, a
+//! file or the run state, and no type holding it derives `Debug`.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -33,19 +12,17 @@ use serde_json::Value;
 
 use super::host_dirs::HostDirs;
 
-/// The stored token's file name under `dirs::config_dir()/gsd-meta-manager/`.
+/// Under `dirs::config_dir()/gsd-meta-manager/`.
 pub const TOKEN_FILE_NAME: &str = "driver-oauth-token";
 
-/// A host access token with less than this left is refused (spike value).
+/// A host access token with less left is refused.
 pub const MIN_TOKEN_LIFETIME: Duration = Duration::minutes(5);
 
-/// Where the stored token lives, or `None` when the platform has no config dir.
 pub fn token_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("gsd-meta-manager").join(TOKEN_FILE_NAME))
 }
 
-/// Where a token came from. The consumers branch on this (28-05's revocation
-/// handling does), never on "the host token".
+/// Consumers such as revocation handling branch on this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
     /// The operator-stored `claude setup-token` token.
@@ -55,8 +32,7 @@ pub enum TokenSource {
 }
 
 impl TokenSource {
-    /// The posture word a launch records as `auth` (28.1, D-10): `setup-token` for
-    /// the stored token, `host-token` for the host login token.
+    /// The posture word recorded as `auth`: `setup-token` or `host-token`.
     pub fn posture(&self) -> &'static str {
         match self {
             TokenSource::Stored => "setup-token",
@@ -65,13 +41,12 @@ impl TokenSource {
     }
 }
 
-/// A token for one launch.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaunchToken {
     /// The secret. Never logged, never in argv, never written.
     pub value: String,
     pub source: TokenSource,
-    /// When the token expires, when that is known (the host token's is).
+    /// Known for the host token.
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -85,22 +60,28 @@ impl std::fmt::Debug for LaunchToken {
     }
 }
 
-/// Why no token could be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthError {
     /// Neither a stored token nor a host credentials file.
     Missing,
     /// The stored token file is not a private regular file of this user.
-    Unsafe { detail: String },
-    /// The host token has too little life left, or none: `minutes_left` is negative
-    /// for one that has expired, and 0 on both sides of the expiry.
-    Expiring { minutes_left: i64 },
-    /// A file that does not hold what it should.
-    Malformed { detail: String },
-    /// A read or write fault.
-    Io { detail: String },
-    /// A pasted token that is not acceptable. The detail never repeats the value.
-    Invalid { detail: String },
+    Unsafe {
+        detail: String,
+    },
+    /// `minutes_left` is negative once expired, and 0 on both sides of the expiry.
+    Expiring {
+        minutes_left: i64,
+    },
+    Malformed {
+        detail: String,
+    },
+    Io {
+        detail: String,
+    },
+    /// The detail never repeats the value.
+    Invalid {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for AuthError {
@@ -137,11 +118,8 @@ impl std::fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// The stored token at `path`: `Ok(None)` when there is none.
-///
-/// A symlink, a non-regular file, a file owned by another user or one readable by
-/// group or others is [`AuthError::Unsafe`] (the `socket_path_in` owner/mode
-/// rule). The content is trimmed; an empty file is [`AuthError::Malformed`].
+/// `Ok(None)` when absent. A symlink, non-regular, foreign-owned or group/other-readable file is
+/// [`AuthError::Unsafe`]; an empty one is [`AuthError::Malformed`].
 pub fn read_stored_token(path: &Path) -> Result<Option<String>, AuthError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -183,14 +161,8 @@ pub fn read_stored_token(path: &Path) -> Result<Option<String>, AuthError> {
     Ok(Some(token.to_owned()))
 }
 
-/// The host's current access token, from `<host_claude_dir>/.credentials.json`.
-///
-/// The whole credentials file is read and parsed in this process, so the refresh
-/// token is briefly in memory as part of the parsed document. Only
-/// `claudeAiOauth.accessToken` and `claudeAiOauth.expiresAt` (epoch
-/// milliseconds) are extracted, and the returned [`LaunchToken`] carries the
-/// access token alone, so the refresh token never reaches the sandbox (T-28-13).
-/// Refused when less than [`MIN_TOKEN_LIFETIME`] remains at `now`.
+/// Extracts only `accessToken` and `expiresAt` (epoch ms), so the refresh token never reaches the
+/// sandbox. Refused under [`MIN_TOKEN_LIFETIME`].
 pub fn host_access_token(
     host_claude_dir: &Path,
     now: DateTime<Utc>,
@@ -238,22 +210,18 @@ pub fn host_access_token(
     })
 }
 
-/// The host Claude root the host-token fallback reads: `$CLAUDE_CONFIG_DIR` when
-/// non-empty and absolute, else `~/.claude` (quick 261113-dck). `None` when the
-/// home directory is unknown.
+/// `$CLAUDE_CONFIG_DIR` when non-empty and absolute, else `~/.claude`.
 pub fn host_claude_dir() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     Some(HostDirs::from_host(&home).claude_root)
 }
 
-/// The token for a launch at `now`: stored first, else the host's, else
-/// [`AuthError::Missing`].
+/// Stored first, else the host's, else [`AuthError::Missing`].
 pub fn resolve_launch_token(now: DateTime<Utc>) -> Result<LaunchToken, AuthError> {
     resolve_launch_token_in(token_path().as_deref(), host_claude_dir().as_deref(), now)
 }
 
-/// [`resolve_launch_token`] with the two paths given, for tests. `None` for the
-/// Claude root means there is no host token to fall back to.
+/// `None` for the Claude root means there is no host token to fall back to.
 pub fn resolve_launch_token_in(
     token_path: Option<&Path>,
     host_claude_dir: Option<&Path>,
@@ -270,28 +238,19 @@ pub fn resolve_launch_token_in(
     host_access_token(dir, now)
 }
 
-/// The shortest pasted token accepted (characters).
 pub const MIN_PASTED_LEN: usize = 20;
 
-/// The longest pasted token accepted (characters).
 pub const MAX_PASTED_LEN: usize = 512;
 
-/// What a `claude setup-token` token starts with. A value that does not is
-/// accepted (the shape is not a published contract) and the caller warns
-/// `[inferred — audit]`.
+/// A value without it is accepted with a warning: the shape is not a published contract.
 pub const EXPECTED_TOKEN_PREFIX: &str = "sk-ant-oat01-";
 
-/// Whether `token` has the shape `claude setup-token` prints.
 pub fn has_expected_prefix(token: &str) -> bool {
     token.starts_with(EXPECTED_TOKEN_PREFIX)
 }
 
-/// The token in one pasted line, or why it is refused (D-21, T-28-07).
-///
-/// Surrounding whitespace (the newline `read_line` keeps) is trimmed; after that
-/// the value must be one line of printable ASCII with no whitespace or control
-/// character inside, between [`MIN_PASTED_LEN`] and [`MAX_PASTED_LEN`]. Nothing
-/// is written here, and no error text repeats the value.
+/// Trimmed, then one line of printable ASCII without inner whitespace, [`MIN_PASTED_LEN`] to
+/// [`MAX_PASTED_LEN`] long; no error repeats the value.
 pub fn validate_pasted_token(raw: &str) -> Result<String, AuthError> {
     let invalid = |detail: &str| AuthError::Invalid {
         detail: detail.to_owned(),
@@ -324,19 +283,8 @@ pub fn validate_pasted_token(raw: &str) -> Result<String, AuthError> {
     Ok(token.to_owned())
 }
 
-/// Store `token` at `path`: 0600, atomically, in a directory only this user can
-/// write (D-21, T-28-07).
-///
-/// The parent directory is created 0700 when absent. An existing one must be
-/// owned by this user (else [`AuthError::Unsafe`]); group and other write bits are
-/// removed from it, but nothing else is changed: the default directory also holds
-/// the registry (`config.json`), commonly 0755 or 0775, and the token file's own
-/// 0600 is what protects the value `[inferred — audit]`.
-///
-/// The value goes to a sibling temp file created 0600 (never more permissive, even
-/// for an instant, which is what the plan's `umask(0o177)` would buy, without
-/// touching process-wide state), is fsynced and then renamed into place, so a
-/// reader sees the old file or the whole new one. The value is never logged.
+/// Atomic: 0600 temp file, fsync, rename. An existing parent must be this user's and only loses
+/// group/other write, because it also holds the registry.
 pub fn store_token(path: &Path, token: &str) -> Result<(), AuthError> {
     let token = validate_pasted_token(token)?;
     let io = |what: &str, e: std::io::Error| AuthError::Io {
@@ -361,8 +309,8 @@ pub fn store_token(path: &Path, token: &str) -> Result<(), AuthError> {
         .mode(0o700)
         .create(dir)
         .map_err(|e| io(&format!("create {}", dir.display()), e))?;
-    // `metadata` follows a symlink: a config dir kept in a dotfiles checkout is
-    // legitimate, and what matters is who can write the directory it resolves to.
+    // Follows a symlink (a dotfiles checkout is legitimate): what matters is who can write the
+    // resolved directory.
     let meta = std::fs::metadata(dir).map_err(|e| io(&dir.display().to_string(), e))?;
     if !meta.is_dir() {
         return Err(AuthError::Unsafe {
@@ -375,10 +323,8 @@ pub fn store_token(path: &Path, token: &str) -> Result<(), AuthError> {
         });
     }
     if meta.mode() & 0o022 != 0 {
-        // A group-writable directory is the default under a 0002 umask (Debian
-        // and Ubuntu). Others could swap the file by renaming over it, so take
-        // the write bits away from a directory this user owns; read and search
-        // bits are kept for whatever else lives there (the registry).
+        // Group-writable is the default under umask 0002 and allows renaming over the token, so
+        // drop the write bits only.
         let tightened = meta.mode() & 0o7755;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(tightened)).map_err(|e| {
             io(
@@ -413,7 +359,7 @@ pub fn store_token(path: &Path, token: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-/// What `driver auth status` reports. It holds no token value.
+/// Holds no token value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStatus {
     /// Where the stored token would be, when the platform has a config dir.
@@ -422,10 +368,8 @@ pub struct AuthStatus {
     pub stored: Option<(PathBuf, u32)>,
     /// Why a stored file would be refused at launch, when it would be.
     pub stored_problem: Option<String>,
-    /// The host token's `expiresAt`, when the host credentials file has one.
     pub host_expires_at: Option<DateTime<Utc>>,
-    /// Whole minutes the host token has left at the status time (negative when
-    /// it has expired).
+    /// Negative when expired.
     pub host_minutes_left: Option<i64>,
 }
 
@@ -447,10 +391,7 @@ impl AuthStatus {
     }
 }
 
-/// The host's token expiry, from `<host_claude_dir>/.credentials.json`.
-///
-/// Typed on `expiresAt` alone: serde skips every other field, the access and
-/// refresh tokens included, without keeping them.
+/// Typed on `expiresAt` alone, so serde drops the access and refresh tokens.
 fn host_expiry(host_claude_dir: &Path) -> Option<DateTime<Utc>> {
     #[derive(serde::Deserialize)]
     struct File {
@@ -467,7 +408,6 @@ fn host_expiry(host_claude_dir: &Path) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_millis(file.oauth?.expires_at? as i64)
 }
 
-/// [`auth_status`] with the paths given, for tests.
 pub fn auth_status_in(
     token_path: Option<&Path>,
     host_claude_dir: Option<&Path>,
@@ -496,8 +436,7 @@ pub fn auth_status_in(
     }
 }
 
-/// The token situation on this host at `now`: the stored file and the host
-/// token's expiry. Read-only, and no value is kept.
+/// Read-only, and no value is kept.
 pub fn auth_status(now: DateTime<Utc>) -> AuthStatus {
     let path = token_path();
     let host = host_claude_dir();
@@ -681,7 +620,6 @@ mod tests {
             Err(AuthError::Malformed { .. })
         ));
     }
-    // ----------------------------------------------------- the write path (28-06)
 
     const GOOD: &str = "sk-ant-oat01-abcdefghij0123456789";
 

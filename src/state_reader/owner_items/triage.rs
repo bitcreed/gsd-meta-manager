@@ -1,18 +1,5 @@
-//! Layer B triage: the digest's groups as the entries the owner reads (Phase 38).
-//!
-//! Pure functions of one [`OwnerDigest`], the `fold_days` preference and, for the
-//! ranking, nothing else: no clock is read, so every view built from them (the CLI
-//! digest, `inbox ALIAS`, the lane view, the TUI inbox) agrees.
-//!
-//! * **D-08, same-phase merge.** Current, non-acknowledged UAT and VERIFICATION
-//!   groups of one workstream, phase and lane become one [`TriageEntry`]. This is
-//!   display grouping only: the digest's groups, counts and the D3 strict dedup are
-//!   untouched, and no item is dropped.
-//! * **D-09, stale fold.** An owner entry whose newest age exceeds `fold_days` is
-//!   `folded`: it leaves NEXT and the lane sections, while every total, the gate and
-//!   `status --json` `owner` keep counting it.
-//! * **D-07, ranking.** [`next_actions`] picks the few entries the owner should work
-//!   next: those that close a phase first, then the fewest checks, then the newest.
+//! The digest's groups as the entries the owner reads (same-phase merge, stale fold, ranking), for
+//! display only. No clock is read, so every view agrees.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use super::{gate, Kind, Lane, OwnerDigest, OwnerGroup, Scope};
 use crate::state_reader::phase_num::{phase_key, same_phase};
 
-/// How many next actions the digest names.
 pub const NEXT_LIMIT: usize = 5;
 
 /// Whether `group` is a row of the owner's four lanes: current milestone, not
@@ -34,7 +20,7 @@ pub fn is_owner_row(group: &OwnerGroup) -> bool {
         )
 }
 
-/// One entry the owner reads: a single group, or the merge of several (D-08).
+/// A single group, or the merge of several.
 #[derive(Debug, Clone)]
 pub struct TriageEntry {
     /// The entry as one group: the only part itself, or the synthetic merge.
@@ -44,7 +30,7 @@ pub struct TriageEntry {
     merged: Vec<OwnerGroup>,
     /// The positions of the parts in `digest.groups`.
     pub indices: Vec<usize>,
-    /// Older than `fold_days` (D-09).
+    /// Older than `fold_days`.
     pub folded: bool,
 }
 
@@ -68,7 +54,6 @@ impl TriageEntry {
         }
     }
 
-    /// [`Self::parts`], owned.
     pub fn into_parts(self) -> Vec<OwnerGroup> {
         if self.merged.is_empty() {
             vec![self.group]
@@ -82,7 +67,6 @@ impl TriageEntry {
         self.parts().iter().map(|part| part.file.as_str()).collect()
     }
 
-    /// Whether the entry stands for more than one group.
     pub fn is_merged(&self) -> bool {
         self.merged.len() > 1
     }
@@ -92,7 +76,6 @@ fn mergeable(group: &OwnerGroup) -> bool {
     is_owner_row(group) && matches!(group.kind, Kind::Uat | Kind::Verification)
 }
 
-/// The entry group of a merge of two or more groups (D-08).
 fn merged_group(parts: &[OwnerGroup]) -> OwnerGroup {
     let mut group = parts[0].clone();
     group.counts.checks = parts.iter().map(|p| p.counts.checks).sum();
@@ -132,9 +115,7 @@ thread_local! {
     pub(crate) static TRIAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The digest's groups as entries: same-phase merge (D-08), then the stale fold
-/// (D-09). Every group belongs to exactly one entry; entries keep the digest order
-/// of their first group.
+/// Every group lands in exactly one entry, in the digest order of its first group.
 pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> {
     #[cfg(test)]
     TRIAGE_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -182,7 +163,6 @@ pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> 
         .collect()
 }
 
-/// What the folded entries hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaleTotals {
     /// Phases with stale UAT or VERIFICATION work, each once over its lanes, plus
@@ -223,7 +203,6 @@ impl std::iter::Sum for StaleTotals {
     }
 }
 
-/// Whether the entry ranks among the ones that close a phase.
 pub fn ranks_as_closing(group: &OwnerGroup) -> bool {
     group.closes_phase || group.bookkeeping_only
 }
@@ -238,7 +217,6 @@ pub fn ranked_checks(group: &OwnerGroup) -> usize {
     }
 }
 
-/// One ranked next action.
 #[derive(Debug, Clone, Copy)]
 pub struct NextAction<'a> {
     pub alias: &'a str,
@@ -265,13 +243,8 @@ fn rank(a: &NextAction, b: &NextAction) -> Ordering {
         .then_with(|| first_file(a.entry).cmp(first_file(b.entry)))
 }
 
-/// The next actions across `projects` (alias, entries), best first, at most `limit`.
-///
-/// Candidates are current, non-acknowledged, non-folded Test, Decide and Fix
-/// entries that have a command (an entry without one, such as a CONTEXT question,
-/// names nothing to run). Order (D-07): closes a phase first, fewest checks, newest
-/// first with no age last, then alias, phase, lane and file, so the list does not
-/// depend on the order of the input.
+/// Unfolded, current Test, Decide and Fix entries that have a command: closes a phase first, fewest
+/// checks, newest (no age last), then alias, phase, lane and file, so input order never matters.
 pub fn next_actions<'a>(
     projects: &[(&'a str, &'a [TriageEntry])],
     limit: usize,
@@ -306,16 +279,13 @@ pub struct LaneCounts {
 }
 
 impl LaneCounts {
-    /// Whether no lane holds work.
     pub fn is_empty(&self) -> bool {
         self.test + self.decide + self.fix + self.blocked == 0
     }
 }
 
-/// The owner work the project's gate (`closes after`) does not count: rows of a
-/// workstream, debug sessions, handoffs and phases outside `phases_open`. Counted in
-/// the units of the totals line, so these numbers and those of the `closes after`
-/// clauses add up to it.
+/// The work `closes after` does not count (workstreams, debug sessions, handoffs, other phases), in
+/// the totals line's units so they add up.
 pub fn outside_gate(digest: &OwnerDigest) -> LaneCounts {
     let mut counts = LaneCounts::default();
     let mut fix_phases: HashSet<(Option<&str>, String)> = HashSet::new();

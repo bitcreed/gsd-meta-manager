@@ -1,26 +1,6 @@
-//! The owner's open items: the checks a human has to run, read from the `.planning/`
-//! trees of a GSD project (Phase 34).
-//!
-//! # Numbered facts
-//!
-//! 1. **Process-free.** Nothing in this module spawns a process: gsd-core, gsd-tools
-//!    and every other binary are out of reach of the reader. The `audit-uat` oracle
-//!    runs only inside `tests/`.
-//! 2. **Layer A is a port.** [`scan`] ports gsd-core 1.26.0's `cmdAuditUat`: which
-//!    files it reads, how it parses their rows, how it categorizes them.
-//!    `tests/owner_audit_conformance.rs` pins the port against the real oracle on
-//!    committed fixtures.
-//! 3. **Layer B is the owner's rules.** [`read_owner_digest`] turns Layer A's files
-//!    into the lanes, groups, ages and commands the inbox shows. Those rules are the
-//!    owner's own, unit-tested here and never compared with the oracle.
-//! 4. **Fail-safe.** A file that cannot be read, is too large, is not a regular file
-//!    or holds rows the parser could not read is reported as unreadable checks, never
-//!    as clean.
-//! 5. **The caller supplies `now`.** No function here reads the clock, so a digest
-//!    over a fixed tree is reproducible (D-14).
-//!
-//! `parse_project_state` never computes the digest (D-15): it is a separate entry
-//! point, so a refresh that does not need the inbox never pays for it.
+//! The owner's open items from `.planning/`, process-free; the caller supplies `now`. [`scan`]
+//! ports gsd-core's `cmdAuditUat`, [`read_owner_digest`] adds the owner's rules.
+//! Fail-safe: what cannot be read or parsed is reported as unreadable, never as clean.
 
 mod context;
 mod debug;
@@ -48,17 +28,15 @@ use super::phase_identity;
 use super::phase_num::PhaseIdConvention;
 use super::ProjectState;
 
-// The launch path re-validates the tokens it builds an argv from (D-11).
+// The launch path re-validates the tokens it builds an argv from.
 pub(crate) use rules::{
     command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
     scope_state,
 };
 pub(crate) use scan::{dir_token, subdirectories};
 
-/// `leadingStatusKeyword`: the first word of an entry's status, lower-cased, so that a
-/// closure with its provenance (`resolved 2026-11-27`, `resolved: see 3`) still closes
-/// (gsd-core #7046). Only white space, `,`, `;`, `:`, `(` and the two long dashes end
-/// the word: `resolved-pending`, `resolved.`, `**resolved**` and `not resolved` are open.
+/// `leadingStatusKeyword` (gsd-core #7046): `resolved: see 3` closes; `resolved-pending`,
+/// `**resolved**` and `not resolved` stay open.
 fn leading_status_keyword(raw: &str) -> String {
     uat::js_trim(raw)
         .split(|c: char| {
@@ -69,9 +47,8 @@ fn leading_status_keyword(raw: &str) -> String {
         .to_lowercase()
 }
 
-/// The column of a table whose header names the row's status: `Status`, `Result` or
-/// `State`, bold or not. Only that column is read by [`leading_status_keyword`]; any
-/// other cell closes a row only when it holds the closing word alone.
+/// Only this column is read for a leading keyword; any other cell closes a row only when it holds
+/// the closing word alone.
 fn status_column(header: &[String]) -> Option<usize> {
     header.iter().position(|cell| {
         let name = uat::js_trim(cell).replace('*', "");
@@ -81,23 +58,16 @@ fn status_column(header: &[String]) -> Option<usize> {
     })
 }
 
-/// The `result` of an item that names a role handoff's continue-here file: the item's
-/// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
+/// The item's name is a role handoff's continue-here file path, not a check.
 pub const CONTINUE_HERE_RESULT: &str = "continue_here";
 
-/// The `result` of an item that names a role handoff's fresh
-/// `.planning/autopause/pending.<pid>.json`: the item's name is that record's
-/// path, not a check. While it is fresh the autopause resume hook is about to
-/// take the handoff, so the group offers no resume command (gsd-core ADR-7025,
-/// quick task 261212-fpy, I-fpy-7).
+/// The item's name is a fresh autopause pending record. The resume hook is about to take the
+/// handoff, so no resume command is offered.
 pub const AUTOPAUSE_PENDING_RESULT: &str = "autopause_pending";
 
-/// Why a role handoff has no command while an autopause resume is in flight.
 pub(crate) const AUTOPAUSE_IN_FLIGHT_REASON: &str = "autopause resume in flight";
 
-/// Why a session or claimed handoff group has no run command, `None` for every other
-/// group (a role slot and the legacy pair have one). Read from the group file's
-/// basename, so it needs no new field on the group (quick task 261201-nhe, I-nhe-3).
+/// Read from the file's basename; role slots and the legacy pair have a command.
 pub(crate) fn handoff_no_command_reason(group: &OwnerGroup) -> Option<&'static str> {
     if group.kind != Kind::Handoff {
         return None;
@@ -121,7 +91,6 @@ pub use triage::{
     triage_entries, LaneCounts, NextAction, StaleTotals, TriageEntry, NEXT_LIMIT,
 };
 
-/// What kind of document an [`AuditFile`] was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditKind {
     Uat,
@@ -129,7 +98,6 @@ pub enum AuditKind {
     Deferred,
 }
 
-/// Which milestone's phase directories a file was found in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// The current milestone's active phase directories.
@@ -138,7 +106,6 @@ pub enum Scope {
     Archived { label: String, rank: usize },
 }
 
-/// Why a file's rows could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
     /// Larger than the 1 MiB read cap.
@@ -147,11 +114,9 @@ pub enum Unreadable {
     NotRegular,
     /// A VERIFICATION status outside the closed set (carries the value).
     OutOfSetStatus(String),
-    /// Any other I/O failure.
     Io,
 }
 
-/// Where an [`AuditItem`] came from inside its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Row,
@@ -197,9 +162,8 @@ impl Category {
     }
 }
 
-/// The structured fields of a VERIFICATION frontmatter mapping entry (Layer A extra,
-/// never compared with the oracle; D-14). Each is a non-blank string, a number or a
-/// boolean as text, else absent.
+/// VERIFICATION mapping-entry fields beyond the oracle; a blank or non-scalar value reads as
+/// absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntryFields {
     pub test: Option<String>,
@@ -225,7 +189,6 @@ pub struct AuditItem {
     pub fields: Option<EntryFields>,
 }
 
-/// One document read by Layer A.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditFile {
     /// POSIX path relative to the project root.
@@ -287,12 +250,8 @@ thread_local! {
     pub(crate) static CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Parsed documents by canonical path, valid while the file's [`CacheKey`] is
-/// unchanged (D-16, OWN-12).
-///
-/// The lock is held for one map operation and never across file I/O or parsing.
-/// A poisoned lock turns lookups and inserts into no-ops, so the scan reads the
-/// file instead; it is never a panic.
+/// Parses by canonical path, valid while the [`CacheKey`] is unchanged. The lock is never held
+/// across I/O or parsing, and a poisoned one only disables the cache.
 pub(crate) struct ParseCache<K, V> {
     map: Mutex<CacheMap<K, V>>,
     max_entries: usize,
@@ -306,7 +265,6 @@ impl<K: Copy + Eq + std::hash::Hash, V> ParseCache<K, V> {
         }
     }
 
-    /// The cached parse of `kind` at `path` when its key still equals `key`.
     pub(crate) fn get(&self, path: &Path, kind: K, key: CacheKey) -> Option<Arc<V>> {
         let map = self.map.lock().ok()?;
         let (stored, parsed) = map.get(&(path.to_path_buf(), kind))?;
@@ -318,7 +276,7 @@ impl<K: Copy + Eq + std::hash::Hash, V> ParseCache<K, V> {
         hit
     }
 
-    /// Remember a parse. An insert into a full map clears it first.
+    /// An insert into a full map clears it first.
     pub(crate) fn insert(&self, path: PathBuf, kind: K, key: CacheKey, parsed: Arc<V>) {
         let Ok(mut map) = self.map.lock() else {
             return;
@@ -330,7 +288,6 @@ impl<K: Copy + Eq + std::hash::Hash, V> ParseCache<K, V> {
         map.insert(entry, (key, parsed));
     }
 
-    /// Drop every entry whose path is inside `root`.
     pub(crate) fn evict_under(&self, root: &Path) {
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         map.retain(|(path, _), _| !path.starts_with(root));
@@ -355,21 +312,14 @@ impl<K: Copy + Eq + std::hash::Hash, V> ParseCache<K, V> {
 static PARSE_CACHE: LazyLock<ParseCache<AuditKind, Parsed>> =
     LazyLock::new(|| ParseCache::new(CACHE_MAX_ENTRIES));
 
-/// Parsed CONTEXT documents by canonical path (same rules as [`OPEN_CACHE`]; a
-/// separate map because the parsed value differs). Each of these maps holds one kind
-/// of document, so its kind key is `()`.
+/// A separate map per value type, so each has the kind key `()`.
 pub(crate) static CONTEXT_CACHE: LazyLock<ParseCache<(), context::ParsedContext>> =
     LazyLock::new(|| ParseCache::new(CACHE_MAX_ENTRIES));
 
-/// Parsed debug sessions by canonical path, with the same validity rule and lock
-/// discipline as [`PARSE_CACHE`].
 pub(crate) static OPEN_CACHE: LazyLock<ParseCache<(), debug::ParsedSession>> =
     LazyLock::new(|| ParseCache::new(CACHE_MAX_ENTRIES));
 
-/// Forget everything the parse cache holds about the project at `root` (D-16).
-///
-/// Called when the watcher reports a change under the project. It is a map removal:
-/// nothing is read or parsed, and a path that was never cached costs nothing.
+/// A map removal only: nothing is read, so the watcher can call it on any change.
 pub fn evict_project(root: &Path) {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     PARSE_CACHE.evict_under(&root);
@@ -405,8 +355,7 @@ pub struct DebugSession {
     pub recovered_status: Option<String>,
 }
 
-/// One top-level open question of a CONTEXT document (D-18): a list entry with its
-/// wrapped, nested and lazy continuation lines folded in.
+/// A list entry with its wrapped, nested and lazy continuation lines folded in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextEntry {
     /// The sanitized first line, list marker included (the item name).
@@ -416,7 +365,6 @@ pub struct ContextEntry {
     pub folded: String,
 }
 
-/// One CONTEXT document with open questions as Layer A reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextFile {
     /// POSIX path relative to the project root.
@@ -439,11 +387,9 @@ pub struct ContextFile {
     pub modified: Option<DateTime<Utc>>,
     pub acknowledged: bool,
     pub unreadable: Option<Unreadable>,
-    /// The phase directory holds a PLAN or SUMMARY file (Layer B input from the scan's
-    /// directory listing, never compared with the oracle; D-17).
+    /// The phase directory holds a PLAN or SUMMARY file; never compared with the oracle.
     pub phase_planned: bool,
-    /// The top-level question entries (Layer B input, never compared with the oracle;
-    /// D-18). `questions` stays the oracle's line list.
+    /// Never compared with the oracle: `questions` stays its line list.
     pub entries: Vec<ContextEntry>,
 }
 
@@ -454,7 +400,6 @@ pub struct OpenScan {
     pub context_files: Vec<ContextFile>,
 }
 
-/// Layer A: the open-signal sources of the project, process-free.
 pub fn scan_open(planning_dir: &Path, state: &ProjectState) -> OpenScan {
     OpenScan {
         debug_sessions: debug::scan_debug_sessions(planning_dir),
@@ -462,7 +407,6 @@ pub fn scan_open(planning_dir: &Path, state: &ProjectState) -> OpenScan {
     }
 }
 
-/// The inbox lane an item or group is listed under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Test,
@@ -483,7 +427,6 @@ impl Lane {
         }
     }
 
-    /// The D-20 sort position.
     pub(crate) fn order(&self) -> u8 {
         match self {
             Lane::Test => 0,
@@ -495,7 +438,6 @@ impl Lane {
     }
 }
 
-/// The document kind of a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Uat,
@@ -525,7 +467,6 @@ impl Kind {
     }
 }
 
-/// A gap merged into an item (R3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerGap {
     pub name: String,
@@ -533,7 +474,6 @@ pub struct OwnerGap {
     pub reason: Option<String>,
 }
 
-/// One check as the inbox lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerItem {
     pub id: String,
@@ -549,10 +489,8 @@ pub struct OwnerItem {
     pub why_human: Option<String>,
 }
 
-/// The counts a group reports about itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupCounts {
-    /// Listed items.
     pub checks: usize,
     /// Items whose result is issue, failed or partial.
     pub failed: usize,
@@ -562,7 +500,6 @@ pub struct GroupCounts {
     pub unreadable: usize,
 }
 
-/// Which GSD command a group is worked with (D-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunVerb {
     VerifyWork,
@@ -576,10 +513,8 @@ pub enum RunVerb {
     CompleteWorkstream,
 }
 
-/// The typed command of a group: the verb, the phase token as the reader carries
-/// it (already checked by `is_command_token`) and an optional workstream (already
-/// checked by `is_workstream_name`). `Display` is the only place the slash
-/// commands are spelled (D-11).
+/// `Display` is the only place the slash commands are spelled; phase and workstream are already
+/// validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunCommand {
     pub verb: RunVerb,
@@ -635,8 +570,7 @@ pub struct OwnerGroup {
     pub acknowledged: bool,
     pub age_days: Option<i64>,
     pub stale: bool,
-    /// The typed command (D-11). `command` is always its `Display`; the launch
-    /// path reads `run`.
+    /// `command` is always its `Display`; the launch path reads `run`.
     pub run: Option<RunCommand>,
     pub command: Option<String>,
     pub supersedes: Vec<String>,
@@ -656,8 +590,7 @@ pub struct Hidden {
     pub todos_oldest_days: Option<i64>,
     /// Listing the pending todos failed (`todos` is then 0, not "clean").
     pub todos_unreadable: bool,
-    /// CONTEXT open questions of phases that already have a PLAN or SUMMARY file
-    /// (D-17): counted, never listed.
+    /// CONTEXT questions of phases that already have a PLAN or SUMMARY: counted, never listed.
     pub planned_questions: usize,
 }
 
@@ -678,8 +611,7 @@ impl ArchivedCounts {
     }
 }
 
-/// The phases that hold each lane's counted work (the §3.2 header lists them; they are
-/// not emitted in JSON).
+/// The phases that hold each lane's counted work; not emitted in JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanePhases {
     pub test: Vec<String>,
@@ -688,7 +620,7 @@ pub struct LanePhases {
     pub blocked: Vec<String>,
 }
 
-/// R8: which open phases of the current milestone close after which owner work.
+/// Which open phases of the current milestone close after which owner work.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClosesAfter {
     pub test: usize,
@@ -704,7 +636,6 @@ pub struct ClosesAfter {
     pub lane_phases: LanePhases,
 }
 
-/// The owner's view of one project.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OwnerDigest {
     pub groups: Vec<OwnerGroup>,
@@ -721,30 +652,18 @@ pub struct OwnerDigest {
     pub superseded: usize,
     pub hidden: Hidden,
     pub closes_after: ClosesAfter,
-    /// The project's phase id convention, recorded so a renderer can show a bracket
-    /// phase the way gsd-core does (`[GSD.02] 05`, [`OwnerDigest::display_id`]).
-    /// [`PhaseIdConvention::Legacy`] by default, so every digest built by hand keeps
-    /// its meaning. One per digest: a workstream shares its project's convention
-    /// [inferred: one `config.json` per project].
+    /// Lets a renderer show bracket phases as gsd-core does; one per digest, shared by workstreams.
     pub phase_convention: PhaseIdConvention,
 }
 
 impl OwnerDigest {
-    /// The display form of `group`'s phase, when the project writes ids that way:
-    /// `[GSD.02] 05` for a bracket group (rendered from the reader-validated
-    /// canonical key by [`phase_identity::display_for`]), `None` for every other
-    /// group and convention.
-    ///
-    /// **Display only (40 D-17).** Never an identity, a key, a path or a command
-    /// argument: comparisons use `group.phase`, commands use the spelled `run`.
+    /// `[GSD.02] 05` for a bracket group, else `None`. Display only: never an identity, key, path
+    /// or command argument.
     pub fn display_id(&self, group: &OwnerGroup) -> Option<String> {
         phase_identity::display_for(self.phase_convention, &group.phase)
     }
 
-    /// The gate with every phase as the project writes it (40 D-17): a bracket key
-    /// becomes its display form (`[GSD.02] 05`), every other id is kept, so numeric
-    /// and custom headers are unchanged. Display only: the digest keeps its keys.
-    /// Shared by the TUI Owner header and the `inbox` text (`closes after`).
+    /// Display only (bracket keys as `[GSD.02] 05`); the digest keeps its keys.
     pub fn display_gate(&self) -> ClosesAfter {
         let shown = |list: &[String]| -> Vec<String> {
             list.iter()
@@ -788,17 +707,8 @@ impl OwnerDigest {
     }
 }
 
-/// Layer A plus Layer B: the digest of one project's `.planning/` tree.
-///
-/// Never called from `parse_project_state` (D-15). `now` and `stale_days` come from
-/// the caller (D-13, D-14).
-///
-/// It lists the phase directories itself although the parse just listed them, on
-/// purpose. The loader can run it later than the parse that made `state`, so a listing
-/// carried over could miss a file written in between. The repeats are cheap: over 25
-/// projects, listing again what the parse listed costs 7.7 ms of CPU, 2% of the 358 ms
-/// that a warm parse and digest take. The digest listing a directory more than once
-/// costs another 12.8 ms, 4% (quick 261222-tuc).
+/// `now` and `stale_days` come from the caller. Lists the phase directories again on purpose: a
+/// listing carried over from the parse could miss a newer file, and the repeat costs a few percent.
 pub fn read_owner_digest(
     planning_dir: &Path,
     state: &ProjectState,

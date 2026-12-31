@@ -1,54 +1,8 @@
-//! The per-run `CLAUDE_CONFIG_DIR` and where a run's launcher state lives
-//! (Phase 28; D-18, D-19, Phase 27 hand-offs 1 and 8).
-//!
-//! The driver runs with a Claude config directory of its own, outside the driven
-//! repository, so the host's `~/.claude` can stay read-only (and its credential
-//! file masked) inside the sandbox. [`seed`] ports the spike's `seed_config`:
-//!
-//! * symlinks to the host's `agents`, `commands`, `skills`, `gsd-core`,
-//!   `get-shit-done` and `hooks` (read-only inside), taken from
-//!   `${CLAUDE_CONFIG_DIR:-~/.claude}` (quick 261113-dck; `~/.claude` is not merged
-//!   in) -- each only when the host has
-//!   it and the config dir does not. **The global `CLAUDE.md` is deliberately not
-//!   linked** (OQ-R2, `[inferred]`): the driver follows the master prompt and the
-//!   project's own `CLAUDE.md`, not the operator's personal rules;
-//! * [`settings_transform`] of the host `settings.json`: minus `statusLine`,
-//!   `enabledPlugins`, `remoteControlAtStartup`, `agentPushNotifEnabled` and
-//!   `apiKeyHelper`, minus any `env` entry the process scrub strips, and **minus every
-//!   user hook that is not a GSD or rtk hook whose `$HOME` paths all lie inside the
-//!   sandbox's allowlist** (28.1-08, D-19: [`hook_is_kept`]; wrong-shape hook and
-//!   permission entries are dropped too, 30 WR-13; the claudear hooks reach
-//!   the operator's phone bridge, and under the allowlist they would fail on every
-//!   event anyway). The PreToolUse
-//!   `Agent|Task` entry goes FIRST and carries `"onFailure": "block"` (hand-off 1),
-//!   so a dead socket or a missing binary fails closed;
-//! * **28.1 (D-12, D-13): the gate lives in the managed tier.** For a bwrap-scope
-//!   run the gate's hooks and the agent-tool deny list are written to
-//!   `<cfg>/managed/managed-settings.json` ([`managed_settings`]) and bound
-//!   read-only at `/etc/claude-code` inside the sandbox, so a nested `claude` with
-//!   another config dir, `--settings` or `--setting-sources` cannot shed them. The
-//!   per-run `settings.json` then carries no driverctl entry (no hook fires twice).
-//!   A degraded run has no `/etc` to bind, so it keeps the gate in `settings.json`
-//!   with the deny list and writes no managed file. The managed folder replaces the
-//!   host's own `/etc/claude-code`, so the administrator's policy is carried over:
-//!   his managed settings are merged in ([`read_host_managed`]), except that a host
-//!   `hooks` or `permissions` value of the wrong shape is dropped (a non-object
-//!   block, or a nested event, matcher entry, permission list or permission setting
-//!   of the wrong shape; 28 WR-08, 30 WR-13), so it cannot displace the gate; his
-//!   `CLAUDE.md` and `managed-mcp.json` are copied, the latter without the `env` and
-//!   `headers` of its servers. Any other file there does not reach the sandbox;
-//! * a minimal `.claude.json` (`hasCompletedOnboarding`), only when absent;
-//! * a `bin/driverctl` shim that sets `DRIVERCTL_SOCK` to the run's socket and execs
-//!   this binary (hand-off 8), so the master prompt's `driverctl log ...` runs
-//!   unchanged and unsetting the variable cannot detach a hook from the gate;
-//! * a `bin/gsd-meta-manager` shim that execs this binary with `next` and its
-//!   arguments, and refuses every other first argument (Phase 29, D-21), so the
-//!   prompt's citation `gsd-meta-manager next {PROJECT_ROOT} --json` resolves on
-//!   `PATH` inside the sandbox.
-//!
-//! The data directory follows the envelope's rule (`src/envelope/mod.rs`): an
-//! `Option` with no `/tmp` fallback, because a shared directory is where a
-//! squatter pre-creates a path.
+//! Seeds the per-run `CLAUDE_CONFIG_DIR` outside the driven repository: links to host agent and GSD
+//! folders, filtered settings, the gate and `bin/` shims. The global `CLAUDE.md` is deliberately
+//! not linked.
+//! A bwrap run keeps the gate in the managed tier, so a nested `claude` cannot shed it. No `/tmp`
+//! fallback for the data dir: a squatter could pre-create the path.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -65,10 +19,8 @@ use crate::driverctl::serve::hash8;
 use super::host_dirs::HostDirs;
 use super::sandbox::is_stripped_env;
 
-/// The application's directory under the data dir.
 const APP_SUBDIR: &str = "gsd-meta-manager";
 
-/// The launcher's subdirectory (D-18).
 const DRIVER_SUBDIR: &str = "driver";
 
 /// Host `~/.claude` entries linked read-only into the per-run config dir.
@@ -79,15 +31,14 @@ pub const LINK_FROM_HOST: &[&str] = &[
     "gsd-core",
     "get-shit-done",
     "hooks",
-    // D-16: the host's GSD hooks call helpers under `~/.claude/scripts`; without the
-    // link they fail inside the sandbox (a latent Phase 28 bug).
+    // The host's GSD hooks call helpers under `~/.claude/scripts`; without the link they fail
+    // inside the sandbox.
     "scripts",
 ];
 
-/// The per-run subdirectory that is bound at `/etc/claude-code` (D-12).
+/// The per-run subdirectory that is bound at `/etc/claude-code`.
 pub const MANAGED_SUBDIR: &str = "managed";
 
-/// The managed settings file inside [`MANAGED_SUBDIR`].
 pub const MANAGED_FILE: &str = "managed-settings.json";
 
 /// The administrator's instructions and MCP servers beside [`MANAGED_FILE`]. A
@@ -98,11 +49,10 @@ const MANAGED_MCP_FILE: &str = "managed-mcp.json";
 /// Where Claude Code reads managed settings on Linux, on the host and inside the sandbox.
 pub const HOST_MANAGED_DIR: &str = "/etc/claude-code";
 
-/// The drop-in directory name under [`HOST_MANAGED_DIR`].
 const MANAGED_DROPIN_DIR: &str = "managed-settings.d";
 
-/// Tool names denied through `permissions.deny` (D-13): agent-to-agent and cloud
-/// channels a sandboxed driver must not use. Wildcards are Claude Code's own syntax.
+/// Agent-to-agent and cloud channels a sandboxed driver must not use. Wildcards are Claude Code's
+/// own syntax.
 pub const DENY_TOOLS: &[&str] = &[
     "Cron*",
     "RemoteTrigger",
@@ -113,20 +63,12 @@ pub const DENY_TOOLS: &[&str] = &[
     "mcp__claude_ai_*",
 ];
 
-/// The `permissions` sub-keys that are lists of rule or path strings (30-REVIEW
-/// WR-13). Every other `permissions` sub-key (`defaultMode`,
-/// `disableBypassPermissionsMode`, `blockReadsOutsideWorkingDirectories`) is a string
-/// or bool setting `[inferred — cleanup 2026-10-28]`.
+/// The `permissions` sub-keys that are lists; every other one is a string or bool setting.
 const PERMISSION_LISTS: &[&str] = &["allow", "ask", "deny", "additionalDirectories"];
 
-/// Managed-settings keys the launcher pins; a host value never replaces them. Each
-/// is a lock whose launcher value is already the strictest one.
-///
-/// `disableAllHooks` is deliberately NOT here (IN-03): a host administrator's value for
-/// it stays in force, as every other host managed key does, and is never hidden (the
-/// user's own value never reaches a run, see [`settings_transform`]). A host
-/// that sets it to `true` therefore switches the gate hooks off for driver runs too; the
-/// launcher's own caps (wall clock, gap rounds, the scope limits) do not depend on them.
+/// Keys the launcher pins, each already at its strictest. `disableAllHooks` is deliberately not
+/// one: a host administrator's `true` stays in force, gate hooks included; the launcher's caps do
+/// not depend on them.
 const LOCK_KEYS: &[&str] = &[
     "skipWebFetchPreflight",
     "disableClaudeAiConnectors",
@@ -135,8 +77,7 @@ const LOCK_KEYS: &[&str] = &[
     "crossSessionInbound",
 ];
 
-/// Host settings keys that never reach the driver: UI and plugin keys, and
-/// `apiKeyHelper`, which outranks `CLAUDE_CODE_OAUTH_TOKEN` (RESEARCH §3).
+/// UI and plugin keys, and `apiKeyHelper`, which outranks `CLAUDE_CODE_OAUTH_TOKEN`.
 pub const DROPPED_SETTINGS_KEYS: &[&str] = &[
     "statusLine",
     "enabledPlugins",
@@ -145,24 +86,16 @@ pub const DROPPED_SETTINGS_KEYS: &[&str] = &[
     "apiKeyHelper",
 ];
 
-/// The timeout of every driverctl hook entry, in seconds (spike value).
+/// In seconds.
 const HOOK_TIMEOUT_S: u64 = 20;
 
-/// `dirs::data_local_dir()/gsd-meta-manager/driver`, or `None` when the platform
-/// has no data dir. Never a `/tmp` fallback.
+/// `None` when the platform has no data dir; never a `/tmp` fallback.
 pub fn driver_root() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_SUBDIR).join(DRIVER_SUBDIR))
 }
 
-/// The host directories the sandbox must mask because they hold secrets or this app's
-/// own state and live outside both `$HOME` and `/tmp` (quick 261103-hx7, D-09, C-33,
-/// I-06; quick 261113-dck, I-5, I-6): the two app roots
-/// `dirs::data_local_dir()/gsd-meta-manager` (the one-off run dirs with their host-only
-/// inbox, the driver's per-run config dirs and push mirrors) and
-/// `dirs::config_dir()/gsd-meta-manager` (the stored run OAuth token), then the
-/// relocated credential stores of `dirs` (see [`sandbox_dir_masks_in`]). Only an
-/// existing directory is returned. The host-reading half of
-/// [`super::sandbox::masks_outside`].
+/// Existing host directories to mask because they hold secrets or this app's state outside both
+/// `$HOME` and `/tmp`, relocated credential stores included.
 pub fn sandbox_dir_masks(dirs: &HostDirs) -> Vec<PathBuf> {
     let app_roots: Vec<PathBuf> = [dirs::data_local_dir(), dirs::config_dir()]
         .into_iter()
@@ -172,11 +105,8 @@ pub fn sandbox_dir_masks(dirs: &HostDirs) -> Vec<PathBuf> {
     sandbox_dir_masks_in(dirs, &app_roots)
 }
 
-/// [`sandbox_dir_masks`] with the app roots given, for tests. The candidates, in order:
-/// `app_roots`, [`HostDirs::credential_dirs`] (gh, gcloud, glab-cli and keyrings under the
-/// resolved XDG dirs, and the `$HOME`-relative defaults) and `config_home/git` (I-6:
-/// the host's git config must not reach the driver, T-28.1-33). An existing directory
-/// outside `$HOME` and `/tmp` is kept, and nothing that does not exist.
+/// [`sandbox_dir_masks`] with the app roots given. Includes `config_home/git`: the host's git
+/// config must not reach the driver.
 pub fn sandbox_dir_masks_in(dirs: &HostDirs, app_roots: &[PathBuf]) -> Vec<PathBuf> {
     let candidates: Vec<PathBuf> = app_roots
         .iter()
@@ -188,66 +118,52 @@ pub fn sandbox_dir_masks_in(dirs: &HostDirs, app_roots: &[PathBuf]) -> Vec<PathB
     super::sandbox::masks_outside(&dirs.home, &candidates)
 }
 
-/// `<root>/<hash8(canonical project)>/<run-id>`: the launcher's state directory
-/// for one run (the config dir, the launch logs).
-///
-/// `run_id` must already be a validated run id (one path component).
+/// `<root>/<hash8(canonical project)>/<run-id>`. `run_id` must already be a validated run id (one
+/// path component).
 pub fn run_state_dir_in(root: &Path, canonical_project: &Path, run_id: &str) -> PathBuf {
     root.join(hash8(canonical_project)).join(run_id)
 }
 
-/// What [`seed`] needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedSpec {
-    /// The per-run `CLAUDE_CONFIG_DIR` to create and fill.
     pub config_dir: PathBuf,
-    /// The host's Claude root (`${CLAUDE_CONFIG_DIR:-~/.claude}`): read for the links
-    /// and the settings, never written.
+    /// Read for the links and settings, never written.
     pub host_claude_dir: PathBuf,
-    /// The host `$HOME`, which hook `~`/`$HOME` expansion and the keep-root check use.
-    /// **Not** derived from `host_claude_dir`, which is `$CLAUDE_CONFIG_DIR` when that
-    /// is set (quick 261113-dck).
+    /// Used for hook `$HOME` expansion and the keep-root check. Not derived from `host_claude_dir`,
+    /// which may be `$CLAUDE_CONFIG_DIR`.
     pub host_home: PathBuf,
     /// The binary the `driverctl` shim execs.
     pub binary: PathBuf,
     /// The run directory the Stop-guard entry (`driverctl stop-guard --run-dir`) names.
     pub run_dir: PathBuf,
-    /// The run's driverctl socket: baked into the `bin/driverctl` shim as
-    /// `DRIVERCTL_SOCK` (RESEARCH Pattern 6 `[inferred — audit]`).
+    /// Baked into the `bin/driverctl` shim as `DRIVERCTL_SOCK`.
     pub socket: PathBuf,
-    /// True for a bwrap-scope run: the gate goes to `<cfg>/managed` (bound at
-    /// `/etc/claude-code`) instead of `settings.json`.
+    /// True for a bwrap-scope run: the gate goes to `<cfg>/managed` instead of `settings.json`.
     pub managed: bool,
-    /// The host's managed-settings directory ([`HOST_MANAGED_DIR`] in production),
-    /// merged and copied into the per-run managed folder.
+    /// [`HOST_MANAGED_DIR`] in production.
     pub host_managed_dir: PathBuf,
-    /// The `$HOME` entries the sandbox re-binds (`HomeSetup::keep_roots`): a user hook
-    /// survives into the per-run settings only when every `$HOME` path it names lies
-    /// inside one of these (D-19). Empty keeps no user hook.
+    /// A user hook survives only when every `$HOME` path it names lies inside one of these; empty
+    /// keeps none.
     pub keep_roots: Vec<PathBuf>,
 }
 
-/// The two quoted shim command lines the gate's hooks run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateCommands {
     /// `'<shim>' hook`: the dispatch gate, heartbeat and post-tool entries.
     pub hook: String,
-    /// `'<shim>' stop-guard --run-dir '<rd>'`: the Stop guard (D-17).
+    /// `'<shim>' stop-guard --run-dir '<rd>'`: the Stop guard.
     pub stop_guard: String,
 }
 
-/// `text` as one single-quoted shell word.
 pub(super) fn shell_quote(text: &OsStr) -> String {
     let raw = String::from_utf8_lossy(text.as_bytes());
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-/// The hook command line: the shim path, single-quoted, then the verb.
 pub fn hook_command(shim: &Path, verb: &str) -> String {
     format!("{} {verb}", shell_quote(shim.as_os_str()))
 }
 
-/// One hook entry running `command`.
 fn hook_entry(matcher: Option<&str>, command: &str, on_failure_block: bool) -> Value {
     let mut hook = json!({"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S});
     if on_failure_block {
@@ -261,8 +177,7 @@ fn hook_entry(matcher: Option<&str>, command: &str, on_failure_block: bool) -> V
     Value::Object(entry)
 }
 
-/// The `hooks.<event>` array of `settings`, created (and coerced from a
-/// non-array) when absent.
+/// Created, or coerced from a non-array, when absent.
 fn hook_list<'a>(hooks: &'a mut Map<String, Value>, event: &str) -> &'a mut Vec<Value> {
     let slot = hooks.entry(event.to_owned()).or_insert_with(|| json!([]));
     if !slot.is_array() {
@@ -274,9 +189,8 @@ fn hook_list<'a>(hooks: &'a mut Map<String, Value>, event: &str) -> &'a mut Vec<
     }
 }
 
-/// The host `settings.json` as an object: absent, unparseable or not an object
-/// is an empty object `[inferred — audit]` (a corrupt host file must not block
-/// every launch; the driver then simply has no GSD/rtk hooks).
+/// Absent, unparsable or not an object reads as empty: a corrupt host file must not block every
+/// launch.
 fn read_host_settings(host_claude_dir: &Path) -> Map<String, Value> {
     fs::read(host_claude_dir.join("settings.json"))
         .ok()
@@ -288,24 +202,17 @@ fn read_host_settings(host_claude_dir: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// The file name of the executable snapshot inside `<config-dir>/bin` ([`snapshot_exe`]).
 pub const EXE_SNAPSHOT_NAME: &str = "gsd-meta-manager.exe";
 
-/// The suffix Linux appends to `/proc/self/exe`'s target once the file is unlinked.
+/// Linux appends this to `/proc/self/exe`'s target once the file is unlinked.
 const DELETED_SUFFIX: &str = " (deleted)";
 
-/// The path of this binary, checked to still exist (IN-05).
-///
-/// After an in-place upgrade (the file replaced while this process runs) Linux reports
-/// the old path with a ` (deleted)` suffix. The suffix is stripped when the path
-/// without it exists (the upgraded binary); otherwise the launch is refused with a
-/// message, because a shim or bridge command that names a missing file would fail
-/// every spawn with exit 127.
+/// After an in-place upgrade Linux reports ` (deleted)`: strip it if that path exists, else refuse,
+/// as a shim naming a missing file fails every spawn with 127.
 pub fn resolve_current_exe() -> io::Result<PathBuf> {
     resolve_exe_path(std::env::current_exe()?)
 }
 
-/// [`resolve_current_exe`] for a given reported path.
 fn resolve_exe_path(reported: PathBuf) -> io::Result<PathBuf> {
     if reported.exists() {
         return Ok(reported);
@@ -328,18 +235,9 @@ fn resolve_exe_path(reported: PathBuf) -> io::Result<PathBuf> {
     ))
 }
 
-/// The binary the shim, the gate hooks and the bridge execute (WR-05).
-///
-/// A binary that lies under the driven `project` (`target/debug/gsd-meta-manager` while
-/// the tool drives its own repository) is writable by the driver through the read-write
-/// project bind, and the host later runs it. It is copied to
-/// `<config_dir>/bin/`[`EXE_SNAPSHOT_NAME`] instead (launcher-owned, outside the project,
-/// read-only inside through the `<config_dir>/bin` bind) and that copy is returned. The
-/// project's own `target/` stays read-write, so `cargo build` keeps working, and nothing
-/// is bound read-only inside the project. Any other binary is returned unchanged.
-///
-/// `project` must be canonical. The copy goes through a temp file and a rename, so a
-/// concurrent reader never sees a half-written executable.
+/// A binary under the driven `project` is writable by the driver and later run by the host, so it
+/// is copied to `<config_dir>/bin/` (temp file, rename) and that copy returned. `project` must be
+/// canonical.
 pub fn snapshot_exe(exe: &Path, project: &Path, config_dir: &Path) -> io::Result<PathBuf> {
     let real = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_owned());
     if !real.starts_with(project) && !exe.starts_with(project) {
@@ -356,7 +254,7 @@ pub fn snapshot_exe(exe: &Path, project: &Path, config_dir: &Path) -> io::Result
     Ok(dest)
 }
 
-/// Create `dir` and its missing parents, each 0700.
+/// Each created level is 0700.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -364,25 +262,19 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
         .create(dir)
 }
 
-/// Insert the gate's hook entries into `hooks`: the dispatch gate
-/// (`PreToolUse`, `Agent|Task`, `onFailure: block`) FIRST, so it runs before any
-/// other `PreToolUse` hook; the `SessionStart`, `SessionEnd`, `Stop` and
-/// `PostToolUse` entries go last, and the stop guard (D-17) is the very last `Stop`
-/// entry. Shared by the degraded `settings.json` and the managed file, so the two
-/// postures cannot drift apart.
+/// The `PreToolUse` gate (`onFailure: block`) goes first and the stop guard is the last `Stop`
+/// entry. Shared by both postures so they cannot drift.
 fn insert_gate_hooks(hooks: &mut Map<String, Value>, gate: &GateCommands) {
     hook_list(hooks, "PreToolUse").insert(0, hook_entry(Some("Agent|Task"), &gate.hook, true));
     for event in ["SessionStart", "SessionEnd", "Stop"] {
         hook_list(hooks, event).push(hook_entry(None, &gate.hook, false));
     }
-    // D-17: the Stop guard is the LAST Stop entry, after the heartbeat. It is
-    // not fail-closed: a broken guard must never wedge the driver.
+    // The last Stop entry, and not fail-closed: a broken guard must never wedge the driver.
     hook_list(hooks, "Stop").push(hook_entry(None, &gate.stop_guard, false));
     hook_list(hooks, "PostToolUse").push(hook_entry(Some("*"), &gate.hook, false));
 }
 
-/// Append `items` to the array at `map[key]` (created, or coerced from a non-array),
-/// skipping exact duplicates.
+/// Skips exact duplicates; a non-array value is coerced.
 fn append_unique(map: &mut Map<String, Value>, key: &str, items: &[Value]) {
     let slot = map.entry(key.to_owned()).or_insert_with(|| json!([]));
     if !slot.is_array() {
@@ -397,8 +289,7 @@ fn append_unique(map: &mut Map<String, Value>, key: &str, items: &[Value]) {
     }
 }
 
-/// Append [`DENY_TOOLS`] to the `permissions.deny` of a run without a managed tier to
-/// carry them. A `permissions` value that is not an object is replaced.
+/// For a run without a managed tier. A non-object `permissions` is replaced.
 fn add_deny_list(settings: &mut Map<String, Value>) {
     let permissions = settings
         .entry("permissions".to_owned())
@@ -412,12 +303,8 @@ fn add_deny_list(settings: &mut Map<String, Value>) {
     }
 }
 
-/// True when `entry` is a well-formed hook matcher entry (30-REVIEW WR-13): an object
-/// whose `matcher` is absent or a string, whose `hooks` is an array, and whose every
-/// hook item is an object with a string `type`.
-///
-/// Per-type fields (`command`, `url`, `prompt`, `timeout`) and event names are not
-/// checked: they vary by Claude Code release `[inferred — cleanup 2026-10-28]`.
+/// `matcher` absent or a string, `hooks` an array of objects with a string `type`. Per-type fields
+/// and event names vary by release and are not checked.
 fn is_well_formed_hook_entry(entry: &Value) -> bool {
     let Value::Object(entry) = entry else {
         return false;
@@ -433,10 +320,7 @@ fn is_well_formed_hook_entry(entry: &Value) -> bool {
         .all(|hook| hook.get("type").is_some_and(Value::is_string) && hook.is_object())
 }
 
-/// The well-formed part of a host `hooks` object (30-REVIEW WR-13): each event whose
-/// value is an array, holding its [`is_well_formed_hook_entry`] entries in their
-/// original order. An event whose value is not an array, or that keeps no entry, is
-/// omitted, so nothing that survives needs coercing `[inferred — cleanup 2026-10-28]`.
+/// Keeps array-valued events and their well-formed entries; an event keeping none is omitted.
 fn well_formed_hooks(events: &Map<String, Value>) -> Map<String, Value> {
     let mut kept = Map::new();
     for (event, entries) in events {
@@ -455,13 +339,8 @@ fn well_formed_hooks(events: &Map<String, Value>) -> Map<String, Value> {
     kept
 }
 
-/// The well-formed part of a host `permissions` object (30-REVIEW WR-13).
-///
-/// A [`PERMISSION_LISTS`] key keeps its string items in order when its value is an
-/// array, and is omitted when no string remains or the value is not an array. Any
-/// other key is kept only when its value is a string or a bool, so the documented
-/// settings (`defaultMode`, `disableBypassPermissionsMode`, ...) are not hidden
-/// `[inferred — cleanup 2026-10-28]`.
+/// Rule lists keep their string items; any other key is kept only if a string or bool, so
+/// documented settings are not hidden.
 fn well_formed_permissions(permissions: &Map<String, Value>) -> Map<String, Value> {
     let mut kept = Map::new();
     for (key, value) in permissions {
@@ -480,8 +359,7 @@ fn well_formed_permissions(permissions: &Map<String, Value>) -> Map<String, Valu
     kept
 }
 
-/// Path markers that make a command a GSD hook (D-19): the directories the GSD
-/// installer puts its hook and helper scripts in.
+/// Directories the GSD installer puts its hook and helper scripts in.
 const GSD_HOOK_MARKERS: &[&str] = &[
     ".claude/hooks/",
     ".claude/gsd-core/",
@@ -489,8 +367,7 @@ const GSD_HOOK_MARKERS: &[&str] = &[
     ".claude/scripts/",
 ];
 
-/// `[host_claude_dir, <home>/.claude]`, lexically deduplicated: the Claude roots a
-/// hook may name (quick 261113-dck, I-9).
+/// `[host_claude_dir, <home>/.claude]`, deduplicated.
 fn claude_roots_of(host_claude_dir: &Path, home: &Path) -> Vec<PathBuf> {
     let default = home.join(".claude");
     if host_claude_dir == default {
@@ -500,23 +377,14 @@ fn claude_roots_of(host_claude_dir: &Path, home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The directories of a Claude root that hold GSD hook and helper scripts: the
-/// root-relative form of [`GSD_HOOK_MARKERS`], matched against every Claude root
-/// by [`hook_is_kept_in`] (quick 261113-dck, I-9).
+/// Root-relative form of [`GSD_HOOK_MARKERS`], matched against every Claude root.
 const GSD_HOOK_DIRS: &[&str] = &["hooks", "gsd-core", "get-shit-done", "scripts"];
 
-/// Host names a kept hook may not reach: the operator's local agents and phone
-/// bridges listen there (T-28.1-35).
+/// The operator's local agents and phone bridges listen there.
 const LOCAL_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 
-/// `text` without the candidate lists of `for <var> in <words>; do` loops.
-///
-/// GSD wraps `node` as `$(for n in "<installer's node>" "$(command -v node)"
-/// /usr/bin/node; do [ -x "$n" ] && ... && break; done)` followed by the script. The
-/// first candidate is the node the installer saw, which may be gone or outside the
-/// allowlist on this host; the loop then falls through to the next. A candidate that
-/// is probed with `-x` cannot leak anything, so it is not a path the hook "names"
-/// `[inferred — audit]`.
+/// Strips `for ... in` candidate lists: GSD probes them for `node` with `-x`, so a missing or
+/// disallowed candidate is not a path the hook uses.
 fn without_probe_lists(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -544,7 +412,6 @@ fn without_probe_lists(text: &str) -> String {
     out
 }
 
-/// `command` with `$HOME` and `${HOME}` expanded and quotes removed.
 fn expand_home(command: &str, home: &Path) -> String {
     let home = home.to_string_lossy();
     command
@@ -553,13 +420,8 @@ fn expand_home(command: &str, home: &Path) -> String {
         .replace(['"', '\''], "")
 }
 
-/// The words of `command` that are absolute paths under `home`, after `~`, `$HOME`
-/// and `${HOME}` are expanded and quotes removed.
-///
-/// A word is a run of characters outside whitespace and the shell's separators, so
-/// `$(for n in "/a/b" ...)` and `FOO=/a/b` both yield `/a/b`. This is a conservative
-/// scanner, not a shell parser `[inferred — audit]`: a variable other than `$HOME`
-/// is not expanded.
+/// A conservative scanner, not a shell parser: `~`, `$HOME` and `${HOME}` are expanded, other
+/// variables are not.
 fn home_paths_named(command: &str, home: &Path) -> Vec<PathBuf> {
     without_probe_lists(&expand_home(command, home))
         .split(|c: char| c.is_whitespace() || ";|&<>()`=,{}".contains(c))
@@ -578,24 +440,14 @@ fn home_paths_named(command: &str, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// True when the hook `command` may reach the driver (D-19): it is a GSD or rtk
-/// hook, it does not reach a local service, and every path under `home` it names
-/// lies inside one of `roots` (the `$HOME` entries the sandbox re-binds, so the hook
-/// would run there).
-///
-/// A GSD hook names a file in [`GSD_HOOK_MARKERS`]; an rtk hook has `rtk` as the
-/// basename of one of its words. Anything else (the claudear hooks that reach the
-/// operator's phone bridge, a user's own scripts) is dropped, in both postures
-/// `[inferred — audit]`.
+/// Kept only if it is a GSD or rtk hook that reaches no local service and names only paths inside
+/// `roots`. Everything else is dropped in both postures.
 pub fn hook_is_kept(command: &str, home: &Path, roots: &[PathBuf]) -> bool {
     hook_is_kept_in(command, home, &[home.join(".claude")], roots)
 }
 
-/// [`hook_is_kept`] for a host whose Claude root may be relocated (quick 261113-dck,
-/// I-9): a command also names GSD when its expanded text contains
-/// `<claude root>/<dir>/` for any of `claude_roots` and any [`GSD_HOOK_DIRS`] entry,
-/// so a hook under `$CLAUDE_CONFIG_DIR` is recognised although the root is not
-/// named `.claude`.
+/// [`hook_is_kept`] that also recognises a GSD hook under any of `claude_roots`, such as
+/// `$CLAUDE_CONFIG_DIR`.
 pub fn hook_is_kept_in(
     command: &str,
     home: &Path,
@@ -628,12 +480,8 @@ pub fn hook_is_kept_in(
         .all(|path| roots.iter().any(|root| path.starts_with(root)))
 }
 
-/// Drop every user hook of `hooks` that [`hook_is_kept`] refuses, in place (D-19).
-///
-/// Only `command` hooks can be GSD or rtk hooks, so any other type is dropped. A
-/// matcher entry whose hooks were all dropped disappears, and so does an event whose
-/// entries all did; entries that were empty before keep their place, and kept
-/// entries keep their order.
+/// Non-`command` hooks are dropped. Entries and events emptied by this disappear; ones empty before
+/// stay, in order.
 fn filter_user_hooks(
     hooks: &mut Map<String, Value>,
     home: &Path,
@@ -661,31 +509,12 @@ fn filter_user_hooks(
     hooks.retain(|_, entries| !matches!(entries, Value::Array(list) if list.is_empty()));
 }
 
-/// The per-run settings from the host's: a pure function of the host settings
-/// value and, for the degraded posture, the gate's command lines.
-///
-/// * a non-object input is an empty object;
-/// * [`DROPPED_SETTINGS_KEYS`] are removed, and so is every `env` entry named in
-///   `sandbox::is_stripped_env` (the settings `env` block
-///   would otherwise re-inject what the process environment scrub removed
-///   `[inferred — audit]`);
-/// * `disableAllHooks` is removed, and when it was `true` the user's `hooks` go with
-///   it: he switched off his own hooks, and the key would switch off the gate too;
-/// * `skipWebFetchPreflight` and `disableClaudeAiConnectors` are always `true`
-///   (D-09a: the preflight and the connector fetch would otherwise reach hosts the
-///   egress proxy refuses);
-/// * wrong-shape nested `hooks` and `permissions` values (an event that is not a list,
-///   a malformed matcher entry, a permission list that is not a list of strings, a
-///   permission setting that is neither a string nor a bool) are dropped by
-///   [`well_formed_hooks`] / [`well_formed_permissions`] before the D-19 filter and the
-///   gate (WR-13);
-/// * the user's hooks are filtered by [`hook_is_kept`] against `home` and `keep_roots`
-///   before the gate's are added (D-19, 28.1-08);
-/// * `gate = None` is the bwrap posture: the gate lives in the managed file
-///   ([`managed_settings`]), so no hook is added here and the user's GSD/rtk hooks
-///   keep their order. `gate = Some(..)` is the degraded posture: the gate entries
-///   are added as in Phase 28 (see [`insert_gate_hooks`]) and [`DENY_TOOLS`] is
-///   appended to `permissions.deny`, because no managed tier exists to carry it.
+/// Pure. Drops unwanted keys and scrubbed `env` entries (the block would re-inject them), always
+/// skips the web-fetch preflight and claude.ai connectors, drops wrong-shape values and foreign
+/// hooks.
+/// `disableAllHooks: true` drops the user's hooks, as the key would switch off the gate too. `gate
+/// = None` is the bwrap posture (gate in the managed file); `Some` adds the gate and
+/// [`DENY_TOOLS`].
 pub fn settings_transform(
     host: Value,
     gate: Option<&GateCommands>,
@@ -695,8 +524,7 @@ pub fn settings_transform(
     settings_transform_in(host, gate, home, &[home.join(".claude")], keep_roots)
 }
 
-/// [`settings_transform`] recognising GSD hooks under every one of `claude_roots`
-/// (quick 261113-dck, I-9; see [`hook_is_kept_in`]).
+/// [`settings_transform`] recognising GSD hooks under every one of `claude_roots`.
 pub fn settings_transform_in(
     host: Value,
     gate: Option<&GateCommands>,
@@ -727,16 +555,15 @@ pub fn settings_transform_in(
     {
         settings.insert("hooks".to_owned(), json!({}));
     }
-    // 30-REVIEW WR-13: drop wrong-shape nested hooks and permissions values before the
-    // D-19 filter and the gate, so a malformed entry never sits beside the gate's own
-    // (whatever the posture, one code path). A non-object `permissions` stays as is.
+    // Wrong-shape values are dropped first, so a malformed entry never sits beside the gate's own.
+    // A non-object `permissions` stays.
     if let Some(Value::Object(hooks)) = settings.get_mut("hooks") {
         *hooks = well_formed_hooks(hooks);
     }
     if let Some(Value::Object(permissions)) = settings.get_mut("permissions") {
         *permissions = well_formed_permissions(permissions);
     }
-    // D-19: only GSD and rtk hooks reach the driver, whatever the posture.
+    // Only GSD and rtk hooks reach the driver, whatever the posture.
     if let Some(Value::Object(hooks)) = settings.get_mut("hooks") {
         filter_user_hooks(hooks, home, claude_roots, keep_roots);
     }
@@ -752,40 +579,20 @@ pub fn settings_transform_in(
     Value::Object(settings)
 }
 
-/// The managed settings (D-12, D-13): the gate's hooks in the Phase 28 order, the
-/// agent-tool deny list and the five locks, then the host administrator's policy
-/// merged in (`host`, in precedence order: the file, then the drop-ins).
-///
-/// Merge rule `[inferred — audit]` (RESEARCH Pattern 6): the host documents are first
-/// merged into one as Claude Code merges them ([`merge_host_policy`]), each reduced
-/// to its well-formed part before that, so a malformed value in a drop-in takes
-/// nothing away from an earlier file. That one document then goes over the launcher's
-/// block:
-///
-/// * `hooks.<event>` and `permissions.<list>` arrays are appended AFTER the
-///   launcher's entries, exact duplicates dropped;
-/// * the five lock keys keep the launcher's value (already the strictest of each);
-/// * every other value is set as the host has it, so a host `allowManagedHooksOnly`
-///   stays in force. `allowManagedHooksOnly` is never set by the launcher: it would
-///   unload the GSD/rtk user hooks (D-16).
-///
-/// Well-formed means: a `hooks` or `permissions` that is a JSON object (WR-08), of
-/// which [`well_formed_hooks`] keeps array-valued events and their well-formed matcher
-/// entries, and [`well_formed_permissions`] string items of the four rule lists plus
-/// string and bool settings such as `defaultMode` (WR-13).
+/// The gate, deny list and locks, then the host policy (well-formed parts only): its arrays are
+/// appended after the launcher's, lock keys keep the launcher's value, other values are the host's.
+/// `allowManagedHooksOnly` is never set: it would unload the GSD/rtk user hooks.
 pub fn managed_settings(gate: &GateCommands, host: &[Value]) -> Value {
     let mut hooks = Map::new();
     insert_gate_hooks(&mut hooks, gate);
     managed_settings_with(hooks, host)
 }
 
-/// [`managed_settings`] without the gate (quick 261103-f5y one-off runs): the deny
-/// list, the five locks and the host policy, and no launcher hook at all.
+/// [`managed_settings`] for one-off runs: no launcher hook at all.
 pub fn managed_settings_without_gate(host: &[Value]) -> Value {
     managed_settings_with(Map::new(), host)
 }
 
-/// The managed settings with `hooks` as the launcher's own hook block.
 fn managed_settings_with(hooks: Map<String, Value>, host: &[Value]) -> Value {
     let mut settings = Map::new();
     settings.insert("hooks".to_owned(), Value::Object(hooks));
@@ -814,8 +621,8 @@ fn managed_settings_with(hooks: Map<String, Value>, host: &[Value]) -> Value {
                 for (name, value) in theirs {
                     match value {
                         Value::Array(items) => append_unique(ours, &name, &items),
-                        // A permission setting: the launcher has only `deny`, a list,
-                        // so this displaces nothing of its own.
+                        // A permission setting: the launcher sets only `deny`, a list, so this
+                        // displaces nothing.
                         setting => {
                             ours.insert(name, setting);
                         }
@@ -830,9 +637,8 @@ fn managed_settings_with(hooks: Map<String, Value>, host: &[Value]) -> Value {
     Value::Object(settings)
 }
 
-/// One host document without the values that must not take part in the merge: `hooks`
-/// and `permissions` are reduced to their well-formed part, or left out when they are
-/// no JSON object. The safety tier must not depend on Claude Code refusing such a file.
+/// Malformed `hooks` or `permissions` take no part: the safety tier must not depend on Claude Code
+/// refusing such a file.
 fn well_formed_policy(doc: &Map<String, Value>) -> Map<String, Value> {
     let mut kept = doc.clone();
     for (key, reduce) in [
@@ -855,13 +661,9 @@ fn well_formed_policy(doc: &Map<String, Value>) -> Map<String, Value> {
     kept
 }
 
-/// Merge the host document `from` over `into` the way Claude Code merges
-/// `managed-settings.d`: objects key by key, lists joined without exact duplicates,
-/// anything else replaced by the later value.
-///
-/// Claude Code replaces some values whole, because a mix of two of them means nothing:
-/// `fallbackModel`, `modelPicker`, and each named entry of `extraKnownMarketplaces`
-/// and `managedMcpServers`.
+/// Merges as Claude Code merges `managed-settings.d` (objects by key, lists joined, else replaced),
+/// including the values it replaces whole: `fallbackModel`, `modelPicker`, and each entry of
+/// `extraKnownMarketplaces` and `managedMcpServers`.
 fn merge_host_policy(into: &mut Map<String, Value>, from: Map<String, Value>) {
     for (key, value) in from {
         match (key.as_str(), into.get_mut(&key), value) {
@@ -878,7 +680,6 @@ fn merge_host_policy(into: &mut Map<String, Value>, from: Map<String, Value>) {
     }
 }
 
-/// Merge one `value` into `into[key]`, at any depth ([`merge_host_policy`]).
 fn merge_value(into: &mut Map<String, Value>, key: String, value: Value) {
     match (into.get_mut(&key), value) {
         (Some(Value::Object(ours)), Value::Object(theirs)) => {
@@ -893,15 +694,9 @@ fn merge_value(into: &mut Map<String, Value>, key: String, value: Value) {
     }
 }
 
-/// The host administrator's managed settings under `dir`: `managed-settings.json`
-/// first, then `managed-settings.d/*.json` sorted by file name, without hidden files.
-/// An absent `dir` (or an absent file) is no policy, `Ok(vec![])`; an empty file is an
-/// empty object. A folder that cannot be listed is an error, not an absent policy.
-///
-/// A file that is not a JSON object is `InvalidData` naming the file: Claude Code
-/// itself refuses to start on such a file, so the launch is refused here, before any
-/// process exists, instead of silently running without the administrator's policy
-/// `[inferred — audit]`.
+/// `managed-settings.json`, then `managed-settings.d/*.json` by name. Absent is no policy; an
+/// unlistable folder or a non-object file is an error, so a run never silently lacks the
+/// administrator's policy.
 pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     let mut files: Vec<PathBuf> = Vec::new();
     let main = dir.join(MANAGED_FILE);
@@ -960,16 +755,11 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     Ok(docs)
 }
 
-/// A file of the host's managed folder that a sandboxed run gets a copy of: its name
-/// and its content, `None` when the host has none.
+/// Name and content, `None` when the host has none.
 type ManagedCopy = (&'static str, Option<Vec<u8>>);
 
-/// The host's [`MANAGED_INSTRUCTIONS`] and [`MANAGED_MCP_FILE`] under `dir`, read by
-/// name: any other file there stays outside, because nobody checked what it holds.
-///
-/// Only a file that does not exist counts as none. Any other fault, and an MCP file
-/// that is not a JSON object, is an error naming the file: the run would otherwise
-/// start without the administrator's policy.
+/// Read by name: other files are unchecked and stay outside. Only a missing file counts as none;
+/// any other fault is an error, or the run would lack the policy.
 fn read_host_managed_files(dir: &Path) -> io::Result<[ManagedCopy; 2]> {
     let read = |name: &str| match fs::read(dir.join(name)) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -999,10 +789,8 @@ fn read_host_managed_files(dir: &Path) -> io::Result<[ManagedCopy; 2]> {
     ])
 }
 
-/// The host's managed-mcp.json without the `env` and `headers` of its servers: both
-/// can hold credentials, and the driver can read the copy. The list of servers, which
-/// is the restriction, stays. An `mcpServers` that is no object names no server and
-/// is emptied, so it cannot carry such a value in either.
+/// Without the servers' `env` and `headers`, which can hold credentials the driver could read. A
+/// non-object `mcpServers` is emptied.
 fn mcp_file_for_sandbox(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut doc = match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(doc)) => doc,
@@ -1024,16 +812,13 @@ fn mcp_file_for_sandbox(bytes: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())
 }
 
-/// What the managed tier of a bwrap-scope run holds: the rendered settings and the
-/// copies of the host's other policy files.
 struct ManagedTier {
     settings: Value,
     copies: [ManagedCopy; 2],
 }
 
 impl ManagedTier {
-    /// Read the host's policy under `dir`; `settings` renders its documents. Writes
-    /// nothing, so an unusable file refuses the launch before anything is created.
+    /// Writes nothing, so an unusable host file refuses the launch before anything is created.
     fn read(dir: &Path, settings: impl FnOnce(&[Value]) -> Value) -> io::Result<Self> {
         Ok(ManagedTier {
             settings: settings(&read_host_managed(dir)?),
@@ -1041,7 +826,7 @@ impl ManagedTier {
         })
     }
 
-    /// Write the tier into `dir`, and remove a copy whose original is gone.
+    /// Also removes a copy whose original is gone.
     fn write(&self, dir: &Path) -> io::Result<()> {
         create_private_dir(dir)?;
         write_json(&dir.join(MANAGED_FILE), &self.settings)?;
@@ -1059,10 +844,7 @@ impl ManagedTier {
     }
 }
 
-/// The per-run settings from the host's `settings.json` ([`settings_transform_in`]).
-///
-/// `home` is given on its own: `host_claude_dir` may be `$CLAUDE_CONFIG_DIR`, so it
-/// says nothing about the `$HOME` the keep roots are relative to.
+/// `home` is separate because `host_claude_dir` may be `$CLAUDE_CONFIG_DIR`.
 fn run_settings(
     host_claude_dir: &Path,
     home: &Path,
@@ -1078,16 +860,14 @@ fn run_settings(
     )
 }
 
-/// Write `value` to `path` as indented JSON, mode 0600.
+/// Indented, mode 0600.
 fn write_json(path: &Path, value: &Value) -> io::Result<()> {
     let rendered = serde_json::to_vec_pretty(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_atomic(path, &rendered, 0o600)
 }
 
-/// What a driver run and a one-off run have in common: the private directories, the
-/// host links, the managed tier (`managed`, for a bwrap-scope run), `settings.json`
-/// and the onboarding file. The callers add only their own shims.
+/// What driver and one-off runs share; callers add only their shims.
 fn seed_common(
     config_dir: &Path,
     host_claude_dir: &Path,
@@ -1116,9 +896,8 @@ fn seed_common(
     Ok(())
 }
 
-/// Create and fill the per-run config directory. Idempotent: `settings.json` and
-/// the shim are rewritten on every launch, the links and `.claude.json` only when
-/// absent.
+/// Idempotent: `settings.json` and the shim are rewritten every launch, links and `.claude.json`
+/// only when absent.
 pub fn seed(spec: &SeedSpec) -> io::Result<()> {
     let bin = spec.config_dir.join("bin");
     let shim = bin.join("driverctl");
@@ -1152,9 +931,8 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
         &settings,
     )?;
 
-    // The socket is pinned here, in the read-only shim: a driver that unsets or
-    // rewrites `DRIVERCTL_SOCK` cannot detach a hook or a `driverctl` call from the
-    // gate (T-28.1-13, RESEARCH Pattern 6 `[inferred — audit]`).
+    // The socket is pinned in the read-only shim: a driver that unsets `DRIVERCTL_SOCK` cannot
+    // detach a hook or call from the gate.
     let script = format!(
         "#!/bin/sh\nDRIVERCTL_SOCK={}; export DRIVERCTL_SOCK\nexec {} driverctl \"$@\"\n",
         shell_quote(spec.socket.as_os_str()),
@@ -1162,16 +940,8 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
     );
     write_atomic(&shim, script.as_bytes(), 0o755)?;
 
-    // D-21: `gsd-meta-manager next <project> --json` is the read-only router hint
-    // the master prompt cites. The shim puts `next` on PATH (`<cfg>/bin` leads it)
-    // and refuses any other first argument, so a typo cannot run `driver launch`
-    // by accident.
-    //
-    // **A convenience, not a security boundary** (T-29-12, accepted). `/` is
-    // ro-bound inside the sandbox (`--ro-bind / /`), so the binary's absolute path
-    // is executable whether or not this shim exists, and a driver that wants
-    // another verb can call it directly. The boundary is the sandbox itself: a
-    // read-only run directory, no host secrets, and pushes only from the host.
+    // Puts only `next` on `PATH`, so a typo cannot run `driver launch`. A convenience, not a
+    // security boundary: the sandbox is that.
     let next_shim = bin.join("gsd-meta-manager");
     let next_script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  next) shift; exec {} next \"$@\" ;;\n  *) echo \"gsd-meta-manager: only 'next' is available inside the driver sandbox\" >&2; exit 2 ;;\nesac\n",
@@ -1181,12 +951,10 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
     Ok(())
 }
 
-/// What [`seed_oneoff`] needs to know (quick 261103-f5y).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OneoffSeedSpec {
-    /// The per-run config directory to create and fill.
     pub config_dir: PathBuf,
-    /// The host's agent config dir: read for the links and the settings, never written.
+    /// Read for the links and settings, never written.
     pub host_claude_dir: PathBuf,
     /// The host `$HOME` the hook filter uses; see [`SeedSpec::host_home`].
     pub host_home: PathBuf,
@@ -1202,14 +970,11 @@ pub struct OneoffSeedSpec {
     pub keep_roots: Vec<PathBuf>,
 }
 
-/// The environment variable the one-off shim pins (`crate::oneoff::REPORT_DIR_ENV`).
+/// Same as `crate::oneoff::REPORT_DIR_ENV`.
 const ONEOFF_REPORT_DIR_ENV: &str = "GSDMM_ONEOFF_REPORT_DIR";
 
-/// Create and fill a one-off run's config directory (quick 261103-f5y): the host
-/// links, the transformed settings and the onboarding file as [`seed`] writes them,
-/// the managed deny list and locks with **no gate hook, no Stop-guard and no
-/// `bin/driverctl`**, and a `bin/gsd-meta-manager` shim that runs only `taskctl`,
-/// with the report directory pinned.
+/// Like [`seed`] but with **no gate hook, no Stop-guard, no `bin/driverctl`**, and a shim that runs
+/// only `taskctl` with the report directory pinned.
 pub fn seed_oneoff(spec: &OneoffSeedSpec) -> io::Result<()> {
     let mut settings = run_settings(
         &spec.host_claude_dir,
@@ -1235,8 +1000,7 @@ pub fn seed_oneoff(spec: &OneoffSeedSpec) -> io::Result<()> {
         &settings,
     )?;
 
-    // The report dir is pinned in the read-only shim; like the driver's `next` shim it
-    // is a convenience, not a boundary (the sandbox's writable binds are).
+    // The pinned report dir is a convenience, not a boundary (the sandbox's writable binds are).
     let shim = spec.config_dir.join("bin/gsd-meta-manager");
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  taskctl) {ONEOFF_REPORT_DIR_ENV}={}; export {ONEOFF_REPORT_DIR_ENV}; exec {} \"$@\" ;;\n  *) echo \"gsd-meta-manager: only 'taskctl' is available inside the one-off sandbox\" >&2; exit 2 ;;\nesac\n",
@@ -1315,8 +1079,7 @@ mod tests {
         seed_oneoff(&spec).unwrap();
         let shim = spec.config_dir.join("bin/gsd-meta-manager");
         let script = fs::read_to_string(&shim).unwrap();
-        // Parsed rather than executed (spawning is reserved to the launcher's process
-        // seam): the case arms are exactly `taskctl)` and `*)`.
+        // Parsed rather than executed: spawning is reserved to the launcher's process seam.
         let arms: Vec<&str> = script
             .lines()
             .map(str::trim_start)
@@ -1409,7 +1172,7 @@ mod tests {
         assert!(hook_is_kept_in(under_profile, home, &roots, &keep_roots));
         assert!(!hook_is_kept(under_profile, home, &keep_roots));
         assert!(!hook_is_kept_in(other_profile, home, &roots, &keep_roots));
-        // The wrapper still behaves as before for the default root.
+        // The plain wrapper keeps a default-root hook.
         assert!(hook_is_kept(default_root, home, &keep_roots));
         assert!(hook_is_kept_in(default_root, home, &roots, &keep_roots));
         assert!(!hook_is_kept(default_root, home, &[]));
@@ -1452,7 +1215,6 @@ mod tests {
 
     #[test]
     fn a_binary_under_the_project_is_copied_out_and_any_other_is_left_alone() {
-        // WR-05
         let root = TempDir::new().unwrap();
         let base = fs::canonicalize(root.path()).unwrap();
         let project = base.join("proj");
@@ -1491,7 +1253,6 @@ mod tests {
 
     #[test]
     fn a_deleted_suffix_is_stripped_when_the_file_exists_and_refused_otherwise() {
-        // IN-05
         let root = TempDir::new().unwrap();
         let exe = root.path().join("gsd-meta-manager");
         fs::write(&exe, b"x").unwrap();
@@ -1507,7 +1268,6 @@ mod tests {
 
     #[test]
     fn a_non_array_host_deny_list_does_not_replace_the_launchers() {
-        // IN-03
         let gate = GateCommands {
             hook: "h".to_owned(),
             stop_guard: "s".to_owned(),
@@ -1517,13 +1277,11 @@ mod tests {
         let deny = managed["permissions"]["deny"].as_array().expect("array");
         assert_eq!(deny.len(), DENY_TOOLS.len());
         assert!(deny.iter().any(|v| v == "RemoteTrigger"));
-        // 30-REVIEW WR-13: a non-array host list is dropped even when the launcher
-        // does not hold it, so it never reaches the managed file.
+        // A non-array host list is dropped even when the launcher does not hold it.
         assert!(managed["permissions"].get("ask").is_none());
     }
 
-    /// Every non-object JSON shape. I-2: the bool and the non-empty array complete the
-    /// string, empty array, null and number the finding names.
+    /// Every non-object JSON shape.
     fn non_object_shapes() -> Vec<Value> {
         vec![
             json!("x"),
@@ -1537,7 +1295,6 @@ mod tests {
 
     #[test]
     fn a_non_object_host_hooks_or_permissions_never_replaces_the_managed_gate() {
-        // 28-REVIEW WR-08 / 29-REVIEW WR-02
         let gate = GateCommands {
             hook: "h".to_owned(),
             stop_guard: "s".to_owned(),
@@ -1576,8 +1333,6 @@ mod tests {
 
     #[test]
     fn a_non_object_host_hooks_or_permissions_never_replaces_the_degraded_gate() {
-        // 28-REVIEW WR-08 / 29-REVIEW WR-02; I-3: this already held at HEAD and is
-        // now pinned.
         let gate = GateCommands {
             hook: "h".to_owned(),
             stop_guard: "s".to_owned(),
@@ -1597,8 +1352,7 @@ mod tests {
         }
     }
 
-    /// Every wrong-shape nested host doc (30-REVIEW WR-13). Both posture tests loop
-    /// over this one list, so the postures cannot drift (I-4).
+    /// Both posture tests loop over this one list, so the postures cannot drift.
     fn wrong_shape_nested_host_docs() -> Vec<Value> {
         let mut docs = Vec::new();
         for event in ["PreToolUse", "Stop", "Notification"] {
@@ -1658,7 +1412,6 @@ mod tests {
 
     #[test]
     fn a_wrong_shape_nested_host_value_never_reaches_the_managed_file() {
-        // 30-REVIEW WR-13; I-1, I-2, I-3
         let gate = test_gate();
         let baseline = managed_settings(&gate, &[]);
         for doc in wrong_shape_nested_host_docs() {
@@ -1672,7 +1425,6 @@ mod tests {
 
     #[test]
     fn a_wrong_shape_nested_host_value_never_reaches_the_degraded_settings() {
-        // 30-REVIEW WR-13; I-4
         let gate = test_gate();
         let home = Path::new("/home/u");
         let baseline = settings_transform(json!({}), Some(&gate), home, &[]);
@@ -1687,7 +1439,6 @@ mod tests {
 
     #[test]
     fn well_formed_host_values_still_merge_beside_wrong_shape_ones() {
-        // 30-REVIEW WR-13; I-2, I-6; both postures
         let gate = test_gate();
         let home = Path::new("/home/u");
         let h = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]});
@@ -1809,7 +1560,7 @@ mod tests {
         seed(&spec).unwrap();
         let settings = settings_of(&spec);
         assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
-        // The heartbeat and the Stop guard (28-06): two entries, however many seeds.
+        // The heartbeat and the Stop guard: two entries, however many seeds.
         let stop = settings["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
         assert!(stop[1]["hooks"][0]["command"]

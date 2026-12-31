@@ -1,18 +1,7 @@
-//! The owner presentation core (36 D-11).
-//!
-//! Pure functions, no I/O: one set of numbers derived from an [`OwnerDigest`]
-//! feeds the dashboard `You` cell, and (36-02) the summary line, the attention
-//! rank and the `/y` filter, so none of them can disagree about what "owner
-//! work" means.
-//!
-//! One deliberate difference with the detail view (UI-SPEC, IN-03): the cell's
-//! `(+N old)` counts archived test, fix and decide items (D-08), while the Owner
-//! block's `Old debt (N)` also counts archived blocked items, as the CLI does.
-//! The help overlay and README say so, so the two numbers are not read as one.
-//!
-//! The `You` cell is a quiet text cell (report section 3, D-07): every span sets
-//! `Color::Reset` explicitly, because the dashboard row carries
-//! `fg(row_color)` and a bare span would inherit Red, Yellow or Green from it.
+//! Pure owner numbers from an [`OwnerDigest`], shared by the `You` cell, summary, attention rank
+//! and `/y` filter so they cannot disagree.
+//! The cell's `(+N old)` omits archived blocked items, which `Old debt (N)` counts. Spans set
+//! `Color::Reset`, or they inherit the row color.
 
 use crate::state_reader::owner_items::{Lane, OwnerDigest, Scope};
 use crate::state_reader::phase_num::phase_key;
@@ -20,37 +9,29 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 
-/// The separator between two lanes of the `You` cell.
-///
-/// U+00B7 is East-Asian-Ambiguous, so this is the one constant a swap to
-/// `glyphs::BULLET_OPERATOR` would edit (UI-SPEC Typography).
+/// U+00B7 is East-Asian-Ambiguous; a swap to `glyphs::BULLET_OPERATOR` would edit only this
+/// constant.
 pub(crate) const OWNER_SEP: &str = " \u{b7} ";
 
-/// The clean-project glyph (U+00B7), dim.
 const CLEAN: &str = "\u{b7}";
 
-/// The arrow of ` -> closes M` (U+2192).
 const CLOSES: &str = " \u{2192} closes ";
 
-/// What waits on the owner for one project, as plain numbers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct OwnerNumbers {
     pub decide: usize,
     pub test: usize,
-    /// `fix_phases + fix_debug` (D-07).
+    /// `fix_phases + fix_debug`
     pub fix: usize,
-    /// Whether the fix number counts phases only (no debug investigation), which
-    /// is what earns the ` ph` suffix.
+    /// The fix number counts phases only, which earns the ` ph` suffix.
     pub fix_is_phases: bool,
-    /// Phases that close by testing alone.
     pub closeable: usize,
-    /// Archived actionable debt: test + fix + decide (blocked excluded, D-08).
+    /// Test + fix + decide; blocked excluded.
     pub old: usize,
-    /// Distinct (workstream, phase) pairs holding current Test work (36-02).
+    /// Distinct (workstream, phase) pairs with current Test work.
     pub test_phases: usize,
 }
 
-/// Map a digest to the numbers every owner surface shares.
 pub(crate) fn owner_numbers(digest: &OwnerDigest) -> OwnerNumbers {
     let mut seen: HashSet<(Option<&str>, String)> = HashSet::new();
     for group in &digest.groups {
@@ -74,8 +55,6 @@ pub(crate) fn owner_numbers(digest: &OwnerDigest) -> OwnerNumbers {
     }
 }
 
-/// Whether the project has current-milestone work the owner must act on: the
-/// predicate that makes the cell something other than `·` (D-13).
 pub(crate) fn has_owner_work(numbers: &OwnerNumbers) -> bool {
     numbers.decide + numbers.test + numbers.fix > 0
 }
@@ -90,7 +69,7 @@ fn quiet_dim() -> Style {
         .add_modifier(Modifier::DIM)
 }
 
-/// The lane parts in the fixed order decide, test, fix, at most two (D-06).
+/// Order decide, test, fix; at most two.
 fn lane_parts(numbers: &OwnerNumbers) -> Vec<String> {
     let mut parts = Vec::with_capacity(3);
     if numbers.decide > 0 {
@@ -127,11 +106,8 @@ fn lanes_line(parts: &[String], closes: Option<usize>, old: usize) -> Line<'stat
     Line::from(spans)
 }
 
-/// The `You` cell: `None` (no digest yet) is blank, never `·` (D-09).
-///
-/// The first whole form that fits `cells` wins (the `agent_summary_line`
-/// ladder): lanes + closes + old, lanes + closes, lanes, the first lane alone,
-/// then `fit_cells` with `…`. No form ever ends inside a number.
+/// `None` (no digest yet) is blank, never the clean dot. The first whole form that fits wins; none
+/// ends inside a number.
 pub(crate) fn you_cell_line(numbers: Option<&OwnerNumbers>, cells: u16) -> Line<'static> {
     let Some(numbers) = numbers else {
         return Line::default();
@@ -172,10 +148,7 @@ pub(crate) fn you_cell_line(numbers: Option<&OwnerNumbers>, cells: u16) -> Line<
     ))
 }
 
-/// One lane of the `/y [lane]` filter (D-14).
-///
-/// A closed three-variant enum rather than `owner_items::Lane`, so a
-/// `/y blocked` filter cannot be represented: blocked work is not the owner's.
+/// Not `owner_items::Lane`, so `/y blocked` cannot be represented: blocked work is not the owner's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerLane {
     Test,
@@ -183,7 +156,6 @@ pub enum OwnerLane {
     Fix,
 }
 
-/// The count one lane holds for a project (Fix is `fix_phases + fix_debug`).
 pub(crate) fn lane_count(numbers: &OwnerNumbers, lane: OwnerLane) -> usize {
     match lane {
         OwnerLane::Test => numbers.test,
@@ -192,12 +164,10 @@ pub(crate) fn lane_count(numbers: &OwnerNumbers, lane: OwnerLane) -> usize {
     }
 }
 
-/// The fleet totals over the visible rows (D-11): the same numbers the `You`
-/// cell shows, summed, so the summary line can never disagree with the table.
+/// The `You` cell's numbers summed, so summary and table agree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct OwnerTotals {
     pub test: usize,
-    /// Per-project distinct (workstream, phase) Test pairs, summed.
     pub test_phases: usize,
     pub closeable: usize,
     pub decide: usize,
@@ -208,7 +178,6 @@ pub(crate) struct OwnerTotals {
     pub with_work: usize,
     /// Visible rows (`N`).
     pub visible: usize,
-    /// Visible rows whose digest has not arrived yet.
     pub pending: usize,
 }
 
@@ -238,7 +207,6 @@ pub(crate) fn owner_totals<'a>(
 /// The cells `[i] inbox` takes; the left part keeps two cells clear of it.
 pub(crate) const INBOX_HINT_CELLS: u16 = 9;
 
-/// The right part of the summary row: `[i]` bold, then ` inbox`.
 pub(crate) fn summary_right_spans() -> Vec<Span<'static>> {
     vec![
         Span::styled("[i]", quiet().add_modifier(Modifier::BOLD)),
@@ -254,7 +222,6 @@ fn noun(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-/// The D-10 clauses at one rung of the fit ladder.
 fn summary_clauses(
     totals: &OwnerTotals,
     with_projects: bool,
@@ -315,12 +282,8 @@ fn left_line(clauses: &[String], loading: Option<usize>) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The left part of the summary row (D-10): `You:` and the fleet totals.
-///
-/// The first whole form that fits `cells` wins: full, without `K of N
-/// projects`, without `(C close)`, without ` in P phases`, then `fit_cells`
-/// with `…`. The loading clause stays through the four whole forms, because a
-/// fail-safe signal outranks detail. No color.
+/// The first whole form that fits wins; the loading clause stays through all whole forms, because a
+/// fail-safe signal outranks detail.
 pub(crate) fn summary_left_line(totals: &OwnerTotals, cells: u16) -> Line<'static> {
     let cells = usize::from(cells);
     if totals.visible > 0 && totals.pending == totals.visible {

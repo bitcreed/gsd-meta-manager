@@ -1,65 +1,34 @@
-//! Workstreams data layer (GSD 1.8.0).
-//!
-//! GSD 1.8.0 supports parallel workstreams. Each lives under
-//! `.planning/workstreams/<ws>/` and holds its own `ROADMAP.md`, `STATE.md`,
-//! `phases/`, and `milestones/` — exactly the shape [`super::parse_project_state`]
-//! already parses. The active workstream is named in `.planning/active-workstream`
-//! (the file contains the workstream name, e.g. `alpha\n`).
-//!
-//! Recursion note: a workstream dir is itself a planning-shaped directory, so
-//! parsing one via [`super::parse_project_state`] could in principle recurse into
-//! another `workstreams/` layer. [`super::parse_project_state`] carries a
-//! recursion guard (added in plan 8 task 2) that skips workstream loading when the
-//! dir is already inside a `workstreams/` parent, bounding depth to one level.
+//! Parallel workstreams (GSD 1.8.0): each `.planning/workstreams/<ws>/` is planning-shaped;
+//! `.planning/active-workstream` names the active one.
+//! [`super::parse_project_state`] skips workstreams inside a `workstreams/` parent, bounding
+//! recursion to one level.
 
 use super::disk_status::{read_text_file, read_text_file_capped, DiskStatus};
 use super::phase_num::PhaseNum;
 use chrono::{DateTime, Duration, Utc};
 use std::path::Path;
 
-/// How long a [`MilestoneClaim`] stays live without a heartbeat: GSD's own
-/// `MILESTONE_LOCK_TTL_MS` (`gsd-core/bin/lib/milestone-lock.cjs`), four hours.
-///
-/// Mirrored rather than invented: the claim is GSD's, so the window in which GSD
-/// itself calls it live is the only defensible one. An abandoned claim then
-/// expires here exactly when it expires there.
+/// GSD's own `MILESTONE_LOCK_TTL_MS` (`gsd-core/bin/lib/milestone-lock.cjs`), so a claim expires
+/// here when it does there.
 pub const MILESTONE_CLAIM_TTL: Duration = Duration::hours(4);
 
-/// The most of a `milestone.lock` this reader will take. GSD writes ~150 bytes;
-/// the lock is third-party input and its size is unbounded by construction.
+/// GSD writes about 150 bytes; the lock is third-party input of unbounded size.
 const MILESTONE_LOCK_READ_CAP: u64 = 64 * 1024;
 
-/// A `<planning>/milestone.lock` claim: which phase a GSD session has claimed.
-///
-/// GSD keeps ONE `## Current Position` slot per planning directory
-/// (`STATE.md`'s `current_phase`), and two sessions running different phases of
-/// the same milestone overwrite each other's value. The lock is GSD's advisory
-/// answer to that (gsd-core issue #3311): a `{phase, session, pid, updated_at}`
-/// claim, heartbeated by the session that holds it and workstream-scoped because
-/// each workstream is its own planning directory. In a milestone that runs
-/// phases in parallel it is the one STRUCTURED statement of which phase is being
-/// worked, where `STATE.md`'s `current_phase` is whichever session wrote last.
-///
-/// Only the two fields this crate needs are kept, and both are typed: the
-/// `session` string and `pid` are neither read nor held, so no free `String`
-/// from the repository enters the model.
+/// A `milestone.lock` claim (gsd-core #3311). STATE.md's `current_phase` is one slot that parallel
+/// sessions overwrite; the claim names the phase being worked. `session` and `pid` are deliberately
+/// not kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MilestoneClaim {
-    /// The claimed phase, when the lock names a parseable one.
     pub phase: Option<PhaseNum>,
-    /// The claimed phase as an id, when it is a declared custom id or a
-    /// canonical bracket key: reader-validated through the workstream's
-    /// identity, never raw lock text (T-40-17). `None` for a numeric claim,
-    /// which `phase` carries.
+    /// The claimed custom id or bracket key, validated through the workstream's identity, never raw
+    /// lock text. `None` for a numeric claim (`phase`).
     pub phase_id: Option<String>,
-    /// The last heartbeat, when the lock carries a parseable `updated_at`
-    /// (epoch milliseconds, as GSD writes it).
+    /// Last heartbeat (`updated_at`, epoch milliseconds).
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// Read `<planning_dir>/milestone.lock`. `None` when it is absent, unreadable,
-/// not JSON, or not an object — never an error: a claim is a hint, and a
-/// project without one is the common case.
+/// `None`, never an error, for an absent, unreadable or non-object lock: a claim is only a hint.
 #[cfg(test)]
 fn read_milestone_claim(planning_dir: &Path) -> Option<MilestoneClaim> {
     read_milestone_claim_with(
@@ -68,9 +37,7 @@ fn read_milestone_claim(planning_dir: &Path) -> Option<MilestoneClaim> {
     )
 }
 
-/// [`read_milestone_claim`] under the workstream's already-resolved identity
-/// (its parsed state's, D-01): a non-numeric phase is kept as an id only when
-/// that identity validates it.
+/// A non-numeric phase is kept only when the workstream's identity validates it.
 fn read_milestone_claim_with(
     planning_dir: &Path,
     identity: &super::phase_identity::IdentityContext,
@@ -79,8 +46,7 @@ fn read_milestone_claim_with(
     let text = read_text_file_capped(lock, MILESTONE_LOCK_READ_CAP).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let object = value.as_object()?;
-    // The workstream's own convention: an M-NN claim (`"3-02"`) names that
-    // phase, not phase 3 (quick-261105-fq6; byte-identical for Legacy).
+    // The workstream's own convention: an M-NN claim (`"3-02"`) names that phase, not phase 3.
     let convention = super::phase_id_convention(planning_dir);
     let phase = object
         .get("phase")
@@ -99,29 +65,17 @@ fn read_milestone_claim_with(
     })
 }
 
-/// One workstream discovered under `.planning/workstreams/`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkstreamState {
-    /// The workstream directory name (e.g. `alpha`).
     pub name: String,
-    /// True when this workstream is named in `.planning/active-workstream`.
     pub active: bool,
-    /// The parsed project state of the workstream's own planning directory.
     pub state: super::ProjectState,
-    /// The workstream's own `milestone.lock`, when it has one.
     pub claim: Option<MilestoneClaim>,
 }
 
 impl WorkstreamState {
-    /// The phase a LIVE claim names, as of `now`: the claim's custom or bracket id,
-    /// else its number.
-    ///
-    /// Live is GSD's own rule: the heartbeat is younger than
-    /// [`MILESTONE_CLAIM_TTL`]. A heartbeat further in the future than that is
-    /// not credible either (a clock a day ahead would otherwise pin a claim
-    /// live forever), so the age is bounded on both sides. The phase must also
-    /// be one this workstream's roadmap lists — a claim naming a phase nobody
-    /// can see would only ever draw `P<n>: Unknown`.
+    /// Live means a heartbeat younger than [`MILESTONE_CLAIM_TTL`], and no further in the future
+    /// either (a skewed clock must not pin it). The phase must be on the roadmap.
     fn live_claim_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
         let claim = self.claim.as_ref()?;
         let age = now.signed_duration_since(claim.updated_at?);
@@ -136,32 +90,9 @@ impl WorkstreamState {
         self.state.roadmap_phase(&id).map(|_| id)
     }
 
-    /// The most advanced phase that has a directory and is not yet implemented.
-    ///
-    /// **Real** means the phase's disk status is above
-    /// [`DiskStatus::NoDirectory`]: somebody has started it on disk. A roadmap
-    /// entry with no directory is a phase nobody has touched, and naming it as
-    /// where the work stands is the defect this step exists to close (sentriq's
-    /// v0.14: the disk frontier says 27, which has no directory, while 28 is
-    /// partly built). **Unfinished** means the status is below
-    /// [`DiskStatus::Executed`], the same implementation threshold the disk
-    /// frontier uses; an executed phase awaiting verification or gap closure is
-    /// not where building happens. Both bounds compare against the derived `Ord`
-    /// rather than listing variants, so a variant inserted between them is
-    /// included automatically.
-    ///
-    /// Ranking is the most advanced stage first, then the earliest phase in
-    /// [`super::phase_identity::IdentityContext::cmp`] order within a stage. Stage
-    /// outranks order because work in flight beats an earlier phase that, in a
-    /// parallel milestone, may merely be waiting on a dependency. In a numeric
-    /// project a phase whose number does not parse as a [`PhaseNum`] is skipped, as
-    /// it abstains in [`ProjectState::active_phase_number`], and the answer is the
-    /// canonical spelling of the number.
-    ///
-    /// Works on the in-memory state only — the render loop calls this, so it
-    /// must not touch the filesystem.
-    ///
-    /// [`ProjectState::active_phase_number`]: super::ProjectState::active_phase_number
+    /// The most advanced phase with a directory but not yet [`DiskStatus::Executed`], earliest
+    /// first within a stage: an earlier phase may only be waiting on a dependency. No filesystem
+    /// access, the render loop calls this.
     fn real_unfinished_phase_id(&self) -> Option<String> {
         let identity = &self.state.identity;
         let wide = identity.is_custom() || identity.is_bracket();
@@ -197,26 +128,9 @@ impl WorkstreamState {
         })
     }
 
-    /// The phase this workstream is working on, as an id for numeric, decimal, `M-NN`,
-    /// custom and bracket workstreams alike.
-    ///
-    /// **Three steps: a live claim, else the most advanced real unfinished phase,
-    /// else [`ProjectState::active_phase_id`].** A workstream is the unit GSD
-    /// uses to run a milestone's phases in PARALLEL, which is exactly where the
-    /// established rule is weakest: `STATE.md`'s `current_phase` is one slot
-    /// shared by every session (sentriq's v0.14 says 24 while its owner works
-    /// 26), and the disk frontier is the first phase that is not yet executed —
-    /// here 27, which has no directory at all. The claim is the one input that
-    /// says which phase a session is working on, so it leads while it is live.
-    /// Once it lapses (or there never was one) the established rule alone could
-    /// still land on a phase nobody has started, so the middle step prefers a
-    /// phase that really is mid-build (28). The established rule answers only
-    /// when no listed phase is real and unfinished.
-    ///
-    /// `None` only when the workstream's roadmap lists no phase, so there is
-    /// nothing to name.
-    ///
-    /// [`ProjectState::active_phase_id`]: super::ProjectState::active_phase_id
+    /// A live claim, else the most advanced real unfinished phase, else
+    /// `ProjectState::active_phase_id`: `current_phase` is one slot shared by parallel sessions and
+    /// the disk frontier may have no directory. `None` only without listed phases.
     pub fn focus_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
         if self.state.phases.is_empty() {
             return None;
@@ -228,15 +142,12 @@ impl WorkstreamState {
         )
     }
 
-    /// The roadmap entry [`Self::focus_phase_id`] names, when the roadmap
-    /// lists it.
     pub fn focus_phase(&self, now: DateTime<Utc>) -> Option<&super::roadmap_md::RoadmapPhase> {
         let focus = self.focus_phase_id(now)?;
         self.state.roadmap_phase(&focus)
     }
 
-    /// The disk inference of the focus phase, which is what the dashboard's
-    /// D-R-P-E-V pipeline cell draws for it.
+    /// What the dashboard's D-R-P-E-V pipeline cell draws.
     pub fn focus_inference(
         &self,
         now: DateTime<Utc>,
@@ -246,19 +157,8 @@ impl WorkstreamState {
     }
 }
 
-/// The identity key of one phase across the project's own roadmap AND its
-/// parallel workstreams' roadmaps.
-///
-/// A phase number is only unique inside ONE roadmap: every workstream numbers
-/// its phases itself, and sentriq's root and its `v0-13-public-beta` workstream
-/// both have a Phase 16. So a phase is identified by where it lives as well as
-/// by its number: the project's own phases keep the bare [`phase_key`] (every
-/// key that existed before workstreams were listed is unchanged), and a
-/// workstream's phase is `<workstream dir>/<phase key>`.
-///
-/// The `/` cannot occur in a directory name and is never part of a numeric
-/// phase id, so a scoped key is never mistaken for a bare one — nor changed by
-/// a second trip through [`phase_key`], which leaves such a text as it is.
+/// A phase number is unique only inside one roadmap: a workstream's key is `<workstream dir>/<phase
+/// key>`, the project's own stays bare. [`phase_key`] leaves a scoped key as it is.
 pub fn scoped_phase_key(workstream: Option<&str>, number: &str) -> String {
     let key = super::phase_num::phase_key(number);
     match workstream {
@@ -267,15 +167,7 @@ pub fn scoped_phase_key(workstream: Option<&str>, number: &str) -> String {
     }
 }
 
-/// Load every workstream under `<planning_dir>/workstreams/`.
-///
-/// Returns one [`WorkstreamState`] per subdirectory, each parsed with
-/// [`super::parse_project_state`]. The workstream named in
-/// `<planning_dir>/active-workstream` (trimmed) is marked `active`; when that file
-/// is absent no workstream is active. Results are sorted by name for stability.
-///
-/// Never panics: a missing or unreadable `workstreams/` directory yields an empty
-/// `Vec`.
+/// Sorted by name. Never panics: a missing `workstreams/` yields an empty list.
 pub fn load_workstreams(planning_dir: &Path) -> Vec<WorkstreamState> {
     let ws_root = planning_dir.join("workstreams");
 
@@ -310,34 +202,9 @@ pub fn load_workstreams(planning_dir: &Path) -> Vec<WorkstreamState> {
     workstreams
 }
 
-/// Write a `.planning/` tree shaped like the real `sentriq` project's, which is
-/// the layout the workstream surfacing was found broken on (debug session
-/// `workstreams-not-surfaced`).
-///
-/// **What makes it sentriq-shaped, and why each piece is here:**
-///
-/// - The ROOT is an older milestone (`v0.12`, `phase_complete`) whose phases top
-///   out at 16, with a *long* current-phase label (54 cells). The dashboard's
-///   Phase column is a percentage of the terminal, so that label alone is wider
-///   than the column at ordinary widths — anything appended after it is clipped.
-/// - `.planning/workstreams/` holds two DASHED directories, one per parallel
-///   milestone, and NO `.planning/active-workstream` (GSD 1.18 keeps the active
-///   pointer per session in a temp dir, so on disk there usually is none).
-/// - `v0-14-voice-assistant` carries GSD's single-slot hazards: STATE.md
-///   declares `current_phase: 24` (stale — parallel sessions clobber it), the
-///   disk frontier lands on phase 27 (which has NO directory; with the claim
-///   lapsed or absent the focus falls back to phase 28, the only real
-///   unfinished phase), and a live `milestone.lock` claims phase 26. Its `stopped_at` is a long quoted string
-///   holding `;` `(` `)` and `,`. Phase 26 verified `gaps_found`; phase 28 is
-///   partly built; `phases/` also holds an `archived-…-phases` directory, and
-///   `quick/` and `milestones/archived-…-phases/` exist beside it. Phase 26 holds
-///   fourteen plans (`26-01`..`26-14`).
-/// - `v0-13-public-beta` has a stale HANDOFF.json and every phase executed
-///   with `human_needed` verification.
-///
-/// `now` stamps the lock claims, so the fixture is live whenever the test runs:
-/// the v0.14 claim is 53 minutes old (inside GSD's 4-hour window), the root's is
-/// two days old (long expired).
+/// A `.planning/` tree with the hazards of parallel milestones: an older root milestone, two
+/// workstreams, no `active-workstream`, a stale `current_phase`, a disk frontier with no directory,
+/// live and expired claims. `now` stamps the claims, so it stays live whenever the test runs.
 #[cfg(test)]
 pub(crate) fn write_sentriq_workstreams_fixture(
     planning: &Path,
@@ -352,8 +219,6 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         fs::write(path, content).unwrap();
     }
 
-    /// One phase directory: `plans` PLAN files, `summaries` SUMMARY files and an
-    /// optional VERIFICATION status.
     fn phase_dir(base: &Path, dir: &str, plans: u32, summaries: u32, verification: Option<&str>) {
         let num = dir.split('-').next().unwrap();
         for n in 1..=plans {
@@ -384,7 +249,6 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         )
     };
 
-    // ── root: the older v0.12 milestone ─────────────────────────────────────
     put(planning.join("config.json"), "{\"commit_docs\": true}\n");
     put(
         planning.join("STATE.md"),
@@ -422,7 +286,6 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         None,
     );
 
-    // ── workstream v0-13-public-beta: every phase executed, awaiting a human ─
     let ws13 = planning.join("workstreams").join("v0-13-public-beta");
     put(
         ws13.join("STATE.md"),
@@ -468,7 +331,6 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         );
     }
 
-    // ── workstream v0-14-voice-assistant: parallel phases, one live claim ───
     let ws14 = planning.join("workstreams").join("v0-14-voice-assistant");
     put(
         ws14.join("STATE.md"),
@@ -545,10 +407,7 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         2,
         Some("human_needed"),
     );
-    // Phase 26 holds FOURTEEN plans (26-01..26-14: ten planned, then four
-    // gap-closure plans), all summarised, verified `gaps_found` — the phase the
-    // owner is working, and the one the Detail screen's Phases tab must list
-    // plan by plan.
+    // The phase being worked: fourteen plans, all summarised, verified `gaps_found`.
     phase_dir(&phases, "26-push-to-talk-voice", 14, 14, Some("gaps_found"));
     // Phase 27 has NO directory: it is the disk frontier.
     phase_dir(
@@ -558,9 +417,7 @@ pub(crate) fn write_sentriq_workstreams_fixture(
         1,
         None,
     );
-    // The two `archived-…-phases` directories GSD leaves behind: one inside
-    // `phases/` (where it must not be mistaken for a phase) and the empty one
-    // under `milestones/`.
+    // The `archived-…-phases` directories GSD leaves behind must not read as phases.
     fs::create_dir_all(phases.join("archived-20261022-phases")).unwrap();
     fs::create_dir_all(ws14.join("milestones").join("archived-20261022-phases")).unwrap();
     for quick in [
@@ -581,8 +438,6 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// Build a `.planning/` dir with the given files (relative paths under
-    /// `.planning/`). Returns the TempDir (keep it alive).
     fn make_planning(files: &[(&str, &str)]) -> TempDir {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
@@ -613,10 +468,8 @@ mod tests {
         ]);
         let wss = load_workstreams(&td.path().join(".planning"));
         assert_eq!(wss.len(), 2);
-        // Sorted by name.
         assert_eq!(wss[0].name, "alpha");
         assert_eq!(wss[1].name, "beta");
-        // Each carries its own parsed state.
         assert_eq!(wss[0].state.status, "executing");
         assert_eq!(wss[1].state.status, "planning");
     }
@@ -657,13 +510,9 @@ mod tests {
         assert!(wss.is_empty());
     }
 
-    // ── debug session `workstreams-not-surfaced`: sentriq's layout ───────────
-
     use crate::state_reader::parse_project_state;
     use chrono::{DateTime, Duration, Utc};
 
-    /// The sentriq-shaped tree, parsed. Returns the dir (keep it alive), the
-    /// root state and the `now` the fixture's claims were stamped against.
     fn sentriq() -> (TempDir, super::super::ProjectState, DateTime<Utc>) {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
@@ -681,11 +530,7 @@ mod tests {
             .unwrap_or_else(|| panic!("workstream {name} was not loaded"))
     }
 
-    /// The layers BELOW the surfacing were never broken, and this pins that so a
-    /// future "fix" does not go looking for the defect there: both dashed
-    /// directories are detected, each STATE.md parses — the ~1 KB quoted
-    /// `stopped_at` full of `;` `(` `)` `,` included — and the archived-phases
-    /// directories are not mistaken for phases.
+    /// Pins that detection and parsing work, so a display defect is not hunted there.
     #[test]
     fn sentriq_layout_detection_and_parsing_are_sound() {
         let (_td, root, _) = sentriq();
@@ -731,9 +576,7 @@ mod tests {
         assert_eq!(v13.state.phases.len(), 7);
     }
 
-    /// The model must say 26 for v0.14 — the phase the owner is working — and
-    /// the two inputs it used to rely on must be shown to disagree with it, so
-    /// this test fails if the fixture ever stops modelling the hazard.
+    /// Also shows that the other two inputs disagree, so the fixture keeps modelling the hazard.
     #[test]
     fn the_v014_focus_is_the_live_claim_26_not_declared_24_nor_frontier_27() {
         let (_td, root, now) = sentriq();
@@ -748,7 +591,6 @@ mod tests {
         assert_eq!(v14.focus_phase_id(now), Some("26".to_string()));
         let phase = v14.focus_phase(now).expect("26 is on the roadmap");
         assert_eq!(phase.name, "Push-to-Talk Voice");
-        // The pipeline the dashboard draws for it is phase 26's own.
         let inference = v14.focus_inference(now).expect("26 has a directory");
         assert_eq!(
             inference.status,
@@ -756,9 +598,7 @@ mod tests {
         );
     }
 
-    /// A workstream with no lock and no real unfinished phase keeps the
-    /// established rule, so v0.13 — every phase executed, STATE.md declaring 20
-    /// — still resolves to its last phase.
+    /// With no lock and no real unfinished phase, the established rule picks the last phase.
     #[test]
     fn a_workstream_without_a_claim_keeps_the_established_active_phase() {
         let (_td, root, now) = sentriq();
@@ -771,10 +611,8 @@ mod tests {
         assert_eq!(v13.focus_phase(now).unwrap().name, "Play Release Readiness");
     }
 
-    /// GSD's own window: a claim not heartbeated for four hours is abandoned, so
-    /// the display falls back instead of pinning a dead session's phase forever.
-    /// The fallback names the phase where work really stands — 28, partly built
-    /// — and not the established rule's 27, which has no directory at all.
+    /// A claim without a heartbeat for four hours is dead; the fallback names where work stands,
+    /// not a phase with no directory.
     #[test]
     fn a_lapsed_claim_falls_back_to_the_real_unfinished_phase_28_not_the_directoryless_27() {
         use crate::state_reader::disk_status::DiskStatus;
@@ -798,8 +636,7 @@ mod tests {
             DiskStatus::Partial
         );
 
-        // What did NOT change: the established rule still says 27, and 27 still
-        // has no directory. Only the fallback stopped trusting it.
+        // The established rule still says 27; only the focus fallback distrusts it.
         assert_eq!(v14.state.active_phase_number(), PhaseNum::from(27));
         assert_eq!(
             v14.state.phase_disk_statuses["27"].status,
@@ -807,7 +644,6 @@ mod tests {
         );
     }
 
-    /// No lock at all takes the same fallback as a lapsed one.
     #[test]
     fn an_absent_claim_falls_back_to_the_real_unfinished_phase_28() {
         use crate::state_reader::disk_status::DiskStatus;
@@ -829,8 +665,7 @@ mod tests {
         );
     }
 
-    /// A heartbeat dated far in the future (a skewed clock, a hand-edited lock)
-    /// must not read as eternally live.
+    /// A far-future heartbeat (skewed clock, edited lock) must not be live forever.
     #[test]
     fn a_claim_dated_beyond_the_window_in_the_future_is_not_live() {
         let (_td, root, now) = sentriq();
@@ -839,8 +674,6 @@ mod tests {
         assert_eq!(v14.live_claim_phase_id(long_before), None);
     }
 
-    /// A claim for a phase the roadmap does not list would only ever draw
-    /// `P<n>: Unknown`, so it is ignored rather than believed.
     #[test]
     fn a_claim_for_a_phase_the_roadmap_does_not_list_is_ignored() {
         let (td, _, now) = sentriq();
@@ -861,10 +694,7 @@ mod tests {
         assert_eq!(v14.focus_phase_id(now), Some("28".to_string()));
     }
 
-    /// With no listed phase both real and unfinished, the third step is the
-    /// established rule verbatim. Phase 28's directory is gone and STATE.md
-    /// declares 28, so `active_phase_number` says 28 while the lowest
-    /// directory-less phase is 27: the two differ, and the focus is the former.
+    /// The fixture makes the third step (28) differ from the lowest directory-less phase (27).
     #[test]
     fn without_a_real_unfinished_phase_the_established_rule_still_answers() {
         use crate::state_reader::disk_status::DiskStatus;
@@ -902,9 +732,6 @@ mod tests {
     const WS14_P27: &str =
         "workstreams/v0-14-voice-assistant/phases/27-parity-designs-and-wake-word-verdict";
 
-    /// Work in flight beats an earlier phase that is merely discussed or
-    /// planned: in a parallel milestone that earlier phase may be waiting on a
-    /// dependency. Stage first, then number.
     #[test]
     fn an_in_progress_phase_outranks_a_lower_numbered_discussed_or_planned_one() {
         use crate::state_reader::disk_status::DiskStatus;
@@ -933,8 +760,6 @@ mod tests {
         assert_eq!(v14.focus_phase_id(expired), Some("28".to_string()));
     }
 
-    /// Two phases at the same stage: the lower-numbered one wins. A live claim
-    /// still leads over both.
     #[test]
     fn the_lowest_numbered_of_equally_advanced_in_progress_phases_wins() {
         use crate::state_reader::disk_status::DiskStatus;
@@ -963,8 +788,7 @@ mod tests {
         assert_eq!(v14.focus_phase_id(now), Some("26".to_string()));
     }
 
-    /// The lock is third-party JSON: every shape GSD writes parses, and no
-    /// other shape does anything but yield less.
+    /// Third-party JSON: any other shape may only yield less.
     #[test]
     fn milestone_lock_parsing_is_tolerant() {
         let read = |text: &str| {
@@ -973,7 +797,6 @@ mod tests {
             read_milestone_claim(td.path())
         };
 
-        // A string phase, a numeric phase, a decimal phase.
         for (json, expected) in [
             (
                 r#"{"phase":"26","updated_at":1792718191629}"#,
@@ -1008,21 +831,14 @@ mod tests {
                 .updated_at,
             Some(at)
         );
-        // Missing or wrong-typed fields abstain individually.
         let partial = read(r#"{"phase":{"x":1},"updated_at":"soon"}"#).unwrap();
         assert_eq!((partial.phase, partial.updated_at), (None, None));
-        // Not an object, not JSON, empty, absent: no claim at all.
         for junk in ["[1,2]", "26", "{not json", ""] {
             assert!(read(junk).is_none(), "{junk:?}");
         }
         assert!(read_milestone_claim(&TempDir::new().unwrap().path().join("nope")).is_none());
     }
 
-    // ── debug session `workstreams-not-surfaced`: the Detail tabs' phase list ──
-
-    /// The project's own phases keep the bare `phase_key`, so every key that
-    /// existed before workstreams were listed is unchanged; a workstream's is
-    /// behind its directory, and `phase_key` leaves the result alone.
     #[test]
     fn scoped_phase_keys_keep_the_projects_and_prefix_a_workstreams() {
         use crate::state_reader::phase_num::phase_key;
@@ -1037,8 +853,7 @@ mod tests {
         }
     }
 
-    /// An oversized lock is read only up to the cap, so a hostile repository
-    /// cannot make the reader slurp an arbitrary file.
+    /// A hostile repository must not make the reader slurp a huge lock.
     #[test]
     fn an_oversized_milestone_lock_is_not_read_past_its_cap() {
         let td = TempDir::new().unwrap();
@@ -1052,10 +867,6 @@ mod tests {
         assert!(read_milestone_claim(td.path()).is_none());
     }
 
-    // ── D-01/D-05 (40-05): custom and bracket workstream focus ──────────────
-
-    /// The focus of both workstreams at every instant the sentriq fixture's claim and
-    /// fallback steps cover, and the row drawn is the row the id names.
     #[test]
     fn the_focus_of_numeric_workstreams_at_each_instant() {
         let (_td, root, now) = sentriq();
@@ -1079,14 +890,12 @@ mod tests {
                 );
             }
         }
-        // A workstream with no phases names nothing.
         let empty = WorkstreamState::default();
         assert_eq!(empty.focus_phase_id(now), None);
     }
 
-    /// A custom project (`phase_naming: "custom"`) with one workstream `ws`
-    /// declaring `AUTH` and `PRODUCT-BOUNDARY`; `files` are written under the
-    /// workstream directory.
+    /// Custom phase naming, one workstream `ws` with phases `AUTH` and `PRODUCT-BOUNDARY`; `files`
+    /// go under it.
     fn custom_workstream(files: &[(&str, &str)]) -> (TempDir, super::super::ProjectState) {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
@@ -1130,7 +939,6 @@ mod tests {
         assert!(w.claim.is_none());
         let id = w.focus_phase_id(now).expect("the roadmap lists phases");
         assert_eq!(id, w.state.active_phase_id());
-        // The dashboard's pipeline cell draws a real roadmap row.
         assert_eq!(w.focus_phase(now).map(|p| p.number.as_str()), Some("AUTH"));
     }
 
@@ -1153,7 +961,6 @@ mod tests {
             w.focus_phase(now).map(|p| p.number.as_str()),
             Some("PRODUCT-BOUNDARY")
         );
-        // The claim lapses after the TTL.
         assert_eq!(
             w.focus_phase_id(now + MILESTONE_CLAIM_TTL).as_deref(),
             Some(w.state.active_phase_id().as_str())

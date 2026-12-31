@@ -1,37 +1,7 @@
-//! Layer A for the pause files: `HANDOFF.json` / `HANDOFF.md` per scope, the root's
-//! per-session handoffs and `phases/<p>/.continue-here.md` checkpoints (Phase 35,
-//! D-05, D-06, D-10; quick task 261201-aox).
-//!
-//! gsd-core has no audit reader for these files, so there is no oracle to port: the
-//! field set follows gsd-core's `pause-work` template (`status`, `next_action`,
-//! `timestamp`, `phase`, `human_actions_pending`, `blockers`) and the reader is
-//! fixture- and unit-tested only.
-//!
-//! # Numbered facts
-//!
-//! 1. **Native and capped.** Every file goes through the same containment check and
-//!    `open_checked` (no final symlink, regular file, 1 MiB cap) as Layer A's other
-//!    readers. A file that cannot be read is kept as an unreadable record, never
-//!    dropped (fail-safe).
-//! 2. **Handoffs.** Per scope (the project and each workstream) `HANDOFF.json` wins
-//!    over `HANDOFF.md`; an empty or whitespace-only file is no handoff, as in
-//!    `detect_handoff`. Staleness is not decided here: the record keeps its written
-//!    time and Layer B compares it with the scope's `legacy_handoff_stale` (the legacy
-//!    pair's own verdict, which a current per-session handoff does not clear) and
-//!    the caller's `stale_days`. The root's per-session handoffs
-//!    (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
-//!    `HANDOFF.claimed.*`; gsd-core v1.24.0) are listed through `session_handoffs`,
-//!    the enumeration and bounded read the dashboard and the prompt-input
-//!    disclosure share (quick tasks 261201-89h, 261201-aox): one record per
-//!    readable file, none for a refused one (upstream skips it). Layer B picks the
-//!    command and the stale rule by the record's kind. A `latest` record also lists
-//!    its role's `.continue-here.latest.<role_id>.md` files, found by existence only
-//!    where `pause-work` writes them (quick task 261201-nhe).
-//! 3. **Checkpoints.** Only phase directories of the current milestone are read. A
-//!    checkpoint of a ROADMAP-complete phase, or whose `status` is terminal, is not a
-//!    record.
-//! 4. **Untrusted text.** Every string is project text; Layer B passes it on and the
-//!    renderers escape it. The phase is reduced to a command-safe token or `""`.
+//! Pause files: handoffs and `.continue-here.md` checkpoints. No upstream reader exists; fields
+//! follow gsd-core's `pause-work` template.
+//! A file that cannot be read is kept as an unreadable record, never dropped. Every string is
+//! untrusted project text.
 
 use std::path::{Path, PathBuf};
 
@@ -53,7 +23,6 @@ use crate::state_reader::{first_content_line, ProjectState};
 /// The most entries read from one `human_actions_pending` or `blockers` list.
 const MAX_ENTRIES: usize = 200;
 
-/// Frontmatter statuses that end a checkpoint ([INFERRED] A8).
 const TERMINAL_STATUSES: [&str; 4] = ["complete", "completed", "resolved", "done"];
 
 /// One entry of a handoff list: its name and the text that explains it.
@@ -74,28 +43,20 @@ pub(super) struct HandoffRecord {
     pub phase: String,
     pub actions: Vec<Entry>,
     pub blockers: Vec<Entry>,
-    /// The JSON `timestamp`.
     pub written: Option<DateTime<Utc>>,
     pub modified: Option<DateTime<Utc>>,
     pub unreadable: bool,
     /// The per-session kind of a root `HANDOFF.<...>.json`, `None` for the
     /// legacy `HANDOFF.json` / `HANDOFF.md` pair.
     pub keyed: Option<KeyedHandoff>,
-    /// POSIX paths relative to the project root of the role's
-    /// `.continue-here.latest.<role_id>.md` files, in byte order. Filled only for a
-    /// `latest` record (quick task 261201-nhe, I-nhe-4, I-nhe-5).
+    /// POSIX paths of the role's `.continue-here.latest.<role_id>.md` files, in byte order; filled
+    /// only for a `latest` record.
     pub continue_here: Vec<String>,
-    /// `(POSIX path relative to the project root, created_at)` of every
-    /// `.planning/autopause/pending.<pid>.json` naming this record's role, in
-    /// byte order (gsd-core ADR-7025, quick task 261212-fpy). Filled only for a
-    /// `latest` record. Freshness is not decided here: Layer B compares
-    /// `created_at` with its own clock, as it does staleness. Nothing else of the
-    /// autopause record is read, and none of it reaches `ProjectState`, so the
-    /// prompt-input disclosure list needs no entry.
+    /// Path and creation time of the role's `.planning/autopause/pending.<pid>.json` files,
+    /// `latest` records only. Layer B judges freshness; none of this reaches `ProjectState`.
     pub autopause_pending: Vec<(String, DateTime<Utc>)>,
 }
 
-/// One `.continue-here.md` of an open phase.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CheckpointRecord {
     /// POSIX path relative to the project root.
@@ -113,7 +74,6 @@ pub(super) struct CheckpointRecord {
     pub unreadable: bool,
 }
 
-/// A file's text and modification time.
 type FileText = (String, Option<DateTime<Utc>>);
 
 /// The text of one file under `tree`, or why it is not available. `Ok(None)` means
@@ -154,10 +114,8 @@ fn entries(value: Option<&Value>, name_key: &str, reason_key: &str) -> Vec<Entry
         .collect()
 }
 
-/// The `phase` value as a command-safe token, or `""`: a numeric token as written
-/// (byte-identical), else the id the scope's identity context resolves (a declared
-/// custom id, or a canonical bracket key; 40 D-15). Anything the reader cannot
-/// validate (`x;y`, the display form `[GSD.02] 05`) is `""`.
+/// The value as a command-safe token, else `""`: a numeric one as written, otherwise only an id the
+/// identity context validates.
 fn phase_token(value: Option<&Value>, identity: &IdentityContext) -> String {
     let text = match value {
         Some(Value::String(text)) => text.trim().to_owned(),
@@ -259,7 +217,6 @@ fn parse_markdown(
     }
 }
 
-/// The scope trees of the project: the planning directory and each workstream's.
 fn trees<'a>(
     planning_dir: &'a Path,
     state: &'a ProjectState,
@@ -273,7 +230,6 @@ fn trees<'a>(
     })
 }
 
-/// D-05, D-10: the handoff of the project's own tree and of each workstream.
 pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<HandoffRecord> {
     let root = planning_dir.parent().unwrap_or(planning_dir);
     let Ok(root_real) = planning_dir.canonicalize() else {
@@ -316,12 +272,8 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
     records
 }
 
-/// The root's per-session handoffs (quick task 261201-aox, I-aox-1, I-aox-3,
-/// I-aox-5): the first 64 grammar-valid names in byte order, one record per
-/// readable JSON object, none for a refused one. Root only: upstream writes them
-/// to the project-root `.planning/` and never to a workstream. A `latest` record
-/// also lists its role's continue-here files (quick task 261201-nhe, I-nhe-5:
-/// upstream's `companionOf` ties that companion to the `latest` kind only).
+/// Root only (upstream never writes them to a workstream): one record per readable JSON object
+/// among the first 64 names.
 fn read_keyed_records(
     planning_dir: &Path,
     root: &Path,
@@ -379,15 +331,8 @@ fn read_keyed_records(
         .collect()
 }
 
-/// The candidate directories of a role's `.continue-here.latest.<role_id>.md`: where
-/// gsd-core's `pause-work` writes it (workflows/pause-work.md:38-43 and :161):
-/// `.planning/`, `.planning/sketches/`, `.planning/deliberations/`, each directory
-/// under `.planning/spikes/` and each directory under `<tree>/phases/` for the
-/// project's tree and every workstream's. The resume glob's wider reach and
-/// `state sessions`' root-only check are not followed: the first lists places the
-/// pause never writes, the second misses the phase directory where the pause
-/// usually writes it (quick task 261201-nhe, I-nhe-4). Only real directories are
-/// entered, never a symlink (I-nhe-8).
+/// Where gsd-core's `pause-work` writes the companion file, phase directories included; its resume
+/// glob and `state sessions` check differ. Only real directories are entered.
 fn continue_here_dirs(planning_dir: &Path, state: &ProjectState) -> Vec<PathBuf> {
     let mut dirs = vec![planning_dir.to_path_buf()];
     for name in ["sketches", "deliberations"] {
@@ -425,9 +370,7 @@ fn child_dirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The role's continue-here files among `dirs`: regular files only (a symlink or a
-/// directory is not listed), POSIX paths relative to `root`, sorted. Nothing is
-/// opened or read. `role_id` already passed the role-id grammar, so the name is one
+/// Regular files only, nothing is opened; `role_id` already passed its grammar, so the name is one
 /// plain path component.
 fn role_continue_here_files(dirs: &[PathBuf], root: &Path, role_id: &str) -> Vec<String> {
     let name = format!(".continue-here.latest.{role_id}.md");
@@ -442,7 +385,6 @@ fn role_continue_here_files(dirs: &[PathBuf], root: &Path, role_id: &str) -> Vec
     found
 }
 
-/// D-06: the open `.continue-here.md` checkpoints of the current milestone's phases.
 pub(super) fn read_checkpoints(planning_dir: &Path, state: &ProjectState) -> Vec<CheckpointRecord> {
     let root = planning_dir.parent().unwrap_or(planning_dir);
     let Ok(root_real) = planning_dir.canonicalize() else {

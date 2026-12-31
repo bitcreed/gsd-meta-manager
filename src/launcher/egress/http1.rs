@@ -1,11 +1,6 @@
-//! Bounded HTTP/1 reading and canonical request writing (28.1-01).
-//!
-//! The driver on the other end of the socket is untrusted (T-28.1-05): every read
-//! here has a byte cap AND a total deadline, so neither a slow nor an endless
-//! sender can pin the server. Nothing the driver sent is forwarded as it arrived:
-//! the head is parsed with `httparse`, the body is buffered whole, and the
-//! upstream request is written from scratch by [`request_bytes`] with its own
-//! `Content-Length` and `Connection: close`.
+//! Bounded HTTP/1 reading and request writing. The driver is untrusted: every read has a byte cap
+//! and a total deadline, and nothing is forwarded as it arrived (the upstream request is rebuilt by
+//! [`request_bytes`]).
 
 use std::time::Duration;
 
@@ -14,10 +9,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::policy::{Framing, Header};
 use super::INFERENCE_HOST;
 
-/// The most a request head (request line, headers and the blank line) may take.
+/// Counts the request line, headers and blank line.
 pub const HEAD_MAX_BYTES: usize = 65536;
 
-/// The most a request body may take: the API's own 32 MB standard-endpoint bound.
+/// The API's own 32 MB standard-endpoint bound.
 pub const BODY_MAX_BYTES: usize = 33_554_432;
 
 /// The TOTAL time a client has to deliver a complete head.
@@ -29,7 +24,6 @@ pub const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 /// `httparse` header slots; a head with more headers is [`ReadError::HeadTooLarge`].
 const MAX_HEADERS: usize = 64;
 
-/// A parsed request head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
     pub method: String,
@@ -39,20 +33,15 @@ pub struct Head {
     pub headers: Vec<Header>,
 }
 
-/// Why a read produced no complete head or body.
 #[derive(Debug)]
 pub enum ReadError {
-    /// The deadline passed before the head or body was complete.
     Timeout,
     /// The head is over [`HEAD_MAX_BYTES`] or has more than 64 headers.
     HeadTooLarge,
-    /// The body is over [`BODY_MAX_BYTES`].
     BodyTooLarge,
-    /// The bytes are not an HTTP/1 request.
     Malformed(String),
     /// The client closed the connection before the message was complete.
     Closed,
-    /// A read fault.
     Io(std::io::Error),
 }
 
@@ -62,10 +51,7 @@ impl From<std::io::Error> for ReadError {
     }
 }
 
-/// Read one request head, within [`HEAD_TIMEOUT`] and [`HEAD_MAX_BYTES`].
-///
-/// Returns the head and every byte already read past it (the start of the body,
-/// or the start of a pipelined request that is never served: one request per
+/// Returns the head and the bytes read past it. A pipelined request is never served (one per
 /// connection).
 pub async fn read_head<R>(reader: &mut R) -> Result<(Head, Vec<u8>), ReadError>
 where
@@ -137,8 +123,7 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ReadError> {
     })
 }
 
-/// Read the request body the head announced, `leftover` first, within
-/// [`BODY_TIMEOUT`] and [`BODY_MAX_BYTES`]. A chunked body is decoded.
+/// `leftover` first; a chunked body is decoded.
 pub async fn read_body<R>(
     reader: &mut R,
     leftover: Vec<u8>,
@@ -156,8 +141,7 @@ where
     }
 }
 
-/// A `Content-Length` body. The buffer grows with what actually arrives, never to
-/// the claimed length up front, so a lying `Content-Length` costs nothing.
+/// The buffer grows with what arrives, so a lying `Content-Length` costs nothing.
 async fn read_length_body<R>(
     reader: &mut R,
     leftover: Vec<u8>,
@@ -196,7 +180,6 @@ const LINE_MAX_BYTES: usize = 4096;
 /// The most trailer lines accepted (and discarded) after the last chunk.
 const TRAILER_LINES_MAX: usize = 32;
 
-/// Buffered access to the wire for the chunked decoder, `leftover` first.
 struct Wire<'a, R> {
     reader: &'a mut R,
     buf: Vec<u8>,
@@ -204,7 +187,6 @@ struct Wire<'a, R> {
 }
 
 impl<R: AsyncRead + Unpin> Wire<'_, R> {
-    /// Read more bytes from the wire.
     async fn fill(&mut self) -> Result<(), ReadError> {
         self.buf.drain(..self.pos);
         self.pos = 0;
@@ -217,7 +199,7 @@ impl<R: AsyncRead + Unpin> Wire<'_, R> {
         Ok(())
     }
 
-    /// One CRLF-terminated line, without the CRLF. A bare LF is not a line end.
+    /// A bare LF is not a line end.
     async fn line(&mut self) -> Result<Vec<u8>, ReadError> {
         loop {
             if let Some(i) = self.buf[self.pos..].windows(2).position(|w| w == b"\r\n") {
@@ -232,7 +214,6 @@ impl<R: AsyncRead + Unpin> Wire<'_, R> {
         }
     }
 
-    /// Append exactly `n` bytes to `out`.
     async fn take(&mut self, n: usize, out: &mut Vec<u8>) -> Result<(), ReadError> {
         let mut need = n;
         while need > 0 {
@@ -248,8 +229,7 @@ impl<R: AsyncRead + Unpin> Wire<'_, R> {
     }
 }
 
-/// The size on a chunk-size line: hex digits only, optionally followed by
-/// `;extensions`, which are ignored.
+/// Hex digits only; `;extensions` are ignored.
 fn chunk_size(line: &[u8]) -> Result<u64, ReadError> {
     let malformed = || ReadError::Malformed("chunk size is not hexadecimal".to_owned());
     let digits = line.split(|b| *b == b';').next().unwrap_or(&[]);
@@ -261,9 +241,8 @@ fn chunk_size(line: &[u8]) -> Result<u64, ReadError> {
     u64::from_str_radix(text, 16).map_err(|_| malformed())
 }
 
-/// Decode a `Transfer-Encoding: chunked` body: hex sizes, extensions ignored,
-/// trailers read and discarded, the decoded size capped at [`BODY_MAX_BYTES`]
-/// (a chunk that would pass the cap is refused before its data is read).
+/// A chunk that would pass [`BODY_MAX_BYTES`] is refused before its data is read; trailers are
+/// discarded.
 pub async fn read_chunked_body<R>(reader: &mut R, leftover: Vec<u8>) -> Result<Vec<u8>, ReadError>
 where
     R: AsyncRead + Unpin,
@@ -306,19 +285,13 @@ where
     }
 }
 
-/// Whether `token` can stand in an `Authorization` header value: non-empty,
-/// visible ASCII only. A credentials file with a CR, LF or space in the token
-/// must not be able to inject a header into the upstream request.
+/// Visible ASCII only: a token with CR, LF or space must not inject an upstream header.
 pub fn token_is_header_safe(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// The canonical upstream request: the kept `headers`, then the four headers the
-/// proxy owns (`Host`, `Authorization: Bearer`, `Content-Length`,
-/// `Connection: close`), then `body`. `None` when `token` is not header-safe.
-///
-/// `path_and_query` must already have passed `classify_target`, which admits
-/// visible ASCII only; `headers` must already have passed `forwarded_headers`.
+/// `None` when `token` is not header-safe. `path_and_query` must already have passed
+/// `classify_target`, and `headers` `forwarded_headers`.
 pub fn request_bytes(
     method: &str,
     path_and_query: &str,
@@ -345,12 +318,7 @@ pub fn request_bytes(
     Some(out)
 }
 
-/// An Anthropic-shaped error response: the status line, `content-type`,
-/// `content-length`, `connection: close` and the JSON body
-/// `{"type":"error","error":{"type":…,"message":"gsd-meta-manager egress: …"}}`.
-///
-/// `message` is policy text (a reason, a class name, a tool-type string); callers
-/// never pass a header value, a token, a URL from a body or an address.
+/// `message` is policy text; callers never pass a header value, token, body URL or address.
 pub fn error_response(status: u16, message: &str) -> Vec<u8> {
     let (phrase, kind) = match status {
         400 => ("Bad Request", "invalid_request_error"),

@@ -6,18 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-/// The registry schema version this build writes.
-///
-/// **Version 2 means one thing and only one thing: a registry entry may carry a
-/// [`DriverOptIn`] record.** A version 1 `config.json` — every config any
-/// pre-Phase-17 binary ever wrote — loads unchanged, because
-/// [`RegisteredProject::driver_opt_in`] is `#[serde(default)]` and the default is
-/// `None`.
-///
-/// `Config::version` deliberately has **no** `#[serde(default)]`: a config
-/// lacking the field already fails to parse today. That is the existing
-/// schema-version discipline, and relaxing it here would be an unrelated
-/// behaviour change smuggled in under a migration (D-15).
+/// Version 2 means only that an entry may carry a [`DriverOptIn`]; version 1 loads unchanged.
+/// `Config::version` deliberately has no `#[serde(default)]`: a config without it fails to parse.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,38 +26,12 @@ pub struct Config {
 pub struct RegisteredProject {
     pub path: PathBuf,
     pub added: String,
-    /// The user's driver opt-in, or `None` for a project that may only be read.
-    ///
-    /// `#[serde(default)]` — the first serde attribute on this struct — makes
-    /// every pre-Phase-17 `config.json` load unchanged, with every project
-    /// coming back not-opted-in.
-    ///
-    /// Adding this field breaks the struct literals in `src/registry.rs`, and
-    /// **that breakage is the feature**: the discovery path
-    /// (`auto_register_from_sessions`) must now write `None` explicitly, so a
-    /// compile error — not a code review — is what proves discovery can never
-    /// silently enrol a project into being driven (D-14, D-15).
+    /// `None`: the project may only be read. Discovery (`auto_register_from_sessions`) writes
+    /// `None` explicitly, so it can never enroll a project into being driven.
     #[serde(default)]
     pub driver_opt_in: Option<DriverOptIn>,
-    /// Every field of this entry that this build does not model.
-    ///
-    /// The same tolerance technique the (since deleted) journal record reader used
-    /// (`src/journal/reader.rs:196-211`), applied to a file **two binary
-    /// versions may share**. Without it, a v1.6 binary loading a config written
-    /// by a v2.1 binary and then saving it would silently delete every field it
-    /// had never heard of — a destructive rewrite by omission, and precisely
-    /// what D-15 forbids. A downgrade must preserve, never delete.
-    ///
-    /// `#[serde(flatten)]` supplies the default-when-absent semantics for free:
-    /// an entry with no unknown fields deserialises to an empty map and
-    /// serialises back to nothing at all. That is asserted by
-    /// `a_config_written_by_a_newer_binary_keeps_its_unknown_fields_and_its_version`
-    /// rather than assumed.
-    ///
-    /// **The legacy `runtime` key lives in here** ([`RUNTIME_KEY`]). It selects
-    /// nothing since the Phase 28 launcher (Claude only), is not validated, and is
-    /// written back unchanged, so an old config loads and round-trips (quick
-    /// 261029-1dp removed the typed `AgentRuntime` accessor, which had no caller).
+    /// Unmodeled fields, so a save by an older binary never deletes what a newer one wrote. The
+    /// legacy `runtime` key ([`RUNTIME_KEY`]) lives here and selects nothing.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -79,20 +43,9 @@ pub const RUNTIME_KEY: &str = "runtime";
 pub const DEFAULT_RUNTIME_KEY: &str = "default_runtime";
 
 impl RegisteredProject {
-    /// The hosts the driver's CONNECT egress proxy may reach for this project
-    /// (28.1, D-07): the `projects.<alias>.driver.egress` key expanded to a host list.
-    ///
-    /// `{"presets": [...], "hosts": [...]}`: each preset in [`EGRESS_PRESETS`] expands
-    /// to its hosts, in the order named, then the free-form hosts; every host is
-    /// lowercased and the first occurrence is kept. An absent key (or `driver: {}`) is
-    /// an EMPTY list: the default is no CONNECT egress at all and no preset is implied.
-    ///
-    /// An unknown preset, a non-string entry, a host that is not a plain DNS name (a
-    /// scheme, port, path, wildcard, IP literal, a single label) or the inference host
-    /// is an [`EgressConfigError`] naming the entry, never a silent default. The key
-    /// lives in the flattened `extra` map like `runtime()`, so a typo is a refusal at
-    /// drive time and the key round-trips through a load-and-save untouched
-    /// `[inferred — audit]`.
+    /// Presets expanded, then free-form hosts, lowercased and deduplicated. Absent means no CONNECT
+    /// egress. An unknown preset or invalid host is an [`EgressConfigError`], never a silent
+    /// default.
     pub fn driver_egress_allowlist(&self) -> Result<Vec<String>, EgressConfigError> {
         let Some(driver) = self.extra.get(DRIVER_KEY) else {
             return Ok(Vec::new());
@@ -141,8 +94,7 @@ impl RegisteredProject {
     }
 }
 
-/// The manager-config key holding a project's driver settings (28.1, D-07):
-/// `projects.<alias>.driver.egress`.
+/// Key of a project's driver settings: `projects.<alias>.driver.egress`.
 pub const DRIVER_KEY: &str = "driver";
 
 /// The key under [`DRIVER_KEY`] holding the egress allowlist.
@@ -151,8 +103,7 @@ const EGRESS_SUBKEY: &str = "egress";
 /// The inference host: reached only through the inference proxy, never CONNECT.
 const INFERENCE_HOST: &str = "api.anthropic.com";
 
-/// The named egress presets an operator may opt a project into (CONTEXT D-07), in the
-/// order they are documented. Nothing here is implied: the default allowlist is empty.
+/// The presets an operator may opt a project into; the default allowlist is empty.
 pub const EGRESS_PRESETS: &[(&str, &[&str])] = &[
     (
         "rust",
@@ -207,10 +158,8 @@ fn egress_entries<'a>(
     }
 }
 
-/// One free-form egress host, lowercased: a plain DNS name of at least two
-/// `a-z0-9-` labels (no label starting or ending with `-`), at most 253 characters,
-/// whose last label is not all digits (that would be an IP literal), and not the
-/// inference host.
+/// A lowercased plain DNS name: two or more `a-z0-9-` labels, none starting or ending with `-`, at
+/// most 253 characters, last label not all digits (an IP literal), not the inference host.
 fn validate_egress_host(raw: &str) -> Result<String, EgressConfigError> {
     let host = raw.to_ascii_lowercase();
     let bad = |why: &str| EgressConfigError::new(format!("host {raw:?} {why}"));
@@ -247,170 +196,58 @@ fn validate_egress_host(raw: &str) -> Result<String, EgressConfigError> {
     Ok(host)
 }
 
-/// The user's deliberate designation of a project as drivable (D-14).
-///
-/// **A record, not a `bool`**, for three reasons and none of them is style:
-///
-/// 1. A bare `bool` on a registry entry is the wrong answer outright — it makes
-///    "may be driven" indistinguishable from "was registered".
-/// 2. A record cannot be accidentally true. `Some(record)` requires deliberate
-///    construction; a defaulted `false` flipping to `true` has no analogue.
-/// 3. Phase 21 re-confirms the opt-in when a disclosed file drifts, and adding
-///    the digest later would be a second migration of a user-owned file.
-///
-/// **Phase 21 is that phase, and it has landed.** The record now carries
-/// [`DriverOptIn::prompt_inputs`] — the files whose bytes can reach a model
-/// prompt, each with a `sha256:` digest. The digests are recorded at opt-in, and
-/// nothing on the launcher path compares them, because
-/// `registry::check_prompt_input_drift` has no caller in this build (its one
-/// caller, the legacy executor gate, went in Phase 31). Reason 3 above paid off exactly as intended: no user's `config.json`
-/// needed a migration, because the record was already a struct.
+/// The user's deliberate opt-in to driving. A record, not a `bool`, so it cannot be true by
+/// accident. Nothing on the launcher path compares its [`DriverOptIn::prompt_inputs`] digests.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DriverOptIn {
-    /// RFC3339 UTC at **second** precision.
-    ///
-    /// Produced by `chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs,
-    /// true)` — the same call the legacy journal run used, deliberately not
-    /// `registry.rs`'s bare `to_rfc3339()`, so an opt-in stamp and a run's
-    /// `ended_at` compare directly without normalising.
+    /// RFC3339 UTC at second precision.
     pub opted_in_at: String,
-    /// **Legacy.** A digest of the project's `CLAUDE.md` as it stood at opt-in
-    /// time, written by Phase 17 and Phase 19 binaries.
-    ///
-    /// **Nothing writes this any more** — Phase 21 superseded it with
-    /// [`DriverOptIn::prompt_inputs`], which covers `CLAUDE.md` *and* the other
-    /// files whose bytes can reach a prompt, and does so with a digest that is
-    /// a security control rather than an FNV-1a fingerprint that says in its own
-    /// documentation that it is not one (C-4).
-    ///
-    /// It is **kept, not removed**, and that is the whole reason no user needs a
-    /// migration: an older binary that loads and re-saves this file still finds
-    /// the field it expects. Nothing reads it as an integrity check — a record
-    /// carrying only this key has an empty `prompt_inputs`, and an empty
-    /// `prompt_inputs` re-confirms (the retired executor gate only).
+    /// Legacy FNV-1a fingerprint of `CLAUDE.md`, not a security control: nothing writes or checks
+    /// it. Kept so an older binary that re-saves the file still finds it.
     pub claude_md_digest: Option<String>,
-    /// The files whose bytes can reach a model prompt, each with the digest it
-    /// had when the user opted in.
-    ///
-    /// **The safe reading is one reading for five different states.** An absent
-    /// list, an entry that does not parse, an entry whose digest prefix names a
-    /// hash family this binary does not compute, an entry whose digest no longer
-    /// matches the file on disk, and an entry for a file that has appeared or
-    /// vanished since opt-in **all mean the same thing: re-confirm** (the retired
-    /// executor gate only; no gate on the launcher path acts on it). That is
-    /// deliberate: a gate with one answer for every unclear state has no unclear
-    /// state left to get wrong.
-    ///
-    /// `#[serde(default)]` so every pre-Phase-21 `config.json` loads unchanged,
-    /// coming back with an empty list — which re-confirmed (the retired executor gate only), which was correct: a
-    /// record written before this field existed never disclosed anything to the
-    /// user, so it cannot stand as an informed approval of what reaches a prompt.
+    /// The files whose bytes can reach a model prompt, with their digests at opt-in. Absent,
+    /// unreadable or changed all mean re-confirm; no gate on the launcher path acts on it.
     #[serde(default)]
     pub prompt_inputs: Vec<PromptInput>,
-    /// Every field of this record that this build does not model.
-    ///
-    /// **The same technique as [`RegisteredProject::extra`], and it belongs here
-    /// for a reason that was measured rather than assumed.** That flatten sits
-    /// on the *enclosing* struct, and a second sits on [`Preferences`] — but
-    /// until Phase 21 there was none here, so a key nested inside
-    /// `driver_opt_in` was silently deleted by a load-and-save while a key one
-    /// level up survived. A probe against the real `load_config`/`save_config`
-    /// confirmed it: entry-level unknown survived, nested unknown did not.
-    ///
-    /// That made T-21-20's stated mitigation — "the existing flatten-preservation
-    /// posture" — a paper mitigation at this nesting level, and it would have
-    /// left `prompt_inputs` deletable by any older binary that merely opened the
-    /// config.
-    ///
-    /// **The failure mode was fail-safe, not a vulnerability**, and the
-    /// distinction is worth keeping: a deleted `prompt_inputs` reads as absent,
-    /// absent re-confirmed (the retired executor gate only), so the cost was a spurious re-confirmation after a
-    /// version downgrade rather than a silent approval. It is fixed anyway,
-    /// because "annoying" is not a reason to leave a user-owned file lossy.
+    /// Needed besides [`RegisteredProject::extra`]: the enclosing struct's flatten does not cover
+    /// keys nested in `driver_opt_in`, and a save would delete them.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
-    /// Legacy: a push namespace of an older version. Kept so that an old config loads
-    /// and round-trips; nothing reads it. Every run pushes to its own branch under
+    /// Legacy, unread, kept to round-trip. Every run pushes to its own branch under
     /// `refs/heads/gsd-auto/<alias>/` (`launcher::push::dest_ref`).
     #[serde(default)]
     pub branch_namespace: Option<String>,
-    /// Legacy: the git credential an older version was to push with. Kept so that an
-    /// old config loads and round-trips; nothing reads it. The launcher pushes from
-    /// outside the sandbox with the host's own git credentials (`launcher::push`),
-    /// whether this key is set or not.
+    /// Legacy, unread, kept to round-trip. The launcher pushes from outside the sandbox with the
+    /// host's own git credentials (`launcher::push`).
     #[serde(default)]
     pub credential: Option<CredentialSource>,
-    /// How many pull requests a driven run of this project may open in a
-    /// rolling 24 hours, or `None` for
-    /// `envelope::policy::DEFAULT_PR_CAP_PER_24H`.
-    ///
-    /// `Option<u32>` rather than a `#[serde(default = "…")] u32` on purpose:
-    /// every envelope default is decided in exactly one function (D-30), and a
-    /// serde default here would be a second place a cap is chosen.
+    /// PRs a driven run may open per rolling 24 hours; `None` is
+    /// `envelope::policy::DEFAULT_PR_CAP_PER_24H`. `Option`, so the default is chosen in one place.
     #[serde(default)]
     pub pr_cap_per_24h: Option<u32>,
-    /// How many pull requests a single driven run may open, or `None` for
-    /// `envelope::policy::DEFAULT_PR_CAP_PER_RUN`. Same `Option` argument as
-    /// [`DriverOptIn::pr_cap_per_24h`].
+    /// PRs one driven run may open; `None` is `envelope::policy::DEFAULT_PR_CAP_PER_RUN`.
     #[serde(default)]
     pub pr_cap_per_run: Option<u32>,
 }
 
-/// One file whose bytes can reach a model prompt, and its digest at opt-in time.
-///
-/// **A path plus a digest, and nothing about *which* prompt profile reads it.**
-/// The profile attribution is owned by
-/// [`crate::registry::DISCLOSED_PROMPT_INPUTS`] in code, not recorded here, and
-/// that split is deliberate: which files a build actually feeds to a model is a
-/// fact about the build, so storing it in a user-owned file would let a stale
-/// record disagree with the binary about what it does. The *list* is recorded —
-/// so the disclosure the user approved is what gets rendered back — while the
-/// label describing each entry comes from the code that does the reading.
-///
-/// An entry is one project-relative file, or the one templated entry
-/// [`crate::registry::KEYED_HANDOFF_FAMILY`] whose digest covers every
-/// per-session handoff the state reader reads (quick task 261201-89h).
+/// A file whose bytes can reach a model prompt (or [`crate::registry::KEYED_HANDOFF_FAMILY`]) and
+/// its digest. Which profile reads it is a fact of the build
+/// ([`crate::registry::DISCLOSED_PROMPT_INPUTS`]), so it is not stored.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct PromptInput {
-    /// The file's path **relative to the project root** — `CLAUDE.md`,
-    /// `.planning/STATE.md` — or the one templated entry for the per-session
-    /// handoff family (`.planning/HANDOFF.<key>.json`), whose digest covers every
-    /// member the state reader reads. Relative rather than absolute so a record
-    /// survives the project being moved or the config being synced between
-    /// machines.
+    /// Relative to the project root, so it survives a move or a config sync;
+    /// `.planning/HANDOFF.<key>.json` stands for the whole per-session handoff family.
     pub path: String,
-    /// The `sha256:`-prefixed digest of the file's bytes at opt-in time, or
-    /// `None` for a file that **did not exist** then.
-    ///
-    /// `None` is a recorded fact, not a missing one, and conflating the two
-    /// would open the hole this field exists to close: if an absent file were
-    /// simply left out of the list, a `CLAUDE.md` that appears *after* opt-in
-    /// would have reached the retired executor's prompt with no digest to contradict
-    /// and no re-confirmation. Recorded as `None`, its later appearance is a mismatch
-    /// like any other, and mismatches re-confirm.
+    /// `sha256:` digest at opt-in. `None` records that the file did not exist, so its later
+    /// appearance is a mismatch.
     pub digest: Option<String>,
-    /// Every field of this entry that this build does not model.
-    ///
-    /// See [`DriverOptIn::extra`] — same technique, same reason, and applied
-    /// here rather than only one level up because this struct lives in the same
-    /// user-owned, version-shared file and would otherwise reproduce that exact
-    /// bug one level deeper.
+    /// As [`DriverOptIn::extra`]: a save must not delete unknown fields.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
-/// Legacy: the value of [`DriverOptIn::credential`], kept so that an old config
-/// loads and round-trips. Nothing reads it, so it confines no push.
-///
-/// Exactly two variants, and **the absent third one is the decision**: there is
-/// deliberately no literal-token variant. `config.json` lives in the registry
-/// next to project paths, is written with ordinary file permissions, and is the
-/// kind of file that gets synced, backed up and pasted into a bug report. It has
-/// no protection posture at all, so it is not a secret store and this type will
-/// not pretend otherwise by offering a field that invites one.
-///
-/// Tagged (`{"source": "env", …}`) so the JSON is self-describing — a registry
-/// file two binary versions may share should not need a schema to be read.
+/// Legacy value of [`DriverOptIn::credential`]: unread, it confines no push. Deliberately no
+/// literal-token variant: `config.json` is not a secret store.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum CredentialSource {
@@ -424,10 +261,8 @@ pub enum CredentialSource {
     /// Run a command and read the token from its stdout — `gh auth token`,
     /// `pass show …`, `op read …`.
     Command {
-        /// argv, **never a shell string**. The same rule
-        /// the agent spawn follows: with no
-        /// shell in the path, a value containing a flag-shaped token or a `;`
-        /// cannot become a second command.
+        /// argv, never a shell string, so a `;` or flag-shaped value cannot become a second
+        /// command.
         argv: Vec<String>,
     },
 }
@@ -442,49 +277,31 @@ pub struct HooksConfig {
     pub extra: Map<String, Value>,
 }
 
-/// Mouse capture is ON unless the user says otherwise (quick 260926-dyf, D-06):
-/// an absent key, like a missing file, must still give the mouse-driven TUI.
+/// An absent key, like a missing file, must still give the mouse-driven TUI.
 fn default_mouse() -> bool {
     true
 }
 
-/// **`Default` is deliberately NOT derived on this struct.** A derived one would
-/// start the TUI without mouse capture: [`Preferences::mouse`] is on by default.
+/// `Default` is deliberately not derived: that would start the TUI without mouse capture.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Preferences {
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
     pub gsd_integration: bool,
-    /// The startup default for terminal mouse capture (quick 260926-dyf, D-06).
-    ///
-    /// `M` toggles capture at runtime on the dashboard and in the detail view,
-    /// and the toggle is **never written back** here. While capture is on, the
-    /// terminal's own text selection needs Shift+drag (terminal-dependent).
+    /// The startup default; the `M` toggle is never written back. While capture is on, terminal
+    /// text selection needs Shift+drag (terminal-dependent).
     #[serde(default = "default_mouse")]
     pub mouse: bool,
-    /// Every preference this build does not model.
-    ///
-    /// See [`RegisteredProject::extra`] — same technique, same reason, same
-    /// shared-file hazard.
-    ///
-    /// **The legacy `default_runtime` key lives in here** ([`DEFAULT_RUNTIME_KEY`]):
-    /// kept and written back unchanged, it selects nothing and is not validated,
-    /// like the entry's `runtime` key. So does the legacy `driver_max_concurrent`
-    /// key, which caps nothing.
+    /// As [`RegisteredProject::extra`]. The legacy `default_runtime` ([`DEFAULT_RUNTIME_KEY`]) and
+    /// `driver_max_concurrent` keys live here and do nothing.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 impl Preferences {
-    /// Whether the push step may open a pull request after a push
-    /// (`preferences.driver.open_pr`, D-26).
-    ///
-    /// **Off unless the key is a real JSON `true`:** an absent key, `false`, a string
-    /// (`"true"`), a number or a misplaced key all read `false`, because opening a
-    /// pull request on a remote is the act the user has to ask for. The key lives in
-    /// the flattened [`Preferences::extra`] map like `default_runtime`, so it
-    /// round-trips through a load-and-save untouched `[inferred — audit]`.
+    /// `preferences.driver.open_pr`: off unless a real JSON `true`, because opening a pull request
+    /// is an act the user has to ask for.
     pub fn driver_open_pr(&self) -> bool {
         self.extra
             .get("driver")
@@ -495,13 +312,8 @@ impl Preferences {
 }
 
 impl Preferences {
-    /// How many days an owner item may sit before the inbox marks it stale
-    /// (`preferences.owner.stale_days`, Phase 34 D-13).
-    ///
-    /// Read from the flattened [`Preferences::extra`] map like
-    /// [`Preferences::driver_open_pr`], so it round-trips through a load-and-save
-    /// untouched. An absent key or a non-integer reads the default of 30;
-    /// any integer is clamped to `1..=3650`.
+    /// `preferences.owner.stale_days` before the inbox marks an item stale: default 30, clamped to
+    /// `1..=3650`.
     pub fn owner_stale_days(&self) -> u32 {
         const DEFAULT: u32 = 30;
         self.extra
@@ -511,12 +323,8 @@ impl Preferences {
             .map_or(DEFAULT, |days| days.clamp(1, 3650) as u32)
     }
 
-    /// How many days old the newest part of an owner entry may be before the inbox
-    /// folds it into the `Stale:` line (`preferences.owner.fold_days`, Phase 38
-    /// D-09). Folded work stays in every total.
-    ///
-    /// Read like [`Preferences::owner_stale_days`]: an absent key or a non-integer
-    /// reads the default of 90, any integer is clamped to `1..=3650`.
+    /// `preferences.owner.fold_days` before the inbox folds an entry, by its newest part, into
+    /// `Stale:` (totals keep it): default 90, clamped to `1..=3650`.
     pub fn owner_fold_days(&self) -> u32 {
         const DEFAULT: u32 = 90;
         self.extra
@@ -561,9 +369,8 @@ impl Config {
         }
     }
 
-    /// [`RegisteredProject::driver_egress_allowlist`] of the project `alias`; an alias that
-    /// is not registered has no egress. The error names the place in the config, and it is
-    /// not escaped for a terminal.
+    /// An unregistered alias has no egress. The error names the config place and is not escaped for
+    /// a terminal.
     pub fn egress_allowlist_for(&self, alias: &str) -> Result<Vec<String>, String> {
         let Some(project) = self.projects.get(alias) else {
             return Ok(Vec::new());
@@ -574,31 +381,9 @@ impl Config {
     }
 }
 
-/// Bring a freshly parsed config up to [`CONFIG_SCHEMA_VERSION`] **in memory**.
-///
-/// The shape is the v1.6 QUEUE relocation's: a **read-side fallback** plus a
-/// **write-side one-shot**, and no destructive rewrite of a file an older binary
-/// might still be reading (`src/state_reader/queue_md.rs:189-230`). The write
-/// side needs no code at all — `migrate` has already set `version` in memory, so
-/// the next ordinary [`save_config`] stamps the file as a side effect of a save
-/// the user was making anyway.
-///
-/// Three rules, in this order:
-///
-/// 1. `version < CONFIG_SCHEMA_VERSION` → set `version = CONFIG_SCHEMA_VERSION`
-///    and **change nothing else**. Every `driver_opt_in` is already `None`,
-///    because `#[serde(default)]` produced it, and **that is the entire
-///    migration**: an old config has no opted-in project and must not acquire one
-///    by being read. Silent enrollment is the single failure FEATURES:236 names
-///    as *"invisible until the agent has already committed"*, so a byte-for-byte
-///    literal fixture asserts it rather than this comment claiming it.
-/// 2. `version > CONFIG_SCHEMA_VERSION` → leave it alone and warn, naming both
-///    numbers and nothing else. The file was written by a newer binary; stamping
-///    the version back down would tell that binary its own migration had already
-///    run, and [`RegisteredProject::extra`] is what keeps its data intact in the
-///    meantime.
-/// 3. Equal → nothing happens, which is what makes this **idempotent by
-///    construction**. `the_migration_is_idempotent` asserts it.
+/// In memory only. An older version is stamped current and nothing else changes, so reading never
+/// opts a project in. A newer one is left alone: stamping it down would tell that binary its
+/// migration had run.
 fn migrate(config: &mut Config) {
     if config.version < CONFIG_SCHEMA_VERSION {
         config.version = CONFIG_SCHEMA_VERSION;
@@ -611,7 +396,7 @@ fn migrate(config: &mut Config) {
     }
 }
 
-/// Load config from the given path. Returns a new default Config if the file doesn't exist.
+/// A missing file is the default config.
 pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     if !path.exists() {
         return Ok(Config::new());
@@ -624,11 +409,8 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// Save config atomically using tempfile + rename.
-///
-/// A symlinked config stays a link: the file it points to is replaced, and the
-/// temp file sits beside that file, so the rename stays on one filesystem. A link
-/// whose target does not exist has nothing to keep and is replaced by a file.
+/// Atomic (tempfile + rename). A symlinked config stays a link: its target is replaced; a dangling
+/// link is replaced by a file.
 pub fn save_config(config: &Config, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -647,34 +429,10 @@ pub fn save_config(config: &Config, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read `config.json`, run `mutate` on what was read, and write it back only if
-/// the mutation changed something.
-///
-/// Why it exists: a long-lived process (the TUI) holds a copy of the registry
-/// loaded at startup, and writing that whole copy back undid whatever another
-/// process (`gsd-meta-manager add`/`remove`, a second TUI, the user's editor) had
-/// done in the meantime (quick 261125-kfc). Every registry writer in a long-lived
-/// process must go through here instead: it re-reads the file, re-runs only the
-/// caller's own registry operation on what it read, so the registry's own refusals
-/// (duplicate alias, unknown alias, linked worktree) judge the registry as it is
-/// now, and no entry is ever rewritten from a stale copy.
-///
-/// Return shape:
-/// - Outer `Err`: the file could not be read or parsed, the result could not be
-///   serialized, or the write failed. Nothing was written, and `mutate` did not
-///   run when the read failed. A file that does not parse is never overwritten.
-/// - Inner `Err`: `mutate` refused. Nothing was written, and the returned config
-///   is the one as loaded, with none of the refused mutation applied.
-/// - Otherwise the config as it now is on disk. A mutation that changes nothing
-///   touches no file and creates no directory.
-///
-/// A missing file reads as an empty registry, so the first write ever works.
-/// The write is [`save_config`]'s atomic tempfile + rename.
-///
-/// Residual race [inferred]: there is no cross-process lock, so two writes that
-/// land within the same few milliseconds (between this read and the rename) can
-/// still lose one of them. Every writer is user-paced, so this is accepted and
-/// documented in `docs/CONFIGURATION.md`.
+/// Re-reads, mutates and writes only on change, so a long-lived process never writes back a stale
+/// copy; all its registry writes go through here. An unparsable file is never overwritten.
+/// No cross-process lock: writes milliseconds apart can lose one. Outer `Err` is I/O or parse,
+/// inner is `mutate` refusing.
 pub fn update_config<T, E>(
     path: &Path,
     mutate: impl FnOnce(&mut Config) -> Result<T, E>,
@@ -697,13 +455,7 @@ pub fn update_config<T, E>(
 mod tests {
     use super::*;
 
-    /// A real pre-Phase-17 `config.json`, byte for byte.
-    ///
-    /// **Deliberately a literal, never a serialised `Config`.** Serialising a
-    /// `Config` and reading it back tests the round-trip; only a literal written
-    /// the way the old binary wrote it tests the *migration*, which is the thing
-    /// that decides whether a user who upgrades wakes up with an opted-in
-    /// project (D-15).
+    /// A literal, never a serialized `Config`: that would test the round-trip, not the migration.
     const PRE_PHASE_17_CONFIG: &str = r#"{
   "version": 1,
   "projects": {
@@ -725,11 +477,7 @@ mod tests {
   }
 }"#;
 
-    /// A config written by a binary from this build's future.
-    ///
-    /// An invented key on every level this build models (the top level, a registry
-    /// entry, the preferences, a third hook) plus a schema version well above
-    /// [`CONFIG_SCHEMA_VERSION`].
+    /// Unknown keys on every level and a schema version well above [`CONFIG_SCHEMA_VERSION`].
     const FUTURE_CONFIG: &str = r#"{
   "version": 99,
   "projects": {
@@ -753,15 +501,8 @@ mod tests {
   }
 }"#;
 
-    /// A real pre-Phase-21 `config.json`, byte for byte: an opt-in carrying the
-    /// legacy `claude_md_digest` with the `fnv1a64:` prefix that version wrote, and
-    /// **no** `prompt_inputs` key at all.
-    ///
-    /// **A byte literal, never a serialised `Config`.** The same distinction
-    /// [`PRE_PHASE_17_CONFIG`] and [`PRE_PHASE_19_CONFIG`] record: round-tripping
-    /// a struct would pass even if `prompt_inputs` had been made mandatory, and
-    /// mandatory is exactly the failure that would force a migration of a
-    /// user-owned file.
+    /// A literal with the legacy `fnv1a64:` digest and no `prompt_inputs`: a serialized struct
+    /// would pass even if that field were mandatory.
     const PRE_PHASE_21_CONFIG: &str = r#"{
   "version": 2,
   "projects": {
@@ -783,13 +524,8 @@ mod tests {
   }
 }"#;
 
-    /// A config written by a binary from this build's future, carrying an
-    /// unknown key **nested inside `driver_opt_in`**.
-    ///
-    /// Distinct from [`FUTURE_CONFIG`], whose invented keys sit one level up. The
-    /// nesting is the whole point: until Phase 21 `DriverOptIn` carried no
-    /// `extra` flatten, so a key at *this* depth was silently deleted by a
-    /// load-and-save while a key at the entry level survived.
+    /// The unknown key is nested inside `driver_opt_in`, where only [`DriverOptIn`]'s own flatten
+    /// keeps it.
     const FUTURE_CONFIG_NESTED_UNKNOWN: &str = r#"{
   "version": 2,
   "projects": {
@@ -807,16 +543,8 @@ mod tests {
   "preferences": {}
 }"#;
 
-    /// A real pre-Phase-19 `config.json`, byte for byte: schema version 2, one
-    /// opted-in project, and a `driver_opt_in` record carrying exactly the two
-    /// fields Phase 17 wrote.
-    ///
-    /// **Deliberately a literal, never a serialised `Config`** — the same
-    /// distinction [`PRE_PHASE_17_CONFIG`] records. Serialising a `Config` and
-    /// reading it back tests the round-trip, which would pass even if every new
-    /// field had been made mandatory; only a literal written the way the old
-    /// binary wrote it tests the *migration*, which is what decides whether a
-    /// user who upgrades wakes up inside a namespace or a cap they never chose.
+    /// A literal, never a serialized `Config`: reading it must not put the user into a namespace or
+    /// cap never chosen.
     const PRE_PHASE_19_CONFIG: &str = r#"{
   "version": 2,
   "projects": {
@@ -875,7 +603,6 @@ mod tests {
         );
         assert_eq!(config.projects.len(), 2, "both projects survive the load");
 
-        // The load-bearing assertion of this entire plan.
         for (alias, entry) in &config.projects {
             assert!(
                 entry.driver_opt_in.is_none(),
@@ -920,8 +647,8 @@ mod tests {
             Some("fnv1a:0123456789abcdef")
         );
 
-        // The load-bearing assertion: reading an old config must never
-        // silently enrol a project into a namespace or a cap it did not choose.
+        // Reading an old config must never enroll a project into a namespace or a cap it did not
+        // choose.
         assert!(
             opt_in.branch_namespace.is_none(),
             "an old config must not acquire a push namespace by being read — the envelope's \
@@ -969,19 +696,13 @@ mod tests {
         );
     }
 
-    /// T-19-73 / D-18: `CredentialSource` has exactly two variants, and the
-    /// absent third one ("a literal token in the registry file") is the
-    /// decision, not an omission. Two layers pin it. The exhaustive `match`
-    /// below is the compile-time pin against ANY new variant (E0004 in the
-    /// test build). The serde probes are the runtime pin against a
-    /// literal-token shape. They check for `unknown variant` and not a bare
-    /// `is_err()`, because a new variant whose field is named differently
-    /// would reject a probe with a missing-field error and still pass that.
+    /// `CredentialSource` deliberately has no literal-token variant: the `match` pins new variants,
+    /// and the probes check `unknown variant`, since a bare `is_err()` also passes on a missing
+    /// field.
     #[test]
     fn a_credential_source_has_no_literal_token_variant() {
         fn tag(source: &CredentialSource) -> &'static str {
-            // Adding a variant here is a security decision (SAFE-05, D-18),
-            // not a mechanical arm.
+            // Adding a variant here is a security decision, not a mechanical arm.
             match source {
                 CredentialSource::Env { .. } => "env",
                 CredentialSource::Command { .. } => "command",
@@ -1361,9 +1082,8 @@ mod tests {
     fn a_digest_from_an_unknown_hash_family_reads_as_re_confirm() {
         let dir = tempfile::tempdir().expect("temp dir");
 
-        // Matched on "is not sha256:", NOT on "is fnv1a64:". The pre-Phase-19
-        // fixture in this very file carries `fnv1a:` — a real legacy value an
-        // exact-prefix match would sail straight past.
+        // Match "is not sha256:", not "is fnv1a64:": the legacy `fnv1a:` value would slip past an
+        // exact prefix.
         for legacy in [
             "fnv1a64:0123456789abcdef",
             "fnv1a:0123456789abcdef",
@@ -1397,9 +1117,8 @@ mod tests {
         }
     }
 
-    /// quick-260926-dyf D-06 / I-1: mouse capture defaults ON from both `Default`
-    /// and an absent key, an explicit `false` is honoured, and it survives a
-    /// save/load round trip.
+    /// Mouse capture defaults on from `Default` and an absent key; an explicit `false` survives a
+    /// save and load.
     #[test]
     fn mouse_preference_defaults_to_true_from_default_and_from_empty_json() {
         assert!(Preferences::default().mouse);
@@ -1423,8 +1142,6 @@ mod tests {
                 .mouse
         );
     }
-
-    // -- preferences.driver.open_pr (28-08, D-26)
 
     fn prefs(json: &str) -> Preferences {
         serde_json::from_str(json).expect("preferences parse")
@@ -1504,8 +1221,6 @@ mod tests {
         );
         assert_eq!(prefs(r#"{"owner": "x"}"#).owner_fold_days(), 90);
     }
-
-    // ----- update_config (quick 261125-kfc) -----
 
     fn entry(path: &str, added: &str) -> RegisteredProject {
         RegisteredProject {

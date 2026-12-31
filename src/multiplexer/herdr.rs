@@ -1,75 +1,8 @@
-//! The herdr backend (MUX-05): detection on `HERDR_ENV`, and a new tab through
-//! ONE socket `layout.apply` request.
-//!
-//! # Why the socket, and never the CLI, to launch (D-12, D-13)
-//!
-//! * `herdr pane run` is **VIA-SHELL**: it types its text into the pane's shell.
-//!   Command injection through it was reproduced (RESEARCH E3). `pane send-text`,
-//!   `pane send-keys` and `agent start` also type into a shell. D-12 and MUX-05
-//!   forbid all of them as launch paths, so none of them is used here, and none
-//!   is a fallback when the socket request fails.
-//! * `layout.apply` is **EXEC-DIRECT**: the program is a direct child of the
-//!   herdr server, with no shell in between, and each `command` element arrives
-//!   as one argv element.
-//!
-//! `layout.apply` creates the tab and execs the program atomically, and
-//! [`ExecArgv`] is validated before any connect, so D-12's order of checks holds
-//! by construction and no empty tab can be left behind. A head that cannot be
-//! spawned returns a synchronous `layout_apply_failed` error and creates no tab.
-//!
-//! The exec context is the herdr SERVER's `PATH`, the same property tmux has
-//! today. A leading `env` hides a missing `claude` (the tab opens and closes),
-//! accepted for parity with tmux.
-//!
-//! # The decision this resolves [inferred]
-//!
-//! D-12 names the herdr socket API as the alternative when the CLI types into a
-//! shell, while D-13 says "no socket client this phase". The orchestrator
-//! resolved it as one narrow, std-only request: one NDJSON line out, one line
-//! back, with timeouts and no new crate. It is not a socket client: no
-//! subscriptions, no reconnect, no second method. Reversible: it is one private
-//! function ([`open_over_socket`]).
-//!
-//! # Focus (MUX-04, D-11 as corrected by research) \[inferred\]
-//!
-//! Focus runs the herdr CLI, never the socket, and only the four read and
-//! focus verbs in `CLI_VERBS`. Two corrections to D-11, both adopted from the
-//! measurements in RESEARCH E2 and E6:
-//!
-//! * herdr exposes **no tty** anywhere (`pane list` has no such field and
-//!   `pane process-info` reports none), so D-11's tty step is replaced by a
-//!   **pid** step: the session pid among a pane's foreground processes, or the
-//!   pane's `shell_pid` among the session's `/proc` ancestors.
-//! * `herdr agent focus <pane_id>` focuses workspace, tab and pane in **one**
-//!   call, so there is no workspace-then-tab-then-pane sequence to build. When
-//!   herdr tracks no agent in that pane it answers `agent_not_found`, and
-//!   `herdr tab focus <tab_id>` is the fallback, reported as partial when the
-//!   tab holds more than one pane.
-//!
-//! The join tiers run in order (session id, pid, working directory), and a tier
-//! with two or more matches is **refused**, never guessed (D-11, T-33-09). The
-//! working-directory tier is a last resort that cannot guess (review WR-01): it
-//! considers only panes herdr reports as running this session's kind of agent
-//! whose process-info could not be read, so a plain shell in the same directory
-//! is never focused and a pane known to run other processes never pre-empts an
-//! outer backend's exact match. A success by directory carries a note saying so. The
-//! order of panes in herdr's output never decides anything. The matching is
-//! exact for the reason `tmux::pane_tty_matches` is: a prefix or substring test
-//! would let one session's focus key send the operator's keystrokes into an
-//! unrelated pane.
-//!
-//! The server is the one the SESSION lives under: the focus environment carries
-//! the session's own `HERDR_SOCKET_PATH`, so a TUI that runs outside herdr (in
-//! tmux) focuses a herdr session through the same session-id join. After a
-//! focus, `client_ttys_from` names the terminals of the herdr CLIENTS that
-//! display the server, so the multiplexer around the client (tmux) can bring
-//! that pane forward (the reveal step in `super`).
-//!
-//! The join is shared with `locate_session`, which stops before `agent focus`:
-//! the Sessions tab's location column names the pane focus would act on.
-//!
-//! This file spawns the herdr CLI for those reads and focuses, so it is on the
-//! spawn-seam allowlist. Launching a session never goes through the CLI.
+//! The herdr backend. Launch is one socket `layout.apply` request, which execs with no shell. `pane
+//! run`, `pane send-text`, `pane send-keys` and `agent start` type into a shell (command injection)
+//! and are never used, not even as a fallback.
+//! Focus uses only `CLI_VERBS`, joining by session id, pid (herdr exposes no tty), then directory;
+//! an ambiguous tier is refused, never guessed, or keystrokes could reach an unrelated pane.
 
 use super::{
     proc_chain, Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend,
@@ -82,36 +15,25 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The herdr backend.
 pub struct HerdrBackend {
-    /// The CLI program focus runs. The registry entry uses `"herdr"`; a test
-    /// points it at a fixture script. Fixed per instance, never read from the
-    /// environment.
+    /// `"herdr"`; a test points it at a fixture script. Never read from the environment.
     program: &'static str,
 }
 
-/// The registry entry for herdr.
 pub static HERDR: HerdrBackend = HerdrBackend { program: "herdr" };
 
 impl HerdrBackend {
-    /// A backend that runs `program` instead of `herdr`: a fixture script
-    /// (unix-only, like every fixture-script test).
     #[cfg(all(test, unix))]
     pub(crate) fn with_program(program: &'static str) -> Self {
         Self { program }
     }
 }
 
-/// The request id; herdr echoes it in the reply.
+/// herdr echoes it in the reply.
 const REQUEST_ID: &str = "gsdmm-open";
 
-/// Build the `layout.apply` request: a fresh tab holding one pane that runs
-/// `argv` in `cwd`. **Pure**, and built with `serde_json`, never by string
-/// formatting, so quotes and unicode in an element or the cwd cannot break the
-/// envelope (T-33-04). Each argv element is exactly one JSON array element.
-///
-/// `workspace` is `None` when the snapshot has no workspace; it serializes as
-/// JSON `null`, which makes herdr use the focused workspace.
+/// Pure; built with `serde_json` so quotes in an element or the cwd cannot break the envelope.
+/// `workspace: None` becomes `null`: the focused workspace.
 pub fn layout_apply_request(
     workspace: Option<&str>,
     cwd: &Path,
@@ -133,15 +55,8 @@ pub fn layout_apply_request(
     })
 }
 
-/// Interpret herdr's reply line. **Pure.**
-///
-/// A `result` object is success. An `error` object is [`MuxError::Failed`]
-/// naming its code and message. Empty input, non-JSON, a non-object, or an
-/// object with neither key is also `Failed`, with a reason naming what was
-/// wrong. A non-null error key is checked first, so an ambiguous reply fails
-/// closed; `"error": null` counts as absent. The echoed `id` is not compared:
-/// nothing shows herdr always echoes it, and a mismatch check would turn a
-/// working open into a failure and a second GUI window \[inferred, for audit\].
+/// An `error` key is checked first, so an ambiguous reply fails closed. The echoed `id` is not
+/// compared: a mismatch check could turn a working open into a second window.
 pub fn parse_layout_apply_reply(reply: &[u8]) -> Result<(), MuxError> {
     let text = String::from_utf8_lossy(reply);
     let text = text.trim();
@@ -155,7 +70,7 @@ pub fn parse_layout_apply_reply(reply: &[u8]) -> Result<(), MuxError> {
             "herdr reply is not a JSON object".to_string(),
         ));
     };
-    // `"error": null` is "no error", not a failure (review IN-03).
+    // `"error": null` is not a failure.
     if let Some(error) = object.get("error").filter(|e| !e.is_null()) {
         let field = |name: &str| {
             error
@@ -199,25 +114,19 @@ impl MultiplexerBackend for HerdrBackend {
         })
     }
 
-    /// herdr's client and server share the comm `herdr`, and only the cmdline
-    /// tells them apart. The nearest-first ancestry walk makes that safe: the
-    /// first `herdr` ancestor is what the TUI runs under (research E5).
+    /// Client and server share the comm `herdr`; the nearest-first walk makes that safe: the first
+    /// `herdr` ancestor is what the TUI runs under.
     fn is_server_comm(&self, comm: &str) -> bool {
         comm == COMM
     }
 
-    /// The terminals of the herdr CLIENT processes that display the server
-    /// (reveal step, see [`MultiplexerBackend::client_ttys`]). The pane focus
-    /// above is a server-side fact; the user sees it only through a client, and
-    /// that client commonly sits in a tmux pane.
+    /// The pane focus is server-side; the user sees it only through a client, often in a tmux pane.
     fn client_ttys(&self, scan: &ProcScan<'_>) -> Option<Vec<String>> {
         Some(client_ttys_from(&scan(COMM)))
     }
 
-    /// Find the herdr pane running `session` and select nothing: the join
-    /// [`HerdrBackend::focus`] runs (see `join_session`). A pane id herdr's CLI
-    /// would refuse (empty, or read as an option) is refused here too, so a
-    /// location shown is always one focus could act on.
+    /// `focus`'s join without selecting. An id herdr's CLI would refuse is refused here too, so a
+    /// shown location is one focus could act on.
     fn locate_session(
         &self,
         env: &EnvSnapshot,
@@ -233,9 +142,7 @@ impl MultiplexerBackend for HerdrBackend {
         })
     }
 
-    /// Focus the herdr pane running `session`: join it (`join_session`), then
-    /// `agent focus` the match with `tab focus` as the fallback. See the module
-    /// docs for why each step.
+    /// `agent focus` on the joined pane, `tab focus` as the fallback.
     fn focus(
         &self,
         env: &EnvSnapshot,
@@ -256,8 +163,8 @@ impl MultiplexerBackend for HerdrBackend {
             Err(MuxError::Failed(message))
                 if error_code(&message).as_deref() == Some("agent_not_found") =>
             {
-                // herdr tracks no agent in this pane (research P7): focus its
-                // tab instead, and say so when that is not the exact pane.
+                // herdr tracks no agent in this pane: focus its tab, and say so when that is not
+                // the exact pane.
                 let tab_id = pane.tab_id.as_deref().ok_or_else(|| {
                     MuxError::Failed(
                         "herdr tracks no agent in the matched pane and reports no tab for it"
@@ -285,9 +192,7 @@ impl MultiplexerBackend for HerdrBackend {
         }
     }
 
-    /// Open `argv` in a new herdr tab in `cwd`, through one socket request. The
-    /// socket path and workspace come from the snapshot (D-13), never from the
-    /// process environment.
+    /// The socket path and workspace come from the snapshot, never the process environment.
     #[cfg(unix)]
     fn open(&self, env: &EnvSnapshot, cwd: &Path, argv: &ExecArgv) -> Result<(), MuxError> {
         open_over_socket(env, cwd, argv)
@@ -323,15 +228,9 @@ fn open_over_socket(env: &EnvSnapshot, cwd: &Path, argv: &ExecArgv) -> Result<()
     parse_layout_apply_reply(&reply)
 }
 
-/// Longest wait for the connect, and for the reply to arrive after the request
-/// is sent. Sessions are opened in a background job, off the UI thread, but the
-/// end of the app waits for that job, so it needs these limits.
-///
-/// These are three separate bounds, not one: a launch can wait up to
-/// `CONNECT_TIMEOUT` to connect, `CONNECT_TIMEOUT` to write and `REPLY_TIMEOUT`
-/// for the reply, about 9 s in the worst case. Each herdr CLI call has a limit of
-/// its own, `CLI_LIMIT`. A connect that times out leaves its helper thread blocked
-/// in `connect(2)` until the kernel gives up.
+/// The app's end waits for launch jobs, so connect, write (`CONNECT_TIMEOUT` each) and reply
+/// (`REPLY_TIMEOUT`) are bounded, about 9 s at worst. A timed-out connect leaves its helper thread
+/// blocked.
 #[cfg(unix)]
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(unix)]
@@ -340,10 +239,8 @@ const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(unix)]
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 
-/// `connect(2)` bounded by `limit`. `UnixStream::connect` has no timeout and
-/// blocks for good when the listener's backlog is full, so the connect runs on
-/// a helper thread and the caller waits with `recv_timeout`; on a timeout the
-/// helper is abandoned.
+/// `UnixStream::connect` has no timeout and blocks on a full backlog, so it runs on a helper thread
+/// that is abandoned on timeout.
 #[cfg(unix)]
 fn connect_within(
     path: &Path,
@@ -427,29 +324,12 @@ fn exchange(socket: &Path, line: &[u8]) -> Result<Vec<u8>, MuxError> {
     Ok(buf)
 }
 
-// ---- focus: the herdr CLI edge and the pane join ----------------------------
-
-/// herdr's process name, for the server and for every client and CLI call.
+/// Shared by the server and every client and CLI call.
 const COMM: &str = "herdr";
 
-/// Is `entry` a herdr CLIENT: the long-lived process that displays a server in a
-/// terminal? **Pure** over the process facts.
-///
-/// herdr's client, its server and its short-lived CLI calls all have the comm
-/// `herdr`, so the argv and the stdin decide:
-///
-/// * stdin must be a terminal. The server (stdin `/dev/null`) and every
-///   `Command::output()` child (stdin null) are not on one.
-/// * The arguments after `argv[0]` must be exactly one of `herdr` (attach to the
-///   default session), `herdr session attach <name>` or `herdr --session <name>`.
-///   `herdr server`, `herdr pane list`, `herdr agent focus ...` (this TUI's own
-///   calls included) and `herdr api ...` are not clients.
-/// * `--remote` and `--machine` clients never count: they display a server on
-///   another machine, so nothing they show can be a pane focused here.
-///
-/// An argv shape this does not recognise is NOT a client. The cost of a miss is
-/// a note ("no herdr client is attached"); the cost of a false hit would be to
-/// select the wrong tmux pane, so the rule errs on the side of the note.
+/// A client has a terminal stdin and argv `herdr`, `herdr session attach <name>` or `herdr
+/// --session <name>`; `--remote` and `--machine` never count. Unknown shapes are not clients: a
+/// miss costs a note, a false hit selects the wrong tmux pane.
 pub(crate) fn is_client(entry: &ProcEntry) -> bool {
     if entry.comm != COMM || entry.tty.is_none() {
         return false;
@@ -464,9 +344,7 @@ pub(crate) fn is_client(entry: &ProcEntry) -> bool {
     }
 }
 
-/// The terminals of the clients among `procs`: sorted, without duplicates.
-/// Several clients are all returned (several people or several terminals can
-/// attach); the caller picks deterministically from them.
+/// Sorted, without duplicates; the caller picks.
 pub(crate) fn client_ttys_from(procs: &[ProcEntry]) -> Vec<String> {
     let mut ttys: Vec<String> = procs
         .iter()
@@ -478,11 +356,7 @@ pub(crate) fn client_ttys_from(procs: &[ProcEntry]) -> Vec<String> {
     ttys
 }
 
-/// The only `(group, verb)` pairs the CLI edge will run: two reads and two
-/// focuses. The verbs that type into a pane's shell (`pane run`,
-/// `pane send-text`, `pane send-keys`, `agent start`) are absent on purpose, so
-/// they are unreachable from this module whatever a caller passes (D-12, D-13,
-/// MUX-05, T-33-11).
+/// The verbs that type into a pane's shell are absent on purpose, so this module cannot reach them.
 const CLI_VERBS: [(&str, &str); 4] = [
     ("pane", "list"),
     ("pane", "process-info"),
@@ -491,22 +365,9 @@ const CLI_VERBS: [(&str, &str); 4] = [
 ];
 
 impl HerdrBackend {
-    /// Run one allowed herdr CLI verb and return its stdout. **Herdr-private**,
-    /// deliberately not a runner shared across backends (D-04).
-    ///
-    /// * A `(args[0], args[1])` pair outside [`CLI_VERBS`] is refused BEFORE any
-    ///   process is spawned.
-    /// * `HERDR_SOCKET_PATH` comes from the snapshot and is passed explicitly
-    ///   (D-13, research E7), so the call reaches the server the snapshot names
-    ///   (for focus, the SESSION's own server, see `plan_focus`), and the edge
-    ///   is testable without a live server.
-    /// * A spawn error is `Failed("herdr <group> <verb> failed: <e>")`. A
-    ///   non-zero exit is `Failed("herdr <group> <verb> exited <status>:
-    ///   <stderr>")`, which keeps herdr's JSON error reachable by
-    ///   [`error_code`].
-    ///
-    /// Blocking; each call measured under 10 ms (research E2). A wedged server
-    /// costs at most [`CLI_LIMIT`] (T-33-13).
+    /// A pair outside [`CLI_VERBS`] is refused before spawning. `HERDR_SOCKET_PATH` comes from the
+    /// snapshot. A non-zero exit keeps stderr for [`error_code`]; a wedged server costs at most
+    /// [`CLI_LIMIT`].
     fn herdr_cli(&self, env: &EnvSnapshot, args: &[&str]) -> Result<String, MuxError> {
         let (Some(group), Some(verb)) = (args.first(), args.get(1)) else {
             return Err(MuxError::RefusedForSafety(
@@ -550,8 +411,7 @@ impl HerdrBackend {
         memo.read(self.name(), socket, args, || self.herdr_cli(env, args))
     }
 
-    /// `herdr pane process-info --pane <id>`, parsed. `id` must already have
-    /// passed [`validate_id`].
+    /// `id` must already have passed [`validate_id`].
     fn process_info(
         &self,
         env: &EnvSnapshot,
@@ -562,13 +422,8 @@ impl HerdrBackend {
         parse_process_info(&out)
     }
 
-    /// Find the pane running `session`: list the panes, then join on session id,
-    /// then pid, then working directory. **Read-only** (`pane list` and
-    /// `pane process-info` only), and shared by `focus` and `locate_session`, so
-    /// the pane a location names is the pane focus would act on.
-    ///
-    /// Returns the whole listing (focus's tab fallback counts the panes of a tab)
-    /// and the index of the matched pane in it.
+    /// Read-only; shared by `focus` and `locate_session`, so a named location is the pane focus
+    /// acts on. Returns the listing and the matched index.
     fn join_session(
         &self,
         env: &EnvSnapshot,
@@ -637,9 +492,7 @@ impl HerdrBackend {
     }
 }
 
-/// One entry of `herdr pane list`. Every field is optional by construction and
-/// unknown keys are ignored, so a newer herdr adding fields cannot break the
-/// parse (research E2).
+/// Every field is optional and unknown keys are ignored, so a newer herdr cannot break the parse.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct HerdrPane {
     #[serde(default)]
@@ -667,8 +520,7 @@ struct AgentSession {
     value: String,
 }
 
-/// What `herdr pane process-info` says about a pane, reduced to the pids the
-/// join compares. Herdr reports no tty (research E2).
+/// Herdr reports no tty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ProcessInfo {
     foreground_pids: Vec<u32>,
@@ -713,8 +565,6 @@ struct RawForeground {
     pid: Option<u32>,
 }
 
-/// Parse `herdr pane list` stdout. Anything that is not the expected envelope
-/// is [`MuxError::Failed`].
 fn parse_pane_list(json: &str) -> Result<Vec<HerdrPane>, MuxError> {
     let envelope: PaneListEnvelope = serde_json::from_str(json)
         .map_err(|e| MuxError::Failed(format!("herdr pane list is not the expected JSON: {e}")))?;
@@ -724,7 +574,6 @@ fn parse_pane_list(json: &str) -> Result<Vec<HerdrPane>, MuxError> {
         .ok_or_else(|| MuxError::Failed("herdr pane list reply has no result".to_string()))
 }
 
-/// Parse `herdr pane process-info` stdout.
 fn parse_process_info(json: &str) -> Result<ProcessInfo, MuxError> {
     let envelope: ProcessInfoEnvelope = serde_json::from_str(json).map_err(|e| {
         MuxError::Failed(format!(
@@ -747,9 +596,7 @@ fn parse_process_info(json: &str) -> Result<ProcessInfo, MuxError> {
     })
 }
 
-/// The `error.code` of a herdr error reply, found anywhere in `text` (the CLI
-/// prints `{"error":{"code":...}}`, and [`HerdrBackend::herdr_cli`] prefixes
-/// the stderr with the verb and exit status).
+/// Found anywhere in `text`, since the CLI's JSON is prefixed with the verb and exit status.
 fn error_code(text: &str) -> Option<String> {
     text.match_indices('{').find_map(|(at, _)| {
         let value = serde_json::Deserializer::from_str(&text[at..])
@@ -764,9 +611,7 @@ fn error_code(text: &str) -> Option<String> {
     })
 }
 
-/// Refuse a pane or tab id that is empty or starts with `-`. The id comes from
-/// herdr's output and becomes an argv element of herdr's own option parser, so
-/// a leading `-` would be read as an option (CWE-88, T-33-10).
+/// The id comes from herdr's output into its option parser; a leading `-` would read as an option.
 fn validate_id(id: &str) -> Result<&str, MuxError> {
     if id.is_empty() || id.starts_with('-') {
         return Err(MuxError::RefusedForSafety(format!(
@@ -777,14 +622,12 @@ fn validate_id(id: &str) -> Result<&str, MuxError> {
     Ok(id)
 }
 
-/// The result of one join tier.
 #[derive(Debug)]
 enum Tier<'a> {
-    /// Exactly one pane matched.
     One(&'a HerdrPane),
     /// Nothing matched; try the next tier.
     None,
-    /// This many panes (two or more) matched. Never resolved by guessing.
+    /// Never resolved by guessing.
     Ambiguous(usize),
 }
 
@@ -798,7 +641,6 @@ impl<'a> Tier<'a> {
     }
 }
 
-/// The refusal for a tier with two or more matches (T-33-09).
 fn ambiguous(count: usize, tier: &str) -> MuxError {
     MuxError::RefusedForSafety(format!(
         "refusing to guess: {count} herdr panes match this session by {tier}; focusing the \
@@ -806,10 +648,8 @@ fn ambiguous(count: usize, tier: &str) -> MuxError {
     ))
 }
 
-/// Tier 1: panes whose `agent_session` is of kind `"id"` and whose value EQUALS
-/// the session id, as raw strings. `None` or an empty id skips the tier. A
-/// prefix or substring never matches, for the exact-match reason in the module
-/// docs. The order of `panes` cannot change the outcome.
+/// Exact string equality on an `agent_session` of kind `"id"`; a missing or empty id skips the
+/// tier.
 fn join_by_session_id<'a>(panes: &'a [HerdrPane], session_id: Option<&str>) -> Tier<'a> {
     let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
         return Tier::None;
@@ -826,14 +666,8 @@ fn join_by_session_id<'a>(panes: &'a [HerdrPane], session_id: Option<&str>) -> T
     )
 }
 
-/// The panes whose `cwd` or `foreground_cwd` is `working_dir`. Not restricted by
-/// agent kind, so a Codex session is focusable too [inferred]; the narrowing to
-/// an agent happens only in the last-resort tier ([`cwd_fallback`]).
-///
-/// The session's `working_dir` is the resolved `/proc/<pid>/cwd`, while herdr
-/// may report the path as it was entered (through a symlink), so two paths are
-/// the same directory when they are equal as written or resolve to the same
-/// place ([`same_dir`], review WR-02).
+/// Not restricted by agent kind (only [`cwd_fallback`] is). `working_dir` is resolved, herdr's path
+/// may go through a symlink ([`same_dir`]).
 fn cwd_candidates<'a>(panes: &'a [HerdrPane], working_dir: &Path) -> Vec<&'a HerdrPane> {
     panes
         .iter()
@@ -846,9 +680,7 @@ fn cwd_candidates<'a>(panes: &'a [HerdrPane], working_dir: &Path) -> Vec<&'a Her
         .collect()
 }
 
-/// Equal as written, or both resolvable and resolving to the same path. A path
-/// that cannot be resolved (it no longer exists, or lives on another machine's
-/// view of the filesystem) only ever matches by exact equality.
+/// An unresolvable path matches only by exact equality.
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
@@ -857,9 +689,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// Tier 2: a candidate whose foreground processes include `session_pid`, or
-/// whose shell pid is one of `chain_pids` (the session pid and its `/proc`
-/// ancestors). Integer equality only: pid 12 never matches 123.
+/// Tier 2: foreground processes include `session_pid`, or the shell pid is in `chain_pids` (session
+/// and ancestors).
 fn join_by_pid<'a>(
     candidates: &[(&'a HerdrPane, ProcessInfo)],
     session_pid: u32,
@@ -879,13 +710,10 @@ fn join_by_pid<'a>(
     )
 }
 
-/// The note on a focus that was matched by directory alone.
 const CWD_ONLY_NOTE: &str = "matched by working directory only";
 
-/// The name herdr gives the agent of a `kind` session in `pane list`'s `agent`
-/// field. `"claude"` is measured (research E2); `"codex"` is [inferred] and
-/// only ever narrows the last-resort tier, so a wrong name costs a missed
-/// directory match, never a wrong focus.
+/// `"codex"` is unmeasured; it only narrows the last-resort tier, so a wrong name costs a missed
+/// match, never a wrong focus.
 fn agent_name(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::Claude => "claude",
@@ -893,12 +721,8 @@ fn agent_name(kind: SessionKind) -> &'static str {
     }
 }
 
-/// The panes the last-resort directory tier may choose among: `unverified`
-/// (candidates whose process-info could not be read, so nothing contradicts
-/// them) that herdr reports as running this session's kind of agent. A plain
-/// shell pane in the same directory is never one of them (WR-01), and neither
-/// is a pane whose process-info was read and named other processes: that pane
-/// is positively not running this session.
+/// Unverified panes (process-info unreadable) running this kind of agent: never a plain shell, nor
+/// a pane whose processes were read and are others.
 fn cwd_fallback<'a>(unverified: &[&'a HerdrPane], kind: SessionKind) -> Vec<&'a HerdrPane> {
     unverified
         .iter()
@@ -990,8 +814,6 @@ mod tests {
         }
     }
 
-    // ---- which processes are herdr CLIENTS (the reveal step) ---------------
-
     fn proc_entry(pid: u32, comm: &str, argv: &[&str], tty: Option<&str>) -> ProcEntry {
         ProcEntry {
             pid,
@@ -1001,9 +823,8 @@ mod tests {
         }
     }
 
-    /// Every process of the live machine's shape, and the near misses a looser
-    /// rule would count. A false hit selects the wrong tmux pane; a miss only
-    /// costs a note, so unknown shapes are NOT clients.
+    /// A false hit selects the wrong tmux pane; a miss only costs a note, so unknown shapes are NOT
+    /// clients.
     #[test]
     fn only_a_long_lived_local_client_on_a_terminal_is_a_herdr_client() {
         let rows: Vec<(&str, ProcEntry, bool)> = vec![
@@ -1176,8 +997,7 @@ mod tests {
         );
     }
 
-    /// A listener that reads the request and closes without replying gives a
-    /// failure that says no reply arrived (T-33-05).
+    /// A listener that closes without replying gives a failure saying no reply arrived.
     #[cfg(unix)]
     #[test]
     fn a_listener_that_closes_without_a_reply_is_a_failure() {
@@ -1221,8 +1041,6 @@ mod tests {
         assert!(matches!(err, MuxError::Failed(_)), "{err:?}");
     }
 
-    // ---- live herdr (ignored): pins the measurements as re-runnable facts ---
-
     /// The live environment, or `None` (with a printed skip message) when this
     /// test is not running inside a herdr pane with a reachable socket.
     fn live_env() -> Option<EnvSnapshot> {
@@ -1235,14 +1053,8 @@ mod tests {
         Some(env)
     }
 
-    /// **The EXEC-DIRECT measurement of RESEARCH E3 Probe B, re-runnable.**
-    ///
-    /// Sends one real `layout.apply` whose command is
-    /// `env touch -- <dir>/<payload>`, where the payload is a hostile string
-    /// with spaces, `;`, `$HOME` and `*`. Exec-direct means a file with exactly
-    /// that name appears and no file named `INJECTED` does. The pane closes when
-    /// `touch` exits, so no tab is left behind, and `focus: false` leaves the
-    /// user's focused tab alone.
+    /// Exec-direct proof against a live herdr: a hostile payload must become a file of exactly that
+    /// name, and no `INJECTED`. The pane closes itself; `focus: false` keeps the user's tab.
     #[cfg(unix)]
     #[test]
     #[ignore = "requires a live herdr server; run inside herdr"]
@@ -1281,9 +1093,7 @@ mod tests {
         );
     }
 
-    /// Read-only: the JSON field names the focus join depends on, against the
-    /// real server. The pane list must contain this very pane, and its
-    /// process-info must carry a foreground pid and a shell pid.
+    /// Read-only: the JSON field names the focus join depends on, against the real server.
     #[test]
     #[ignore = "requires a live herdr server; run inside herdr"]
     fn the_live_herdr_pane_list_and_process_info_parse() {
@@ -1314,11 +1124,8 @@ mod tests {
         assert!(info.shell_pid.is_some(), "a shell pid: {info:?}");
     }
 
-    // ---- focus: parsing ----------------------------------------------------
-
-    /// `herdr pane list`, abridged from RESEARCH E2: a Claude pane with
-    /// `agent_session`, and a shell pane with neither `agent` nor
-    /// `agent_session`. Unknown keys (`scroll`, `revision`) must be ignored.
+    /// A Claude pane with `agent_session` and a shell pane with neither; unknown keys (`scroll`,
+    /// `revision`) must be ignored.
     const PANE_LIST: &str = r#"{"id":"cli:pane:list","result":{"panes":[
         {"agent":"claude",
          "agent_session":{"agent":"claude","kind":"id","source":"herdr:claude",
@@ -1332,7 +1139,7 @@ mod tests {
         {"cwd":"/tmp","pane_id":"w1:p2","tab_id":"w1:t1","workspace_id":"w1"}
     ]}}"#;
 
-    /// `herdr pane process-info --current`, verbatim from RESEARCH E2.
+    /// `herdr pane process-info --current`, verbatim.
     const PROCESS_INFO: &str = r#"{"id":"cli:pane:process_info","result":{"process_info":{"foreground_process_group_id":3620262,"foreground_processes":[{"argv":["claude"],"cmdline":"claude","cwd":"/home/blk/projects/rust/gsd-meta-manager","name":"claude","pid":3620262}],"pane_id":"wA:p1","shell_pid":3620011},"type":"pane_process_info"}}"#;
 
     #[test]
@@ -1395,8 +1202,6 @@ mod tests {
         ));
         assert_eq!(validate_id("w1:p1").unwrap(), "w1:p1");
     }
-
-    // ---- focus: the join tiers (pure) -------------------------------------
 
     fn pane(id: &str, tab: &str, cwd: &str, session: Option<(&str, &str)>) -> HerdrPane {
         HerdrPane {
@@ -1603,18 +1408,14 @@ mod tests {
         assert_eq!(describe(&join_by_pid(&other_way, 5, &[5])), "a");
     }
 
-    // ---- focus: the CLI edge against a fixture program --------------------
-
     #[cfg(unix)]
     mod cli {
         use super::*;
         use crate::session_detector::SessionKind;
         use crate::text::Untrusted;
 
-        // The one lock every fixture-script test in this crate takes (see
-        // `fixtures::EXEC_LOCK`): ETXTBSY comes from a fork on ANY other test
-        // thread, so a lock of its own would not cover the tests of the other
-        // modules.
+        // ETXTBSY comes from a fork on any test thread, so every fixture-script test takes the same
+        // lock.
         use crate::multiplexer::fixtures::EXEC_LOCK;
 
         const SOCKET: &str = "/run/fake/herdr.sock";
@@ -1906,9 +1707,8 @@ mod tests {
 
         #[test]
         fn a_claude_pane_in_the_same_directory_is_focused_when_process_info_is_unreadable() {
-            // `process_info.json` is not JSON, so the pid tier sees no
-            // candidate, and the one Claude pane in the directory is focused,
-            // with a note that the match was by directory.
+            // `process_info.json` is not JSON, so the one Claude pane in the directory is focused,
+            // with a note.
             let panes = claude_pane_list_json(&[("w1:p2", "w1:t2", "/work/proj")]);
             let (result, log) = focus_with_fixture(
                 &panes,
@@ -1927,7 +1727,7 @@ mod tests {
 
         #[test]
         fn a_plain_shell_pane_in_the_same_directory_is_never_focused() {
-            // WR-01: no agent in the pane, process-info unreadable.
+            // No agent in the pane, process-info unreadable.
             let panes = pane_list_json(&[("w1:p2", "w1:t2", "/work/proj", None)]);
             let (result, log) = focus_with_fixture(
                 &panes,
@@ -1942,9 +1742,8 @@ mod tests {
 
         #[test]
         fn a_pane_whose_process_info_names_other_processes_is_not_the_session() {
-            // WR-01: another Claude runs in this directory (herdr reports
-            // foreground pid 777, not the session's 4242). It must not be
-            // focused on the strength of the directory alone.
+            // Another Claude runs in this directory (pid 777, not 4242): the directory alone must
+            // not focus it.
             let panes = claude_pane_list_json(&[("w1:p2", "w1:t2", "/work/proj")]);
             let (result, log) = focus_with_fixture(
                 &panes,

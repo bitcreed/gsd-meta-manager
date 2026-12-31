@@ -1,15 +1,6 @@
-//! The inference upstream and its test seam (28.1-01, RESEARCH Pattern 2).
-//!
-//! Production dials `api.anthropic.com:443` and speaks TLS (rustls with the aws-lc-rs
-//! provider and the compiled-in Mozilla roots). A test hands the server
-//! [`Upstream::Plain`], a loopback `SocketAddr` of an in-process stub, so the whole
-//! request path runs in CI with no network. The seam is a Rust value: it is never
-//! read from the environment, so nothing the driver can set re-routes the token.
-//!
-//! The TLS upstream exists only in the Linux build: the rustls crates are a
-//! Linux-only dependency, because only the Linux bwrap posture starts the egress
-//! server. Off Linux, [`Connector::new`] refuses [`Upstream::Tls`] with
-//! `io::ErrorKind::Unsupported`; a plain upstream still works.
+//! The inference upstream and its test seam. The seam is a Rust value, never read from the
+//! environment, so the driver cannot re-route the token. TLS is Linux-only, like the server's
+//! sandbox.
 
 use std::io;
 use std::net::SocketAddr;
@@ -22,20 +13,15 @@ use tokio::net::TcpStream;
 #[cfg(target_os = "linux")]
 use tokio_rustls::TlsConnector;
 
-/// How long dialling the upstream (the name lookup, TCP, and TLS on top of it) may take
-/// in total.
+/// Covers name lookup, TCP and TLS together.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long dialling one address may take. Long enough for the first packet and two
-/// retries of it, and short enough that three dead addresses leave half of
-/// [`CONNECT_TIMEOUT`] for a fourth one and TLS.
+/// Room for the first packet and two retries; three dead addresses leave half of
+/// [`CONNECT_TIMEOUT`].
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Connect to the first of `addrs` that accepts, in order, giving each at most `limit`.
-/// Returns the last error when none does, `NotFound` when there is none.
-///
-/// Takes addresses only and never resolves a name, so a caller that vetted them knows
-/// where the connection goes.
+/// Never resolves a name, so a caller that vetted the addresses knows where it connects. `NotFound`
+/// when there is none.
 pub(crate) async fn dial_first(
     addrs: impl IntoIterator<Item = SocketAddr>,
     limit: Duration,
@@ -53,18 +39,15 @@ pub(crate) async fn dial_first(
     Err(last)
 }
 
-/// Where inference requests go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstream {
-    /// TLS to `host:port`; `host` is also the SNI name and the name the
-    /// certificate must match.
+    /// `host` is also the SNI name and the certificate name.
     Tls { host: String, port: u16 },
-    /// Plain TCP to `addr`. The test seam; never built from the environment.
+    /// The test seam; never built from the environment.
     Plain(SocketAddr),
 }
 
 impl Upstream {
-    /// The production upstream: `api.anthropic.com:443`.
     pub fn anthropic() -> Self {
         Upstream::Tls {
             host: super::INFERENCE_HOST.to_owned(),
@@ -73,15 +56,12 @@ impl Upstream {
     }
 }
 
-/// A connected upstream byte stream, TLS or plain.
 pub trait UpstreamIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> UpstreamIo for T {}
 
-/// A boxed [`UpstreamIo`].
 pub type UpstreamStream = Box<dyn UpstreamIo>;
 
-/// An [`Upstream`] with its TLS client configuration built once, so each request
-/// only pays for the handshake.
+/// TLS configuration built once, so each request only pays the handshake.
 pub struct Connector {
     upstream: Upstream,
     #[cfg(target_os = "linux")]
@@ -89,11 +69,7 @@ pub struct Connector {
 }
 
 impl Connector {
-    /// Prepare to dial `upstream`. Builds the rustls configuration for a TLS
-    /// upstream: the aws-lc-rs provider (post-quantum X25519MLKEM768 offered
-    /// first), the webpki root set, and ALPN pinned to `http/1.1` (RESEARCH
-    /// Pitfall 5: the proxy writes HTTP/1.1, so an `h2` negotiation would be a
-    /// protocol error).
+    /// ALPN is pinned to `http/1.1`: the proxy writes HTTP/1.1, so `h2` would be a protocol error.
     #[cfg(target_os = "linux")]
     pub fn new(upstream: Upstream) -> io::Result<Self> {
         let tls = match &upstream {
@@ -103,10 +79,7 @@ impl Connector {
         Ok(Connector { upstream, tls })
     }
 
-    /// Prepare to dial `upstream`. Off Linux there is no TLS stack, so a
-    /// [`Upstream::Tls`] is refused outright (never downgraded or left
-    /// unverified). Unreachable at runtime: `decide` never yields
-    /// `Posture::BwrapScope` off Linux.
+    /// No TLS stack off Linux: refused outright, never downgraded or unverified.
     #[cfg(not(target_os = "linux"))]
     pub fn new(upstream: Upstream) -> io::Result<Self> {
         match upstream {
@@ -115,7 +88,6 @@ impl Connector {
         }
     }
 
-    /// Dial the upstream within [`CONNECT_TIMEOUT`].
     pub async fn connect(&self) -> io::Result<UpstreamStream> {
         match tokio::time::timeout(CONNECT_TIMEOUT, self.dial()).await {
             Ok(result) => result,
@@ -150,10 +122,7 @@ impl Connector {
     }
 }
 
-/// The egress TLS client configuration, built once per [`Connector`].
-///
-/// The provider is passed explicitly through `builder_with_provider`; no
-/// process-global default provider is installed or relied on.
+/// The provider is passed explicitly; no process-global default is relied on.
 #[cfg(target_os = "linux")]
 fn tls_client_config() -> io::Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();

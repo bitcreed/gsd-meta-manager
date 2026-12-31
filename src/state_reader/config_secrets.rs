@@ -1,34 +1,13 @@
-//! Which gsd-core config keys hold SECRETS, and the masking every Config-tab
-//! surface applies to them.
-//!
-//! **Pure functions only.** Nothing here reads a file or draws a cell; the
-//! Config tab builds every `ConfigEntry.value` for a secret-classified path
-//! from these helpers, so no render, prefill or status path can reach the raw
-//! value by construction (T-jnf-01).
-//!
-//! **The explicit list** is gsd-core's own: `SECRET_CONFIG_KEYS` in its
-//! `src/secrets.cts` and the "Search API keys" table of its
-//! `docs/CONFIGURATION.md` name the same nine provider slots. A key field is
-//! top-level only, and everything stored inside one is the key too, so a path is
-//! secret by its first segment: `jina.0` is, `agent_skills.jina` is not.
-//!
-//! **The name heuristic (INFERRED I-4)** covers keys this build does not model
-//! — pass-through rows and members inside read-only JSON values — by a
-//! case-insensitive substring match of [`SECRET_NAME_MARKERS`] against the FULL
-//! dotted path. Its measured false positives in upstream's key table are the
-//! measured exemptions in [`NON_SECRET_CONFIG_KEYS`].
-//!
-//! **The mask diverges from upstream on purpose (INFERRED I-1).** gsd-core's
-//! `maskSecret` renders `****<last-4>`; this build renders a fixed
-//! [`MASKED_SECRET`] with no suffix and no length, because the README ships
-//! screenshots of this TUI: the last four characters leak 16-24 bits of key
-//! entropy, and the length leaks the provider's key format. Nothing in this TUI
-//! needs to tell two keys apart — replacing a key means typing the new one.
+//! Which gsd-core config keys hold secrets, and their masking. Pure: every Config-tab value for a
+//! secret path is built here, so no render, prefill or status path sees the raw one.
+//! Secret: gsd-core's `SECRET_CONFIG_KEYS` by first path segment (`jina.0`, not
+//! `agent_skills.jina`), plus a name heuristic for unmodelled keys.
+//! The mask deliberately differs from upstream's `****<last-4>`: the README ships screenshots, and
+//! a suffix or length would leak key entropy and format.
 
 use serde_json::Value;
 
-/// The top-level config keys whose value IS an API key (or a `true`/`false`
-/// override of the provider's auto-detection): gsd-core's `SECRET_CONFIG_KEYS`.
+/// gsd-core's `SECRET_CONFIG_KEYS`: an API key, or a boolean override of auto-detection.
 pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "brave_search",
     "firecrawl",
@@ -41,20 +20,8 @@ pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "keenable_search",
 ];
 
-/// Keys whose names trip [`SECRET_NAME_MARKERS`] but which hold budgets or
-/// repo-relative file paths, not secrets — MEASURED as every key cell of
-/// upstream `docs/CONFIGURATION.md` matching the markers, re-measured at
-/// v1.21.0. The values are numbers, booleans or (`hooks.secret_read_exempt`)
-/// repo-relative paths of committed files:
-///
-/// ```text
-/// git -C "$CORE" show v1.21.0:docs/CONFIGURATION.md \
-///   | grep -oP '^\| `\K[a-z0-9_.<>-]+(?=`)' | sort -u \
-///   | grep -iE 'api_key|apikey|api-key|token|secret|password|passwd'
-/// ```
-///
-/// Matched as the exact path or as a `<key>.` prefix, so the templated
-/// `review.max_prompt_tokens_per_reviewer.<slug>` family is exempt too.
+/// Keys that trip [`SECRET_NAME_MARKERS`] but hold budgets or repo-relative paths (checked against
+/// upstream `docs/CONFIGURATION.md` at v1.21.0). Matched exactly or as a `<key>.` prefix.
 pub const NON_SECRET_CONFIG_KEYS: &[&str] = &[
     "review.max_prompt_tokens",
     "review.max_prompt_tokens_per_reviewer",
@@ -69,17 +36,13 @@ pub const SECRET_NAME_MARKERS: &[&str] = &[
     "api_key", "apikey", "api-key", "token", "secret", "password", "passwd",
 ];
 
-/// What a SET secret renders as: exactly eight bullets, no suffix, no length. The
-/// bullet is U+2219, `glyphs::BULLET_OPERATOR`: one cell wide in every terminal.
+/// No suffix, no length. U+2219 (`glyphs::BULLET_OPERATOR`) is one cell wide in every terminal.
 pub const MASKED_SECRET: &str = "∙∙∙∙∙∙∙∙ (set)";
 
-/// What a null, missing or empty-string value renders as.
 pub const UNSET_LABEL: &str = "(unset)";
 
-/// Is `path` (a full dotted config path) a secret-bearing key?
-///
-/// The explicit list first, by the path's first segment as gsd-core does, then
-/// the measured exemptions, then the name heuristic.
+/// The explicit list (by first segment, as gsd-core does), then the exemptions, then the name
+/// heuristic.
 pub fn is_secret_key(path: &str) -> bool {
     let first = path.split('.').next().unwrap_or(path);
     if SECRET_CONFIG_KEYS.contains(&first) {
@@ -100,12 +63,7 @@ pub fn is_secret_key(path: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// The display text for a value stored under a SECRET key (INFERRED I-1).
-///
-/// - null or `""` -> [`UNSET_LABEL`];
-/// - a boolean -> `true`/`false` verbatim: it is the documented auto-detection
-///   override and carries no secret;
-/// - anything else (string, number, array, object) -> [`MASKED_SECRET`].
+/// A boolean is the auto-detection override, not a secret, and shows verbatim.
 pub fn mask_json_value(value: &Value) -> String {
     match value {
         Value::Null => UNSET_LABEL.to_string(),
@@ -115,12 +73,8 @@ pub fn mask_json_value(value: &Value) -> String {
     }
 }
 
-/// A copy of `value` in which every object member whose path
-/// [`is_secret_key`] is replaced by its [`mask_json_value`] text.
-///
-/// Member paths are `path.member` (`member` when `path` is empty); array
-/// elements keep their parent's path. `path` itself is NOT tested — that is
-/// [`display_config_value`]'s job.
+/// `path` itself is NOT tested: that is [`display_config_value`]'s job. Array elements keep their
+/// parent's path.
 pub fn redact_json_for_display(path: &str, value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -150,12 +104,7 @@ pub fn redact_json_for_display(path: &str, value: &Value) -> Value {
     }
 }
 
-/// The one display route for a config value at `path` that this build shows
-/// as JSON (pass-through rows and read-only JSON rows).
-///
-/// A secret path renders through [`mask_json_value`]; any other path renders
-/// its [`redact_json_for_display`] copy — a bare string without quotes, any
-/// other shape as compact JSON.
+/// The one display route for values shown as JSON: secrets are masked, nested ones too.
 pub fn display_config_value(path: &str, value: &Value) -> String {
     if is_secret_key(path) {
         return mask_json_value(value);

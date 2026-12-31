@@ -1,21 +1,7 @@
-//! The confirm popup in front of `A` (37 D-16): it shows the owner exactly what
-//! gsd-core is about to write, and only Yes runs anything.
-//!
-//! **Default No, Yellow accent.** The write is one frontmatter key that
-//! `git checkout` undoes, so nothing here is drawn Red. The popup names the
-//! project, the file, the category and the milestone, says that the marker is
-//! file-level (it hides every item of the file in every lane, blocked rows
-//! included) and lapses when the file changes, that hiding resolves nothing (no
-//! result is recorded and the phase stays open), that gsd-core edits the
-//! frontmatter and commits nothing, and shows the exact argv that Yes runs.
-//!
-//! **A cut-off popup cannot be confirmed** (the existing `confirm_popup`
-//! guarantee): at a size where the body does not fit, `y` and Enter-on-Yes do
-//! nothing and `n` / `Esc` still cancel.
-//!
-//! **Yes re-checks before it runs** (T-37-20): the group is looked up again by its
-//! identity, and the target it resolves to now must equal the one that was shown.
-//! Anything else says why and starts nothing.
+//! The confirm popup in front of `A`: shows exactly what gsd-core will write; only Yes runs it.
+//! Default No, Yellow not Red: `git checkout` undoes the one frontmatter key. A cut-off popup
+//! cannot be confirmed, and Yes re-resolves the target and starts nothing if it differs from the
+//! one shown.
 
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
 use super::detail::shown;
@@ -64,7 +50,6 @@ impl AckConfirmScreen {
         self
     }
 
-    /// Yes: the status line says why nothing started, or the child starts.
     fn confirm(&self, ctx: &mut AppContext) {
         let request = &self.request;
         let say = |ctx: &mut AppContext, message: String| {
@@ -92,7 +77,6 @@ impl AckConfirmScreen {
     }
 }
 
-/// `{N} item(s)` in the popup's own wording.
 fn items_phrase(count: usize) -> String {
     if count == 1 {
         "1 item".to_owned()
@@ -101,10 +85,7 @@ fn items_phrase(count: usize) -> String {
     }
 }
 
-/// `text` cut into rows of at most `width` cells at `/` and spaces, so a path or a
-/// command never breaks inside a name. A piece longer than a whole row (no `/` or
-/// space to break at) is cut at the cell boundary as the last resort. A break at a
-/// space drops that space; a break at `/` keeps it on the row it ends.
+/// Breaks at `/` and spaces so no name is split; a longer piece is cut at the cell boundary.
 pub(crate) fn wrap_at_separators(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows: Vec<String> = Vec::new();
@@ -112,11 +93,9 @@ pub(crate) fn wrap_at_separators(text: &str, width: usize) -> Vec<String> {
     for piece in text.split_inclusive(['/', ' ']) {
         let trimmed = piece.trim_end_matches(' ');
         let mut rest = piece;
-        // A row that cannot hold the whole piece starts a new one first.
         if !row.is_empty() && owner_block::cells(&row) + owner_block::cells(trimmed) > width {
             rows.push(std::mem::take(&mut row).trim_end().to_owned());
         }
-        // A piece wider than a row is cut at the cell boundary.
         while owner_block::cells(rest.trim_end_matches(' ')) > width {
             let mut cut = String::new();
             let mut used = 0;
@@ -145,12 +124,8 @@ pub(crate) fn wrap_at_separators(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The popup body (UI-SPEC "A confirm popup"): BOLD labels, every dynamic value
-/// through `shown`. The argv is the program and every element of the request,
-/// space-joined, each element escaped on its own, in normal weight because it is
-/// what the owner consents to. `inner_w` is the popup's inner width: the label
-/// and value share a row when they fit, a longer value wraps at `/` and spaces
-/// under a hanging indent, and the argv continues two cells in.
+/// The argv is what the owner consents to: program and each element escaped on its own, normal
+/// weight. `inner_w` is the popup's inner width.
 pub(crate) fn ack_body(req: &AckRequest, inner_w: u16) -> Vec<Line<'static>> {
     const LABEL_W: usize = 11;
     let inner_w = usize::from(inner_w);
@@ -292,8 +267,7 @@ mod tests {
         g
     }
 
-    /// A context holding one project with one acknowledgeable group, and the
-    /// request `A` would build for it. No test depends on this machine's install.
+    /// No test depends on this machine's install.
     fn setup() -> (AppContext, AckRequest) {
         let mut ctx = ctx_with_aliases(&[ALIAS]);
         ctx.project_states.get_mut(ALIAS).unwrap().milestone = "v2.0".to_owned();
@@ -440,8 +414,7 @@ mod tests {
         assert_eq!(GONE_RUNS.load(Ordering::SeqCst), 0);
     }
 
-    /// IN-01: busy is per file path, not per basename, so the same-named file of
-    /// another workstream or milestone is not blocked.
+    /// Busy is per file path, so a same-named file elsewhere is not blocked.
     #[tokio::test]
     async fn a_same_named_file_elsewhere_is_not_busy() {
         let (mut ctx, _request) = setup();
@@ -463,7 +436,6 @@ mod tests {
         let (mut ctx, request) = setup();
         ctx.owner_ack_busy
             .insert((ALIAS.to_owned(), FILE.to_owned()));
-        // `A` on a busy file never opens the popup.
         let g = group();
         assert_eq!(
             owner_actions::opened(&mut ctx, |ctx| {
@@ -475,7 +447,6 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         ctx.event_tx = Some(tx);
-        // And a popup that was open already refuses at Yes.
         let mut screen = AckConfirmScreen::new(AckHost::Inbox, request).with_runner(busy_runner);
         let action = press(&mut screen, &mut ctx, KeyCode::Char('y'));
         assert!(matches!(action, ScreenAction::Pop));
@@ -514,7 +485,6 @@ mod tests {
             assert!(text.contains(want), "{want:?} missing from\n{text}");
         }
         assert_eq!(screen.popup.focus, confirm_popup::ConfirmFocus::No);
-        // The exact argv: every element is on screen, in order.
         let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut from = flat.find("node").expect("the program is drawn");
         for element in &command_line {
@@ -529,8 +499,6 @@ mod tests {
         );
     }
 
-    /// Hiding is not resolving: the popup says so, and a debug session (no phase)
-    /// says the investigation, not the phase, stays open.
     #[test]
     fn the_body_says_hiding_resolves_nothing() {
         let (_ctx, mut request) = setup();
@@ -561,8 +529,7 @@ mod tests {
         assert!(!debug.contains("the phase stays open"), "{debug}");
     }
 
-    /// UI review 37 #3: a long file path and launcher path wrap at `/` and
-    /// spaces under a hanging indent, never inside a name, at 100 columns.
+    /// At 100 columns long paths wrap at `/` and spaces, never inside a name.
     #[test]
     fn long_paths_wrap_at_separators_with_a_hanging_indent_at_100x30() {
         let (ctx, mut request) = setup();
@@ -587,12 +554,10 @@ mod tests {
                 (to > from).then(|| c[from + 1..to].iter().collect::<String>())
             })
             .collect();
-        // The label and the first segment share a row.
         let file_at = inner
             .iter()
             .position(|l| l.starts_with("File       .planning/"))
             .unwrap_or_else(|| panic!("File label alone or missing:\n{text}"));
-        // Continuations hang under the value column and start at a name.
         let next = &inner[file_at + 1];
         assert!(next.starts_with(&format!("{:<11}", "")), "{next:?}");
         assert!(
@@ -633,7 +598,6 @@ mod tests {
             text.contains(confirm_popup::CLIPPED_HINT.trim_end()),
             "{text}"
         );
-        // `y` and Enter-on-Yes do nothing while the body is cut off.
         assert!(matches!(
             press(&mut screen, &mut ctx, KeyCode::Char('y')),
             ScreenAction::None
@@ -645,7 +609,6 @@ mod tests {
         ));
         assert!(ctx.owner_ack_busy.is_empty());
         assert_eq!(CLIP_RUNS.load(Ordering::SeqCst), 0);
-        // `n` and Esc still cancel.
         assert!(matches!(
             press(&mut screen, &mut ctx, KeyCode::Char('n')),
             ScreenAction::Pop
@@ -655,9 +618,8 @@ mod tests {
             ScreenAction::Pop
         ));
     }
-    /// OWN-11 backstop: a hostile alias, file, label and launcher path (ESC, C0,
-    /// bidi, zero-width) leave no raw control cell, at the sizes the popup is
-    /// specified for.
+    /// Hostile alias, file, label and path (ESC, C0, bidi, zero-width) leave no raw control cell at
+    /// the specified sizes.
     #[test]
     fn a_hostile_popup_draws_no_raw_control_cell() {
         let hostile = "x\u{1b}[2J\u{7}\u{202e}y\u{200b}z\u{85}";

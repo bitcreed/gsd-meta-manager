@@ -1,30 +1,6 @@
-//! git in a clone that a sandboxed agent wrote.
-//!
-//! [`git_in_clone`] is the one way the program runs git there. A command it runs takes its
-//! settings from a folder this program makes ([`HostGitDir`]): it does not read the clone's
-//! `config`, `config.worktree` and `hooks/`. HEAD, the index, the refs, the reflogs and the
-//! objects are the clone's, and so is everything the command changes.
-//!
-//! Nor does it start a git inside a submodule or a nested repository, which would use the
-//! configuration there ([`CloneCall::pass_over_submodules`]).
-//!
-//! What an agent put into the clone does not fail a call, with three exceptions:
-//!
-//! * git data that is not the clone's own ([`own_clone_data`]): a command would read or write
-//!   files in another place;
-//! * a list of submodules that cannot be read: git itself does not work with it either;
-//! * for `merge` alone, changed files together with a repository at the place of a recorded
-//!   submodule commit ([`CloneCall::refuse_a_merge_that_looks_into_repositories`]).
-//!
-//! [`clone_project`] and [`clone_project_without_files`] make these clones and record what may lead out of their git data.
-//!
-//! It records as well where the history of the clone is cut ([`SHALLOW_RECORD_FILE`]). The
-//! clone's own `shallow` file does not count: a line in it can hide commits.
-//!
-//! A lookup or a fetch from such a clone passes the option of [`upload_pack_of_clone`].
-//!
-//! The proof that a clone may be deleted has a call of its own
-//! ([`git_for_the_removal_proof`]).
+//! Runs git in a clone a sandboxed agent wrote, only through [`git_in_clone`]: the clone's `config`
+//! and `hooks/` are not read, and no git starts in a submodule or nested repository. HEAD, index,
+//! refs, reflogs and objects are the clone's.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -45,10 +21,8 @@ use super::{
 use crate::launcher::config_dir::shell_quote;
 use crate::state_reader::git_host_dir::HostGitDir;
 
-/// The environment of git in a clone an agent wrote: that of a mirror-only call
-/// ([`super::MIRROR_ONLY_ENV`]), and no object is fetched on demand. git older than 2.45
-/// does not know `GIT_NO_LAZY_FETCH`; without a protocol it may use, it reaches no other
-/// repository either.
+/// As [`super::MIRROR_ONLY_ENV`], and no object is fetched on demand. git before 2.45 ignores
+/// `GIT_NO_LAZY_FETCH`, but without a protocol it reaches no other repository.
 pub(super) const AGENT_CLONE_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_CONFIG_SYSTEM", "/dev/null"),
@@ -57,16 +31,14 @@ pub(super) const AGENT_CLONE_ENV: &[(&str, &str)] = &[
     ("GIT_ALLOW_PROTOCOL", ""),
 ];
 
-/// The settings of every command in a clone, before its own arguments. With
-/// [`NO_MAINTENANCE`]: that would run on after the command, when the folder with its settings
-/// is gone.
+/// Come before the command's own arguments. [`NO_MAINTENANCE`] because it would run on after the
+/// settings folder is gone.
 const CLONE_SETTINGS: &[&str] = &[
     // No command goes on into a submodule.
     "-c",
     "submodule.recurse=false",
-    // git starts another git in a submodule to look for changed files. With `dirty` it
-    // compares only the recorded commit, which `all` would leave out of a diff as well. The
-    // `ignore` of a `.gitmodules` counts more; see `CloneCall::pass_over_submodules`.
+    // git runs another git in a submodule to find changes; `dirty` still shows a changed recorded
+    // commit, `all` would not. `.gitmodules` overrides it, see `CloneCall::pass_over_submodules`.
     "-c",
     "diff.ignoreSubmodules=dirty",
     // It may name a pack by a path.
@@ -74,32 +46,23 @@ const CLONE_SETTINGS: &[&str] = &[
     "core.multiPackIndex=false",
 ];
 
-/// The option of every `ls-remote` and `fetch` whose source is a repository an agent wrote. For
-/// a clone the launcher made it is that of [`upload_pack_of_clone`].
-///
-/// The git on that side reads the repository's own configuration. Without a transport it
-/// reaches no other repository, for example for an object it lacks, and starts none of the
-/// programs a transport would.
-///
-/// It serves exactly the git directory that is the source
-/// ([`super::own_git::UPLOAD_PACK_OF_PROJECT`]), and follows what leads out of that one. So
-/// take the directory from [`own_clone_data`], or from
-/// [`own_project_data`](super::own_git::own_project_data).
+/// For `ls-remote` and `fetch` from a repository an agent wrote: without a transport the git there
+/// reaches no other repository and starts no transport program. Take the source from
+/// [`own_clone_data`] or [`own_project_data`](super::own_git::own_project_data).
 pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
     "--upload-pack=GIT_GRAFT_FILE= GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false \
      -c core.commitGraph=false upload-pack --strict";
 
-/// Where the history of a clone was cut when the launcher made it, in the form of git's own
-/// `shallow`, beside the clone. No file: the history is whole.
+/// Where the clone's history was cut when made, in git's `shallow` form, beside the clone. No file:
+/// the history is whole.
 pub(crate) const SHALLOW_RECORD_FILE: &str = "own-shallow";
 
-/// What the launcher put into a clone that leads out of its git data, beside the clone in its
-/// holder folder, which the sandbox does not let the agent write.
+/// What leads out of the clone's git data, recorded in its holder folder, which the sandbox keeps
+/// the agent from writing.
 pub(crate) const CLONE_RECORD_FILE: &str = "own-git.json";
 
-/// The option of a lookup or fetch from the clone at `clone`: [`UPLOAD_PACK_WITHOUT_PROTOCOL`],
-/// with the history cut where the launcher recorded it. git leaves this variable out of the
-/// environment of the git it starts there, too.
+/// [`UPLOAD_PACK_WITHOUT_PROTOCOL`] with the history cut where the launcher recorded it; git does
+/// not pass this variable on to the git it starts.
 pub(crate) fn upload_pack_of_clone(clone: &Path) -> Result<OsString, String> {
     let clone = fs::canonicalize(clone).map_err(|e| format!("could not read the clone: {e}"))?;
     let record = clone.with_file_name(SHALLOW_RECORD_FILE);
@@ -115,8 +78,7 @@ pub(crate) fn upload_pack_of_clone(clone: &Path) -> Result<OsString, String> {
 
 const NOT_UTF8: &str = "the path of the clone is not valid UTF-8";
 
-/// The subcommands that read only git data. They do not look at the files of a submodule, so
-/// they need no list of the submodules.
+/// These never look at submodule files, so they need no submodule list.
 const READS_ONLY_GIT_DATA: &[&str] = &[
     "cat-file",
     "config",
@@ -130,24 +92,18 @@ const READS_ONLY_GIT_DATA: &[&str] = &[
     "update-ref",
 ];
 
-/// The subcommands that end by listing the changed files, unless they are to be quiet. The
-/// list comes after they have written the files of another commit, so with a `.gitmodules`
-/// that nobody could read before.
+/// These list changed files at the end, after writing another commit's files, so with a
+/// `.gitmodules` nobody has read yet.
 const LISTS_CHANGES_AT_THE_END: &[&str] = &["checkout", "switch"];
 
-/// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, with the settings
-/// of the program's own folder, without the host's configuration and without a transport.
-///
-/// `checkout` and `switch` are quiet. `config` is about that folder, not about the clone's
-/// own configuration.
-///
-/// When the folder cannot be made, and in the three cases the module's doc lists, the
-/// command is not run and the result is a failed run with the reason.
+/// git in an agent-written clone: the program's own settings, no host config, no transport.
+/// `config` is about the settings folder. A command that is not run gives a failed run with the
+/// reason.
 pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     git_in_clone_with(dir, args, &[], budget)
 }
 
-/// [`git_in_clone`], with `more_env` in force over everything else.
+/// [`git_in_clone`] with `more_env` overriding everything else.
 fn git_in_clone_with(
     dir: &Path,
     args: &[&str],
@@ -167,13 +123,11 @@ fn git_in_clone_with(
     }
 }
 
-/// What the commands of one call in a clone have in common.
 struct CloneCall {
     clone: String,
-    /// The folder's variables, and where the clone is.
     env: Vec<(&'static str, String)>,
     more_env: Vec<(String, String)>,
-    /// Deleted with this value, so git has to have ended by then.
+    /// Deleted with this value, so git must have ended by then.
     settings: HostGitDir,
 }
 
@@ -184,8 +138,7 @@ impl CloneCall {
         let text = |path: &Path| path.to_str().map(str::to_owned).ok_or(NOT_UTF8);
         let clone = text(&own.root)?;
         let cuts = text(&own.root.with_file_name(SHALLOW_RECORD_FILE))?;
-        // Without these git looks for a repository above the clone when it does not accept
-        // the one in it.
+        // Without these git searches above the clone when it rejects the one in it.
         env.push(("GIT_DIR", format!("{clone}/.git")));
         env.push(("GIT_WORK_TREE", clone.clone()));
         env.push(("GIT_SHALLOW_FILE", cuts));
@@ -217,9 +170,8 @@ impl CloneCall {
         git_with_env(full, budget, &env)
     }
 
-    /// Before a command that may look at the files of submodules: name in the folder every
-    /// submodule that a `.gitmodules` lists, so that git starts no git in it. For one that is
-    /// not listed there is no such setting, only `diff.ignoreSubmodules`.
+    /// Names every `.gitmodules` submodule in the settings so git starts no git in it; an unlisted
+    /// one has only `diff.ignoreSubmodules`.
     fn pass_over_submodules(&self, args: &[&str]) -> Result<(), String> {
         let subcommand = subcommand_at(args).map(|at| args[at]);
         if subcommand.is_some_and(|name| READS_ONLY_GIT_DATA.contains(&name)) {
@@ -231,8 +183,8 @@ impl CloneCall {
         written.map_err(|e| format!("{e:#}"))
     }
 
-    /// git reads `.gitmodules` from the working tree, else from the index, else from HEAD.
-    /// These are the names from all three.
+    /// git reads `.gitmodules` from the working tree, else index, else HEAD: the names from all
+    /// three.
     fn listed_submodules(&self) -> Result<BTreeSet<String>, String> {
         let mut names = BTreeSet::new();
         let file = format!("{}/.gitmodules", self.clone);
@@ -276,7 +228,7 @@ impl CloneCall {
         if !listed.success {
             return Err(unreadable_list(&listed.last_error));
         }
-        // What is not UTF-8 arrives as this character. The setting would be for another name.
+        // Non-UTF-8 arrives as this character; the setting would name something else.
         if listed.stdout.contains(char::REPLACEMENT_CHARACTER) {
             return Err(unreadable_list("it has a name that is not valid UTF-8"));
         }
@@ -285,10 +237,8 @@ impl CloneCall {
         Ok(names.map(|(name, _)| name.to_owned()).collect())
     }
 
-    /// Where files are changed, `merge` first has `git stash create` save them, and that one
-    /// does not know `diff.ignoreSubmodules`: it starts a git in each repository at the place
-    /// of a recorded submodule commit. So there is no merge with both. A clone this program
-    /// has just made has neither.
+    /// `git stash create`, which `merge` runs on changed files, ignores `diff.ignoreSubmodules` and
+    /// starts git in repositories at recorded submodule commits, so a merge with both is refused.
     fn refuse_a_merge_that_looks_into_repositories(&self) -> Result<(), String> {
         let ask = |args: &[&str]| {
             let run = self.run(args, GIT_QUICK);
@@ -331,15 +281,9 @@ fn unreadable_list(why: &str) -> String {
     format!("could not read the clone's list of submodules (.gitmodules): {why}")
 }
 
-/// Clone the user's `project` for an agent to `into`, a new folder in its holder folder, and
-/// record beside it where its history is cut ([`SHALLOW_RECORD_FILE`]) and what leads out of it
-/// ([`CLONE_RECORD_FILE`], written last, so a clone that has this record has both). With
-/// [`clone_project_without_files`] the one way the program clones a project. Nothing is there
-/// after an error.
-///
-/// The project's git data is checked before git reads it and again before the clone is used.
-/// A clone of a project with alternates takes its objects from there too, so a store that is
-/// shared is not copied. It may have no others.
+/// Clones `project` and records its history cuts and leads (the leads last, so that record implies
+/// both). Nothing is left after an error. Git data is checked before git reads it and before use;
+/// the clone has no alternates but the project's.
 pub(crate) fn clone_project(
     driver_root: &Path,
     project: &Path,
@@ -349,12 +293,8 @@ pub(crate) fn clone_project(
     clone_with(&[], driver_root, project, into, budget)
 }
 
-/// [`clone_project`] without the files of a commit, for a clone in which this program merges.
-/// The checkout that follows there ([`git_in_clone`]) writes them.
-///
-/// A filter in the host's configuration, as git-lfs has one there, would write something else
-/// than the commit has. No git that works in the clone reads that configuration, so the file
-/// would count as changed, and git merges nothing that touches it.
+/// [`clone_project`] without a checkout, for merging: [`git_in_clone`] checks out without the
+/// host's filters (such as git-lfs), which would make files count as changed and block the merge.
 pub(crate) fn clone_project_without_files(
     driver_root: &Path,
     project: &Path,
@@ -364,7 +304,6 @@ pub(crate) fn clone_project_without_files(
     clone_with(&["--no-checkout"], driver_root, project, into, budget)
 }
 
-/// The body of both, with `options` for `git clone`.
 fn clone_with(
     options: &[&str],
     driver_root: &Path,
@@ -414,9 +353,7 @@ fn clone_with(
     checked
 }
 
-/// `leads` of a clone no agent has worked in yet, or the one that is not from `project`. git
-/// made the clone, so a link in it that is not among its objects is from the folder of
-/// templates the user has for new repositories.
+/// A link outside the objects of a new clone is from the user's git template folder.
 fn own_leads(project: &Path, leads: Leads) -> Result<Leads, String> {
     let of_project = alternates_of(project)?;
     let is_own = |lead: &Lead| match lead.kind {
@@ -430,16 +367,14 @@ fn own_leads(project: &Path, leads: Leads) -> Result<Leads, String> {
     }
 }
 
-/// Give a clone without a record one: its alternates that `project` has too, and the cuts in
-/// its history that `project` has too. Nothing else in it is known to be from before an agent
-/// worked there. Reads files only.
-///
-/// The caller asked whether the git data of `project` is its own.
+/// Gives a clone without a record one, holding only the alternates and history cuts `project` has
+/// too: nothing else is known to predate the agent. The caller checked that `project`'s git data is
+/// its own.
 pub(crate) fn adopt_clone(project: &Path, clone: &Path) -> Result<(), String> {
     let of_project = alternates_of(project)?;
     let leads = leads_of(clone, Whose::Clone)?.into_iter();
     let in_both = &cuts_of(clone, Whose::Clone)? & &cuts_of(project, Whose::Project)?;
-    // One that is there is the launcher's, which was cut short before it wrote the other record.
+    // An existing one is the launcher's, cut short before it wrote the other record.
     let is_there = fs::symlink_metadata(clone.with_file_name(SHALLOW_RECORD_FILE)).is_ok();
     if !in_both.is_empty() && !is_there {
         let text: String = in_both.iter().map(|cut| format!("{cut}\n")).collect();
@@ -449,13 +384,11 @@ pub(crate) fn adopt_clone(project: &Path, clone: &Path) -> Result<(), String> {
     record_leads(clone, &leads.filter(is_own).collect())
 }
 
-/// Whether the clone at `clone` has a record beside it.
 pub(crate) fn has_record(clone: &Path) -> bool {
     fs::symlink_metadata(clone.with_file_name(CLONE_RECORD_FILE)).is_ok()
 }
 
-/// Record the cuts in the history of `clone`, in which no agent has worked yet. Returns whether
-/// there are any.
+/// Only for a clone no agent has worked in; returns whether there are cuts.
 fn record_cuts_of_a_new_clone(clone: &Path) -> Result<bool, String> {
     match fs::read(clone.join(".git/shallow")) {
         Ok(text) => record_cuts(clone, &text).map(|()| true),
@@ -464,8 +397,7 @@ fn record_cuts_of_a_new_clone(clone: &Path) -> Result<bool, String> {
     }
 }
 
-/// Write `shallow`, the text of such a file, beside `clone`. A record that is there is not
-/// replaced.
+/// Never replaces an existing record.
 fn record_cuts(clone: &Path, shallow: &[u8]) -> Result<(), String> {
     let record = clone.with_file_name(SHALLOW_RECORD_FILE);
     let write = || -> io::Result<()> {
@@ -478,7 +410,7 @@ fn record_cuts(clone: &Path, shallow: &[u8]) -> Result<(), String> {
     write().map_err(|e| format!("could not write {}: {e}", record.display()))
 }
 
-/// Write `leads` beside `clone`. A record that is there is not replaced.
+/// Never replaces an existing record.
 fn record_leads(clone: &Path, leads: &Leads) -> Result<(), String> {
     let record = clone.with_file_name(CLONE_RECORD_FILE);
     let holder = record.parent().unwrap_or(Path::new("/"));
@@ -488,18 +420,15 @@ fn record_leads(clone: &Path, leads: &Leads) -> Result<(), String> {
     written.map_err(|e| format!("could not write {}: {e}", record.display()))
 }
 
-/// The clone at `clone`, when its git data is its own: a command in it then reads and writes no
-/// git data in another place. The error names the entry that leads there, and the way out.
-///
-/// The record beside the clone says what the launcher put into it. Without one nothing may
-/// lead out of it. Reads files only.
+/// Refuses a clone whose git data leads elsewhere beyond what its record says the launcher put
+/// there (nothing without a record). Reads files only.
 pub(crate) fn own_clone_data(clone: &Path) -> Result<OwnGitData, String> {
     let clone = fs::canonicalize(clone).map_err(|e| format!("could not read the clone: {e}"))?;
     let accepted = Accepted::Only(recorded_leads(&clone)?);
     own_git_data(&clone, Whose::Clone, &accepted, &[])
 }
 
-/// The record beside `clone`, a canonical path. It has no leads when there is no record.
+/// `clone` is canonical. No record: no leads.
 fn recorded_leads(clone: &Path) -> Result<Leads, String> {
     let record = clone.with_file_name(CLONE_RECORD_FILE);
     let unusable = |why: String| format!("could not read {}: {why}", record.display());
@@ -510,16 +439,9 @@ fn recorded_leads(clone: &Path) -> Result<Leads, String> {
     }
 }
 
-/// `git -C <dir> <args...>` with the clone's own configuration, without the host's, without a
-/// transport and without the clone's commit-graph.
-///
-/// Only for the proof that a clone may be deleted (`src/oneoff/removal.rs`): it names the
-/// git directory itself, it also works in renamed clones and in linked worktrees, and it
-/// runs git only after its own planted-file check found nothing. Everything else uses
-/// [`git_in_clone`].
-///
-/// The clone's own `shallow` file counts here. It can only hide the parents of a commit, and
-/// then the proof asks the project for more commits, not for fewer.
+/// Only for the removal proof (`src/oneoff/removal.rs`), which checks for planted files first and
+/// also handles renamed clones and linked worktrees. The clone's `shallow` counts here: it can only
+/// make the proof ask for more commits.
 pub(crate) fn git_for_the_removal_proof(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
     full.extend(os(NO_COMMIT_GRAPH));
@@ -546,9 +468,8 @@ mod tests {
     const IDENTITY: &[&str] = &["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
     const NO_SIGNATURE_CHECK: &[&str] = &["-c", "merge.verifySignatures=false"];
 
-    /// git without the program's settings, as somebody types it: the repository's own
-    /// configuration counts. Only the configuration of the machine is off, so that the
-    /// answer is the same everywhere.
+    /// Plain git as a user types it; only the machine's configuration is off, so results match
+    /// everywhere.
     fn plain_with(dir: &Path, args: &[&str], more_env: &[(&str, &str)]) -> GitRun {
         let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
         full.extend(os(IDENTITY));
@@ -583,9 +504,8 @@ mod tests {
     }
 
     impl Programs {
-        /// `body` is what each program does after that. They are written by another
-        /// process: a file this one has open for writing cannot be started, not even by a
-        /// thread that is about to start something else.
+        /// Written by another process: a file open for writing here cannot be started, not even by
+        /// a concurrent spawn.
         fn new(top: &Path, programs: &[(&str, &str)]) -> Programs {
             let folder = top.join("programs");
             fs::create_dir(&folder).expect("folder");
@@ -647,7 +567,6 @@ mod tests {
         assert!(done.expect("cp runs").0.status.success());
     }
 
-    /// The hooks a planted clone has.
     const HOOKS: &[&str] = &[
         "post-checkout",
         "post-merge",
@@ -669,9 +588,8 @@ mod tests {
         "gpg",
     ];
 
-    /// A clone whose hooks and configuration name programs wherever git takes one.
-    ///
-    /// `main` is checked out, `side` merges into it cleanly, `other` conflicts with it.
+    /// Hooks and config name programs wherever git takes one. `main` is checked out, `side` merges
+    /// cleanly, `other` conflicts.
     struct PlantedClone {
         _dir: tempfile::TempDir,
         top: PathBuf,
@@ -791,15 +709,13 @@ mod tests {
             self.top.join("clone")
         }
 
-        /// Another copy of the clone.
         fn copy(&self, name: &str) -> PathBuf {
             let copy = self.top.join(name);
             copy_of(&self.clone_dir(), &copy);
             copy
         }
 
-        /// Give the files another time than the one in the index: only then git reads
-        /// them, through a filter where one applies.
+        /// A time differing from the index makes git read the files, through any filter.
         fn stir(&self, clone: &Path) {
             self.age.set(self.age.get() + 60);
             let time = SystemTime::now() - Duration::from_secs(3600 + self.age.get());
@@ -810,8 +726,8 @@ mod tests {
         }
     }
 
-    /// `core.pager` is planted without a control, because git starts it only on a terminal.
-    /// That of `core.sshCommand` needs a repository that lacks an object.
+    /// `core.pager` has no control: git starts it only on a terminal. That of `core.sshCommand`
+    /// needs a repository lacking an object.
     #[test]
     fn no_command_in_a_clone_starts_what_the_clone_names() {
         let planted = PlantedClone::new();
@@ -973,8 +889,8 @@ mod tests {
         assert!(wanted.is_subset(&planted.programs.ran()), "the control");
     }
 
-    /// A partial clone that lacks the blob of a file in `main` and the tag object behind
-    /// `v1`. Its remote has an `ssh` address, and `core.sshCommand` names a program.
+    /// A partial clone lacking a blob in `main` and the tag object behind `v1`; its `ssh` remote's
+    /// `core.sshCommand` names a program.
     pub(in crate::launcher::push) struct PartialClone {
         _dir: tempfile::TempDir,
         top: PathBuf,
@@ -1034,8 +950,7 @@ mod tests {
         }
     }
 
-    /// With `GIT_NO_LAZY_FETCH=0` git fetches on demand, as one does that does not know the
-    /// variable.
+    /// `GIT_NO_LAZY_FETCH=0` stands in for a git that does not know the variable.
     #[test]
     fn a_missing_object_is_fetched_from_nowhere() {
         let lazy = [("GIT_NO_LAZY_FETCH", "0")];
@@ -1507,12 +1422,9 @@ mod tests {
         format!("[submodule \"{name}\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n")
     }
 
-    /// A clone with repositories in it: `sub` and `nested`, whose commits are recorded, and
-    /// `loose`, which is untracked. Each has a changed file, and a filter and an fsmonitor
-    /// that write a name. The clone itself names no program.
-    ///
-    /// `main` is checked out, `side` merges into it cleanly, `other` conflicts with it, and
-    /// `listing` has a `.gitmodules` that names `sub`.
+    /// `sub` and `nested` (commits recorded) and untracked `loose` each have a changed file, a
+    /// filter and an fsmonitor writing a name. `side` merges cleanly, `other` conflicts, `listing`
+    /// has a `.gitmodules` naming `sub`.
     struct CloneWithRepositories {
         _dir: tempfile::TempDir,
         clone: PathBuf,

@@ -1,54 +1,8 @@
-//! The launch loop (Phase 28; LNCH-01, LNCH-08, D-05..D-08, D-16).
-//!
-//! [`launch`] is the host-side owner of one run for as long as the driver lives.
-//! The order is the decision (it follows `driverctl serve`, whose shape this
-//! loop extends):
-//!
-//! 1. validate the run directory and the run id (T-28-04), resolve the token and
-//!    read the prompt, so a refusal there writes nothing;
-//! 2. take the run lock (D-07) before anything is written, and map a held lock to
-//!    [`LauncherError::Locked`] (exit code 3);
-//! 3. open the embedded store, bind the run socket and serve it from a thread
-//!    (D-06), seed the per-run config directory (D-18);
-//! 4. record the launch (`RUN | launch | n=<n> | mode=bwrap-scope`, the scope unit
-//!    and the cap limits), start the driver, tick the store every [`TICK`] until
-//!    it exits;
-//! 5. stop the (empty) scope and look at how the launch ended (D-16): one pure
-//!    decision, [`outcome::decide`], first match wins. A `SIGTERM` or `SIGINT` to
-//!    the launcher (`driver stop`, D-09) is the user stop: the monitor stops the
-//!    scope through [`Containment::stop`], the run is recorded `stopped` with
-//!    reason `stop:user`, and nothing relaunches. Otherwise:
-//!    * a tripped cap or the driver's own terminal `RUN end` stands (`launch-end`
-//!      is recorded without a status change);
-//!    * the driver ended its context with `fresh-exit` (status still `running`):
-//!      record `launch-end` with [`RunStore::end_launch`] and go back to step 4
-//!      **in the same process, with the lock and the socket still held** (D-05,
-//!      R3); that is what keeps every fresh-per-item run from reading as
-//!      `crashed` between its launches. A cap that is used up by then trips
-//!      instead of starting a driver that could do nothing;
-//!    * an authentication failure (D-23) relaunches with the host's current token
-//!      at most twice, or parks when the stored token was the one rejected;
-//!    * an exhausted quota (D-15) parks the run, never retried;
-//!    * anything else is classified ([`classify_exit`](crate::driverctl::counters::classify_exit))
-//!      `stalled` or `crashed`;
-//! 6. once the run is over, prove that its scopes are gone ([`scope::end`]), compare the
-//!    checkout with the project's record, and push once. Without that proof nothing is
-//!    compared and the push refuses by itself;
-//! 7. remove the socket and drop the store LAST so the lock is released after the
-//!    terminal status is on disk.
-//!
-//! [`launch`] runs in the foreground of the caller; [`launch_detached`] (the
-//! default of `driver launch`, D-04) re-executes this binary as a daemon in its
-//! own session and returns once that daemon holds the run lock.
-//!
-//! The hard caps (28-05, D-12..D-14) are enforced from here, outside the sandbox:
-//! the dispatch / gap-round [`CapGate`] is installed on the store before the first
-//! launch, and [`CapMonitor`] runs after every tick of [`wait_ticking`]. It sums the
-//! scope-alive seconds across launches (`extra.active_seconds`, shown as
-//! `caps.wall_clock_min.used`), and on `active > limit * 60` or a gap count of
-//! `limit + 2` it marks the cap tripped (so the gate denies from that instant),
-//! commits `cap-tripped` and only then stops the containment. Each sandboxed launch
-//! also carries `RuntimeMaxSec = ceil(remaining) + 300` as the backstop.
+//! The launch loop: host-side owner of one run while the driver lives.
+//! Order: validate, take the run lock before any write, open store and socket, launch until the run
+//! ends (relaunching under the same lock), compare and push only once the scopes are proved gone,
+//! drop the store last so the lock outlives the terminal status.
+//! Hard caps are enforced here, outside the sandbox.
 
 use std::ffi::OsString;
 use std::fs;
@@ -119,51 +73,40 @@ use crate::envelope::policy::EnvelopePolicy;
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::{read_run_file_capped, ItemState, RunStatus};
 
-/// How long `systemctl --user stop <scope>` may take after the driver exited.
 const SCOPE_STOP_BUDGET: Duration = Duration::from_secs(30);
 
-/// How long a user stop lets `systemctl --user stop <scope>` take. The scope
-/// carries `TimeoutStopSec=15`, so systemd escalates to `SIGKILL` inside this.
+/// The scope's `TimeoutStopSec=15` makes systemd `SIGKILL` within this.
 const USER_STOP_BUDGET: Duration = Duration::from_secs(60);
 
-/// How long a user stop waits for the driver child to exit once the scope is
-/// stopped, before the child itself is killed.
+/// Counted after the scope is stopped; then the child itself is killed.
 const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 
-/// How often the monitor loop looks at the child between ticks.
 const CHILD_POLL: Duration = Duration::from_millis(100);
 
-/// How long [`launch_detached`] waits for the daemon to hold the run lock. The daemon
-/// probes the host first and retries the lock, so this is longer than both can take
-/// together. A daemon that exits is reported at once: only one that hangs waits this long.
+/// The daemon probes the host and retries the lock first, so this covers both; a daemon that exits
+/// is reported at once.
 pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(60);
 const _: () = assert!(
     DETACH_BUDGET.as_millis() > DETECT_BUDGET.as_millis() + ACQUIRE_RETRY_BUDGET.as_millis()
 );
 
-/// How often [`launch_detached`] looks at the daemon while it waits.
 pub(crate) const DETACH_POLL: Duration = Duration::from_millis(100);
 
-/// How many lines of `launcher.log` a failed detach reports.
 const DETACH_LOG_LINES: usize = 20;
 
-/// `RuntimeMaxSec` is the remaining active wall clock plus this grace (spike value,
-/// D-13): the monitor trips first, the systemd backstop only matters if it died.
+/// Added to the remaining wall clock, so the monitor trips first and systemd only backstops a dead
+/// one.
 const RUNTIME_MAX_GRACE_S: u64 = 300;
 
-/// The monitor writes the summed active seconds at most this often (D-13).
 const ACTIVE_PERSIST_EVERY: Duration = Duration::from_secs(15);
 
-/// The header-free egress log, under the run's launcher state directory (D-05).
+/// Header-free, under the run's launcher state directory.
 const EGRESS_LOG: &str = "egress.log";
 
-/// Printed once by a bwrap launch when the launcher's own environment routes HTTPS
-/// through a proxy: the egress server connects directly (RESEARCH Open Question 2).
 const HOST_PROXY_WARNING: &str = "driver launch: this host routes HTTPS through a proxy (HTTPS_PROXY); the sandbox's egress proxy connects directly and does not chain through it, see docs/DRIVER-SANDBOX.md";
 
-/// The variables that route Claude Code to a gateway or another provider. The driver does
-/// not get them in either posture (`sandbox::ROUTING_STRIP_ENV`), so a launch that finds one
-/// set says so (IN-06). The `bool` marks the on/off switches, where `0` and `false` mean off.
+/// Provider routing variables the driver never gets (`sandbox::ROUTING_STRIP_ENV`); the `bool`
+/// marks switches where `0` and `false` mean off.
 const GATEWAY_ENV: &[(&str, bool)] = &[
     ("ANTHROPIC_BASE_URL", false),
     ("ANTHROPIC_CUSTOM_HEADERS", false),
@@ -174,7 +117,6 @@ const GATEWAY_ENV: &[(&str, bool)] = &[
     ("CLAUDE_CODE_USE_FOUNDRY", true),
 ];
 
-/// The names in [`GATEWAY_ENV`] that `get` reports as set to a value that is in effect.
 fn gateway_vars_set(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<&'static str> {
     GATEWAY_ENV
         .iter()
@@ -190,8 +132,7 @@ fn gateway_vars_set(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<&'s
         .collect()
 }
 
-/// The one-line launch warning for [`gateway_vars_set`] (IN-06): inference from the sandbox
-/// goes to the public Anthropic API only.
+/// Sandbox inference goes to the public Anthropic API only.
 fn gateway_warning(names: &[&str]) -> String {
     format!(
         "driver launch: {} set in this environment; the driver does not get it, and its inference goes to api.anthropic.com only (a gateway, Bedrock, Vertex or Foundry setup is unsupported), see docs/DRIVER-SANDBOX.md",
@@ -199,15 +140,13 @@ fn gateway_warning(names: &[&str]) -> String {
     )
 }
 
-/// The `state.json` key counting auth relaunches (D-23).
 const EXTRA_AUTH_RELAUNCHES: &str = "auth_relaunches";
 
-/// The master prompt's `{MODE}` value (spike `--loop-mode`).
+/// The master prompt's `{MODE}` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopMode {
     /// One driver context for the whole run.
     Loop,
-    /// A fresh driver context per item (relaunch loop: 28-02).
     FreshPerItem,
 }
 
@@ -220,42 +159,34 @@ impl LoopMode {
     }
 }
 
-/// What `driver launch` was asked to do.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
     /// The project root (the registry path of the resolved alias).
     pub project: PathBuf,
-    /// The registry alias the project was resolved from.
     pub alias: String,
     pub run_id: String,
-    /// The hidden `--prompt-file` override (D-04). `None` runs the embedded
-    /// `driver-prompt/X.Y.Z`; `Some` runs that file and records `custom:<sha8>`.
+    /// `None` runs the embedded `driver-prompt/X.Y.Z`; a file is recorded as `custom:<sha8>`.
     pub prompt_file: Option<PathBuf>,
     pub model: String,
     pub loop_mode: LoopMode,
     pub max_budget_usd: f64,
-    /// The hard caps (D-12..D-14): recorded on the run, enforced by [`CapGate`] and
-    /// [`CapMonitor`].
+    /// Enforced by [`CapGate`] and [`CapMonitor`].
     pub limits: CapLimits,
-    /// `--unsandboxed` (D-29): run the driver as a supervised process group with no
-    /// `bwrap` and no scope. Per launch; there is no config default.
+    /// `--unsandboxed`: a process group without `bwrap` or scope. Per launch; there is no config
+    /// default.
     pub unsandboxed: bool,
-    /// `preferences.driver.open_pr` (D-26): the end-of-run push may open a pull
-    /// request. Read from the registry by the caller (the detached launcher loads it
-    /// again for itself); off unless the user turned it on.
+    /// `preferences.driver.open_pr`: the end-of-run push may open a pull request; off unless the
+    /// user turned it on.
     pub open_pr: bool,
-    /// The PR caps the end-of-run push checks a pull request against (SAFE-06).
+    /// What the end-of-run push checks a pull request against.
     pub pr_policy: EnvelopePolicy,
-    /// The hosts the egress CONNECT proxy may tunnel to (D-07): the project's
-    /// `driver.egress` already resolved by `RegisteredProject::driver_egress_allowlist`.
-    /// Empty means no CONNECT egress at all. Unused by a degraded launch (no proxy).
+    /// CONNECT allowlist; empty means no CONNECT egress. Unused without a proxy.
     pub egress_allow: Vec<String>,
 }
 
-/// How the run stands when [`launch`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSummary {
-    /// The run's status word (`stopped`, `done`, `crashed`, ...).
+    /// `stopped`, `done`, `crashed`, ...
     pub status: String,
     pub reason: Option<String>,
     pub launches: u32,
@@ -267,8 +198,7 @@ fn io_error(context: &str, err: impl std::fmt::Display) -> LauncherError {
     }
 }
 
-/// Defence in depth behind the clap parsers (WR-06): a library caller can hand
-/// `launch` a NaN, infinite, zero or negative budget or wall-clock cap.
+/// A library caller bypasses the clap parsers and can pass NaN, infinite or non-positive caps.
 fn check_limits(opts: &LaunchOptions) -> Result<(), LauncherError> {
     let ok = |v: f64, max: f64| v.is_finite() && v > 0.0 && v <= max;
     if !ok(opts.max_budget_usd, crate::cli::MAX_BUDGET_USD) {
@@ -288,19 +218,11 @@ fn check_limits(opts: &LaunchOptions) -> Result<(), LauncherError> {
     Ok(())
 }
 
-/// Refuse a DIRECTION.md that is not a valid plan, or that the human has paused or
-/// stopped, before anything is written or spent (D-11, DRIVE-03, T-29-21).
-///
-/// Runs the same strict lint as `driver check` ([`lint_direction`]); a clean lint
-/// is then held to one more rule: `control` must be `run`. A launch on `pause` or
-/// `stop` would pay the driver's startup cost only to be told to stop (RESEARCH
-/// Open Question 2, `[inferred - audit]`). Warnings never refuse.
-///
-/// Reads the file only: it is called before the lock, the token and the prompt.
+/// Strict lint plus `control: run`, before anything is written or spent (a paused launch would pay
+/// startup only to stop). Warnings never refuse.
 fn preflight_direction(run_dir: &Path) -> Result<(), LauncherError> {
     let path = run_dir.join("DIRECTION.md");
-    // 28 WR-03: capped and guarded like the other DIRECTION.md readers, so a FIFO or
-    // an oversized file planted in the run dir is a refusal, not a hang.
+    // Capped read, so a planted FIFO or oversized file is refused, not hung on.
     let bytes = read_run_file_capped(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             LauncherError::DirectionInvalid {
@@ -334,15 +256,8 @@ fn preflight_direction(run_dir: &Path) -> Result<(), LauncherError> {
     Ok(())
 }
 
-/// Refuse a sandboxed launch of a project whose git directory lies outside it.
-///
-/// The sandbox binds the project and nothing else read-write, so in a submodule checkout
-/// (whose `.git` is a file that names a folder of the parent repository) every git
-/// command of the driver would fail and the paid run could commit nothing. A `.git` file
-/// or symlink that stays inside the project works. A project without a `.git` of its own
-/// passes.
-///
-/// `project` must be canonical.
+/// The sandbox writes only the project, so with a git directory outside it (a submodule) a paid run
+/// could commit nothing. `project` must be canonical.
 fn check_git_dir(project: &Path) -> Result<(), LauncherError> {
     let refuse = |reason: &str| {
         Err(LauncherError::InvalidRun {
@@ -369,12 +284,8 @@ fn check_git_dir(project: &Path) -> Result<(), LauncherError> {
     }
 }
 
-/// The prompt this launch runs (D-04): the embedded `driver-prompt/X.Y.Z` when no
-/// `--prompt-file` was given, otherwise that file's text under a `custom:<sha8>`
-/// version. The source, not the content, decides the version: a file holding the
-/// embedded asset's exact bytes is still `custom:`.
-///
-/// The file is read here, in the launching process (never only in a daemon).
+/// The source, not the content, decides the version: a file equal to the embedded prompt is still
+/// `custom:`. Read in the launching process.
 fn resolve_prompt(opts: &LaunchOptions) -> Result<(ResolvedPrompt, String), LauncherError> {
     match &opts.prompt_file {
         None => {
@@ -390,10 +301,8 @@ fn resolve_prompt(opts: &LaunchOptions) -> Result<(ResolvedPrompt, String), Laun
     }
 }
 
-/// Refuse an empty or oversized master prompt before anything is written (WR-03):
-/// an empty one makes `claude -p` wait for stdin that is `/dev/null`, and one over
-/// [`MAX_PROMPT_BYTES`] makes `execve` fail with `E2BIG`, both after `RUN | launch`
-/// is on the log. `source` names where the text came from in the refusal.
+/// Before any write: an empty one makes `claude -p` wait on `/dev/null` stdin, over
+/// [`MAX_PROMPT_BYTES`] `execve` fails with `E2BIG`.
 fn check_prompt(
     template: &str,
     source: &str,
@@ -417,7 +326,6 @@ fn check_prompt(
     Ok(())
 }
 
-/// The embedded store and its socket server (D-06).
 struct Session {
     store: Arc<Mutex<RunStore>>,
     stop: Arc<AtomicBool>,
@@ -426,8 +334,7 @@ struct Session {
 }
 
 impl Session {
-    /// Open the store (it takes the lock), bind `sock` and serve it. A refusal
-    /// here has recorded no launch.
+    /// The store takes the run lock; a refusal here records no launch.
     fn start(
         run_dir: &Path,
         project: &Path,
@@ -453,8 +360,7 @@ impl Session {
         })
     }
 
-    /// Stop accepting and let the handlers in flight finish: after this no
-    /// request writes to the store.
+    /// After this no request writes to the store.
     fn stop_serving(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(server) = self.server.take() {
@@ -462,8 +368,7 @@ impl Session {
         }
     }
 
-    /// Shut down, remove the socket, read the final standing, and drop the store
-    /// LAST so the run lock is released after everything is on disk (R4).
+    /// Drops the store LAST, so the run lock is released after everything is on disk.
     fn close(mut self) -> LaunchSummary {
         self.stop_serving();
         let _ = fs::remove_file(&self.sock);
@@ -486,12 +391,10 @@ impl Session {
     }
 }
 
-/// Everything one launch needs besides the store.
 struct LaunchContext {
     opts: LaunchOptions,
     template: String,
-    /// The version every launch of this process records (`driver-prompt/X.Y.Z` or
-    /// `custom:<sha8>`, D-03).
+    /// `driver-prompt/X.Y.Z` or `custom:<sha8>`.
     prompt_version: String,
     token: super::auth::LaunchToken,
     project: PathBuf,
@@ -500,57 +403,39 @@ struct LaunchContext {
     state_dir: PathBuf,
     config_dir: PathBuf,
     sock: PathBuf,
-    /// The run's egress socket, beside the driverctl socket (D-09). Only a
-    /// bwrap-scope launch binds it.
+    /// Beside the driverctl socket; only a bwrap-scope launch binds it.
     egress_sock: PathBuf,
-    /// This binary: the sandbox runs it as `bridge` (D-08).
+    /// The sandbox runs it as `bridge`.
     binary: PathBuf,
-    /// The host's relocatable directories (`CLAUDE_CONFIG_DIR`, `XDG_*`), resolved
-    /// once per launch (quick 261113-dck); `host_dirs.home` is the host `$HOME`.
+    /// `CLAUDE_CONFIG_DIR`, `XDG_*`; `host_dirs.home` is the host `$HOME`.
     host_dirs: HostDirs,
-    /// The sandbox's `$HOME` allowlist and per-run gitconfig, derived once from the
-    /// host at launch (D-16, D-17).
+    /// The sandbox's `$HOME` allowlist and per-run gitconfig.
     home_setup: HomeSetup,
     /// The launcher's per-user data root (the push mirror lives under it).
     driver_root: PathBuf,
-    /// Set by `SIGTERM`/`SIGINT` (`driver stop`): the user wants the run stopped.
+    /// Set by `SIGTERM`/`SIGINT` (`driver stop`).
     user_stop: Arc<AtomicBool>,
-    /// How the driver is contained, decided once from the host probes (D-28).
     posture: Posture,
-    /// Whether the host's `bwrap` supports the registry overlay (`protections_absent`,
-    /// D-27).
+    /// Whether `bwrap` supports the registry overlay (`protections_absent`).
     overlay: bool,
-    /// The cap the monitor has tripped, shared with the store's gate (D-12, T-28-15).
+    /// Shared with the store's gate.
     tripped: Tripped,
 }
 
-/// What holds a launch's processes together, and so what stopping it means.
-///
-/// Two arms: the systemd scope of the sandboxed mode and the process group of the
-/// explicit `--unsandboxed` mode (D-29).
+/// The systemd scope when sandboxed, the process group with `--unsandboxed`.
 pub(crate) enum Containment {
     Scope {
-        /// The full unit name, `.scope` suffix included.
+        /// Includes the `.scope` suffix.
         unit: String,
     },
-    /// The driver is a process-group leader (`process_group(0)`), so its group id is
-    /// its pid. A process that leaves the group (`setsid`) escapes this: that is
-    /// what the missing scope costs, and why the mode is opt-in.
+    /// Equals the driver's pid. A process that `setsid`s escapes, which is why the mode is opt-in.
     Group { pgid: u32 },
 }
 
 impl Containment {
-    /// Stop everything the launch started and reap `child`.
-    ///
-    /// `systemctl --user stop <unit>` signals every process of the cgroup (a
-    /// `setsid` grandchild included, which a process-group kill would miss) and
-    /// systemd escalates to `SIGKILL` after the unit's `TimeoutStopSec`. It runs
-    /// on a helper thread while this one keeps reaping `child`: the scope's main
-    /// process is OUR child, a zombie stays in the cgroup until it is waited on,
-    /// and a stop that waits for an empty cgroup would otherwise wait for us.
-    /// If the child is still there a grace period after `systemctl` returned (the
-    /// scope did not exist yet, or systemd is gone) it is killed directly:
-    /// `bwrap` is its pid-namespace init, so that takes the sandbox with it.
+    /// `systemctl stop` signals the whole cgroup (`setsid` grandchildren too) on a helper thread
+    /// while `child` is reaped here, since its zombie would keep the cgroup non-empty. A child
+    /// still alive after a grace period is killed directly.
     pub(crate) fn stop(&self, child: &mut Child) {
         let stopper = match self {
             Containment::Group { pgid } => {
@@ -585,8 +470,8 @@ impl Containment {
                 let _ = child.kill();
                 break;
             }
-            // WR-07: a second Ctrl-C / SIGTERM cuts the grace short. `bwrap` is the
-            // namespace init, so killing the child takes the sandbox with it.
+            // A second Ctrl-C / SIGTERM cuts the grace short; `bwrap` is the namespace init, so
+            // killing it takes the sandbox.
             if stop_escalated() {
                 let _ = child.kill();
                 // The `systemctl stop` helper finishes on its own; do not wait for it.
@@ -601,8 +486,7 @@ impl Containment {
 }
 
 impl Containment {
-    /// The belt to `--die-with-parent`'s braces after the driver exited by itself:
-    /// stop whatever is left of the containment. Best effort.
+    /// Beyond `--die-with-parent`, after the driver exited by itself. Best effort.
     pub(crate) fn stop_leftovers(&self) {
         match self {
             // The leader is already reaped; this is best effort for the rest of
@@ -623,15 +507,8 @@ impl Containment {
     }
 }
 
-/// The synchronous twin of the Phase 17 kill escalation (`driver::kill`): `SIGTERM`
-/// to the group, up to [`DRIVER_TEARDOWN_GRACE`] for the leader to exit, then
-/// `SIGKILL` to whatever is left of the group. The caller reaps `child`.
-///
-/// The final `SIGKILL` also goes out when the leader exited inside the grace: a
-/// descendant that ignored `SIGTERM` must not outlive the launch. If the leader
-/// was already reaped and the group is empty, `kill(-pgid)` is an `ESRCH` to
-/// ignore; a recycled pid inside that millisecond window would need a pid
-/// wrap-around and is accepted `[inferred — audit]`.
+/// `SIGTERM`, up to [`DRIVER_TEARDOWN_GRACE`], then `SIGKILL` to the group even if the leader
+/// exited, so a descendant ignoring `SIGTERM` does not survive. The caller reaps `child`.
 fn stop_group(pgid: u32, child: &mut Child) {
     let _ = signal_group(pgid, Signal::TERM);
     let deadline = Instant::now() + DRIVER_TEARDOWN_GRACE;
@@ -644,31 +521,23 @@ fn stop_group(pgid: u32, child: &mut Child) {
     let _ = signal_group(pgid, Signal::KILL);
 }
 
-/// How the driver process ended.
 struct Exited {
     rc: i32,
-    /// What the launch's stream-json file says (last result, quota verdict).
     stream: StreamSummary,
     /// The launcher stopped it because the user asked (`driver stop`).
     user_stopped: bool,
-    /// The cap the monitor tripped (and so killed the driver for), if any.
     tripped: Option<String>,
-    /// What this launch's egress server counted (all zero without one, D-14).
+    /// All zero without an egress server.
     egress: EgressStats,
 }
 
-/// How the wait on the driver child ended.
 struct Waited {
     status: std::process::ExitStatus,
     user_stopped: bool,
-    /// The monitor tripped this cap and stopped the containment.
     tripped: Option<String>,
 }
 
-/// Run one headless driver for `opts.run_id` and block until it ends.
-///
-/// See the module header for the order. The driver's stdin is `/dev/null` and no
-/// terminal or `tmux` is involved (LNCH-08).
+/// Blocks until the run ends. The driver's stdin is `/dev/null`; no terminal or `tmux` is involved.
 pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     if !valid_run_id(&opts.run_id) {
         return Err(LauncherError::InvalidRun {
@@ -677,7 +546,7 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     }
     let requested_run_dir = opts.project.join(DRIVERS_REL).join(&opts.run_id);
     let (run_dir, run_id) = validate_run_dir(&opts.project, &requested_run_dir)?;
-    // D-11: before the lock, any write, the token and the prompt.
+    // Before the lock, any write, the token and the prompt.
     preflight_direction(&run_dir)?;
     let project = fs::canonicalize(&opts.project)
         .map_err(|e| io_error(&format!("project {}", opts.project.display()), e))?;
@@ -686,7 +555,7 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     }
     check_limits(&opts)?;
 
-    // Before the lock: a token refusal or an unreadable prompt writes nothing.
+    // Before the lock, so a refusal writes nothing.
     let token = resolve_launch_token(Utc::now()).map_err(|e| LauncherError::Auth {
         detail: e.to_string(),
     })?;
@@ -707,23 +576,21 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     let host_dirs = HostDirs::from_host(&home);
     let state_dir = run_state_dir_in(&root, &project, &run_id);
 
-    // D-28: the host probes, after every refusal that needs no process and before
-    // the lock, so a host that cannot sandbox writes nothing.
+    // Before the lock, so a host that cannot sandbox writes nothing.
     let caps = detect();
     let posture = decide(&caps, opts.unsandboxed)?;
     if matches!(posture, Posture::BwrapScope) && host_routes_https_through_a_proxy() {
-        // RESEARCH Open Question 2 [inferred — audit]: warn, do not chain.
+        // Warn, do not chain.
         eprintln!("{HOST_PROXY_WARNING}");
     }
     let gateway = gateway_vars_set(|name| std::env::var_os(name));
     if !gateway.is_empty() {
         eprintln!("{}", gateway_warning(&gateway));
     }
-    // D-13: a run that has used up its wall clock or its dispatches is refused before
-    // anything is written, the lock file included.
+    // A run with used-up caps is refused before anything is written, the lock file included.
     check_caps_left(&run_dir, &opts.limits)?;
 
-    // D-07: the run lock first. Nothing below writes before this.
+    // Nothing below writes before the run lock.
     let lock = acquire_at_with_retry(
         &run_lock_path(&run_dir),
         &run_id,
@@ -739,14 +606,11 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         },
     })?;
 
-    // D-09: from here a SIGTERM/SIGINT is the user's stop, not the end of this
-    // process. Registered before `begin_launch`, as `serve` orders it, so a signal
-    // sent once the lock is held is never lost.
+    // Registered before `begin_launch`, so a signal sent once the lock is held is never lost.
     let user_stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(&user_stop)?;
 
     // Both lock files exist from here on: bwrap masks them with /dev/null.
-    // Through the guarded open (27-REVIEW WR-03), as `serve` does.
     ensure_lock_file(&direction_lock_path(&run_dir))
         .map_err(|e| io_error("create DIRECTION.lock", e))?;
     if let Err(e) = sweep_stale_temps(&run_dir, STALE_TEMP_AGE) {
@@ -771,9 +635,8 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     let session = Session::start(&run_dir, &project, lock, &sock)?;
 
     let config_dir = state_dir.join("claude-config");
-    // IN-05: a path that no longer exists is refused here, once. WR-05: a binary that
-    // lies under the driven project is copied out of it, and the shim, the gate hooks and
-    // the bridge execute that copy (read-only inside), never the project's writable one.
+    // A missing path is refused here. A binary under the driven project is copied out, so hooks and
+    // bridge never execute the project's writable one.
     let binary =
         match resolve_current_exe().and_then(|exe| snapshot_exe(&exe, &project, &config_dir)) {
             Ok(binary) => binary,
@@ -783,8 +646,7 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
             }
         };
     let egress_sock = egress::socket_path_for(&sock, &run_dir);
-    // D-16, D-17: the `$HOME` allowlist and the per-run gitconfig, derived from this
-    // host once per launch (every relaunch of the run reuses them).
+    // Once per launch; every relaunch reuses them.
     let home_setup = match HomeSetup::for_host_with(&host_dirs, &binary, caps.overlay, &state_dir) {
         Ok(setup) => setup,
         Err(e) => {
@@ -821,12 +683,10 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     let begun = across_runs::begin(&root, &project, &run_id);
     report_begun(&begun, &opts.alias, &run_id);
 
-    // D-24, D-25 (RESEARCH §4): pin the push mirror and record the branch and start
-    // commit of the run, host side, before any sandbox of this launch exists.
+    // Pin the push mirror and record the start branch and commit before any sandbox exists.
     record_push_basis(&session, &project, &root);
 
-    // D-12, D-14: the gate is installed before the first spawn, so no dispatch is ever
-    // decided by the default allow-all gate. The marker is shared with the monitor.
+    // Installed before the first spawn, so no dispatch meets the default allow-all gate.
     let tripped = new_tripped();
     lock_store(&session.store)
         .set_gate(CapGate::new(opts.limits.clone(), Tripped::clone(&tripped)).into_gate());
@@ -872,7 +732,7 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
                          ({e}); the next launch does it"
                     );
                 }
-                // D-24: once, with the lock still held and the final status on record.
+                // With the lock still held and the final status on record.
                 push_at_run_end(&session, &ctx);
                 return Ok(session.close());
             }
@@ -903,14 +763,9 @@ fn report_begun(begun: &Begun, alias: &str, run_id: &str) {
     }
 }
 
-/// The end-of-run push (D-24): when the run's final status is `done`, `parked` or
-/// `stopped`, send its work through [`push::push_run`] once, still holding the run
-/// lock, and say what happened on stderr (the launch log of a detached launcher).
-///
-/// Never after `crashed`, `stalled` or a relaunch verdict (those never reach here
-/// with such a status), and never between launches. A push that is refused or fails
-/// does not change how the launch ends: the run stays as it was recorded, and
-/// `driver push` can be run again.
+/// Pushes once, under the run lock, when the run ends `done`, `parked` or `stopped`; never after
+/// `crashed` or `stalled`. A refused or failed push changes nothing, and `driver push` can be run
+/// again.
 fn push_at_run_end(session: &Session, ctx: &LaunchContext) {
     let finished = matches!(
         lock_store(&session.store).state().status,
@@ -937,21 +792,9 @@ fn push_at_run_end(session: &Session, ctx: &LaunchContext) {
     }
 }
 
-/// Prepare the project's push mirror (its URL is pinned here when the mirror is first
-/// created) and, at the run's first launch only, record the branch and commit the
-/// run starts from (`launch_branch`, `launch_start_sha`; D-25).
-///
-/// The first launch is told by the count of launches, not by the keys alone: a detached
-/// `HEAD` records no branch and a project without a commit no start commit, and a later
-/// launch must not then record what the driver left behind as the start. A start commit
-/// recorded by an attempt that ended before its launch stays. Failures are reported
-/// and leave the keys unset: the push step then refuses (`no_recorded_branch`,
-/// `no_push_remote`) rather than guessing. `[inferred — audit]`
-///
-/// git is asked only when the project's git data is its own. Otherwise neither is recorded and
-/// the launch goes on: the entry and what it means for the push are said right away. A later
-/// launch then records the branch. It records no start commit, because nobody knows it any
-/// more, so the push scans and sends everything the remote does not have.
+/// Records `launch_branch` and `launch_start_sha` at the first launch only (by launch count, not
+/// the keys), so a later one never takes the driver's leftovers as the start. Unset keys make the
+/// push refuse. git is asked only when the git data is the project's own.
 fn record_push_basis(session: &Session, project: &Path, root: &Path) {
     let has_git_data = fs::symlink_metadata(project.join(".git")).is_ok();
     if let Err(why) = own_project_data(root, project) {
@@ -1011,7 +854,6 @@ fn record_push_basis(session: &Session, project: &Path, root: &Path) {
     }
 }
 
-/// What the run loop does after a launch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AfterLaunch {
     /// The driver ended its context (`fresh-exit`): start the next launch under
@@ -1021,10 +863,8 @@ enum AfterLaunch {
     Finished,
 }
 
-/// One launch: record it, run the driver, record how it ended.
-///
-/// An `Err` leaves the session open for the caller to close; the failed launch's
-/// verdict has already been recorded where one could be.
+/// An `Err` leaves the session open for the caller; the failed verdict is already recorded where
+/// possible.
 fn run_one_launch(
     session: &mut Session,
     ctx: &mut LaunchContext,
@@ -1042,8 +882,7 @@ fn run_one_launch(
     let unit = scope_unit_name(&ctx.run_id, &hash8(&ctx.run_dir), n);
     let scope = format!("{unit}.scope");
 
-    // D-13: the active seconds the earlier launches used, and what is left of the
-    // cap. A relaunch that finds nothing left is the cap tripping between launches.
+    // A relaunch with nothing left of the cap is the cap tripping between launches.
     let prior_active = active_seconds(lock_store(&session.store).state());
     let remaining = wall_clock_remaining(ctx.opts.limits.wall_clock_min, prior_active);
     if exhausted(remaining) {
@@ -1088,8 +927,7 @@ fn run_one_launch(
         sandbox_missing: ctx.posture.missing().to_vec(),
         prompt_version: Some(ctx.prompt_version.clone()),
     })?;
-    // D-10, D-07: which token posture this launch ran under and which hosts it could
-    // reach, on the record before the driver exists.
+    // On record before the driver exists.
     lock_store(&session.store).record_launch_posture(&launch_posture(ctx))?;
 
     let budget = Budget {
@@ -1098,7 +936,7 @@ fn run_one_launch(
     };
     match supervise(session, ctx, n, &unit, &scope, &budget) {
         Ok(exited) => {
-            // D-22: every posture, the degraded one included (detection is host side).
+            // Every posture: detection is host side.
             record_planted(session, ctx);
             record_inference_requests(session, ctx, &exited);
             finish_launch(session, ctx, &exited)
@@ -1116,12 +954,8 @@ fn run_one_launch(
     }
 }
 
-/// The posture facts one launch records right after `begin_launch` (D-10, D-07).
-///
-/// `auth` names the token the launch holds; `egress_allow` is the CONNECT allowlist of
-/// a bwrap launch (possibly empty) and absent for a degraded one, which runs no proxy.
-/// `protections_absent` lists what this launch lacks, from the posture and the host's
-/// measured overlay support (D-26, D-27).
+/// `egress_allow` is absent for a degraded launch; `protections_absent` lists what this launch
+/// lacks.
 fn launch_posture(ctx: &LaunchContext) -> LaunchPosture {
     LaunchPosture {
         auth: Some(ctx.token.source.posture().to_owned()),
@@ -1138,13 +972,8 @@ fn launch_posture(ctx: &LaunchContext) -> LaunchPosture {
     }
 }
 
-/// Re-scan the checkout after a launch and record what the driver planted (D-22).
-///
-/// The findings are measured against the run's baseline, rendered at most
-/// [`planted::MAX_RECORDED`] lines long (`+N more` last) and written as the run's
-/// `planted` list when that differs from the stored one; the change is logged once
-/// (`planted`, with the counts) and printed. A store error is reported and does not
-/// change how the launch ends.
+/// Records the findings against the baseline as the run's `planted` list (at most
+/// [`planted::MAX_RECORDED`] lines). A store error does not change how the launch ends.
 fn record_planted(session: &Session, ctx: &LaunchContext) {
     let baseline = planted::load_baseline(&ctx.state_dir).ok().flatten();
     let now = planted::snapshot(&ctx.project);
@@ -1188,8 +1017,7 @@ fn record_planted(session: &Session, ctx: &LaunchContext) {
     }
 }
 
-/// The run's `inference_requests` after a launch that forwarded `forwarded` API
-/// requests (D-14): the stored total plus this launch's count.
+/// The stored total plus this launch's count.
 fn next_inference_total(state: &RunState, forwarded: u64) -> u64 {
     state
         .extra
@@ -1199,8 +1027,7 @@ fn next_inference_total(state: &RunState, forwarded: u64) -> u64 {
         .saturating_add(forwarded)
 }
 
-/// Write the run's API-request total after a bwrap launch (D-14). A store error is
-/// reported and does not change how the launch ends, like `record_push_basis`.
+/// A store error does not change how the launch ends.
 fn record_inference_requests(session: &Session, ctx: &LaunchContext, exited: &Exited) {
     if !matches!(ctx.posture, Posture::BwrapScope) {
         return;
@@ -1219,8 +1046,6 @@ fn host_routes_https_through_a_proxy() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
 
-/// Decide what follows a launch that ran to its end (D-05, D-15, D-16, D-23): build
-/// the facts, ask [`outcome::decide`], apply the verdict.
 fn finish_launch(
     session: &mut Session,
     ctx: &mut LaunchContext,
@@ -1245,9 +1070,8 @@ fn finish_launch(
         }
     };
     match outcome::decide(&end) {
-        // The driver is gone (its scope was stopped and it was reaped), so the
-        // socket can keep serving: nothing can write between here and the next
-        // `begin_launch`.
+        // The driver is reaped, so nothing writes before the next `begin_launch` while the socket
+        // serves.
         Verdict::FreshRelaunch => {
             lock_store(&session.store).end_launch(Some(exited.rc))?;
             Ok(AfterLaunch::Relaunch)
@@ -1272,7 +1096,6 @@ fn finish_launch(
     }
 }
 
-/// How many auth relaunches the run has made (`extra.auth_relaunches`).
 fn auth_relaunches(state: &RunState) -> u32 {
     state
         .extra
@@ -1282,9 +1105,7 @@ fn auth_relaunches(state: &RunState) -> u32 {
         .unwrap_or(0)
 }
 
-/// The rejected host token is replaced by the host's current one and the run goes on
-/// (D-23). The re-read comes first: a host token that cannot be used parks the run
-/// without an `auth-relaunch` line for a relaunch that never happened.
+/// The token is re-read first, so an unusable one parks the run without an `auth-relaunch` line.
 fn auth_relaunch(
     session: &mut Session,
     ctx: &mut LaunchContext,
@@ -1323,18 +1144,13 @@ fn auth_relaunch(
     }
 }
 
-// ---------------------------------------------------------------- hard caps (28-05)
-
-/// What one launch knows about the active wall clock when it starts (D-13).
 struct Budget {
-    /// Active seconds the earlier launches of the run used.
     prior_active: f64,
-    /// What is left of the wall-clock cap, or `None` without one.
+    /// `None` without a wall-clock cap.
     remaining: Option<f64>,
 }
 
-/// The active seconds the run has used so far (`extra.active_seconds`): `0` when
-/// absent, negative or not a finite number.
+/// `0` when absent, negative or not finite.
 fn active_seconds(state: &RunState) -> f64 {
     state
         .extra
@@ -1344,9 +1160,7 @@ fn active_seconds(state: &RunState) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Seconds of wall clock left under `limit_min` after `prior_active` seconds, or
-/// `None` without a limit. May be zero, negative or NaN: a caller refuses on
-/// `is_nan() || <= 0`.
+/// May be zero, negative or NaN: a caller refuses on `is_nan() || <= 0`.
 fn wall_clock_remaining(limit_min: Option<f64>, prior_active: f64) -> Option<f64> {
     limit_min.map(|minutes| minutes * 60.0 - prior_active)
 }
@@ -1355,28 +1169,21 @@ fn exhausted(remaining: Option<f64>) -> bool {
     remaining.is_some_and(|left| left.is_nan() || left <= 0.0)
 }
 
-/// `RuntimeMaxSec` for a scope with `remaining` seconds of wall clock left: the
-/// seconds rounded UP, plus [`RUNTIME_MAX_GRACE_S`] (D-13).
+/// Rounded up, plus [`RUNTIME_MAX_GRACE_S`].
 pub(crate) fn runtime_max_sec(remaining: f64) -> u64 {
     // `as` saturates, and a NaN is 0.
     (remaining.ceil() as u64).saturating_add(RUNTIME_MAX_GRACE_S)
 }
 
-/// The wall-clock minutes as `caps.wall_clock_min.used` shows them: one decimal,
-/// half away from zero. Display only; the cap compares unrounded seconds.
+/// Display only (one decimal, half away from zero); the cap compares unrounded seconds.
 fn display_minutes(active_secs: f64) -> f64 {
     (active_secs / 60.0 * 10.0).round() / 10.0
 }
 
-/// Refuse a launch whose run has no active wall clock left, or no dispatch left although
-/// it needs one, before anything is written (D-13): the driver would cost a session and
-/// could do nothing. A run that is known to need no further dispatch
-/// ([`needs_a_dispatch`]) passes, so that it can be closed. Reads `state.json` directly,
-/// without the lock or the store.
+/// Refuses before any write when the wall clock is used up, or dispatches are and one is needed
+/// ([`needs_a_dispatch`]), so a closable run passes. Reads `state.json` without lock or store.
 pub(crate) fn check_caps_left(run_dir: &Path, limits: &CapLimits) -> Result<(), LauncherError> {
-    // Through the guarded read (27-REVIEW WR-03): a FIFO or symlink at `state.json`
-    // counts as nothing used here, and the store's open then refuses it
-    // [inferred — cleanup 2026-10-28].
+    // Guarded read: a FIFO or symlink counts as nothing used, and the store's open then refuses it.
     let state = read_run_file_capped(&run_dir.join(STATE_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok())
@@ -1404,20 +1211,15 @@ pub(crate) fn check_caps_left(run_dir: &Path, limits: &CapLimits) -> Result<(), 
     Ok(())
 }
 
-/// `(used, limit)` when every dispatch the cap allows is used up: the gate's own
-/// comparison (`gate::decide_dispatch`).
+/// The same comparison as `gate::decide_dispatch`.
 fn dispatches_used_up(state: &RunState, limits: &CapLimits) -> Option<(u32, u32)> {
     let used = state.hook_dispatches;
     let limit = limits.dispatches.filter(|limit| used >= *limit)?;
     Some((used, limit))
 }
 
-/// Whether the run cannot go on without another dispatch.
-///
-/// `Some(false)` when a driver has something to do without one: an item left `running`
-/// needs its recovery decision, and with nothing open the driver closes the run
-/// (`all-done` or `all-parked`). `None` when DIRECTION.md cannot be read, so it is not
-/// known whether an item is open.
+/// `Some(false)` when a driver has work without one (recovering a `running` item, or closing the
+/// run); `None` when DIRECTION.md cannot be read.
 fn needs_a_dispatch(run_dir: &Path, state: &RunState) -> Option<bool> {
     if state
         .items
@@ -1440,13 +1242,8 @@ fn needs_a_dispatch(run_dir: &Path, state: &RunState) -> Option<bool> {
     )
 }
 
-/// Which cap the run has crossed, if any: `(cap, used, limit)` as the
-/// `cap-tripped` line prints them. Pure; the wall clock is decided first (spike
-/// order), on unrounded seconds, and only one cap is ever returned.
-///
-/// * `wall_clock_min`: `active > limit * 60` (exactly the limit does not trip);
-/// * `gap_rounds`: the worst phase's count `>= limit + 2` (the deny at `limit + 1`
-///   is the gate's, D-14).
+/// Wall clock first, unrounded, one cap only: `wall_clock_min` trips on `active > limit * 60`,
+/// `gap_rounds` at `>= limit + 2` (the gate denies at `limit + 1`).
 fn decide_trip(
     limits: &CapLimits,
     active_secs: f64,
@@ -1469,7 +1266,6 @@ fn decide_trip(
     None
 }
 
-/// The highest gap-round count of any phase (the Phase 27 counter), or `0`.
 fn worst_gap_count(state: &RunState) -> u32 {
     state
         .caps
@@ -1481,8 +1277,7 @@ fn worst_gap_count(state: &RunState) -> u32 {
         .unwrap_or(0)
 }
 
-/// The cap monitor of one launch (D-13, D-14): sums the active seconds, persists
-/// them, and trips a cap at most once.
+/// Trips a cap at most once.
 struct CapMonitor {
     limits: CapLimits,
     tripped: Tripped,
@@ -1503,13 +1298,12 @@ impl CapMonitor {
         }
     }
 
-    /// Active seconds so far: the earlier launches' plus this launch's scope-alive time.
+    /// Earlier launches plus this launch's scope-alive time.
     fn active_seconds(&self) -> f64 {
         self.prior_active + self.started.elapsed().as_secs_f64()
     }
 
-    /// Write the active seconds to the store (best effort: a failed write is
-    /// reported and the next one retries).
+    /// Best effort: the next write retries.
     fn persist(&mut self, session: &Session) {
         let secs = self.active_seconds();
         if let Err(e) = lock_store(&session.store).record_active_seconds(secs) {
@@ -1518,11 +1312,8 @@ impl CapMonitor {
         self.last_persist = Instant::now();
     }
 
-    /// Persist when due, then look at the caps. On a trip the order is the
-    /// decision: the marker first (the gate denies from that instant), then
-    /// `cap-tripped` under the store mutex; the CALLER stops the containment. A
-    /// second trip in the same run is a no-op, so several caps crossing on one
-    /// tick produce one line and one stop.
+    /// On a trip the marker goes first (the gate denies at once), then `cap-tripped`; the CALLER
+    /// stops the containment. A second trip is a no-op.
     fn after_tick(&mut self, session: &Session) -> Option<String> {
         if self.last_persist.elapsed() >= ACTIVE_PERSIST_EVERY {
             self.persist(session);
@@ -1564,9 +1355,8 @@ fn trip_between_launches(
     Ok(AfterLaunch::Finished)
 }
 
-/// `(used, limit)` when the next launch could only park what is left, because every
-/// dispatch is used up and the run is known to need one ([`needs_a_dispatch`]). `None`
-/// leaves the launch to the driver.
+/// Set when the next launch could only park the rest: all dispatches used and one needed. `None`
+/// leaves it to the driver.
 fn stranded_by_dispatches(
     run_dir: &Path,
     state: &RunState,
@@ -1576,15 +1366,8 @@ fn stranded_by_dispatches(
     (needs_a_dispatch(run_dir, state) == Some(true)).then_some(used_up)
 }
 
-// ---------------------------------------------------------------- detached mode
-
-/// The command line the detached launcher is re-executed with (D-04): every
-/// `driver launch` flag the caller gave, then `--foreground --daemon-child`.
-///
-/// Pure. The paths are taken as they are in `opts`: the daemon's working
-/// directory is `/`, so [`launch_detached`] hands this absolute ones. A cap that
-/// is `None` is left off (the daemon's defaults then apply; the command line
-/// always supplies all three).
+/// Pure. The daemon's working directory is `/`, so paths must be absolute; a `None` cap is left
+/// off.
 pub fn launch_argv(opts: &LaunchOptions, config: Option<&Path>) -> Vec<OsString> {
     let mut argv: Vec<OsString> = Vec::new();
     if let Some(config) = config {
@@ -1620,7 +1403,6 @@ pub fn launch_argv(opts: &LaunchOptions, config: Option<&Path>) -> Vec<OsString>
     argv
 }
 
-/// Where the detached launcher's stdout and stderr go:
 /// `<driver-root>/<hash8(project)>/<run-id>/launcher.log`.
 pub fn detached_log_path(project: &Path, run_id: &str) -> Result<PathBuf, LauncherError> {
     let root = driver_root().ok_or_else(|| LauncherError::Io {
@@ -1644,24 +1426,9 @@ pub(crate) fn log_tail(path: &Path, offset: u64) -> String {
     lines[lines.len().saturating_sub(DETACH_LOG_LINES)..].join("\n")
 }
 
-/// Start the launcher as a daemon in its own session and return its pid once it
-/// holds the run lock (D-04).
-///
-/// Validates the run directory and the prompt file, creates the run's state
-/// directory and opens `launcher.log` for append, then re-executes this binary
-/// with [`launch_argv`]. The daemon's first act is `setsid`, then the ordinary
-/// foreground [`launch`]; this function polls every [`DETACH_POLL`] for up to
-/// [`DETACH_BUDGET`]:
-///
-/// * the daemon exited first: [`LauncherError::DaemonExited`] with its exit code
-///   and what it appended to `launcher.log` (a refusal such as "already
-///   launched", exit code 3, is passed through unchanged); an exit code of `0`
-///   means the whole run fit inside one poll, which is a success;
-/// * the run lock is held and its holder record names the daemon: `Ok(pid)`. The
-///   liveness test is the lock and the pid is only compared with the process we
-///   started, never used to decide that anything is alive;
-/// * neither within the budget: the daemon is killed (it has not taken the lock,
-///   so no run is lost) and the call fails.
+/// Re-executes with [`launch_argv`] and waits until the daemon holds the run lock; exit 0 before
+/// that is success. Past [`DETACH_BUDGET`] it is killed (no run is lost). Liveness is the lock; the
+/// pid is only compared.
 pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u32, LauncherError> {
     if !valid_run_id(&opts.run_id) {
         return Err(LauncherError::InvalidRun {
@@ -1670,7 +1437,7 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
     }
     let requested = opts.project.join(DRIVERS_REL).join(&opts.run_id);
     let (run_dir, run_id) = validate_run_dir(&opts.project, &requested)?;
-    // D-11: in the caller's terminal, before a state directory, a log or a daemon.
+    // In the caller's terminal, before a state directory, a log or a daemon.
     preflight_direction(&run_dir)?;
     let project = fs::canonicalize(&opts.project)
         .map_err(|e| io_error(&format!("project {}", opts.project.display()), e))?;
@@ -1678,9 +1445,8 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
         check_git_dir(&project)?;
     }
     check_limits(opts)?;
-    // The daemon's working directory is `/`, so a prompt file is made absolute and
-    // checked here, in the caller's terminal; the daemon re-reads the same canonical
-    // path and so records the same version (T-29-22). The embedded default has no file.
+    // The daemon's working directory is `/`: make the prompt file absolute and check it here, so
+    // the daemon records the same version.
     let prompt_file = match &opts.prompt_file {
         None => None,
         Some(given) => {
@@ -1713,8 +1479,7 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
         .transpose()
         .map_err(|e| io_error("resolve --config", e))?;
 
-    // D-28: refuse here, in the caller's terminal, before any state directory or
-    // log exists. The daemon decides again for itself.
+    // Refuse in the caller's terminal before anything is created; the daemon decides again.
     decide(&detect(), opts.unsandboxed)?;
     check_caps_left(&run_dir, &opts.limits)?;
 
@@ -1774,7 +1539,6 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
     }
 }
 
-/// Start the driver and wait for it, ticking the store.
 fn supervise(
     session: &Session,
     ctx: &LaunchContext,
@@ -1797,19 +1561,17 @@ fn supervise(
         ctx.opts.loop_mode.as_str(),
     );
     let driver_argv = claude_argv(&prompt, &ctx.opts.model, ctx.opts.max_budget_usd);
-    // D-04, D-09: a sandboxed launch holds its token in a launcher-side egress server
-    // and runs the driver behind the bridge. The guard stops the server on every
-    // return path below (normal end, cap kill, user stop, startup failure).
+    // A sandboxed launch keeps its token in a launcher-side egress server behind the bridge; the
+    // guard stops it on every return path.
     let egress_guard = match ctx.posture {
         Posture::BwrapScope => Some(EgressGuard::start(ctx)?),
         Posture::Degraded { .. } => None,
     };
-    // D-29: the degraded driver is `claude` itself: same env, config dir and socket,
-    // but no bwrap and no scope, so none of the 28-03 isolation applies to it.
+    // The degraded driver is `claude` itself, with none of the sandbox isolation.
     let argv = match ctx.posture {
         Posture::BwrapScope => {
             let spec = SandboxSpec::from_host_with(paths, &ctx.host_dirs, &ctx.home_setup);
-            // D-13: the backstop behind the monitor. A degraded launch has none (D-29).
+            // A degraded launch has no backstop.
             let runtime_max = budget.remaining.map(runtime_max_sec);
             let bridged = bridged_command(&ctx.binary, BRIDGE_PORT, &ctx.egress_sock, &driver_argv);
             let masks = sandbox_dir_masks(&ctx.host_dirs);
@@ -1832,18 +1594,17 @@ fn supervise(
     let mut sets: Vec<(&str, std::ffi::OsString)> = vec![
         ("CLAUDE_CONFIG_DIR", ctx.config_dir.clone().into_os_string()),
         ("DRIVERCTL_SOCK", ctx.sock.clone().into_os_string()),
-        // Read by the master prompt (spike 001-003 `MASTER-PROMPT.md`), not by this
-        // crate: it tells the driver's scripts the launcher already holds the run
-        // lock, so they must not try to take it (IN-01).
+        // Read by the master prompt, not this crate: the driver's scripts must not try to take the
+        // run lock.
         ("DRIVER_LOCK_HELD", "1".into()),
         ("PATH", path),
     ];
     sets.extend(common_env_sets());
     match ctx.posture {
-        // D-04: the sandboxed driver holds a dummy token and the bridge URL; the
-        // real token lives in the egress server and nowhere the sandbox can read.
+        // The sandbox holds only a dummy token and the bridge URL; the real one stays unreadable in
+        // the egress server.
         Posture::BwrapScope => sets.extend(egress_env_sets(BRIDGE_PORT)),
-        // D-27: the degraded driver has no proxy to hide the token behind.
+        // The degraded driver has no proxy to hide the token behind.
         Posture::Degraded { .. } => {
             sets.push(("CLAUDE_CODE_OAUTH_TOKEN", ctx.token.value.clone().into()));
         }
@@ -1900,18 +1661,13 @@ fn supervise(
     tick_once(&session.store, &ctx.project);
     monitor.persist(session);
 
-    // The scope normally ended with its last process; this is the belt to
-    // `--die-with-parent`'s braces, and it is best effort. A degraded run has no
-    // other containment, so the group is killed here. A user stop or a cap kill has
-    // already stopped it.
+    // A degraded run has no other containment; a user stop or cap kill has already stopped it.
     if !user_stopped && tripped.is_none() {
         containment.stop_leftovers();
     }
-    // The driver is gone: stop the egress server and keep what it counted (D-14).
     let egress = egress_guard.map(EgressGuard::finish).unwrap_or_default();
-    // Let the capture pump redact and write the last of the master's output before the
-    // file is read (SAFE-04). A leftover that still holds the pipe cannot hang the
-    // launcher: on timeout the launcher reads what is on disk.
+    // Flush the redacted output before the file is read; a leftover holding the pipe cannot hang
+    // the launcher (on timeout it reads what is on disk).
     capture.finish(CAPTURE_FINISH_BUDGET);
 
     let rc = status
@@ -1927,17 +1683,15 @@ fn supervise(
     })
 }
 
-/// One launch's egress server (D-04, D-09): the run's token and the CONNECT allowlist
-/// live here, on the launcher side. Dropping the guard stops the server and removes
-/// the socket file, so every return path out of [`supervise`] cleans up.
+/// Token and allowlist stay launcher-side; dropping the guard stops the server and removes the
+/// socket.
 pub(crate) struct EgressGuard {
     handle: Option<EgressHandle>,
     sock: PathBuf,
 }
 
 impl EgressGuard {
-    /// Bind the run's egress socket (the run lock is held, so a stale socket from a
-    /// killed launcher is replaced) and start serving it with this launch's token.
+    /// The run lock is held, so a stale socket is replaced.
     fn start(ctx: &LaunchContext) -> Result<Self, LauncherError> {
         let token = match ctx.token.source {
             TokenSource::Stored => TokenProvider::Static(ctx.token.value.clone()),
@@ -1958,9 +1712,7 @@ impl EgressGuard {
         )
     }
 
-    /// Bind `sock` and serve it with `token`, `allow_hosts` and `upstream`, logging
-    /// to `log_path` (the run's lock must be held). Shared with one-off runs (quick
-    /// 261103-f5y).
+    /// The run's lock must be held. Shared with one-off runs.
     pub(crate) fn start_with(
         sock: &Path,
         token: TokenProvider,
@@ -1988,7 +1740,6 @@ impl EgressGuard {
         Ok(guard)
     }
 
-    /// Stop the server and return what it counted.
     pub(crate) fn finish(mut self) -> EgressStats {
         self.handle
             .take()
@@ -2006,9 +1757,6 @@ impl Drop for EgressGuard {
     }
 }
 
-/// Wait for `child`, running [`tick_once`] and then [`CapMonitor::after_tick`] about
-/// every [`TICK`], and stop it through `containment` as soon as `user_stop` is set
-/// or a cap trips.
 fn wait_ticking(
     session: &Session,
     child: &mut Child,
@@ -2048,8 +1796,7 @@ fn wait_ticking(
             }
         }
         tick_once(&session.store, project);
-        // A trip is already marked and committed when this returns: the gate denies
-        // from that instant, and only now is the containment stopped (T-28-15/17).
+        // The trip is committed (the gate denies) before the containment is stopped.
         if let Some(cap) = monitor.after_tick(session) {
             containment.stop(child);
             return match child.wait() {
@@ -2064,16 +1811,12 @@ fn wait_ticking(
     }
 }
 
-/// Record the user's stop (D-09): `stopped` with reason `stop:user`, for a stop that
-/// arrived before a launch began.
+/// For a stop that arrives before a launch began.
 fn record_user_stop(session: &Session, rc: Option<i32>) -> Result<(), LauncherError> {
     record_terminal(session, TerminalStatus::Stopped, "stop:user", rc)
 }
 
-/// Record a terminal verdict with [`RunStore::set_terminal`]. A terminal status the
-/// driver had already recorded is kept (`RUN end` is the driver's word), and then
-/// the launch end is logged without a status change like any other driver-ended
-/// launch.
+/// A terminal status the driver recorded (`RUN end`) is kept.
 fn record_terminal(
     session: &Session,
     status: TerminalStatus,
@@ -2087,7 +1830,6 @@ fn record_terminal(
     Ok(())
 }
 
-/// Drop the rest of the current line from `reader`.
 fn skip_line(reader: &mut impl BufRead) {
     loop {
         let (consumed, found) = match reader.fill_buf() {
@@ -2104,14 +1846,8 @@ fn skip_line(reader: &mut impl BufRead) {
     }
 }
 
-/// Summarize a launch's stream-json file (see [`StreamAccumulator`]): the last
-/// result, the quota verdict judged at `now`, the terminal reason. An unreadable
-/// file is an empty summary (no result, quota allowed), as in the spike's
-/// `classify_run_exit`.
-///
-/// Reads line by line with a bound per line: the file is written by the model's
-/// process, so a single enormous line must not become a single enormous
-/// allocation. A line over [`MAX_STREAM_LINE`] is skipped.
+/// Bounded per line (over [`MAX_STREAM_LINE`] is skipped), as the model's process writes the file.
+/// Unreadable gives an empty summary.
 pub(crate) fn summarize_stream_file(path: &Path, now: chrono::DateTime<Utc>) -> StreamSummary {
     let mut acc = StreamAccumulator::default();
     let Ok(file) = fs::File::open(path) else {
@@ -2146,7 +1882,6 @@ pub(crate) fn summarize_stream_file(path: &Path, now: chrono::DateTime<Utc>) -> 
 mod tests {
     use super::*;
 
-    /// Whether the stream file's last result is a success.
     fn result_ok(path: &Path) -> bool {
         summarize_stream_file(path, Utc::now()).result_ok()
     }
@@ -2199,8 +1934,8 @@ mod tests {
         assert_eq!(stranded(&first_done, Some(3)), None, "I-02 is on hold");
     }
 
-    /// 27-REVIEW WR-03: the check of the used-up caps reads `state.json` before the run
-    /// lock exists, so a FIFO there must not park the launch.
+    /// The used-up caps check reads `state.json` before the run lock exists, so a FIFO there must
+    /// not hang the launch.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_check_of_the_used_up_caps_does_not_block_on_a_fifo_state_json() {
@@ -2285,7 +2020,6 @@ mod tests {
 
     #[test]
     fn a_gateway_variable_in_effect_is_named_in_the_launch_warning() {
-        // IN-06
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             gateway_vars_set(move |name| {
                 pairs

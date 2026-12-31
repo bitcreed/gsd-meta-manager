@@ -1,30 +1,7 @@
-//! The one modal popup every destructive y/n confirmation goes through.
-//!
-//! Replaces the per-screen footer line (`... [y/n]`), which looked identical to
-//! routine status chatter and, on the project-delete screen, sat under an empty
-//! bordered block that had wiped the dashboard.
-//!
-//! Contract (todo 2026-08-18; INFERRED decisions are flagged in the quick
-//! summary for audit):
-//! - centred bordered popup over a DIMMED but still rendered background — the
-//!   caller paints the background, then calls [`dim_background`], then
-//!   [`render_confirm_popup`];
-//! - two buttons, `[ Yes ]` `[ No ]`, with **No focused by default** so a stray
-//!   Enter is safe;
-//! - `y` / `n` / `Esc` keep working as accelerators; Left/Right/Tab/BackTab (and
-//!   `h`/`l`) move focus; Enter activates the focused button;
-//! - a body the area cannot show in full is **clipped** (UI D5 `[inferred — audit]`):
-//!   [`render_confirm_popup`] reports it in [`PopupLayout::clipped`], the popup's hint
-//!   row then reads [`CLIPPED_HINT`], and until the next render says otherwise `y`,
-//!   Enter on Yes and a click on Yes do nothing. `n`, `Esc` and a click on No still
-//!   cancel. A decision whose text is cut off is never confirmable;
-//! - a caller may prepend one short key fragment to the hint row
-//!   ([`render_confirm_popup_hinted`], e.g. `d full command`). It is dropped when it
-//!   would not fit beside the base hint, so [`CLIPPED_HINT`] is never truncated.
-//!
-//! This module draws only text its caller hands it. Callers pass prompt bodies
-//! that are already escaped through `crate::text::render_for_terminal`, so the
-//! render-escape census still holds: nothing is re-derived from raw input here.
+//! The one modal popup for destructive y/n confirmations, over a dimmed background, No focused by
+//! default. A body that cannot be shown in full disables `y` and Yes: unread text is never
+//! confirmed.
+//! Callers pass bodies already escaped through `crate::text::render_for_terminal`.
 
 use crate::ui::mouse::MouseInput;
 use crossterm::event::KeyCode;
@@ -51,15 +28,14 @@ pub enum ConfirmOutcome {
     Pending,
 }
 
-/// Where the two buttons were drawn, recorded at render time (D-04).
+/// Recorded at render time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfirmButtons {
     pub yes: Rect,
     pub no: Rect,
 }
 
-/// What [`render_confirm_popup`] drew: where the buttons landed (`None` when the popup
-/// is too short to draw them) and whether the body was cut off.
+/// `None` buttons: the popup is too short to draw them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PopupLayout {
     pub buttons: Option<ConfirmButtons>,
@@ -79,11 +55,7 @@ pub struct ConfirmPopup {
 }
 
 impl ConfirmPopup {
-    /// A left click on a button is that button's outcome; anything else —
-    /// a click elsewhere, a wheel step — is inert. Deliberate reversal of the
-    /// old "a click never confirms a dialog" default (INFERRED, requested): a
-    /// press must land on a labelled button, and the stray-Enter safety is
-    /// untouched.
+    /// Only a left click on a labelled button does anything.
     pub fn on_mouse(&self, input: MouseInput) -> ConfirmOutcome {
         let (MouseInput::Click { column, row, .. }, Some(b)) = (input, self.buttons.get()) else {
             return ConfirmOutcome::Pending;
@@ -99,19 +71,16 @@ impl ConfirmPopup {
         }
     }
 
-    /// Remember what `render_confirm_popup` drew.
     pub fn record(&self, layout: PopupLayout) {
         self.buttons.set(layout.buttons);
         self.clipped.set(layout.clipped);
     }
 
-    /// Whether the last render cut the body off.
     pub fn clipped(&self) -> bool {
         self.clipped.get()
     }
 
-    /// `Confirm`, unless the body was cut off: then nothing happens until the terminal
-    /// is enlarged (UI D5). Every way of saying yes goes through here.
+    /// Every way of saying yes goes through here: a cut-off body cannot be confirmed.
     fn confirm_unless_clipped(&self) -> ConfirmOutcome {
         if self.clipped.get() {
             ConfirmOutcome::Pending
@@ -145,9 +114,7 @@ impl ConfirmPopup {
     }
 }
 
-/// A click on a button, as the accelerator key a screen already handles
-/// (`y` / `n`), so click and key share one code path. `None` for any other
-/// input.
+/// A button click as its `y`/`n` key, so click and key share one path.
 pub fn click_as_key(popup: &ConfirmPopup, input: MouseInput) -> Option<KeyCode> {
     match popup.on_mouse(input) {
         ConfirmOutcome::Confirm => Some(KeyCode::Char('y')),
@@ -156,13 +123,11 @@ pub fn click_as_key(popup: &ConfirmPopup, input: MouseInput) -> Option<KeyCode> 
     }
 }
 
-/// Drop the legacy footer key hint so the popup body does not repeat the
-/// buttons. The prompt builders keep the suffix (tests pin it).
+/// Drops the footer key hint the buttons replace; prompt builders keep it (tests pin it).
 pub fn strip_key_hint(prompt: &str) -> &str {
     prompt.trim_end().trim_end_matches("[y/n]").trim()
 }
 
-/// Dim everything already painted in `area`.
 pub fn dim_background(frame: &mut Frame, area: Rect) {
     frame
         .buffer_mut()
@@ -173,7 +138,6 @@ fn popup_width(area: Rect) -> u16 {
     area.width.saturating_sub(4).clamp(1, 72).min(area.width)
 }
 
-/// The popup rectangle for a body of `body_rows` wrapped rows.
 fn popup_rect(area: Rect, body_rows: u16) -> Rect {
     let width = popup_width(area);
     // borders (2) + body + spacer (1) + buttons (1) + hint (1) - spacer shared
@@ -186,14 +150,8 @@ fn popup_rect(area: Rect, body_rows: u16) -> Rect {
     )
 }
 
-/// The rows `lines` take once word-wrapped to `inner_width` cells.
-///
-/// This asks ratatui's own wrapper (`Paragraph::line_count` with
-/// `Wrap { trim: false }`) rather than dividing a character count by the width: word
-/// wrap moves a whole word to the next row, so the count is routinely larger than
-/// `ceil(chars / width)`, and a popup sized by the smaller number lost its last words
-/// (the polite-stop prompt's "Nothing is killed.", D-22). It is the same wrap
-/// [`render_confirm_popup`] draws the body with, so the two cannot disagree.
+/// Uses ratatui's own wrapper: word wrap needs more rows than `ceil(chars / width)`, and a popup
+/// sized by that loses words.
 pub fn wrapped_rows(lines: &[Line<'_>], inner_width: u16) -> u16 {
     let rows = Paragraph::new(lines.to_vec())
         .wrap(Wrap { trim: false })
@@ -212,15 +170,13 @@ fn button(label: &'static str, focused: bool, accent: Color) -> Span<'static> {
     Span::styled(label, style)
 }
 
-/// The bottom row of a popup that fits, in place of nothing.
 const KEY_HINT: &str = "y/n \u{b7} \u{2190}/\u{2192} move \u{b7} Enter select \u{b7} Esc cancel";
 
 const YES_LABEL: &str = "[ Yes ]";
 const NO_LABEL: &str = "[ No ]";
 const BUTTON_GAP: u16 = 3;
 
-/// The button rects `Alignment::Center` gives the buttons line in `row`, for a
-/// confirm button labeled `yes_label`.
+/// Where `Alignment::Center` puts the buttons in `row`.
 fn button_rects(row: Rect, yes_label: &str) -> ConfirmButtons {
     let yw = u16::try_from(Span::raw(yes_label).width()).unwrap_or(u16::MAX);
     let nw = NO_LABEL.len() as u16;
@@ -233,11 +189,7 @@ fn button_rects(row: Rect, yes_label: &str) -> ConfirmButtons {
     }
 }
 
-/// Draw the popup. `title` is static text; `body` lines are pre-escaped.
-///
-/// Returns where the buttons landed (`None` when the popup is too short to
-/// draw them) and whether the body was cut off, so the caller can hand it to
-/// [`ConfirmPopup::record`].
+/// `body` lines are pre-escaped; hand the result to [`ConfirmPopup::record`].
 pub fn render_confirm_popup(
     frame: &mut Frame,
     area: Rect,
@@ -249,11 +201,8 @@ pub fn render_confirm_popup(
     render_confirm_popup_hinted(frame, area, title, body, accent, focus, "")
 }
 
-/// [`render_confirm_popup`] with one short key fragment (`d full command`) in front of
-/// the hint row. The row reads `{extra_hint} \u{b7} {base}` when both fit the popup's
-/// inner width, and the base alone otherwise, so the base (above all
-/// [`CLIPPED_HINT`]) is never cut. An empty fragment draws exactly what
-/// [`render_confirm_popup`] always drew.
+/// The fragment is dropped when it does not fit beside the base hint, so [`CLIPPED_HINT`] is never
+/// cut.
 pub fn render_confirm_popup_hinted(
     frame: &mut Frame,
     area: Rect,
@@ -268,11 +217,7 @@ pub fn render_confirm_popup_hinted(
     )
 }
 
-/// [`render_confirm_popup_hinted`] with the confirm button named `yes_label` (for
-/// example `[ Launch prompt session ]`) instead of `[ Yes ]`. The recorded button
-/// rects follow the label's display width, so a click lands on the wider button. The
-/// keys are unchanged: `y` still confirms, `n` and Esc cancel, and Enter activates the
-/// focused button.
+/// The button rects follow the label's width; the keys are unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn render_confirm_popup_labeled(
     frame: &mut Frame,
@@ -323,9 +268,7 @@ pub fn render_confirm_popup_labeled(
         frame.render_widget(Paragraph::new(buttons).alignment(Alignment::Center), row);
         rects = Some(button_rects(row, yes_label));
     }
-    // The body is clipped when it needs more rows than the popup has, or when the popup
-    // has no room for its buttons at all. A clipped popup cannot be confirmed, and says
-    // so where the key hint would be.
+    // A popup without room for its buttons counts as clipped too.
     let clipped = body_rows > body_h || rects.is_none();
     let (base, style) = if clipped {
         (CLIPPED_HINT, Style::default().fg(Color::Yellow))
@@ -358,10 +301,8 @@ pub fn body_room(area: Rect) -> (u16, u16) {
     )
 }
 
-/// The longest prefix of `items` whose wrapped rows, plus one muted `  … {k} more` row for
-/// the items left out, fit `rows`. When everything fits, `items` is returned unchanged.
-/// When not even the `… {k} more` row fits, just that row is returned, so the caller's
-/// popup is taller than `rows` and clips (and is then not confirmable).
+/// The longest prefix fitting `rows` with a `… {k} more` row. If not even that row fits, it alone
+/// is returned, so the popup clips.
 pub fn fit_list(items: Vec<Line<'static>>, rows: u16, inner_width: u16) -> Vec<Line<'static>> {
     let costs: Vec<usize> = items
         .iter()
@@ -399,7 +340,6 @@ pub fn fit_list(items: Vec<Line<'static>>, rows: u16, inner_width: u16) -> Vec<L
     out
 }
 
-/// Column and row of the first `needle` in newline-joined screen `text`.
 #[cfg(test)]
 pub(crate) fn locate(text: &str, needle: &str) -> Option<(u16, u16)> {
     text.lines().enumerate().find_map(|(y, line)| {
@@ -575,7 +515,6 @@ mod tests {
             ConfirmOutcome::Pending
         );
         assert_eq!(click_as_key(&popup, click(b.yes.x, b.yes.y)), None);
-        // Declining still works from every route.
         assert_eq!(popup.on_key(KeyCode::Char('n')), ConfirmOutcome::Cancel);
         assert_eq!(popup.on_key(KeyCode::Char('N')), ConfirmOutcome::Cancel);
         assert_eq!(popup.on_key(KeyCode::Esc), ConfirmOutcome::Cancel);
@@ -583,7 +522,6 @@ mod tests {
             popup.on_mouse(click(b.no.x, b.no.y)),
             ConfirmOutcome::Cancel
         );
-        // Focus still moves, and Enter on No still cancels.
         assert_eq!(popup.on_key(KeyCode::Tab), ConfirmOutcome::Pending);
         assert_eq!(popup.focus, ConfirmFocus::No);
         assert_eq!(popup.on_key(KeyCode::Enter), ConfirmOutcome::Cancel);
@@ -620,7 +558,6 @@ mod tests {
     #[test]
     fn a_key_fragment_leads_the_hint_row_only_when_it_fits() {
         let key_hint = "y/n \u{b7} \u{2190}/\u{2192} move \u{b7} Enter select \u{b7} Esc cancel";
-        // Room for both: the fragment leads.
         let (rows, clipped) = draw_hinted(vec![Line::from("short")], 80, 24, "d full command");
         let text = rows.join("\n");
         assert!(!clipped);
@@ -634,7 +571,6 @@ mod tests {
         assert!(!clipped);
         assert!(text.contains(key_hint), "{text}");
         assert!(!text.contains("d full command"), "{text}");
-        // A clipped body keeps CLIPPED_HINT whole behind the fragment.
         let (rows, clipped) = draw_hinted(six_lines(), 80, 6, "d summary");
         let text = rows.join("\n");
         assert!(clipped);
@@ -642,7 +578,6 @@ mod tests {
             text.contains(&format!("d summary \u{b7} {CLIPPED_HINT}")),
             "{text}"
         );
-        // No fragment: the plain hint row, as always.
         let (rows, _) = draw_hinted(vec![Line::from("short")], 80, 24, "");
         assert!(rows.join("\n").contains(key_hint));
     }
@@ -662,7 +597,6 @@ mod tests {
         );
         popup.focus = ConfirmFocus::Yes;
         assert_eq!(popup.on_key(KeyCode::Enter), ConfirmOutcome::Confirm);
-        // A never-rendered popup is not clipped.
         let mut fresh = ConfirmPopup::default();
         assert_eq!(fresh.on_key(KeyCode::Char('y')), ConfirmOutcome::Confirm);
     }
@@ -690,7 +624,6 @@ mod tests {
             texts(&fit_list(items(), 5, 40)).last().unwrap(),
             "  \u{2026} 2 more"
         );
-        // A wrapped item costs its wrapped rows.
         let wide = vec![
             Line::from("aaaa bbbb cccc dddd"),
             Line::from("x"),
@@ -768,7 +701,6 @@ mod tests {
     fn clicks_map_to_buttons_and_everything_else_is_inert() {
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let popup = ConfirmPopup::default();
-        // Nothing recorded yet: inert.
         assert_eq!(popup.on_mouse(click(40, 12)), ConfirmOutcome::Pending);
         t.draw(|f| {
             popup.record(render_confirm_popup(
@@ -793,7 +725,6 @@ mod tests {
             ConfirmOutcome::Cancel
         );
         assert_eq!(popup.on_mouse(on(b.no)), ConfirmOutcome::Cancel);
-        // The gap between the buttons, the row above, and a far corner.
         assert_eq!(
             popup.on_mouse(click(b.yes.right(), b.yes.y)),
             ConfirmOutcome::Pending
@@ -803,7 +734,6 @@ mod tests {
             ConfirmOutcome::Pending
         );
         assert_eq!(popup.on_mouse(click(0, 0)), ConfirmOutcome::Pending);
-        // A wheel step never activates.
         let wheel = MouseInput::Wheel {
             column: b.yes.x,
             row: b.yes.y,

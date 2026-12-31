@@ -1,20 +1,7 @@
-//! Terminal setup and teardown, including mouse capture (quick 260926-dyf) and
-//! bracketed paste.
-//!
-//! Mouse-reporting modes are global terminal state that outlives the process,
-//! so every path that hands the terminal back (normal exit, the panic hook and
-//! the editor handoff, [`Handoff`]) turns capture OFF first (D-05, T-dyf-02). A
-//! SIGTERM is a normal exit too (`EventBus::spawn_terminate_listener`).
-//! The same holds for bracketed paste, with which the terminal hands over a paste as
-//! one text instead of as keys: [`init`] turns it on and [`restore`] off.
-//!
-//! # The terminal can go away at any time
-//!
-//! A closed window or a dropped connection makes every write fail, to stdout and to
-//! stderr. `ratatui::init` and `ratatui::restore` then print or panic, and a panic
-//! inside their panic hook aborts the process. So nothing here prints: setup and
-//! teardown return their errors, and there is one panic hook that checks stderr before
-//! it lets the report be printed.
+//! Terminal setup and teardown. Mouse capture and bracketed paste outlive the process, so every
+//! path that hands the terminal back turns them off first.
+//! A closed terminal makes every write fail, `ratatui::init` and `restore` then panic, and a panic
+//! in their hook aborts: nothing here prints.
 
 use crossterm::cursor::Show;
 use crossterm::event::{
@@ -37,8 +24,7 @@ use std::sync::{Once, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-/// Whether mouse capture is currently ON in the terminal (the APPLIED state;
-/// `App::mouse_capture` is the desired one).
+/// The applied state; `App::mouse_capture` is the desired one.
 static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the TUI owns the screen.
@@ -52,8 +38,7 @@ static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 /// What the process must not end in the middle of.
 static WRITES: OnceLock<PendingWrites> = OnceLock::new();
 
-/// How long the app may take to end once its terminal is gone. A write that is still
-/// running then is waited for all the same.
+/// For a lost terminal; a write still running is waited for all the same.
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// Ends what a detached git read would leave behind, when dropped: for every way out of
@@ -72,7 +57,6 @@ fn end_process(code: i32) -> ! {
     std::process::exit(code);
 }
 
-/// Enter the alternate screen and raw mode, and install the panic hook once.
 pub fn init() -> std::io::Result<DefaultTerminal> {
     let _ = UI_THREAD.set(std::thread::current().id());
     PANIC_HOOK.call_once(install_panic_hook);
@@ -94,9 +78,8 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
-/// A panic on the UI thread restores the terminal and then prints the report
-/// (color_eyre's hook). A panic on any other thread is only logged: the app runs on,
-/// and a report or a restore would wreck its screen.
+/// A panic off the UI thread is only logged: the app runs on, and a report or restore would wreck
+/// its screen.
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -105,8 +88,8 @@ fn install_panic_hook() {
             return;
         }
         let _ = restore();
-        // The report is printed with `eprintln!`, which panics on a dead stderr, and
-        // a panic in here aborts. Unwinding would print there too.
+        // The report uses `eprintln!`, which panics on a dead stderr, and a panic here aborts;
+        // unwinding would print there too.
         if stderr().write_all(b"\n").is_err() {
             exit_after(Duration::ZERO, &writes(), || end_process(101));
         }
@@ -114,9 +97,8 @@ fn install_panic_hook() {
     }));
 }
 
-/// Leave the TUI: capture off (when on), bracketed paste off, raw mode off, back to the
-/// normal screen with its cursor. Every step is tried; the first error is returned, but
-/// not that of bracketed paste, which some terminals do not have.
+/// Every step is tried; the first error is returned, except bracketed paste's, which some terminals
+/// lack.
 pub fn restore() -> std::io::Result<()> {
     ACTIVE.store(false, Ordering::SeqCst);
     let mouse = if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
@@ -140,8 +122,7 @@ fn writes() -> PendingWrites {
     WRITES.get().cloned().unwrap_or_default()
 }
 
-/// End the process in [`EXIT_LIMIT`] if it has not ended by then. For a lost terminal:
-/// nobody can see or close the app any more, so it must not hang on the way out.
+/// For a lost terminal: nobody can close the app, so it must not hang on the way out.
 pub fn limit_exit() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
@@ -161,13 +142,8 @@ pub fn limit_exit() {
 #[cfg(unix)]
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-/// After the main loop the app may still wait for a project creation. Ctrl-C and SIGTERM
-/// end that wait, but first stop the running hook, which they do not reach. During the
-/// loop a SIGTERM only quits it, so one that comes here is the second, or the first after
-/// a quit by key.
-///
-/// On a thread and a runtime of its own: the app's runtime is the one that waits, and it
-/// serves no signals while it does.
+/// Ctrl-C and SIGTERM end the wait for a project creation but first stop its hook, which they do
+/// not reach. Own thread and runtime: the app's runtime is the one waiting and serves no signals.
 #[cfg(unix)]
 pub fn stop_creations_when_interrupted() {
     use tokio::signal::unix::{signal, SignalKind};
@@ -209,8 +185,7 @@ pub fn exit_if_interrupted() {
     }
 }
 
-/// Turn terminal mouse capture on or off; the flag is recorded only on
-/// success.
+/// The flag is recorded only on success.
 pub fn set_mouse_capture(on: bool) -> std::io::Result<()> {
     if on {
         execute!(stdout(), EnableMouseCapture)?;
@@ -221,7 +196,6 @@ pub fn set_mouse_capture(on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether capture is currently on in the terminal.
 pub fn mouse_captured() -> bool {
     MOUSE_CAPTURED.load(Ordering::SeqCst)
 }
@@ -246,8 +220,7 @@ impl<'a> Handoff<'a> {
 }
 
 impl TerminalHandoff for Handoff<'_> {
-    /// D-05: mouse capture goes off before the terminal is handed to the child
-    /// (`restore` disables it), and comes back on reclaim only if it was on.
+    /// `restore` turns mouse capture off for the child; reclaim turns it on only if it was on.
     fn release_terminal(&mut self) {
         self.mouse_was_on = mouse_captured();
         if let Err(e) = restore() {

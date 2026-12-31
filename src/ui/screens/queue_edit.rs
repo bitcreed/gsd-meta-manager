@@ -1,9 +1,6 @@
-//! Edits of a project's queue, off the UI thread.
-//!
-//! An edit names its row by index and command, as the user saw it. It changes the list
-//! on screen at once and `QUEUE.md` on the write lane, so edits made in a row reach the
-//! file in that order. A file whose row is another one by then is left alone: the user
-//! would lose an entry he never looked at.
+//! Queue edits off the UI thread. The screen changes at once, `QUEUE.md` on the write lane, in
+//! order. A file whose row is another one by then is left alone: the user would lose an entry he
+//! never looked at.
 
 use super::{AppContext, ScreenAction};
 use crate::app::DetailSubView;
@@ -13,7 +10,6 @@ use std::time::Instant;
 
 const EDIT: Job = Job::write("edit queue");
 
-/// One change of a queue.
 #[derive(Debug, Clone)]
 pub(super) enum QueueEdit {
     Append(String),
@@ -21,7 +17,6 @@ pub(super) enum QueueEdit {
         index: usize,
         command: String,
     },
-    /// Swap the row at `index` with the one at `with`.
     Swap {
         index: usize,
         command: String,
@@ -30,7 +25,7 @@ pub(super) enum QueueEdit {
 }
 
 impl QueueEdit {
-    /// Change `actions`, or nothing and `false` when the row is not the one the user saw.
+    /// `false`, changing nothing, when the row is not the one the user saw.
     fn apply(&self, actions: &mut Vec<QueuedAction>) -> bool {
         let is_at = |index: usize, command: &str| {
             actions
@@ -55,7 +50,6 @@ impl QueueEdit {
     }
 }
 
-/// The entry of `alias`'s queue under the cursor.
 pub(super) fn selected(ctx: &AppContext, alias: &str) -> Option<(usize, String)> {
     let index = super::detail::selected_row(&DetailSubView::Queue, alias, ctx);
     let action = ctx.project_states.get(alias)?.queued_actions.get(index)?;
@@ -147,7 +141,6 @@ mod tests {
             .collect()
     }
 
-    /// A project with `commands` queued, on disk and on screen.
     fn project(commands: &[&str]) -> (AppContext, PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let planning = dir.path().join(".planning");

@@ -1,116 +1,58 @@
-//! The single registry of status glyphs the TUI draws (quick 261021-1id).
-//!
-//! # The rule
-//!
-//! Every glyph in [`ALL`] is **one char** that is
-//!
-//! * East Asian Width Neutral, Narrow or Halfwidth (never Ambiguous, Wide or
-//!   Fullwidth),
-//! * not `Emoji`, `Emoji_Presentation` or `Extended_Pictographic`,
-//! * exactly 1 cell under both `unicode-width` measures (`width` and
-//!   `width_cjk`), and
-//! * covered by DejaVu Sans Mono (the base of Menlo and Hack), so no terminal
-//!   has to fall back to a second font for it. Coverage in one font does not
-//!   prevent fallback in another: Ubuntu Sans Mono lacks several of these.
-//! * drawn directly before a non-space character only if it is in
-//!   [`FLUSH_SAFE`]: a fallback glyph wider than a cell covers the next
-//!   character.
-//!
-//! # Why
-//!
-//! ratatui counts a glyph as 1 cell. A terminal configured for CJK or
-//! "ambiguous-wide" widths, or one that falls back to a CJK font, draws an
-//! East-Asian-Ambiguous glyph in 2 cells. An emoji-capable glyph can switch to
-//! 2-cell emoji presentation. Either way the terminal and ratatui disagree
-//! about where the glyph ends, and every later column in that row shifts: a
-//! status word lands in the posture column and a parked run reads as paused.
-//!
-//! # Exemptions (audited, kept, recorded as known limitations)
-//!
-//! * STRUCTURAL: U+2500..=U+259F (box drawing and block elements: borders,
-//!   rules, graph lanes, the cap-bar fill, the text cursor). ratatui's own
-//!   `Block` borders and `Gauge` use this range; every terminal font carries it
-//!   and many draw it natively. No Narrow or Neutral equivalent exists.
-//! * TYPOGRAPHY: the twelve code points listed in the source-scan test, used
-//!   inside composed text (separators, truncation, ranges, key hints, scroll
-//!   indicators, and the typographic quotes the settle instruction puts around
-//!   a check name and the owner's note and in place of an ASCII quote). Replacing them means an ASCII fallback mode, which is new
-//!   config and so a follow-up (see the pending todo).
-//! * Known limitation: a dozen registry glyphs and the four TYPOGRAPHY arrows
-//!   fall back to a proportional font on some setups and overflow their cell.
-//!   They are drawn before a space or at the end of a cell, so the overflow
-//!   lands on blank space. See
-//!   `.planning/todos/pending/2026-11-11-registry-glyphs-overflow-under-font-fallback.md`.
-//!
-//! # Adding a glyph
-//!
-//! Add a `pub const` below and list it in [`ALL`]. The tests in this module
-//! check the rule, and the source scan proves nothing else under `src/ui/`
-//! (plus the agents and git-lane files that draw glyphs) spells a status glyph
-//! outside this registry.
-//!
-//! Every constant is a `&'static str` written as a `\u{..}` escape: a glyph can
-//! never be derived from file content (D-13, D-24, T-18-32).
+//! Status glyphs, never derived from file content. Each is one cell (not East Asian Ambiguous or
+//! Wide, not emoji, in DejaVu Sans Mono), else the row's later columns shift.
+//! Exempt: box drawing, blocks and the typography in the source-scan test.
 
 /// Driven, live, running, starting, legacy live, detail driver marker.
-/// `U+29EB` BLACK LOZENGE. Was `U+25C6`.
 pub const LOZENGE_BLACK: &str = "\u{29EB}";
 /// Stale (filled = live, half = stale, open = unknown).
-/// `U+2B16` DIAMOND WITH LEFT HALF BLACK. Was `U+25C8`.
 pub const DIAMOND_HALF_BLACK: &str = "\u{2B16}";
-/// Liveness unknown or unreadable. `U+25CA` LOZENGE. Was `U+25C7`.
+/// Liveness unknown or unreadable.
 pub const LOZENGE_WHITE: &str = "\u{25CA}";
-/// Crashed, stalled, failed, missed. `U+2717` BALLOT X.
+/// Crashed, stalled, failed, missed.
 pub const BALLOT_X: &str = "\u{2717}";
-/// Parked, needs a human. `U+2762` HEAVY EXCLAMATION MARK ORNAMENT. Was `U+2691`.
+/// Parked, needs a human.
 pub const ATTENTION: &str = "\u{2762}";
-/// Paused (draws as two bars). `U+01C1` LATIN LETTER LATERAL CLICK. Was `U+2016`.
+/// Paused (draws as two bars).
 pub const DOUBLE_BAR: &str = "\u{01C1}";
-/// Stopped, killed. `U+25AE` BLACK VERTICAL RECTANGLE. Was `U+25A0`.
+/// Stopped, killed.
 pub const BLACK_RECT: &str = "\u{25AE}";
 /// Done, succeeded, acted on, roadmap done, git commit, selected option.
-/// `U+25CD` CIRCLE WITH VERTICAL FILL. Was `U+25CF`.
 pub const CIRCLE_FILLED: &str = "\u{25CD}";
-/// Unlaunched, pending, queued, roadmap ready, planned, succeeded-no-changes,
-/// git merge. `U+25E6` WHITE BULLET. Was `U+25CB`.
+/// Unlaunched, pending, queued, roadmap ready, planned, succeeded-no-changes, git merge.
 pub const CIRCLE_OPEN: &str = "\u{25E6}";
-/// Unmerged, delivered. `U+2206` INCREMENT. Was `U+25D2`, before that `U+25D0`.
+/// Unmerged, delivered.
 pub const INCREMENT: &str = "\u{2206}";
-/// Roadmap active. `U+25C9` FISHEYE.
+/// Roadmap active.
 pub const FISHEYE: &str = "\u{25C9}";
-/// Roadmap blocked. `U+25CC` DOTTED CIRCLE.
+/// Roadmap blocked.
 pub const CIRCLE_DOTTED: &str = "\u{25CC}";
-/// External job. `U+25F7` WHITE CIRCLE WITH UPPER RIGHT QUADRANT.
+/// External job.
 pub const CLOCK: &str = "\u{25F7}";
 /// Session, roadmap selected, Waves running, current-phase marker.
-/// `U+25BA` BLACK RIGHT-POINTING POINTER. Was `U+25B6`.
 pub const POINTER_RIGHT: &str = "\u{25BA}";
-/// Folded, collapsed, active wave row. `U+25B8` BLACK RIGHT-POINTING SMALL TRIANGLE.
+/// Folded, collapsed, active wave row.
 pub const TRIANGLE_RIGHT_SMALL: &str = "\u{25B8}";
-/// Open, expanded, more. `U+25BE` BLACK DOWN-POINTING SMALL TRIANGLE.
-/// Also replaces `U+25BC` in the roadmap widget.
+/// Open, expanded, more.
 pub const TRIANGLE_DOWN_SMALL: &str = "\u{25BE}";
-/// Roadmap dependency marker. `U+21E1` UPWARDS DASHED ARROW. Was `U+2191`.
+/// Roadmap dependency marker.
 pub const ARROW_UP_DASHED: &str = "\u{21E1}";
-/// Roadmap unblocks marker. `U+21E3` DOWNWARDS DASHED ARROW. Was `U+2193`.
+/// Roadmap unblocks marker.
 pub const ARROW_DOWN_DASHED: &str = "\u{21E3}";
 /// Item unseen, roadmap implied, stderr marker, Waves queued.
-/// `U+2219` BULLET OPERATOR. Was `U+00B7` as a marker.
 pub const BULLET_OPERATOR: &str = "\u{2219}";
-/// Done (Waves, stage ladder, checks). `U+2713` CHECK MARK.
+/// Done (Waves, stage ladder, checks).
 pub const CHECK: &str = "\u{2713}";
-/// Stage in progress, value still loading. `U+22EF` MIDLINE HORIZONTAL ELLIPSIS. Was `U+2026` as a stage mark.
+/// Stage in progress, value still loading.
 pub const MIDLINE_ELLIPSIS: &str = "\u{22EF}";
-/// Tab overflow to the left. `U+2039` SINGLE LEFT-POINTING ANGLE QUOTATION MARK.
+/// Tab overflow to the left.
 pub const ANGLE_LEFT: &str = "\u{2039}";
-/// Tab overflow to the right, crumb. `U+203A` SINGLE RIGHT-POINTING ANGLE QUOTATION MARK.
+/// Tab overflow to the right, crumb.
 pub const ANGLE_RIGHT: &str = "\u{203A}";
-/// Injection marker. `U+00BB` RIGHT-POINTING DOUBLE ANGLE QUOTATION MARK.
+/// Injection marker.
 pub const GUILLEMET_RIGHT: &str = "\u{00BB}";
-/// Key hint. `U+23CE` RETURN SYMBOL.
+/// Key hint.
 pub const RETURN_SYMBOL: &str = "\u{23CE}";
 
-/// Every registry glyph as `(name, glyph)`. The width-safety test iterates it.
 pub const ALL: &[(&str, &str)] = &[
     ("LOZENGE_BLACK", LOZENGE_BLACK),
     ("DIAMOND_HALF_BLACK", DIAMOND_HALF_BLACK),
@@ -139,24 +81,11 @@ pub const ALL: &[(&str, &str)] = &[
     ("RETURN_SYMBOL", RETURN_SYMBOL),
 ];
 
-/// The registry glyphs that may be drawn directly before a non-space
-/// character (a digit, a letter, an interpolation).
-///
-/// The rule: a registry glyph drawn directly before a non-space character must
-/// be in this list. The reason: a glyph the terminal font lacks is drawn from a
-/// fallback font, often a proportional one, and a fallback glyph wider than one
-/// cell covers the character after it. Measured: `U+25D2` at 1.56 cells covered
-/// the count in the Status cell (`U+25D2` + `1`).
-///
-/// Provenance: the reference setup is Ubuntu Sans Mono 11 (the Ptyxis system
-/// monospace font) with fontconfig fallback to DejaVu Sans. Measured 2026-11-11
-/// with `fc-list ':file=<font>:charset=<hex>'` and `hmtx` advances (one cell is
-/// 0.56 em). Group 1 is covered by both Ubuntu Sans Mono and DejaVu Sans Mono.
-/// Group 2 is missing from Ubuntu Sans Mono, but the DejaVu Sans fallback is
-/// narrower than a cell. Re-measure when a glyph is added to [`ALL`] or drawn
-/// flush against text.
+/// A fallback-font glyph wider than a cell covers the next character (`U+25D2`: 1.56 cells), so
+/// only these may precede a non-space. Measured with Ubuntu Sans Mono 11 and DejaVu Sans fallback
+/// (cell 0.56 em); re-measure when adding.
 pub const FLUSH_SAFE: &[&str] = &[
-    // Group 1: covered by the primary font, 1.00 cell.
+    // Covered by the primary font, 1.00 cell.
     LOZENGE_WHITE,
     DOUBLE_BAR,
     CIRCLE_DOTTED,
@@ -166,7 +95,7 @@ pub const FLUSH_SAFE: &[&str] = &[
     ANGLE_RIGHT,
     GUILLEMET_RIGHT,
     INCREMENT,
-    // Group 2: fallback glyph narrower than a cell.
+    // Fallback glyph narrower than a cell.
     LOZENGE_BLACK,        // 0.88
     BLACK_RECT,           // 0.98
     TRIANGLE_RIGHT_SMALL, // 0.90
@@ -180,15 +109,14 @@ mod tests {
     use icu_properties::{CodePointMapData, CodePointSetData};
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-    /// The glyphs this registry replaced (and the two the badge set dropped
-    /// earlier). The control proves the predicate rejects every one.
+    /// Never allowed in [`ALL`].
     const FORMER: &[char] = &[
         '\u{25C6}', '\u{25C8}', '\u{25C7}', '\u{2016}', '\u{2691}', '\u{25A0}', '\u{25CF}',
         '\u{25CB}', '\u{25D0}', '\u{25B6}', '\u{25BC}', '\u{2191}', '\u{2193}', '\u{00B7}',
         '\u{2026}', '\u{23F8}', '\u{23F3}', '\u{25D2}',
     ];
 
-    /// One reason per failed check; empty means width-safe.
+    /// Empty means width-safe.
     fn width_safety_violations(c: char) -> Vec<&'static str> {
         let mut out = Vec::new();
         if c.width() != Some(1) {
@@ -263,21 +191,14 @@ mod tests {
     fn the_width_predicate_rejects_every_former_glyph() {
         for &c in FORMER {
             if c == '\u{2691}' {
-                // Deviation, measured at execution time: icu_properties 2.3.0
-                // does NOT list U+2691 as Extended_Pictographic (the Unicode 13
-                // emoji-data.txt that termwiz ships does), and both widths are 1,
-                // so this predicate accepts it. It is still FORMER (never allowed
-                // in ALL, and replaced because older Unicode data and terminals
-                // treat it as emoji-capable). See
-                // `the_property_check_carries_weight_the_widths_cannot`.
+                // `icu_properties` does not list `U+2691` as Extended_Pictographic and it is 1 cell
+                // wide, so the predicate accepts it; older Unicode data and terminals treat it as
+                // emoji-capable.
                 continue;
             }
             if c == '\u{25D2}' {
-                // Deviation, measured (quick 261111-ixj): U+25D2 is EAW Neutral
-                // and one cell under both widths, so this predicate accepts it.
-                // It is FORMER because Ubuntu Sans Mono has no U+25D2 and the
-                // proportional DejaVu Sans fallback draws it 1.56 cells wide,
-                // over the character after it. See `FLUSH_SAFE`.
+                // `U+25D2` passes the predicate, but the DejaVu Sans fallback draws it 1.56 cells
+                // wide (see `FLUSH_SAFE`).
                 continue;
             }
             assert!(
@@ -286,14 +207,11 @@ mod tests {
                 c as u32
             );
         }
-        // U+25B6 is rejected for Emoji; U+23F3 for Wide.
         assert!(width_safety_violations('\u{25B6}').contains(&"is Emoji"));
         assert!(width_safety_violations('\u{23F3}').contains(&"East Asian Width is Wide"));
     }
 
-    /// U+23F8 is 1 cell under both widths and EAW Neutral, yet is emoji-capable:
-    /// only the property check rejects it, which proves the property check
-    /// carries weight the width checks cannot.
+    /// `U+23F8` passes both width checks and is Neutral: only the property check rejects it.
     #[test]
     fn the_property_check_carries_weight_the_widths_cannot() {
         assert_eq!('\u{23F8}'.width(), Some(1));
@@ -306,21 +224,13 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // The production source scan
-    // -----------------------------------------------------------------------
-
     use icu_properties::props::GeneralCategory;
     use std::path::{Path, PathBuf};
 
-    /// Box drawing and block elements: borders, rules, graph lanes, the cap-bar
-    /// fill, the text cursor. Every terminal font carries them.
+    /// Box drawing and blocks: every terminal font carries them.
     const STRUCTURAL: std::ops::RangeInclusive<u32> = 0x2500..=0x259F;
-    /// Typography inside composed text: separators, truncation, ranges, key
-    /// hints, scroll indicators. Replacing them needs an ASCII fallback mode (a
-    /// follow-up todo).
-    /// U+2018 pairs with U+2019: the settle instruction turns the double quotes
-    /// of an owner's note into single ones (quick 261125-khh, D-06).
+    /// Typography in composed text; replacing it needs an ASCII fallback mode. `U+2018` pairs with
+    /// `U+2019` (the settle instruction turns an owner note's double quotes into single ones).
     const TYPOGRAPHY: [u32; 12] = [
         0x00B7, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2190, 0x2191, 0x2192,
         0x2193,
@@ -342,10 +252,8 @@ mod tests {
         }
     }
 
-    /// The production lines of `src` with their 1-based numbers: everything
-    /// outside the `#[cfg(test)]` modules, minus comment lines and trailing
-    /// comments (unless the `//` sits inside a string). `mod x;` is two lines; an
-    /// inline module ends at the next line that is only `}` in column zero.
+    /// Lines outside `#[cfg(test)]` modules, without comments (a `//` inside a string stays). An
+    /// inline module ends at a bare `}` in column zero.
     fn production_lines(src: &str) -> Vec<(usize, &str)> {
         let lines: Vec<&str> = src.lines().collect();
         let mut out = Vec::new();
@@ -377,9 +285,8 @@ mod tests {
         out
     }
 
-    /// The `(line, char)` pairs production code draws: `\u{HEX}` escapes and
-    /// literal non-ASCII chars, outside comments and outside every
-    /// `#[cfg(test)]` module, minus the Cc and Cf sanitizer data.
+    /// `\u{..}` escapes and literal non-ASCII characters of production code, minus the Cc and Cf
+    /// sanitizer data.
     fn drawn_codepoints(src: &str) -> Vec<(usize, char)> {
         let category = CodePointMapData::<GeneralCategory>::new();
         let mut out = Vec::new();
@@ -421,12 +328,8 @@ mod tests {
         out
     }
 
-    /// Every registry glyph production code draws directly before an ASCII
-    /// alphanumeric or an opening brace: `(line, glyph)`. Three spellings are
-    /// recognised: a `\u{HEX}` escape (hex case-insensitive), a literal
-    /// registry char, and a `{NAME}` interpolation where NAME is an [`ALL`] name
-    /// or `GLYPH_UNMERGED`. A glyph that ends the line, a string, or is followed
-    /// by a space or punctuation is not flush against text.
+    /// Registry glyphs drawn directly before an ASCII alphanumeric or `{`, spelled as `\u{..}`,
+    /// literally, or as `{NAME}` (an [`ALL`] name or `GLYPH_UNMERGED`).
     fn flush_draws(src: &str) -> Vec<(usize, &'static str)> {
         let by_char = |c: char| ALL.iter().find(|(_, g)| g.starts_with(c));
         let flush =
@@ -495,8 +398,7 @@ mod tests {
         }
     }
 
-    /// The files the production scans read: `src/ui`, three extra files, and
-    /// not the `render_escape_guard` test module.
+    /// `src/ui` plus three files, without the `render_escape_guard` test module.
     fn production_scan_files() -> (PathBuf, Vec<PathBuf>) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
@@ -569,9 +471,7 @@ mod tests {
                 }
             }
         }
-        // A floor, not a target: 26 files at the Phase 30 close, 24 after Phase 31 plan 02
-        // deleted `driver_inject.rs` and `driver_start.rs` (each a screen with no production
-        // caller left). It exists so a walk that read nothing cannot pass vacuously.
+        // A floor, so a walk that read nothing cannot pass.
         assert!(files.len() >= 24, "only {} files read", files.len());
         assert!(
             escape_seen,
@@ -592,8 +492,7 @@ mod tests {
 
     #[test]
     fn the_scanner_flags_a_stray_glyph_and_ignores_tests_and_comments() {
-        // Built line by line so no synthetic line sits at column zero (the
-        // spawn-seam guard reads this file for column-zero `mod tests {`).
+        // Built line by line: the spawn-seam guard reads this file for a column-zero `mod tests {`.
         let src = [
             r#"pub const A: &str = "\u{25C6}";"#,
             r#"pub const B: &str = "◆ x";"#,
@@ -661,10 +560,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Flush safety (quick 261111-ixj)
-    // -----------------------------------------------------------------------
-
     #[test]
     fn flush_safe_is_a_measured_subset_of_the_registry() {
         let all: Vec<&str> = ALL.iter().map(|(_, g)| *g).collect();
@@ -700,8 +595,7 @@ mod tests {
     /// real scan below could pass vacuously.
     #[test]
     fn the_flush_scanner_flags_a_glyph_touching_text() {
-        // Built line by line so no synthetic line sits at column zero (the
-        // spawn-seam guard reads this file for column-zero `mod tests {`).
+        // Built line by line: no synthetic line may sit at column zero (spawn-seam guard).
         let src = [
             r#"let a = "\u{2717}1";"#,
             r#"let b = format!("{BALLOT_X}1");"#,
@@ -757,9 +651,7 @@ mod tests {
         assert!(unsafe_draws.is_empty(), "{}", unsafe_draws.join("\n"));
     }
 
-    /// The Status cell is a fixed-width table cell: its ladders draw registry
-    /// glyphs only, never a TYPOGRAPHY or STRUCTURAL code point (U+00B7 is
-    /// East Asian Ambiguous).
+    /// The fixed-width Status cell draws registry glyphs only: `U+00B7` is East Asian Ambiguous.
     #[test]
     fn the_status_cell_source_draws_no_typography() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agents/waves.rs");

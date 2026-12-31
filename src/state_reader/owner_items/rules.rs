@@ -1,25 +1,5 @@
-//! Layer B: the owner's rules over Layer A's files (Phase 34, D-11, D-13, D-14).
-//!
-//! Rules: R1 (lanes, UAT and VERIFICATION), R2 (supersede), R3 (gap merge), R4
-//! (acknowledgment), R5 (archived counts), R6 (deferred), R7 (closeable phases and
-//! bookkeeping-only groups), R9 (age), R10 (commands), the D-20 sort and the counts.
-//! These rules are the owner's own and are never compared with the `audit-uat` oracle.
-//!
-//! - **R1 lanes.** `pending`, `human_uat` and `skipped_unresolved` are checks to
-//!   run (`test`); the blocked categories wait on something (`blocked`); `issue`,
-//!   a `failed` or `partial` result, and anything unreadable need planning (`fix`).
-//!   A `deferred` category is only counted. An `unknown` result is noise in a file
-//!   that declares itself complete, resolved or passed, and a fix otherwise
-//!   [inferred: the fail-safe direction].
-//! - **Open CONTEXT questions** (Phase 35, D-04, D-10, D-11). Each question not marked
-//!   RESOLVED, ANSWERED or CLOSED ([`is_answered`]) is one Decide item of its file's
-//!   group; a file outside the current milestone's active phases is not listed, and an
-//!   archived one is Old debt. Only an explicit marker drops a question.
-//! - **R9 age.** Whole days between `updated` (else the file's modification time)
-//!   and the caller's `now`, floored at zero; stale past `stale_days`.
-//! - **R10 command.** Built only from a phase token of the shape `^\d+[A-Za-z]?(\.\d+)*$`
-//!   and a workstream name of `^[A-Za-z0-9._-]+$`; anything else gives no command,
-//!   so a hostile directory name can never reach a command line.
+//! The owner's own rules over Layer A's files, never compared with the oracle. Commands are built
+//! only from validated tokens, so a hostile directory name never reaches a command line.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -38,7 +18,6 @@ use crate::state_reader::phase_num::{phase_key, same_phase};
 use crate::state_reader::session_handoffs::{KeyedHandoff, AUTOPAUSE_PENDING_TTL_MINUTES};
 use crate::state_reader::ProjectState;
 
-/// Where an item is listed, or that it is only counted.
 enum Placement {
     Lane(Lane),
     Deferred,
@@ -49,7 +28,8 @@ fn is_failed_result(result: &str) -> bool {
     matches!(result, "issue" | "failed" | "partial")
 }
 
-/// R1: the placement of one item of a file whose status is `file_status`.
+/// An `unknown` result is noise in a file that declares itself finished, and Fix work otherwise
+/// (fail-safe).
 fn place(item: &AuditItem, file_status: &str) -> Placement {
     match item.category {
         Category::Pending | Category::HumanUat | Category::SkippedUnresolved => {
@@ -100,9 +80,7 @@ pub(crate) fn is_command_token(token: &str) -> bool {
     true
 }
 
-/// `^[A-Za-z0-9._-]+$`: the identity alphabet, spelled once in `text`. Not
-/// flag-shaped (a leading `-` would read as an option in gsd-tools' argv, CWE-88)
-/// and not only dots (`.` and `..` name directories, not workstreams).
+/// `^[A-Za-z0-9._-]+$`, no leading `-` (reads as an option, CWE-88) and not only dots (`.`, `..`).
 pub(crate) fn is_workstream_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
@@ -121,39 +99,22 @@ pub(crate) fn scope_state<'a>(
         .map_or(state, |ws| &ws.state)
 }
 
-/// The phase token a group's command carries: the roadmap number of the phase the
-/// directory token `phase` names (looked up in the workstream's own roadmap when
-/// there is one), else the directory token itself. It is what `phase_labels` gives
-/// `run_for`, shared so TEST and BLOCKED settles spell the same token (39,
-/// RESEARCH Pitfall 6). The caller still checks the result with
-/// [`is_command_token`].
+/// The roadmap's number for the directory token `phase`, else the token itself; the caller still
+/// checks it with [`is_command_token`].
 pub(crate) fn command_phase(state: &ProjectState, workstream: Option<&str>, phase: &str) -> String {
     scope_state(state, workstream)
         .roadmap_phase(phase)
         .map_or_else(|| phase.to_owned(), |roadmap| roadmap.number.clone())
 }
 
-/// `^[A-Za-z0-9._-]+$` as a phase argument: the identity alphabet, not flag-shaped
-/// (a leading `-` would read as an option in gsd-tools' argv, CWE-88) and not only
-/// dots. This is the re-validation every phase argv element passes before it is
-/// launched or handed to gsd-tools (40 D-12): a numeric token, a custom id and a
-/// bracket token all pass it, `[GSD.02] 05`, `x;y`, spaces and slashes never do.
+/// Re-validates every phase argv element: identity alphabet, no leading `-` (CWE-88), not only
+/// dots.
 pub(crate) fn is_phase_argument(token: &str) -> bool {
     is_workstream_name(token)
 }
 
-/// The phase spelling a group's command carries (40 D-12, D-13): the phase the
-/// directory token `phase` names, spelled the way gsd-core accepts it, or `None`
-/// when there is no safe spelling (then no command is built and the phase is not
-/// offered as a move target).
-///
-/// A numeric token is kept verbatim ([`command_phase`], byte-identical to what the
-/// owner always launched). Anything else is spelled by the scope's
-/// [`crate::state_reader::phase_identity::IdentityContext::command_spelling`]: a
-/// custom id, a bracket token (`05` in the active milestone, `GSD.01-05`
-/// elsewhere) or a milestone-prefixed `3-01`. Only a phase the roadmap declares gets
-/// one, so a stray directory never becomes a command, and the result must pass
-/// [`is_phase_argument`].
+/// The phase as gsd-core accepts it, `None` without a safe spelling. Only a roadmap-declared phase
+/// gets a non-numeric one, so a stray directory never becomes a command.
 pub(crate) fn command_token(
     state: &ProjectState,
     workstream: Option<&str>,
@@ -171,9 +132,7 @@ pub(crate) fn command_token(
         .filter(|spelled| is_phase_argument(spelled))
 }
 
-/// R10: the command that works on a group, if any, for a phase number the caller
-/// holds as a plain command token (the tests' direct entry; the builders call
-/// [`run_for_spelled`] with [`command_token`]).
+/// The tests' direct entry; the builders call [`run_for_spelled`] with [`command_token`].
 #[cfg(test)]
 fn run_for(
     lane: Lane,
@@ -265,9 +224,8 @@ impl Ids {
     }
 }
 
-/// The owner-facing name of an item (D-14): a VERIFICATION mapping entry is named by
-/// its own text (`test`, else `truth`, `name`, `description`; a gap skips `test`, which
-/// can be a row number), everything else by the Layer A name.
+/// A VERIFICATION mapping entry is named by its own `test`, `truth`, `name` or `description` (a gap
+/// skips `test`, which can be a row number).
 fn display_name(item: &AuditItem) -> String {
     let Some(fields) = &item.fields else {
         return item.name.clone();
@@ -314,7 +272,7 @@ fn slug_after_token(phase_dir: &str, phase: &str) -> String {
         .to_owned()
 }
 
-/// R9: whole days from `moment` to `now`, floored at zero.
+/// Whole days, floored at zero.
 fn days_since(moment: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     (now - moment).num_days().max(0)
 }
@@ -323,7 +281,6 @@ fn age_of(file: &AuditFile, now: DateTime<Utc>) -> Option<i64> {
     file.updated.or(file.modified).map(|m| days_since(m, now))
 }
 
-/// The numeric test of an item, for the item sort.
 fn numeric_test(item: &OwnerItem) -> (bool, u64) {
     match item.test.as_deref().and_then(|t| t.parse::<u64>().ok()) {
         Some(n) => (false, n),
@@ -331,9 +288,8 @@ fn numeric_test(item: &OwnerItem) -> (bool, u64) {
     }
 }
 
-/// The order of two groups: scope, archive rank, lane, phase, file. Phases compare by
-/// the identity of the project itself, also those of a workstream, so one comparison
-/// orders all pairs; a group without a phase follows the numbered and declared phases.
+/// Phases compare by the project's own identity, workstreams' too, so one comparison orders all
+/// pairs; a group without a phase comes last.
 fn compare_groups(a: &OwnerGroup, b: &OwnerGroup, identity: &IdentityContext) -> Ordering {
     let place = |group: &OwnerGroup| {
         let (scope, rank) = match &group.scope {
@@ -349,14 +305,12 @@ fn compare_groups(a: &OwnerGroup, b: &OwnerGroup, identity: &IdentityContext) ->
         .then_with(|| a.file.cmp(&b.file))
 }
 
-/// One item on its way into a group, with the gaps R3 merged into it.
 struct Entry<'a> {
     item: &'a AuditItem,
     id: String,
     gaps: Vec<OwnerGap>,
 }
 
-/// The basename of a POSIX relative path.
 fn basename(rel_path: &str) -> &str {
     rel_path.rsplit('/').next().unwrap_or(rel_path)
 }
@@ -365,11 +319,8 @@ fn same_phase_token(a: &str, b: &str) -> bool {
     a == b || same_phase(a, b)
 }
 
-/// R2: which files are superseded, and which VERIFICATION names each UAT supersedes.
-///
-/// A human_needed VERIFICATION is superseded when a UAT of the same scope,
-/// workstream and phase lists its exact file name in `source` (D-11 D3 strict).
-/// gaps_found, unreadable and every other status are never superseded.
+/// A `human_needed` VERIFICATION is superseded when a UAT of the same scope, workstream and phase
+/// lists its exact file name in `source`; no other status ever is.
 fn supersession(files: &[AuditFile]) -> (Vec<bool>, Vec<Vec<String>>) {
     let mut superseded = vec![false; files.len()];
     let mut supersedes: Vec<Vec<String>> = vec![Vec::new(); files.len()];
@@ -398,8 +349,7 @@ fn supersession(files: &[AuditFile]) -> (Vec<bool>, Vec<Vec<String>>) {
     (superseded, supersedes)
 }
 
-/// R3: the entries of a UAT file, with each Gap or GapTable item that names a row
-/// with result `issue` moved into that row's `gaps`.
+/// A Gap naming a row with result `issue` moves into that row's `gaps`.
 fn uat_entries<'a>(file: &'a AuditFile, ids: &mut Ids) -> Vec<Entry<'a>> {
     let mut entries: Vec<Entry<'a>> = file
         .items
@@ -442,9 +392,7 @@ fn uat_entries<'a>(file: &'a AuditFile, ids: &mut Ids) -> Vec<Entry<'a>> {
     entries
 }
 
-/// The roadmap name and number of a file's phase. An archived phase is named after its
-/// own directory: phase numbers can restart per milestone, so the roadmap's phase of the
-/// same number may be another one.
+/// An archived phase is named after its directory: phase numbers can restart per milestone.
 fn phase_labels(state: &ProjectState, file: &AuditFile) -> (String, String) {
     if matches!(file.scope, Scope::Archived { .. }) {
         return (
@@ -479,12 +427,10 @@ fn counts_of(entries: &[Entry<'_>], unreadable: usize) -> GroupCounts {
     }
 }
 
-/// Everything `new_group` needs besides the entries.
 struct GroupContext<'a> {
     file: &'a AuditFile,
     kind: Kind,
     labels: &'a (String, String),
-    /// The phase spelled for a command ([`command_token`]), `None` when it has none.
     spelled: Option<String>,
     supersedes: &'a [String],
     now: DateTime<Utc>,
@@ -598,7 +544,7 @@ fn kind_of(kind: AuditKind) -> Kind {
     }
 }
 
-/// R7 (D-12): closeable phases and bookkeeping-only groups, per current scope.
+/// Closeable phases and bookkeeping-only groups, per current scope.
 fn apply_r7(digest: &mut OwnerDigest, files: &[AuditFile], state: &ProjectState, ctx: &Context) {
     let mut scopes: Vec<(Option<&str>, &ProjectState)> = vec![(None, state)];
     scopes.extend(
@@ -635,10 +581,8 @@ fn apply_r7(digest: &mut OwnerDigest, files: &[AuditFile], state: &ProjectState,
                 .sum();
             let has_fix = groups.iter().any(|g| g.lane == Lane::Fix);
             let has_blocked = groups.iter().any(|g| g.lane == Lane::Blocked);
-            // Invariant: a current, unacknowledged file that could not be read in full
-            // (`unparsed_blocks > 0` or `unreadable`) always yields a Fix group in
-            // `build_digest`, so `has_fix` already excludes such a phase here and no
-            // separate unreadable check is needed below.
+            // A current file that could not be read in full always yields a Fix group, so `has_fix`
+            // already excludes its phase.
             if has_fix || has_blocked {
                 continue;
             }
@@ -683,13 +627,12 @@ fn apply_r7(digest: &mut OwnerDigest, files: &[AuditFile], state: &ProjectState,
     digest.groups.extend(extra);
 }
 
-/// D-03: a debug status as the rules read it: trimmed, lower-cased, `-` as `_`.
+/// Trimmed, lower-cased, `-` as `_`.
 pub(super) fn normalize_debug_status(raw: &str) -> String {
     raw.trim().to_lowercase().replace('-', "_")
 }
 
-/// A non-UAT item: no test number, no expectation, category `unknown`; the meaning
-/// travels in `result` (A6).
+/// A non-UAT item: the meaning travels in `result`.
 fn signal_item(id: String, name: String, result: String, reason: Option<String>) -> OwnerItem {
     OwnerItem {
         id,
@@ -705,7 +648,7 @@ fn signal_item(id: String, name: String, result: String, reason: Option<String>)
     }
 }
 
-/// The command that works a debug session (root-scoped, so never `--ws`).
+/// Root-scoped, so never `--ws`.
 fn debug_run() -> RunCommand {
     RunCommand {
         verb: RunVerb::Debug,
@@ -715,11 +658,8 @@ fn debug_run() -> RunCommand {
     }
 }
 
-/// D-03: one group per open debug session, in the Decide lane while it awaits the
-/// owner and in the Fix lane otherwise; an unreadable file is Fix work with
-/// `unreadable` 1 (A9). A session that normalizes to `resolved` or `complete` is not
-/// listed, which also covers `resolved ` (upstream keeps it open) and a recovered
-/// status.
+/// Decide while a session awaits the owner, else Fix; an unreadable file is Fix work, never clean.
+/// One that normalizes to `resolved` or `complete` is not listed.
 fn debug_groups(digest: &mut OwnerDigest, sessions: &[DebugSession], ctx: &Context) {
     for session in sessions {
         let normalized = if session.unreadable.is_some() {
@@ -794,10 +734,7 @@ fn debug_groups(digest: &mut OwnerDigest, sessions: &[DebugSession], ctx: &Conte
     }
 }
 
-/// The first ASCII-letter word of `text` when it is RESOLVED, ANSWERED or CLOSED
-/// (any case) as a whole word: followed by the end of the text, whitespace, or one of
-/// `:.,;—–)]*~` and a backtick. A hyphen is not a boundary, so `Closed-loop` and
-/// `Resolved-by-default` stay open.
+/// A hyphen is not a word boundary, so `Closed-loop` and `Resolved-by-default` stay open.
 fn starts_with_answered_word(text: &str) -> bool {
     let end = text
         .bytes()
@@ -850,24 +787,15 @@ fn strip_list_marker(text: &str) -> &str {
     text
 }
 
-/// A question-ID label: letters, a digit, more id characters, an optional emphasis
-/// closer (`**OQ-02** — `), then a real separator
-/// (`—`, `–` or `:`, or a hyphen with whitespace on both sides). Whitespace alone does
-/// not end a label, so `v2 closed beta` keeps its first word `v2`.
+/// A label like `**OQ-02** — ` ends only at a real separator, so `v2 closed beta` keeps its first
+/// word `v2`.
 static QUESTION_LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^[A-Za-z]{1,6}[-.]?[0-9][A-Za-z0-9.-]*(?:\*\*|__|\*|_|`)?(?:[ \t]*[—–:][—–:\s-]*|[ \t]+-+\s+)")
         .expect("a valid static pattern")
 });
 
-/// D-04 D11, [INFERRED] F3: whether a question line carries an explicit answered
-/// marker. After the list marker, emphasis openers, a checkbox and an optional
-/// question-ID label that holds a digit (`OQ-06-01 — `, `Q3: `), the first word is
-/// RESOLVED, ANSWERED or CLOSED; or the line holds a bracketed tag (`(` or `[`,
-/// optional spaces, backticks or `*`) whose first word is one of them, and that tag
-/// either opens the question text or is followed by no `?` after its closing bracket
-/// (`Which scheme? (CLOSED)`). Prose that only mentions answering, an `[OPEN]` label,
-/// a word that merely starts like a marker (`Closed-loop`) and a bracket inside the
-/// question (`export tickets (closed vs resolved)?`) are open.
+/// Only an explicit marker answers: RESOLVED, ANSWERED or CLOSED as the first word (after markers
+/// and an id label), or in a bracketed tag that opens the question or has no `?` after it.
 pub(super) fn is_answered(line: &str) -> bool {
     let rest = strip_openers(strip_list_marker(line));
     let rest = QUESTION_LABEL
@@ -894,11 +822,8 @@ pub(super) fn is_answered(line: &str) -> bool {
         })
 }
 
-/// D-04, D-10, D-11: one Decide group per CONTEXT file with listed questions. An
-/// active file outside the current milestone is not listed; an archived one keeps its
-/// scope (Old debt). A file that could not be read is a group without items and
-/// `counts.unreadable` 1 (fail-safe). Item ids use the Layer A position of the
-/// question, so they do not shift when another one is marked answered.
+/// Item ids keep the Layer A position, so they do not shift when a question is answered. An
+/// unreadable file is still a group (fail-safe).
 fn context_groups(
     digest: &mut OwnerDigest,
     files: &[ContextFile],
@@ -929,9 +854,7 @@ fn context_groups(
         if items.is_empty() && !unreadable {
             continue;
         }
-        // D-17: the open questions of a planned phase are counted, never listed.
-        // [inferred] An acknowledged file keeps its own path (acknowledged wins over
-        // planned) and an unreadable one stays listed (fail-safe).
+        // Acknowledged wins over planned, and an unreadable file stays listed (fail-safe).
         if file.phase_planned && !file.acknowledged && !unreadable {
             digest.hidden.planned_questions += items.len();
             continue;
@@ -982,9 +905,7 @@ pub(super) struct PauseScan {
     pub checkpoints: Vec<CheckpointRecord>,
 }
 
-/// The command that resumes a paused scope: `/gsd-resume-work`, with ` --ws <name>`
-/// for a workstream. A workstream name outside the identity alphabet gives none
-/// (T-35-11).
+/// `None` for a workstream name outside the identity alphabet.
 fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
     match workstream {
         Some(name) if !is_workstream_name(name) => None,
@@ -997,19 +918,8 @@ fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
     }
 }
 
-/// D-05, D-11, R10: one Decide group per non-empty handoff, stale or not (a stale one
-/// is flagged, never dropped, [INFERRED] F1). It counts 1 however many items it lists.
-///
-/// The record's kind picks the command and the stale rule (quick task 261201-aox):
-/// the legacy pair resumes with `/gsd-resume-work [--ws <name>]` and is stale by the
-/// scope's legacy verdict or its age; a `latest` role slot resumes with
-/// `/gsd-resume-work --role <role_id>`; a session or claimed handoff has no command
-/// (I-aox-4). A keyed handoff is stale by the inbox age rule only, because upstream
-/// has no staleness for it (I-aox-6). A role handoff lists its continue-here files
-/// first as `#c<k>` items, so `MAX_ITEMS` never hides them; they add no group and no
-/// decision (quick task 261201-nhe, I-nhe-6). A role handoff whose role has a fresh
-/// autopause pending record has no command and lists that record first as a `#p<k>`
-/// item (gsd-core ADR-7025, quick task 261212-fpy).
+/// A stale handoff is flagged, never dropped; each counts 1. The record's kind picks command and
+/// stale rule: session and claimed handoffs have no command.
 fn handoff_groups(
     digest: &mut OwnerDigest,
     handoffs: &[HandoffRecord],
@@ -1020,10 +930,8 @@ fn handoff_groups(
         let scope = scope_state(state, handoff.workstream.as_deref());
         let base = basename(&handoff.rel_path);
         let mut items: Vec<OwnerItem> = Vec::new();
-        // A fresh autopause pending record: the resume hook is about to take this
-        // role's handoff, so the resume command is held back. Listed first of
-        // all, so `MAX_ITEMS` never hides it (gsd-core ADR-7025; the record's
-        // `now - created > ttl` test, so a future time counts as fresh).
+        // The resume hook is about to take the handoff. Listed first so `MAX_ITEMS` never hides it;
+        // a future creation time counts as fresh.
         let in_flight = handoff
             .autopause_pending
             .iter()
@@ -1089,7 +997,6 @@ fn handoff_groups(
                 scope.legacy_handoff_stale || aged,
             ),
             Some(KeyedHandoff::Latest { role_id }) => (
-                // Held back while an autopause resume is in flight.
                 in_flight.is_empty().then(|| RunCommand {
                     verb: RunVerb::ResumeWork,
                     phase: None,
@@ -1128,7 +1035,6 @@ fn handoff_groups(
     }
 }
 
-/// D-06, D-11: one Decide group with one item per open phase checkpoint.
 fn checkpoint_groups(
     digest: &mut OwnerDigest,
     checkpoints: &[CheckpointRecord],
@@ -1184,20 +1090,8 @@ fn checkpoint_groups(
     }
 }
 
-/// One Decide group per workstream whose milestone is terminal (`Awaiting next
-/// milestone`, `milestone complete`): GSD's `complete-milestone --ws` closes the
-/// milestone, never the workstream, so the directory idles until the owner starts
-/// the next milestone or closes it.
-///
-/// Read from the workstream's own STATE.md `status` only: its `progress:` block is
-/// stale once the milestone is archived and never decides anything here. The
-/// workstream's whole milestone is done, so the group names no phase. Two commands
-/// are offered in the item text; the group's `run` is the non-destructive one
-/// (`/gsd-new-milestone --ws <name>`) [inferred: closing moves the directory, so it
-/// is typed by hand]. A closed workstream is no longer under `workstreams/`, so it
-/// has no group. Same-workstream open items (deferred included) are named, since
-/// closing moves their paths [inferred: todos live outside the workstream and are
-/// not counted].
+/// GSD's `complete-milestone --ws` never closes the workstream. Only its STATE.md `status` is read
+/// (`progress:` is stale); `run` is the non-destructive one, since closing moves the directory.
 fn workstream_idle_groups(digest: &mut OwnerDigest, state: &ProjectState) {
     for ws in &state.workstreams {
         if !is_workstream_name(&ws.name)
@@ -1272,7 +1166,6 @@ struct Context {
     stale_days: u32,
 }
 
-/// [`build_digest_with`] without handoffs or checkpoints.
 #[cfg(test)]
 pub(super) fn build_digest(
     files: Vec<AuditFile>,
@@ -1284,7 +1177,6 @@ pub(super) fn build_digest(
     build_digest_with(files, open, PauseScan::default(), state, now, stale_days)
 }
 
-/// Build the digest of one project from Layer A's files.
 pub(super) fn build_digest_with(
     files: Vec<AuditFile>,
     open: OpenScan,
@@ -1301,14 +1193,12 @@ pub(super) fn build_digest_with(
     let (superseded, supersedes) = supersession(&files);
     for (at, file) in files.iter().enumerate() {
         if superseded[at] {
-            // R2: the UAT lists these checks; counting them twice is the bug. An
-            // acknowledged file is no exception: it counts only as superseded.
+            // The UAT lists these checks already, acknowledged or not.
             digest.superseded += file.items.len();
             continue;
         }
-        // R4: an acknowledged file counts once in `hidden.acknowledged_files` and in no
-        // other tally. Its groups are still built, flagged, so a request to include
-        // acknowledged work can list them; the default listing and every count skip them.
+        // An acknowledged file counts only here; its groups are built, flagged, for a listing that
+        // includes them.
         if file.acknowledged {
             digest.hidden.acknowledged_files += 1;
         }
@@ -1323,9 +1213,7 @@ pub(super) fn build_digest_with(
             stale_days,
         };
         let (lanes, unreadable) = lane_entries(file, &mut digest);
-        // D-07: a `gaps_found` report that lists nothing is still a failed verification,
-        // so it is Fix work with the planning command (the file was read, its status
-        // names the action).
+        // A `gaps_found` report that lists nothing is still a failed verification.
         let empty_gaps = file.kind == AuditKind::Verification
             && file.status == "gaps_found"
             && file.unreadable.is_none()
@@ -1362,10 +1250,8 @@ pub(super) fn build_digest_with(
             (Scope::Current, Lane::Test) => digest.test += group.items.len(),
             (Scope::Current, Lane::Blocked) => digest.blocked += group.items.len(),
             (Scope::Current, Lane::Decide) => {
-                // A handoff or checkpoint is one decision whatever it lists (an
-                // unreadable checkpoint lists nothing and still counts); every other
-                // kind counts its items plus its unreadable files, so an unreadable
-                // CONTEXT file never reads as clean (fail-safe rule 4).
+                // A handoff or checkpoint is one decision; other kinds count items plus unreadable
+                // files, so none reads as clean.
                 digest.decide += if matches!(group.kind, Kind::Handoff | Kind::Checkpoint) {
                     1
                 } else {
@@ -1392,9 +1278,8 @@ pub(super) fn build_digest_with(
 }
 
 impl OwnerDigest {
-    /// Whether the phase holds an open check in a UAT that is not finished: a current,
-    /// unacknowledged UAT group in the Test or Fix lane with at least one item, whose
-    /// file status is outside complete, resolved, passed and deferred (OWN-09).
+    /// A current, unacknowledged UAT group in Test or Fix with items, whose status is not complete,
+    /// resolved, passed or deferred.
     pub fn has_open_uat_items(&self, workstream: Option<&str>, phase: &str) -> bool {
         self.groups.iter().any(|group| {
             group.kind == Kind::Uat
@@ -1911,15 +1796,13 @@ mod tests {
         assert!(is_workstream_name("ws-1.a_b"));
         assert!(!is_workstream_name(""));
         assert!(!is_workstream_name("a/b"));
-        // WR-04: never flag-shaped, never a directory alias.
+        // Never flag-shaped, never a directory alias.
         for bad in ["-x", "--raw", "-", ".", "..", "..."] {
             assert!(!is_workstream_name(bad), "{bad}");
         }
         assert!(is_workstream_name("a-"));
         assert!(is_workstream_name(".hidden"));
     }
-
-    // ---- Plan 34-04: R2, R3, R5, R6, R7 and VERIFICATION lanes ----
 
     use crate::state_reader::disk_status::DiskInference;
 
@@ -2180,7 +2063,6 @@ mod tests {
         assert_eq!((d.test, d.blocked, d.fix_phases), (0, 0, 0));
     }
 
-    /// One row of the OWN-07 table.
     struct R7Case {
         name: &'static str,
         items: Vec<AuditItem>,
@@ -2529,14 +2411,14 @@ mod tests {
             "- Unresolved: x",
             "- the CLOSED-loop test?",
             "- Is the archive view in scope?",
-            // WR-01: a hyphen does not end a marker word.
+            // A hyphen does not end a marker word.
             "- Closed-loop control or open-loop?",
             "- Resolved-by-default behavior?",
             "- **Answered-mail** folder: keep it?",
-            // WR-01: a bracket inside the question is not a tag.
+            // A bracket inside the question is not a tag.
             "- How should we export tickets (closed vs resolved)?",
             "- Should [answered] polls be archived?",
-            // WR-01: whitespace alone does not end a question-ID label.
+            // Whitespace alone does not end a question-ID label.
             "- v2 closed beta: who is invited?",
             "- v2-closed beta?",
             "",
@@ -2692,8 +2574,7 @@ mod tests {
         assert_eq!(d.groups.len(), 1);
         assert_eq!(d.groups[0].counts.unreadable, 1);
         assert!(d.groups[0].items.is_empty());
-        // WR-02: fail-safe, the unreadable file counts as one decision (the gate's
-        // side is `gate::tests::an_unreadable_context_file_is_a_decision_not_a_clean_phase`).
+        // Fail-safe: the unreadable file counts as one decision.
         assert_eq!(d.decide, 1);
     }
 
@@ -2818,7 +2699,6 @@ mod tests {
         assert_eq!(d.decide, 3);
     }
 
-    /// A per-session handoff record of `kind` named `file`.
     fn keyed_handoff(
         file: &str,
         kind: KeyedHandoff,
@@ -3269,8 +3149,6 @@ mod tests {
         assert_eq!(group.command.as_deref(), Some("/gsd-verify-work 3-01"));
     }
 
-    // ---- idle workstreams: a terminal milestone, no close yet ----
-
     fn put(path: &std::path::Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
@@ -3371,10 +3249,6 @@ mod tests {
         assert!(text.contains("ws-imaging-<date>"), "{text}");
     }
 
-    // ---- autopause pending records (gsd-core ADR-7025, quick 261212-fpy) ----
-
-    /// A `latest` role handoff with one pending autopause record created
-    /// `minutes_ago` minutes before `now()`.
     fn autopause_handoff(role: &str, minutes_ago: i64) -> HandoffRecord {
         let mut record = keyed_handoff(&format!("HANDOFF.latest.{role}.json"), latest(role), 0, 0);
         record.autopause_pending = vec![(

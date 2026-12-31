@@ -1,5 +1,5 @@
-//! The GUI-terminal fallback chain (D-02, D-10): which emulator to open when no
-//! multiplexer applies or the innermost one failed, and the spawn itself.
+//! Which GUI terminal to open when no multiplexer applies or the innermost one failed, and the
+//! spawn.
 
 use crate::background::spawn_detached;
 use crate::bounded_output::stdout_within;
@@ -7,15 +7,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// How long one probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
-/// The four facts the GUI choice is made from, gathered at the impure edge by
-/// [`probe_terminals`] so that [`rank_gui`] can be a pure function over them.
-///
-/// Whether the user is inside a multiplexer is NOT a field here: that is the
-/// backends' answer (`MultiplexerBackend::detect`), and it outranks all of
-/// these (D-10).
+/// Gathered by [`probe_terminals`] so [`rank_gui`] is pure. Multiplexer detection is not here: it
+/// outranks all of these.
 pub struct TerminalProbes {
     /// `$TERMINAL`, already emptiness-filtered by the collector.
     pub terminal_env: Option<String>,
@@ -28,22 +23,9 @@ pub struct TerminalProbes {
     pub fallback_present: Vec<String>,
 }
 
-/// Rank the GUI terminals. **Pure**: no I/O, no environment reads, no spawning.
-///
-/// # D-02 — the GUI order, with the reason each rank is where it is
-///
-/// 1. `$TERMINAL`, when non-empty.
-/// 2. `xdg-terminal-exec` — the reference implementation of the freedesktop
-///    Default Terminal Specification, i.e. the thing that actually knows which
-///    terminal the desktop designates as default.
-/// 3. `x-terminal-emulator` (Debian alternatives). **This ordering is
-///    load-bearing:** on the machine the bug was reported from,
-///    `/usr/bin/x-terminal-emulator` points at `gnome-terminal.wrapper` — i.e.
-///    at exactly the wrong answer. Probed first, the reported bug would
-///    persist.
-/// 4. The caller's hardcoded fallback list, first present entry in list order.
-///    Order-dependence is precisely how the reported bug happened, so this rank
-///    is last.
+/// Pure. Order: `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator`, the fallback list.
+/// `x-terminal-emulator` must not come earlier: it can point at the wrong one
+/// (`gnome-terminal.wrapper`).
 pub fn rank_gui(probes: &TerminalProbes) -> Option<String> {
     probes
         .terminal_env
@@ -63,17 +45,9 @@ pub fn rank_gui(probes: &TerminalProbes) -> Option<String> {
         .or_else(|| probes.fallback_present.first().cloned())
 }
 
-/// Gather the facts [`rank_gui`] decides from. **The thin impure edge**: it
-/// holds no ordering of its own, which is why the order is testable without it.
-///
-/// `xdg-terminal-exec --print-id` is BOTH the existence check and the
-/// capability check: a missing binary cannot be started, and a present
-/// binary that cannot resolve a terminal exits non-zero. Per D-02 `--print-id`
-/// resolves the desktop's default-terminal association WITHOUT spawning a
-/// terminal, which is what lets the launcher fall through — a bare `spawn()`
-/// fails asynchronously, after which there is nothing left to fall through to.
-/// It is run with no untrusted argument (T-W0D-06). A probe that does not answer
-/// within [`PROBE_LIMIT`] counts as a no.
+/// `xdg-terminal-exec --print-id` checks existence and capability without spawning, so the launch
+/// can still fall through (a bare `spawn()` fails asynchronously). No untrusted argument; a probe
+/// over [`PROBE_LIMIT`] is a no.
 pub fn probe_terminals(fallback_candidates: &[&str]) -> TerminalProbes {
     let succeeds = |command: &mut Command| -> bool {
         stdout_within(command, PROBE_LIMIT).is_some_and(|output| output.status.success())
@@ -94,27 +68,9 @@ pub fn probe_terminals(fallback_candidates: &[&str]) -> TerminalProbes {
     }
 }
 
-/// Spawn the GUI terminal `term` with `args`, working directory `cwd`.
-///
-/// **ARGV ELEMENTS, every one of them** — the kernel hands them to `execve`
-/// unparsed; they are NOT program fragments. The earlier construction handed a
-/// program string to an interpreter through `-c`, so a quote in a session id or
-/// a registered project path ran arbitrary code (CR-01). The INTERPRETER is
-/// gone; a parser is not: `claude`'s own option parser reads this argv, and its
-/// resume option takes an OPTIONAL value, so the id travels FUSED as one
-/// element which binds it as that option's value instead of letting a leading
-/// `-` make it an option of its own (CWE-88). See the resume argv builder's doc
-/// in `ui::screens::detail` for the measurement that chose fusion over a `--`
-/// separator.
-///
-/// The working directory travels through [`Command::current_dir`], never as a
-/// `cd` written into a program string (T-W0D-03).
-///
-/// The terminal outlives the TUI and shares nothing with it. Its standard streams are
-/// null, so what it prints does not land on the TUI's screen (the program inside it has
-/// a terminal of its own). Its process group is its own, so neither a Ctrl-C nor the end
-/// of the TUI's terminal reaches it. A detached thread waits for it, so one that ends
-/// while the TUI runs leaves no zombie.
+/// Every argument is a literal argv element, never program text (code injection); the resume id is
+/// fused to its option so a leading `-` stays a value. Null stdio and an own process group let the
+/// terminal outlive the TUI.
 pub fn spawn_terminal(term: &str, args: &[String], cwd: &Path) -> std::io::Result<()> {
     let mut command = Command::new(term);
     command

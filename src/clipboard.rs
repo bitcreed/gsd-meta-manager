@@ -1,22 +1,7 @@
-//! Copying the inbox checklist to the clipboard (37-07, D-09).
-//!
-//! A native tool when one is present, else an OSC 52 sequence the main loop
-//! writes to the terminal. The choice is a pure function over [`ClipboardProbes`]
-//! ([`pick_tool`]); [`probe`] is the only place the environment is read.
-//!
-//! **The target OS is data, not a `cfg`.** [`ClipboardProbes::os`] carries
-//! `std::env::consts::OS`, so every branch compiles on every target and the
-//! cross-target clippy gate (`-D warnings`) sees no Windows-only dead code.
-//!
-//! **Why stdout and stderr are null (RESEARCH Pitfall 4).** `wl-copy` and
-//! `xclip` fork a background process that keeps serving the selection and
-//! inherits the pipes. A reader waiting for end-of-file on a pipe would then wait
-//! for as long as the selection lives, so the child gets no pipe the caller
-//! waits on: stdin is written and closed, the exit status is polled with
-//! `try_wait`, and a budget kills a tool that never exits.
-//!
-//! **Nothing here takes a program name or argument from project data (T-37-28):**
-//! the five argument vectors are constants, and the text travels on stdin.
+//! Copies the inbox checklist by a native tool, else OSC 52. The OS is data, not a `cfg`, so every
+//! branch compiles everywhere.
+//! `wl-copy` and `xclip` leave a process holding inherited pipes, so the child gets none the caller
+//! waits on. No program name or argument comes from project data.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -24,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::bounded_output::wait_until;
 
-/// The most bytes `y` copies (D-09): a checklist is a phone note, not a log.
+/// The most bytes `y` copies: a checklist is a phone note, not a log.
 pub const MAX_COPY_BYTES: usize = 64 * 1024;
 
 /// The facts the tool choice is made from.
@@ -40,7 +25,6 @@ pub struct ClipboardProbes {
     pub on_path: Vec<&'static str>,
 }
 
-/// A native clipboard tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     WlCopy,
@@ -50,7 +34,6 @@ pub enum Tool {
     ClipExe,
 }
 
-/// Every tool name [`probe`] looks for on `PATH`.
 const TOOL_NAMES: [&str; 5] = ["wl-copy", "xclip", "xsel", "pbcopy", "clip.exe"];
 
 impl Tool {
@@ -77,9 +60,8 @@ impl Tool {
     }
 }
 
-/// D-09's order: `pbcopy` on macOS, `clip.exe` on Windows, else `wl-copy` under
-/// `WAYLAND_DISPLAY`, then `xclip`, then `xsel` under `DISPLAY`. `None` means
-/// OSC 52. **Pure.**
+/// `pbcopy` on macOS, `clip.exe` on Windows, else `wl-copy` under `WAYLAND_DISPLAY`, then `xclip`,
+/// then `xsel` under `DISPLAY`. `None` means OSC 52.
 pub fn pick_tool(probes: &ClipboardProbes) -> Option<Tool> {
     let has = |name: &str| probes.on_path.contains(&name);
     match probes.os {
@@ -99,9 +81,7 @@ pub fn pick_tool(probes: &ClipboardProbes) -> Option<Tool> {
     }
 }
 
-/// Gather the facts [`pick_tool`] decides from. **The only environment reader:**
-/// the OS constant, the two display variables and a `split_paths` scan of `PATH`
-/// (no `which` child).
+/// The only environment reader; it scans `PATH` without a `which` child.
 pub fn probe() -> ClipboardProbes {
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     let path = std::env::var_os("PATH");
@@ -113,7 +93,6 @@ pub fn probe() -> ClipboardProbes {
     }
 }
 
-/// The tool names found as files in a directory of `path`.
 fn tools_on_path(path: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
     let Some(path) = path else {
         return Vec::new();
@@ -125,18 +104,12 @@ fn tools_on_path(path: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Run `tool` with `text` on stdin, within `budget`.
 pub fn copy_with_tool(tool: Tool, text: &str, budget: Duration) -> Result<(), String> {
     copy_with_argv(&tool.argv(), text, budget)
 }
 
-/// [`copy_with_tool`] over an explicit argument vector, so a test can point it
-/// at a fake tool.
-///
-/// The text is written from a thread so a tool that never reads cannot block the
-/// caller past `budget`; the child is killed and reaped on expiry, which also
-/// ends the writer (its pipe breaks). `Err("exited {code}")` for a failing exit
-/// status and `Err("did not finish")` for the budget.
+/// Written from a thread, so a tool that never reads cannot block past `budget`. `Err` is `exited
+/// {code}` or `did not finish`.
 pub(crate) fn copy_with_argv(argv: &[&str], text: &str, budget: Duration) -> Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("no tool".to_owned());
@@ -196,9 +169,8 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The OSC 52 sequence that asks the terminal to set its clipboard to `text`:
-/// `ESC ] 52 ; c ;` + base64 + `BEL`. The payload is base64 only, so no byte of
-/// the text can end or alter the sequence (T-37-25).
+/// `ESC ] 52 ; c ;` + base64 + `BEL`. The payload is base64 only, so the text cannot end or alter
+/// the sequence.
 pub fn osc52(text: &str) -> String {
     format!("\u{1b}]52;c;{}\u{7}", base64(text.as_bytes()))
 }

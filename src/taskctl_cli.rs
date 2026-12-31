@@ -1,10 +1,6 @@
-//! `gsd-meta-manager taskctl report` (quick 261103-f5y, C-12): the one-off agent's
-//! strict report CLI.
-//!
-//! Exit codes are the contract the prompt states: `0` recorded, `2` a field is out of
-//! bounds (one `taskctl report: <problem>` line per problem on stderr, nothing
-//! written, an earlier report left untouched), `1` the report directory is missing or
-//! not absolute, or the write failed.
+//! `taskctl report`, the one-off agent's strict report CLI. The prompt states the exit codes: 0
+//! recorded, 2 field out of bounds (nothing written, an earlier report kept), 1 report directory
+//! missing or relative, or write failed.
 
 use std::path::PathBuf;
 
@@ -12,7 +8,6 @@ use gsd_meta_manager::cli::{TaskctlAction, TaskctlReport};
 use gsd_meta_manager::oneoff::report::{write_atomic, Report};
 use gsd_meta_manager::oneoff::REPORT_DIR_ENV;
 
-/// Run one `taskctl` verb; returns the exit code.
 pub fn run(action: TaskctlAction) -> i32 {
     match action {
         TaskctlAction::Report(args) => report(&args),

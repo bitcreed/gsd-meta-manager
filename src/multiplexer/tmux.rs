@@ -1,39 +1,7 @@
-//! The tmux backend (MUX-03): detection on `$TMUX`, focus by exact pane tty,
-//! and a new window through `tmux new-window`. Moved from `terminal_switch`
-//! with behaviour unchanged.
-//!
-//! Focus is modeled on `claudectl`'s tmux switcher: list every pane on the
-//! running tmux server, find the one whose `#{pane_tty}`, with its leading
-//! "/dev/" stripped, EQUALS the session's TTY (exact equality, never a
-//! substring match), then `select-window` + `select-pane` onto that pane.
-//!
-//! # Which terminal shows it
-//!
-//! Selecting a pane changes what its tmux session shows, not which session a
-//! terminal shows. So when the pane is in another session than the user's
-//! terminal, `switch-client` moves that terminal there first. The user's terminal
-//! is the client whose active pane is the pane the TUI itself runs in: the TUI's
-//! own `$TMUX_PANE`, looked up in `list-clients` of the TUI's own server.
-//! `display-message -p '#{client_tty}'` is no substitute, because it answers with
-//! a client of some other session when the pane's session has none. When no client
-//! can be attributed this way, none is moved, and a pane whose session is attached
-//! to no terminal at all is reported as such.
-//!
-//! # Which tmux server (debug session `herdr-session-focus-from-tmux`)
-//!
-//! Focus follows the SESSION, and the TUI may run outside tmux (inside herdr) or
-//! on another tmux server. The focus environment therefore carries the session's
-//! own `$TMUX` (`<socket>,<server pid>,<session index>`, see
-//! [`super::plan_focus`]), and every focus-side tmux command is addressed with
-//! `tmux -S <socket>` taken from it, so the server is the session's, not
-//! whichever one the TUI's environment happens to name. The socket is used only
-//! when it is an absolute path (`socket_of`); otherwise no `-S` is given and
-//! tmux resolves its server as it always did. `open` (launch) is unchanged: it
-//! targets the TUI's own tmux.
-//!
-//! The same primitive serves the reveal step ([`MultiplexerBackend::focus_tty`]):
-//! once herdr has focused a pane, the pane of this tmux that SHOWS herdr's
-//! client is selected, found by the client's tty.
+//! The tmux backend: focus by EXACT pane tty, launch by `tmux new-window`. `switch-client` runs
+//! first when the user's terminal (the client showing the TUI's `$TMUX_PANE`) shows another
+//! session; `display-message`'s `client_tty` is no substitute.
+//! Focus addresses the SESSION's server (`tmux -S` from its `$TMUX`); launch uses the TUI's.
 
 use super::{
     Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend, MuxError,
@@ -45,31 +13,19 @@ use crate::text::{render_for_terminal, Rendered, Untrusted};
 use std::path::Path;
 use std::process::Command;
 
-/// The socket path inside a `$TMUX` value: everything before the first comma,
-/// which is how tmux itself reads `<socket>,<server pid>,<session index>`.
-/// `None` unless it is an absolute path. **Pure.**
-///
-/// The value comes from another process's environment, so a relative path
-/// (which would resolve against THIS process's working directory) and an empty
-/// one are refused rather than handed to `tmux -S`.
+/// Everything before the first comma, as tmux reads it; `None` unless absolute, because it comes
+/// from another process's environment.
 pub(crate) fn socket_of(value: &str) -> Option<&str> {
     let socket = value.split(',').next()?;
     Path::new(socket).is_absolute().then_some(socket)
 }
 
-/// Remove exactly one leading `/dev/` from a TTY path, if present.
 fn strip_dev_prefix(tty: &str) -> &str {
     tty.strip_prefix("/dev/").unwrap_or(tty)
 }
 
-/// Does a tmux pane's `#{pane_tty}` belong to the session with `session_tty`?
-///
-/// tmux prints `#{pane_tty}` as "/dev/pts/N"; the session detector stores
-/// "pts/N". Both sides have one leading "/dev/" stripped and then must be
-/// EXACTLY equal — no prefix, suffix or substring relation counts. A substring
-/// test would let a session on "pts/1" focus the pane on "/dev/pts/12" (or
-/// "/dev/pts/10", "/dev/pts/100"), sending the operator's keystrokes to an
-/// unrelated session. An empty session TTY matches nothing (T-LR8-01).
+/// EXACT equality after one "/dev/" strip on each side: a substring test would let "pts/1" focus
+/// "/dev/pts/12" and send keystrokes to an unrelated session. Empty matches nothing.
 fn pane_tty_matches(pane_tty: &str, session_tty: &str) -> bool {
     let session = strip_dev_prefix(session_tty);
     if session.is_empty() {
@@ -78,8 +34,7 @@ fn pane_tty_matches(pane_tty: &str, session_tty: &str) -> bool {
     strip_dev_prefix(pane_tty) == session
 }
 
-/// What [`TmuxBackend::list_panes`] asks for, one line per pane. The readable target
-/// comes last, because a session name can contain spaces.
+/// The readable target comes last: a session name can contain spaces.
 const PANE_FORMAT: &str = "#{pane_tty} #{pane_id} #{session_id} #{session_attached} \
                            #{session_name}:#{window_index}.#{pane_index}";
 
@@ -89,13 +44,11 @@ fn is_pane_id(id: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// One pane of a [`PANE_FORMAT`] listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pane {
-    /// `%<n>`. Every tmux command is addressed with it: a target built from names is
-    /// ambiguous, because a session name can contain `:` and `.`.
+    /// `%<n>`. Commands address only this: a session name can contain `:` and `.`.
     id: String,
-    /// The id of its session, `$<n>`.
+    /// `$<n>`.
     session: String,
     /// Whether some terminal shows its session.
     attached: bool,
@@ -104,17 +57,14 @@ struct Pane {
 }
 
 impl Pane {
-    /// The name of its session as shown to the user.
     fn session_name(&self) -> Rendered {
         let name = self.target.rsplit_once(':');
         render_for_terminal(name.map_or(self.target.as_str(), |(name, _)| name))
     }
 }
 
-/// The first pane of the listing, in tmux's own order, whose tty matches ANY of
-/// `ttys` ([`pane_tty_matches`]). The order is the listing's, never the order of
-/// `ttys`, so the pick is deterministic for a given tmux state. Lines without all
-/// the fields are skipped.
+/// In listing order, never `ttys` order, so the pick is deterministic; lines missing fields are
+/// skipped.
 fn find_pane_target(listing: &str, ttys: &[String]) -> Option<Pane> {
     listing.lines().find_map(|line| {
         let mut fields = line.splitn(5, ' ');
@@ -139,7 +89,7 @@ const CLIENT_FORMAT: &str = "#{client_activity} #{pane_id} #{session_id} #{clien
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Client {
     tty: String,
-    /// The id of the session it shows, `$<n>`.
+    /// `$<n>`.
     session: String,
 }
 
@@ -159,40 +109,22 @@ fn find_client(listing: &str, pane: &str) -> Option<Client> {
     clients.max_by_key(|(at, _)| *at).map(|(_, client)| client)
 }
 
-/// The tmux backend.
 pub struct TmuxBackend {
-    /// The CLI program focus runs. The registry entry uses `"tmux"`; a test
-    /// points it at a fixture script. Fixed per instance, never read from the
-    /// environment.
+    /// `"tmux"`; a test points it at a fixture script. Never read from the environment.
     program: &'static str,
 }
 
-/// The registry entry for tmux.
 pub static TMUX: TmuxBackend = TmuxBackend { program: "tmux" };
 
 impl TmuxBackend {
-    /// A backend that runs `program` instead of `tmux`: a fixture script
-    /// (unix-only, like every fixture-script test).
     #[cfg(all(test, unix))]
     pub(crate) fn with_program(program: &'static str) -> Self {
         Self { program }
     }
 
-    /// The command that opens `argv` as a new window in `cwd` on the TUI's own server.
-    ///
-    /// tmux reads two things in its arguments itself, so neither may reach it as given:
-    ///
-    /// * The value of `-c` is a format: `#{...}`, `#S` or `#(...)` in the name of a
-    ///   directory would be expanded, and doubling the `#` does not protect every one of
-    ///   them. Without `-c`, the window starts in the working directory of the calling
-    ///   process, so the tmux process itself starts in `cwd`, with `PWD` set to the path
-    ///   as spelled, which keeps a path through a symlink as it is.
-    /// * An argument that ends in `;` ends a tmux command, in every position. tmux takes
-    ///   a final `\;` for a plain `;`.
-    ///
-    /// No `--` before the program vector: the first element is a non-option word, which is
-    /// where tmux's parser already stops. No `-d` either: the user is inside tmux and wants
-    /// to land in the new window.
+    /// tmux expands `-c` as a format (`#{...}`, `#(...)`), so the tmux process itself starts in
+    /// `cwd` instead, with `PWD` as spelled. An argument ending in `;` ends a command, so it is
+    /// passed as `\;`. No `-d`: the user should land in the window.
     fn new_window_command(&self, cwd: &Path, argv: &ExecArgv) -> Command {
         let mut command = Command::new(self.program);
         command.arg("new-window");
@@ -208,8 +140,7 @@ impl TmuxBackend {
         command
     }
 
-    /// A focus-side tmux command, addressed to the server named by `env`'s
-    /// `$TMUX` when that carries an absolute socket path (`socket_of`).
+    /// Uses `tmux -S` when `env`'s `$TMUX` carries an absolute socket path (`socket_of`).
     fn focus_command(&self, env: &EnvSnapshot) -> Command {
         let mut command = Command::new(self.program);
         if let Some(socket) = env.get("TMUX").and_then(socket_of) {
@@ -218,8 +149,7 @@ impl TmuxBackend {
         command
     }
 
-    /// Run one focus-side tmux command within [`CLI_LIMIT`] and return its stdout. An
-    /// error, a time-out included, is a [`MuxError::Failed`] that names the verb.
+    /// Bounded by [`CLI_LIMIT`].
     fn run(&self, env: &EnvSnapshot, args: &[&str]) -> Result<String, MuxError> {
         let verb = args.first().copied().unwrap_or_default();
         let mut command = self.focus_command(env);
@@ -237,15 +167,13 @@ impl TmuxBackend {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines, asked once per `memo`.
+    /// Asked once per `memo`.
     fn list_panes(&self, env: &EnvSnapshot, memo: &ReadMemo) -> Result<String, MuxError> {
         let args = ["list-panes", "-a", "-F", PANE_FORMAT];
         let socket = env.get("TMUX").and_then(socket_of);
         memo.read(self.name(), socket, &args, || self.run(env, &args))
     }
 
-    /// Find the pane whose tty is the session's. Every reason string is byte-identical
-    /// to the one `switch_to_session` produced.
     fn session_pane(
         &self,
         env: &EnvSnapshot,
@@ -264,7 +192,6 @@ impl TmuxBackend {
         })
     }
 
-    /// Find the pane that shows one of `ttys`.
     fn tty_pane(
         &self,
         env: &EnvSnapshot,
@@ -276,10 +203,8 @@ impl TmuxBackend {
             .ok_or_else(|| MuxError::NotFound("no tmux pane shows that terminal".to_string()))
     }
 
-    /// The client that is the user's own terminal: the one that shows the pane the TUI
-    /// runs in, if that is a pane of the server `env` names. `viewer` is the TUI's own
-    /// environment. Its `$TMUX_PANE` is only compared, never passed to tmux. An error
-    /// means that tmux could not be asked.
+    /// The client showing the TUI's pane. `viewer`'s `$TMUX_PANE` is only compared, never passed to
+    /// tmux. An error means tmux could not be asked.
     fn viewers_client(
         &self,
         env: &EnvSnapshot,
@@ -297,11 +222,8 @@ impl TmuxBackend {
         Ok(find_client(&listing, pane))
     }
 
-    /// Show `pane` to the user: move the user's terminal to its session when it shows
-    /// another one, then select the window and the pane (see the module docs).
-    ///
-    /// A window that cannot be selected is an error, because nothing was focused then.
-    /// Everything else that falls short is the note of a success.
+    /// A window that cannot be selected is an error (nothing was focused); other shortfalls are a
+    /// note on success.
     fn show(
         &self,
         env: &EnvSnapshot,
@@ -350,9 +272,7 @@ impl MultiplexerBackend for TmuxBackend {
         "tmux"
     }
 
-    /// Inside when `$TMUX` is present with ANY value, exactly the old
-    /// `in_tmux()`: a set-but-empty value counts, so behaviour is unchanged
-    /// (SC2) [inferred]. tmux is reachable whenever it is inside.
+    /// Any `$TMUX` value, even empty, counts, and tmux is then reachable.
     fn detect(&self, env: &EnvSnapshot) -> Option<Detection> {
         env.get("TMUX").map(|_| Detection {
             inside: true,
@@ -360,16 +280,13 @@ impl MultiplexerBackend for TmuxBackend {
         })
     }
 
-    /// The tmux server's comm: `tmux: server` on Linux, plain `tmux` where the
-    /// process title is not rewritten. Exact equality. A `tmux: client` is never
-    /// a pane's ancestor, so it must not count (research P8).
+    /// `tmux: server` on Linux, plain `tmux` where the title is not rewritten; a `tmux: client` is
+    /// never a pane's ancestor.
     fn is_server_comm(&self, comm: &str) -> bool {
         comm == "tmux: server" || comm == "tmux"
     }
 
-    /// Find the tmux pane whose tty is the session's, and select nothing: the
-    /// join [`TmuxBackend::focus`] runs. The server is the one `env`'s `$TMUX`
-    /// names (see the module docs).
+    /// The server is the one `env`'s `$TMUX` names.
     fn locate_session(
         &self,
         env: &EnvSnapshot,
@@ -384,9 +301,6 @@ impl MultiplexerBackend for TmuxBackend {
         })
     }
 
-    /// Show the pane of the given Claude session to the user: locate it, then
-    /// [`TmuxBackend::show`] it. Detection already gated on `$TMUX`, so there is no
-    /// `in_tmux` check here.
     fn focus(
         &self,
         env: &EnvSnapshot,
@@ -397,9 +311,7 @@ impl MultiplexerBackend for TmuxBackend {
         self.show(env, viewer, &pane)
     }
 
-    /// Find the pane that shows one of `ttys` and select nothing: the lookup
-    /// [`TmuxBackend::focus_tty`] runs. Same exact-tty rule as
-    /// [`TmuxBackend::locate_session`].
+    /// The same exact-tty rule as [`TmuxBackend::locate_session`].
     fn locate_tty(
         &self,
         env: &EnvSnapshot,
@@ -410,8 +322,7 @@ impl MultiplexerBackend for TmuxBackend {
         Ok(Untrusted::from_untrusted_source(pane.target))
     }
 
-    /// Show the pane that shows one of `ttys`: the reveal of a client that
-    /// another multiplexer's server is displayed through.
+    /// Reveals a client through which another multiplexer's server is displayed.
     fn focus_tty(
         &self,
         env: &EnvSnapshot,
@@ -422,13 +333,8 @@ impl MultiplexerBackend for TmuxBackend {
         self.show(env, viewer, &pane)
     }
 
-    /// Open `argv` as a new window on the running tmux server, in `cwd`.
-    ///
-    /// The fail-closed direct-exec refusals are on [`ExecArgv`], so by the time
-    /// this runs the vector is already known to be exec-direct. The working
-    /// directory is the one of the tmux process itself, never a `cd` written into a
-    /// program string (T-W0D-03) and never a tmux argument
-    /// ([`TmuxBackend::new_window_command`]), the same as the GUI path's `current_dir`.
+    /// The tmux process itself runs in `cwd`: never a `cd` string nor a tmux argument
+    /// ([`TmuxBackend::new_window_command`]).
     fn open(&self, _env: &EnvSnapshot, cwd: &Path, argv: &ExecArgv) -> Result<(), MuxError> {
         let mut command = self.new_window_command(cwd, argv);
         let output = output_within(&mut command, CLI_LIMIT)
@@ -449,9 +355,7 @@ impl MultiplexerBackend for TmuxBackend {
 mod tests {
     use super::*;
 
-    /// **The reported pane-misfocus bug, pinned** (T-LR8-01). tmux prints
-    /// `#{pane_tty}` as "/dev/pts/N"; the detector stores "pts/N". A substring
-    /// test lets a session on pts/1 match the pane on /dev/pts/12.
+    /// A substring test lets a session on pts/1 match the pane on /dev/pts/12.
     #[test]
     fn pane_tty_match_is_exact_not_substring() {
         assert!(
@@ -472,8 +376,7 @@ mod tests {
         find_pane_target(listing, &ttys).map(|pane| pane.target)
     }
 
-    /// **The end-to-end shape of the bug**: the longer TTY is listed FIRST, so
-    /// the old first-substring-hit rule returned the wrong target.
+    /// The longer TTY is listed FIRST, which a substring match would wrongly pick.
     #[test]
     fn pane_tty_find_target_skips_a_longer_tty_listed_first() {
         let listing = "/dev/pts/12 %3 $1 1 work:1.0\n/dev/pts/1 %7 $0 1 main:0.0\n";
@@ -496,8 +399,7 @@ mod tests {
         );
     }
 
-    /// **The exact-match contract, row by row** (T-LR8-01, T-LR8-02). Only
-    /// equality after one "/dev/" strip on each side counts.
+    /// Only equality after one "/dev/" strip on each side counts.
     #[test]
     fn pane_tty_match_edge_cases() {
         let rows: Vec<(&str, &str, &str, bool)> = vec![
@@ -545,7 +447,6 @@ mod tests {
         }
     }
 
-    /// **`list-panes` line parsing** around the exact-match predicate.
     #[test]
     fn pane_tty_find_target_parsing_edge_cases() {
         let rows: Vec<(&str, &str, &str, Option<&str>)> = vec![
@@ -584,8 +485,6 @@ mod tests {
             );
         }
     }
-
-    // ---- which server, and revealing a client's terminal ------------------
 
     /// `$TMUX` is `<socket>,<server pid>,<session index>`; only an absolute
     /// socket is believed (it comes from another process's environment).
@@ -752,7 +651,7 @@ mod tests {
             assert_eq!(world.calls()[0], tmux_call(None, LIST_PANES_ARGS));
         }
 
-        /// The wording the tmux-only days had, byte for byte, and no select step.
+        /// The tmux-only wording, byte for byte, and no select step.
         #[test]
         fn focus_keeps_its_failure_texts_and_selects_nothing_when_nothing_matched() {
             let world = World::new("", LISTING);
@@ -880,15 +779,9 @@ mod tests {
         }
     }
 
-    /// **The direct-exec boundary against a LIVE tmux**, on a private socket.
-    ///
-    /// `#[ignore]`d because CI has no tmux. It exists so the measurement that
-    /// D-03 rests on is RE-RUNNABLE rather than a fact recorded once in a plan:
-    /// elements that carry a `;` (a final one too), a format and a `$HOME` must
-    /// arrive literally, with no word splitting, no expansion and no execution, and
-    /// the window must open in the directory whatever its name holds.
-    ///
-    /// Run with: `cargo test --lib multiplexer::tmux -- --ignored --nocapture`
+    /// The direct-exec boundary against a live tmux (ignored, CI has none): `;`, formats and
+    /// `$HOME` must arrive literally, and the window must open in the directory.
+    /// `cargo test --lib multiplexer::tmux -- --ignored --nocapture`
     #[test]
     #[ignore = "requires a live tmux server; CI has none"]
     fn the_tmux_direct_exec_boundary_holds_against_a_live_server() {
@@ -933,11 +826,7 @@ mod tests {
         let server = String::from_utf8_lossy(&asked.stdout).trim().to_string();
         assert!(socket_of(&server).is_some(), "no socket path: {server:?}");
 
-        // The verdict is read off the FILESYSTEM rather than off the pane: a
-        // pane whose program has exited is reaped, and capture-pane's timing is
-        // not a property this test is trying to measure. `touch` creating a
-        // file whose name IS the payload, in the directory the window opened in, is
-        // a deterministic, race-free witness for both.
+        // Judged from the file system: a finished pane is reaped, so capture-pane would race.
         let scratch = tempfile::tempdir().expect("scratch");
         let probe_dir = scratch.path().join("a#{session_name}b #S #(id) %H;");
         std::fs::create_dir_all(&probe_dir).expect("probe dir");

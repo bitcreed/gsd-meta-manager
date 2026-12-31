@@ -1,38 +1,6 @@
-//! `gsd-meta-manager status --json [project...]`: one schema-versioned JSON
-//! document describing every registered project, or only the named ones (quick
-//! 261110-qap). The query a script or a model uses instead of opening the TUI.
-//!
-//! # Numbered facts
-//!
-//! 1. **It writes nothing.** `main` dispatches `Commands::Status` before
-//!    `init_tracing` (which creates a log file), and this module takes no lock,
-//!    appends to no journal and creates no directory. The inputs are the projects'
-//!    `.planning/` trees (read by the one shared state reader), the registry file
-//!    (read by plain `config::load_config`, which returns an empty config for a
-//!    missing file and never writes; the pruning loader `list` uses SAVES, so it
-//!    is deliberately not used here) and the process table (read-only).
-//! 2. **One compact JSON document, one stdout line** (D1; every entry has twelve keys): `{schema,
-//!    schema_version, sessions_supported, projects}`. No timestamp, so the output
-//!    is deterministic. The schema v1 contract (every key path, its type and its
-//!    meaning, and the stability rule) lives in docs/SCRIPTING.md's "Project state"
-//!    section; `tests/status_cli.rs` pins the emitted key paths against it.
-//! 3. **Exit codes.** `0` the document was printed, including per-project error
-//!    entries; `1` the registry could not be loaded or parsed, or the working
-//!    directory is unreadable (nothing on stdout, exactly one stderr line starting
-//!    `status: `); `2` is clap's usage error, including a missing `--json`.
-//! 4. **Escaping (D5).** Every project-authored string (milestone, phase name, raw
-//!    verification and UAT values, workstream names, session ids, the echoed
-//!    target) goes through `text::render_for_terminal` and is capped at
-//!    [`gsd_meta_manager::text::MAX_TEXT_CHARS`]. Filesystem paths (`path`, `sessions[].cwd`) are emitted
-//!    raw: they are identifiers a script will `cd` into, and JSON encoding still
-//!    escapes C0 controls. Artifact prose (phase goals, descriptions, CONTEXT.md,
-//!    HANDOFF `next_action`) never reaches the output.
-//! 5. **`projects[].owner` is counts only.** It is built from the same owner digest
-//!    `inbox` prints (`read_owner_digest`, read once per project), so the two cannot
-//!    drift; a project that could not be read has `owner: null`.
-//! 6. **`projects[].next` is `next --json`.** It is built by
-//!    [`crate::next_cli::hint_for`], the same function `next` calls, so the two
-//!    cannot drift.
+//! `status --json [project...]` (schema: docs/SCRIPTING.md). Writes nothing: no log file, and the
+//! registry is read without the pruning loader, which saves.
+//! Project text is escaped and capped, paths are raw, artifact prose never appears.
 
 use std::path::{Path, PathBuf};
 
@@ -48,14 +16,11 @@ use serde_json::{json, Value};
 use crate::cli_targets::{self, fail, map_slots, out_line, slots, Slot};
 use crate::next_cli;
 
-/// The `schema` field.
 const SCHEMA: &str = "gsd-meta-manager/status";
 
-/// The `schema_version` field. Bumped on any rename, removal or type change; new
-/// keys may be added without a bump.
+/// Bumped on any rename, removal or type change; new keys need no bump.
 const SCHEMA_VERSION: u64 = 1;
 
-/// [`text`], or `None` for a blank value.
 fn opt_text(value: &str) -> Option<String> {
     (!value.trim().is_empty()).then(|| text(value))
 }
@@ -72,13 +37,8 @@ fn milestone_json(state: &ProjectState) -> Value {
     })
 }
 
-/// The active phase (D7), or `None` when neither STATE.md nor the disk frontier
-/// names one, so the `completed_phases + 1` fallback is never reported as real.
-///
-/// `id` is the phase's identity string (D-18): the number for a numeric phase, the
-/// declared id for a custom project, the qualified key (`GSD.02-05`) for a bracket
-/// project. A bracket phase adds `display_id` (`[GSD.02] 05`); the key is absent
-/// for every other phase, never `null`.
+/// `None` unless STATE.md or the disk frontier names a phase, so the `completed_phases + 1`
+/// fallback is never reported. `display_id` appears only for bracket phases, never as `null`.
 fn phase_json(state: &ProjectState) -> Option<Value> {
     if state.state_md_phase_number.is_none()
         && state.current_phase_number.is_none()
@@ -125,8 +85,7 @@ fn warnings_json(state: &ProjectState) -> Vec<&'static str> {
     warnings
 }
 
-/// One attention item (D6). The four base keys are always present; `display_id`
-/// (D-18) is added only when the phase is a bracket phase.
+/// `display_id` is added only for a bracket phase.
 fn attention_item(
     kind: &str,
     phase: Option<&str>,
@@ -146,15 +105,8 @@ fn attention_item(
     item
 }
 
-/// The pending human/UAT items of the root and of every workstream (D6).
-///
-/// Per scope, in order: the scope-wide flags, then each roadmap phase's disk
-/// verdicts in roadmap order, then the deferred-verification rows. Prose
-/// (`pause_context`, goals, descriptions) is never read.
-///
-/// `uat_outstanding` fires at most once per phase: when the UAT status is
-/// owner-outstanding (`testing` included), or when the owner digest holds an open
-/// check in a UAT whose status is not terminal (OWN-09).
+/// Prose is never read. `uat_outstanding` fires at most once per phase: owner-outstanding status
+/// (`testing` included), or an open owner check in a non-terminal UAT.
 fn attention_json(state: &ProjectState, digest: &OwnerDigest) -> Vec<Value> {
     let mut items = Vec::new();
     for (workstream, scope) in state.scopes() {
@@ -217,7 +169,6 @@ fn attention_json(state: &ProjectState, digest: &OwnerDigest) -> Vec<Value> {
     items
 }
 
-/// One live agent process (D4, D5).
 fn session_json(session: &ClaudeSession) -> Value {
     let agent = match session.kind {
         SessionKind::Claude => "claude",
@@ -232,11 +183,7 @@ fn session_json(session: &ClaudeSession) -> Value {
     })
 }
 
-/// The deepest of `roots` that `cwd` is, or lies under (D4).
-///
-/// `Path::starts_with` compares whole components, never a string prefix, so
-/// `/x/foo` can never claim `/x/foobar`. When roots nest, the deepest wins, the
-/// rule `resolve_launch_target` applies.
+/// Whole path components, so `/x/foo` never claims `/x/foobar`; the deepest root wins.
 fn owning_root<'a>(cwd: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
     roots
         .iter()
@@ -245,10 +192,8 @@ fn owning_root<'a>(cwd: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
         .map(PathBuf::as_path)
 }
 
-/// The `owner` counts of one project: numbers only, current milestone of the root
-/// and every workstream, after the owner rules. `decide` counts the open decisions
-/// (debug sessions awaiting confirmation so far) and `fix_debug` the open debug
-/// investigations, which are root-scoped and never counted as phases.
+/// `decide`: open decisions (so far debug sessions awaiting confirmation). `fix_debug`: open
+/// investigations, root-scoped, never counted as phases.
 fn owner_json(digest: &OwnerDigest) -> Value {
     json!({
         "test": digest.test,
@@ -261,7 +206,6 @@ fn owner_json(digest: &OwnerDigest) -> Value {
     })
 }
 
-/// A readable project's entry: all twelve keys of the schema.
 fn project_entry(
     target: Option<&str>,
     alias: Option<&str>,
@@ -289,8 +233,7 @@ fn project_entry(
     })
 }
 
-/// The entry for a project that could not be read (D8): the same twelve keys,
-/// null data keys and empty arrays.
+/// Same keys as a readable entry, with null data and empty arrays.
 fn error_entry(
     target: Option<&str>,
     alias: Option<&str>,
@@ -314,7 +257,6 @@ fn error_entry(
     })
 }
 
-/// Run `status` and return the process exit code.
 pub fn run(targets: &[String], config: Option<PathBuf>) -> i32 {
     let config_path = config.unwrap_or_else(Config::default_path);
     let config = match load_config(&config_path) {
@@ -332,7 +274,7 @@ pub fn run(targets: &[String], config: Option<PathBuf>) -> i32 {
     };
 
     let stale_days = config.preferences.owner_stale_days();
-    // One clock reading per run, so every age in the document shares one instant.
+    // One instant for every age in the document.
     let now = chrono::Utc::now();
     let slots: Vec<Slot> = slots(&config, &cwd, targets);
 

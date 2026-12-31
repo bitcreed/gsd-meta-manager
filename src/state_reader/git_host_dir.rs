@@ -1,21 +1,8 @@
 //! The folder git takes the settings of a read from.
-//!
-//! A read of a project's git data uses the settings of the user and of this program. Of
-//! the repository's own configuration it uses the keys of [`COPIED_KEYS`]: plain data that
-//! an answer depends on. For each read this program makes a folder ([`HostGitDir`]) with a
-//! configuration that holds just these, and names it in `GIT_COMMON_DIR`. git then takes
-//! `config`, `hooks/`, `info/` and `shallow` from the folder and does not open the
-//! repository's own `config` or `config.worktree`. HEAD, the index and the refs still come
-//! from the repository's git directory, and the objects from `GIT_OBJECT_DIRECTORY`.
-//!
-//! A read that gets no folder does not run git. There is no way back to the repository's
-//! own settings.
-//!
-//! A read on a detached thread is not waited for when the program ends, so
-//! [`close_git_folders`] deletes the folders still in use then.
-//!
-//! This module starts no process. It asks the repository for its settings through
-//! [`git_ops::ask_repository`].
+//! Of the repository's own configuration a read uses only [`COPIED_KEYS`], through a per-read
+//! [`HostGitDir`] named in `GIT_COMMON_DIR`, so git never opens its `config`, `hooks/` or
+//! `config.worktree`. No folder, no git: there is no fallback to the repository's settings.
+//! [`close_git_folders`] deletes folders still in use at exit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
@@ -27,11 +14,8 @@ use anyhow::Context;
 use super::disk_status::open_regular_file;
 use super::git_ops::{self, GitDirs, RepositoryQuestion};
 
-/// The keys of a repository's configuration that a read uses, without regard to case.
-///
-/// The rule: a key is listed when it is plain data and changes an answer shown to the
-/// user. A key that can name a program, a remote or another configuration file is never
-/// listed. A key that is not listed is left out.
+/// Plain data that changes an answer shown to the user, compared without case; never a key that can
+/// name a program, a remote or another config file.
 pub(super) const COPIED_KEYS: &[&str] = &[
     "core.repositoryFormatVersion",
     "extensions.objectFormat",
@@ -53,19 +37,15 @@ pub(super) const COPIED_KEYS: &[&str] = &[
     "diff.renames",
 ];
 
-/// The keys of [`COPIED_KEYS`] that say how the repository is stored. Their values are
-/// letters and digits.
+/// Keys saying how the repository is stored; their values are letters and digits.
 const FORMAT_KEYS: &[&str] = &[
     "core.repositoryFormatVersion",
     "extensions.objectFormat",
     "extensions.refStorage",
 ];
 
-/// The extensions of a repository's format that a read can leave out: git gives the same
-/// answers without them.
-///
-/// `partialClone` names a remote. Without it an object that is not there is an error, and
-/// nothing is fetched. `worktreeConfig` is followed by [`ask_settings`].
+/// Safe to leave out: git answers the same. Without `partialClone` (it names a remote) a missing
+/// object is an error and nothing is fetched; `worktreeConfig` is followed by [`ask_settings`].
 const EXTENSIONS_LEFT_OUT: &[&str] = &[
     "noop",
     "noop-v1",
@@ -79,21 +59,17 @@ const EXTENSIONS_LEFT_OUT: &[&str] = &[
 /// The files git reads from the folder beside its configuration, copied where they exist.
 const COPIED_FILES: &[&str] = &["shallow", "info/exclude", "info/attributes", "info/grafts"];
 
-/// The most that is read of one file of a git directory.
 const FILE_CAP: u64 = 1 << 20;
 
-/// The folders of this process that are in use.
 static FOLDERS: Folders = Folders::new();
 
-/// Delete the folders of the reads that are still running, and make no more: every later
-/// read is an error and starts no git. For the end of the program. It waits for no read
-/// and no git.
+/// Deletes the folders of running reads and makes no more; later reads fail without starting git.
+/// For program exit; waits for nothing.
 pub fn close_git_folders() {
     FOLDERS.close();
 }
 
-/// A set of folders that can be deleted at once. Every change on disk that could bring a
-/// deleted folder back, or add to one being deleted, is made under its lock.
+/// Every disk change that could revive or add to a deleted folder happens under the lock.
 struct Folders(Mutex<InUse>);
 
 struct InUse {
@@ -123,7 +99,6 @@ impl Folders {
         Ok(in_use)
     }
 
-    /// A new folder in the temporary directory, filled by `fill`.
     fn make(&self, fill: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<Folder<'_>> {
         let mut in_use = self.open()?;
         let folder = tempfile::Builder::new()
@@ -145,7 +120,6 @@ impl Folders {
     }
 }
 
-/// One folder of a set, deleted when dropped.
 struct Folder<'a> {
     set: &'a Folders,
     path: PathBuf,
@@ -172,8 +146,8 @@ impl Drop for Folder<'_> {
     }
 }
 
-/// Delete a folder of a read, without following links. `refs` goes first: without it git
-/// takes the folder for no repository, so a git that starts meanwhile fails.
+/// Without following links. `refs` goes first, so a git starting meanwhile finds no repository and
+/// fails.
 fn delete(folder: &Path) {
     let _ = std::fs::remove_dir(folder.join("refs"));
     if let Err(error) = std::fs::remove_dir_all(folder) {
@@ -181,9 +155,7 @@ fn delete(folder: &Path) {
     }
 }
 
-/// The folder of one read. It is made for that read, readable by its owner only, and
-/// deleted when the value is dropped, which must not be before git has ended, or by
-/// [`close_git_folders`].
+/// Per read, readable by the owner only; must not be dropped before git has ended.
 pub(crate) struct HostGitDir {
     folder: Folder<'static>,
     objects: PathBuf,
@@ -191,8 +163,7 @@ pub(crate) struct HostGitDir {
 }
 
 impl HostGitDir {
-    /// The folder for a read in the project at `project_root`. Without a repository there
-    /// it is an empty one, and git says what is missing.
+    /// Without a repository the folder is empty and git says what is missing.
     pub(crate) fn for_project(project_root: &Path) -> anyhow::Result<HostGitDir> {
         refuse_platform(cfg!(windows))?;
         match git_ops::git_dirs(project_root)? {
@@ -201,7 +172,6 @@ impl HostGitDir {
         }
     }
 
-    /// The folder for a read in the repository `dirs` of the project at `project_root`.
     pub(super) fn for_repository(
         project_root: &Path,
         dirs: &GitDirs,
@@ -234,7 +204,6 @@ impl HostGitDir {
         })
     }
 
-    /// The variables that make git use the folder.
     pub(crate) fn env(&self) -> [(&'static str, &Path); 2] {
         [
             ("GIT_COMMON_DIR", self.folder.path()),
@@ -242,12 +211,8 @@ impl HostGitDir {
         ]
     }
 
-    /// Have git leave the files of the submodules `names` alone in the commands that use
-    /// the folder.
-    ///
-    /// This setting has priority over the `ignore` of a `.gitmodules`. With it git compares
-    /// the recorded commit of a submodule, but starts no git inside it to look at its files:
-    /// that one would use the submodule's own configuration.
+    /// Keeps git from starting inside the submodules `names`, where it would use their own
+    /// configuration. Overrides the `ignore` of a `.gitmodules`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn pass_over_submodules(&self, names: &[&str]) -> anyhow::Result<()> {
         let path = self.folder.path().join("config");
@@ -267,20 +232,17 @@ impl HostGitDir {
         self.folder.write("config", &config)
     }
 
-    /// Whether git can say which files of a checkout changed. It cannot where the
-    /// project's own configuration defines a filter: a read does not run it, so git
-    /// compares such a file in another form than the one that was committed.
+    /// False where the repository defines a filter: a read does not run it, so files would be
+    /// compared in the wrong form.
     pub(super) fn can_compare_files(&self) -> bool {
         !self.settings.has_filter
     }
 
-    /// Whether the repository may lack objects that its remote has.
     pub(crate) fn is_partial_clone(&self) -> bool {
         self.settings.is_partial_clone
     }
 
-    /// The remote that has the objects a partial clone lacks, if the settings name exactly
-    /// one.
+    /// `None` unless the settings name exactly one.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn promisor_remote(&self) -> Option<&str> {
         match self.settings.promisors.as_slice() {
@@ -303,8 +265,7 @@ fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// The bytes of the file at `path`, `None` when there is none. Anything else than a
-/// regular file of at most [`FILE_CAP`] is an error that names it.
+/// `None` when absent; anything but a regular file of at most [`FILE_CAP`] is an error.
 fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     let read = || {
         let mut bytes = Vec::new();
@@ -326,21 +287,15 @@ fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     }
 }
 
-/// What a repository's own configuration comes to for a read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Settings {
-    /// The configuration of the folder.
     config: Vec<u8>,
-    /// The repository's own configuration defines a filter.
     has_filter: bool,
-    /// The repository may lack objects that its remote has.
     is_partial_clone: bool,
-    /// The remotes that are said to have them.
     promisors: Vec<String>,
 }
 
-/// The bytes of the two configuration files of a repository. git's answer about its
-/// settings can only change when they do, or when they include another file.
+/// git's answer about its settings changes only with these bytes, or through an include.
 #[derive(Clone, PartialEq, Eq)]
 struct ConfigFiles {
     config: Option<Vec<u8>>,
@@ -369,11 +324,10 @@ impl ConfigFiles {
     }
 }
 
-/// The settings of the repositories read so far, each with the files they came from.
 static KNOWN: Mutex<BTreeMap<GitDirs, (ConfigFiles, Arc<Settings>)>> = Mutex::new(BTreeMap::new());
 
-/// The settings of the repository `dirs`. git is asked once for as long as the
-/// configuration files keep their bytes, and every time when they include another file.
+/// git is asked again only when the config bytes change, or every time if they include another
+/// file.
 pub(super) fn settings_of(project_root: &Path, dirs: &GitDirs) -> anyhow::Result<Arc<Settings>> {
     let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
     let files = ConfigFiles::read(dirs)?;
@@ -404,8 +358,7 @@ fn ask_settings(project_root: &Path, files: &ConfigFiles) -> anyhow::Result<Sett
     settings_from(&entries(&answer))
 }
 
-/// The keys and values of `git config --null --list`, in git's order. A key without a
-/// value has none.
+/// In git's order; a key without a value has none.
 fn entries(answer: &[u8]) -> Vec<(String, Option<&[u8]>)> {
     answer
         .split(|byte| *byte == 0)
@@ -418,7 +371,7 @@ fn entries(answer: &[u8]) -> Vec<(String, Option<&[u8]>)> {
         .collect()
 }
 
-/// Whether git takes a value for true. A key without a value is.
+/// A key without a value is true.
 fn is_true(value: Option<&[u8]>) -> bool {
     let Some(value) = value else {
         return true;
@@ -433,8 +386,7 @@ fn is_true(value: Option<&[u8]>) -> bool {
 fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings> {
     let mut settings = Settings::default();
     for (key, value) in entries {
-        // Between the section and the name stands what the user chose: git gives it as
-        // written, and the rest in lower case.
+        // The subsection is the user's and keeps its case; git lowercases the rest.
         let (section, name) = key.split_once('.').unwrap_or((key, ""));
         settings.has_filter |= section.eq_ignore_ascii_case("filter");
         let promisor = if key.eq_ignore_ascii_case("extensions.partialClone") {
@@ -485,7 +437,6 @@ fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings
     Ok(settings)
 }
 
-/// `name` as `list` spells it, if it is there.
 fn listed(list: &[&'static str], name: &str) -> Option<&'static str> {
     list.iter()
         .find(|listed| listed.eq_ignore_ascii_case(name))
@@ -508,8 +459,7 @@ fn quoted(value: &[u8]) -> Vec<u8> {
     text
 }
 
-// Pure tests only: this file is not on the spawn allowlist, and that holds for test code
-// too. The tests that ask git are in `git_ops`.
+// Pure tests only: this file is not on the spawn allowlist. Tests that ask git are in `git_ops`.
 #[cfg(test)]
 pub(super) use tests::config_from;
 
@@ -517,7 +467,6 @@ pub(super) use tests::config_from;
 mod tests {
     use super::*;
 
-    /// The configuration made from a `git config --null --list` answer.
     pub(in crate::state_reader) fn config_from(answer: &[u8]) -> anyhow::Result<Vec<u8>> {
         settings_from(&entries(answer)).map(|settings| settings.config)
     }

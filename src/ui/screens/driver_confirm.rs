@@ -1,26 +1,8 @@
-//! **The driver confirmation** — the one `[y/n]` popup behind the Driver tab's
-//! two confirmed actions: toggling a project's driver opt-in record (`o`) and
-//! killing a launcher run (`x`).
-//!
-//! Phase 31 (D-03) retired the legacy `drive` start and stop actions and the
-//! dashboard keys that pushed this screen, so [`DriverAction`] is exactly
-//! `ToggleOptIn` and `StopLauncher`. The shape is the one Phase 17 set: modelled
-//! file for file on [`super::delete_confirm`] — the same `[y/n]` footer, the same
-//! `Color::Red` for a direction that takes something away, the same free
-//! functions doing the work and reporting through `ctx.error_message` /
-//! `ctx.status_message`, and the same `ScreenAction::Pop` on both arms.
-//!
-//! **What the opt-in record does now.** The launcher's push step reads its PR caps
-//! from it (`launcher::push::policy_for`) and falls back to the defaults when
-//! there is none. A configured `branch_namespace` is kept in the config but not
-//! consulted: every run pushes to its own `refs/heads/gsd-auto/<alias>/<run-id>`
-//! (`launcher::push::dest_ref`). The prompts say the PR caps and nothing more: no
-//! safety claim the code does not back (T-17-48, WR-02).
-//!
-//! Driver state is read from the **sibling maps on `AppContext`** — never from
-//! `ProjectState`, whose derived `PartialEq` drives the v1.4 unchanged-state
-//! status suppression that a multi-hour run would otherwise defeat for its whole
-//! duration (D-25, ARCHITECTURE AP1).
+//! The `[y/n]` popup for the Driver tab's two confirmed actions: opt-in toggle (`o`) and
+//! launcher-run kill (`x`). The opt-in record only supplies the launcher push step's PR caps, and
+//! the prompts claim no more than that.
+//! Driver state is read from `AppContext`'s sibling maps, never `ProjectState`, whose `PartialEq`
+//! drives unchanged-status suppression.
 
 use super::confirm_popup::{ConfirmOutcome, ConfirmPopup};
 use super::{AppContext, Screen, ScreenAction};
@@ -35,30 +17,23 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-/// Which of the two driver actions this confirmation is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverAction {
-    /// Toggle the driver opt-in record for the selected project.
     ToggleOptIn,
-    /// Stop a launcher run (28-07, D-11). The run id lives on the screen so this
-    /// enum stays `Copy`.
+    /// The run id lives on the screen so the enum stays `Copy`.
     StopLauncher,
 }
 
-/// One confirmation screen serving both driver actions.
 pub struct DriverConfirmScreen {
     alias: String,
     action: DriverAction,
-    /// The launcher run a [`DriverAction::StopLauncher`] will stop; empty for the
-    /// opt-in toggle. One field feeds both the prompt and the dispatch, so a
-    /// confirmation that named one run while stopping another is not expressible
-    /// (T-18-41, T-28-18).
+    /// One field feeds prompt and dispatch, so it cannot name one run and stop another. Empty for
+    /// the toggle.
     run_id: String,
     popup: ConfirmPopup,
 }
 
 impl DriverConfirmScreen {
-    /// A confirmation for `action` on `alias`, with no run attached.
     pub fn new(alias: String, action: DriverAction) -> Self {
         Self {
             alias,
@@ -68,7 +43,6 @@ impl DriverConfirmScreen {
         }
     }
 
-    /// A confirmation for stopping launcher run `run_id` of `alias` (28-07, D-11).
     pub fn new_launcher_stop(alias: String, run_id: String) -> Self {
         Self {
             run_id,
@@ -77,56 +51,20 @@ impl DriverConfirmScreen {
     }
 }
 
-/// The prompt for one action, stating the **consequence** rather than the
-/// mechanism, and naming the alias.
-///
-/// `record` is the project's opt-in record *right now*, which is what decides
-/// the direction of a toggle. Free function rather than a method so the whole
-/// prompt matrix is testable without constructing a screen.
-///
-/// **Both opt-in directions say only what the record feeds** (C12, T-17-48,
-/// WR-02): the push step reads its PR caps from it (`launcher::push::policy_for`)
-/// and uses the defaults without one. A configured namespace is accepted
-/// and validated but not consulted (every run pushes to its own
-/// `refs/heads/gsd-auto/<alias>/<run-id>`, `launcher::push::dest_ref`), so the
-/// prompts do not mention one. Neither
-/// claims a gate or says that a run can or cannot start, because nothing
-/// here gates a run — and a safety claim the implementation does not back is
-/// worse than no claim at all.
-///
-/// Withdrawing removes the whole record, and with it the PR caps a user wrote into
-/// `config.json`; a later grant does not bring them back. When the record holds one,
-/// the prompt says that they are deleted.
-///
-/// The alias is escaped through [`crate::text::render_for_terminal`]: this prompt
-/// is the last thing a human reads before an irreversible act, and
-/// `sanitize_render_line` answers a DIFFERENT question — it strips `ESC` and
-/// C0/DEL, the *control* class, and says nothing about the invisible-formatting
-/// class (`General_Category=Cf` union `Default_Ignorable_Code_Point`). The two
-/// compose; neither replaces the other. Nothing dispatched changes:
-/// `do_stop_launcher` and `do_toggle_opt_in` receive `&self.alias` raw.
+/// States the consequence, only what the record feeds (PR caps), never a safety claim nothing
+/// enforces. Withdrawing deletes the caps, so it says so. The alias is escaped for display only;
+/// dispatch gets it raw.
 fn prompt_text(
     alias: &str,
     action: DriverAction,
     record: Option<&DriverOptIn>,
     run_id: &str,
 ) -> String {
-    // `render_for_terminal`, not a bare `display_identity` (21-28 T3, WR-05).
-    // This was the one BARE invisible-class call left in either of this plan's
-    // render files: it answered `Cf`/`Default_Ignorable` and said nothing about
-    // `ESC`/C0/DEL, on the prompt a human reads immediately before an
-    // irreversible act. `render_for_terminal` is the ONE composition of both
-    // classes, so this stops being a site a reader has to check.
-    //
-    // Cross-plan contract: 21-29 lands a census in this same wave asserting
-    // that no executable `display_identity` call under `src/ui/` stands outside
-    // a composition. After the worktree merge it cannot edit this file, so this
-    // conversion has to happen here.
+    // `render_for_terminal`, both escape classes, on a prompt read before an irreversible act.
     let alias = &crate::text::render_for_terminal(alias);
     match (action, record) {
         (DriverAction::StopLauncher, _) => {
-            // The run id is a directory name and so third-party text: both classes
-            // are escaped, through the one composition.
+            // The run id is a directory name, third-party text.
             let run_id = crate::text::render_for_terminal(run_id);
             format!(
                 "Kill launcher run {run_id} on \"{alias}\"? Its whole sandbox scope is \
@@ -152,10 +90,7 @@ fn prompt_text(
     }
 }
 
-/// `Color::Red` for the two directions that take something away — killing a
-/// launcher run stops its whole sandbox scope, and withdrawing an opt-in removes
-/// a record. The default foreground for granting one, following
-/// `delete_confirm.rs`'s use of red for a destructive action.
+/// Red for the directions that take something away.
 fn prompt_color(action: DriverAction, opted_in: bool) -> Color {
     match action {
         DriverAction::StopLauncher => Color::Red,
@@ -185,7 +120,6 @@ impl Screen for DriverConfirmScreen {
             ConfirmOutcome::Confirm => {
                 match self.action {
                     DriverAction::StopLauncher => do_stop_launcher(ctx, &self.alias, &self.run_id),
-                    // The answer is a line on the screen this returns to.
                     DriverAction::ToggleOptIn => {
                         let _ = do_toggle_opt_in(ctx, &self.alias);
                     }
@@ -204,19 +138,12 @@ impl Screen for DriverConfirmScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // Both actions are opened from the Driver tab, which stays rendered, dimmed,
-        // behind the popup.
         super::detail::DetailScreen::new(self.alias.clone()).render_main_only(frame, area, ctx);
         super::confirm_popup::dim_background(frame, area);
-        // The body is the consent prompt and nothing else (WR-01): Phase 31 deleted
-        // the goal layer, so the file list, seam description and re-confirmation
-        // promise the grant popup used to carry described controls that no longer
-        // exist.
+        // Only the consent prompt: listing files or controls that no longer exist would mislead.
         let mut body: Vec<Line<'static>> = Vec::new();
 
-        // The record comes from the config in memory, where the toggle reads its
-        // direction too, so the prompt cannot describe one other than the one `y` will
-        // take.
+        // Read from the same memory the toggle reads, so the prompt matches what `y` does.
         let record = ctx
             .config
             .projects
@@ -256,11 +183,7 @@ impl Screen for DriverConfirmScreen {
     }
 }
 
-/// Ask the app to stop launcher run `run_id` of `alias` (28-07, D-11).
-///
-/// The message carries the run id: a launcher project can hold many runs, and
-/// the id sent is the same `String` the prompt named (T-28-18).
-/// `launcher::stop::stop_run` re-validates it against the project.
+/// Carries the id the prompt named; `stop_run` re-validates it.
 fn do_stop_launcher(ctx: &mut AppContext, alias: &str, run_id: &str) {
     dispatch(
         ctx,
@@ -272,10 +195,7 @@ fn do_stop_launcher(ctx: &mut AppContext, alias: &str, run_id: &str) {
     );
 }
 
-/// Send one action, reporting visibly if there is nowhere to send it.
-///
-/// Without a channel there is no way to reach the app, and an action the user
-/// asked for that quietly went nowhere is indistinguishable from a hang.
+/// Without a channel, report it: a silently dropped action looks like a hang.
 pub(super) fn dispatch(ctx: &mut AppContext, action: Action, alias: &str) {
     match &ctx.event_tx {
         Some(tx) => {
@@ -290,33 +210,13 @@ pub(super) fn dispatch(ctx: &mut AppContext, action: Action, alias: &str) {
     ctx.needs_redraw = true;
 }
 
-/// Flip the opt-in record for `alias` and persist it.
-///
-/// `registry::record_opt_in` and `registry::clear_opt_in` deliberately do not
-/// persist, so this runs them through [`config::update_config`]: the toggle is
-/// applied to a **fresh read** of `config.json`, and memory adopts only what
-/// reached disk ([`AppContext::adopt_config`], quick 261125-kfc). The launcher's
-/// push step reads `config.json` *from disk*, in a different process, so the
-/// order is the point: the TUI never shows a record the push step cannot see.
-///
-/// **A failed save leaves memory exactly as it was, so no revert exists (WR-04).**
-/// The old build changed memory first and put it back on a failed save, and the
-/// withdrawal revert had to be an assignment of a clone of the record the user
-/// granted, never a call to [`registry::record_opt_in`], which mints a record
-/// with a fresh `opted_in_at` and a fresh digest snapshot (approving whatever the
-/// disclosed files contain *now*, with no disclosure shown and no user act). With
-/// nothing to revert nothing can launder: `record_opt_in` stays the sole
-/// constructor of a record, so a `Some(record)` in a `config.json` is still proof
-/// of a deliberate user act (D-14).
-///
-/// The direction is the one the user confirmed (read from memory before the
-/// update). A grant is refused when the on-disk entry's path differs from the path
-/// the user confirmed: it stays on that project, and an alias another process
-/// repointed names a different one.
+/// Toggles the record on a fresh read of `config.json`, and memory adopts only what reached disk,
+/// since the push step reads the file from another process. No revert exists, so a failed save can
+/// never re-mint a record ([`registry::record_opt_in`] is the sole constructor). A grant is refused
+/// if the on-disk path differs from the confirmed one.
 fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) -> ScreenAction {
     const TOGGLE: Job = Job::write("driver opt-in");
     let was_opted_in = registry::is_opted_in(&ctx.config, alias);
-    // The project the user confirmed, by its path.
     let confirmed_path = ctx
         .config
         .projects
@@ -363,12 +263,8 @@ pub(crate) mod tests {
 
     pub(crate) const ALIAS: &str = "proj";
 
-    /// An `AppContext` with one registered project, a live event channel, and a
-    /// config path inside `root` with the registry saved there, so a registry
-    /// write re-reads and rewrites a real file.
-    ///
-    /// `pub(crate)` so the sibling driver screens assert against the **same**
-    /// `Action` receiver.
+    /// A real config file under `root` and a live event channel; `pub(crate)` so sibling screens
+    /// share the receiver.
     pub(crate) fn ctx_with_project(root: &Path) -> (AppContext, UnboundedReceiver<Action>) {
         let mut config = Config::new();
         config.projects.insert(
@@ -389,13 +285,11 @@ pub(crate) mod tests {
             event_tx: Some(tx),
             ..crate::ui::screens::tests::ctx_with_aliases(&[])
         };
-        // Memory mirrors disk, as in production: a toggle re-reads `config.json`.
         crate::config::save_config(&ctx.config, &ctx.config_path).expect("seed config.json");
         (ctx, rx)
     }
 
-    /// A recorded prompt-input list for `granted_record`. The digests are
-    /// recorded at opt-in but no popup draws them any more (WR-01).
+    /// Recorded at opt-in; no popup draws them.
     fn two_inputs() -> Vec<crate::config::PromptInput> {
         vec![
             crate::config::PromptInput {
@@ -424,7 +318,6 @@ pub(crate) mod tests {
         );
         assert!(ctx.error_message.is_none());
 
-        // It persisted, which is what a different process (the push step) reads.
         let saved = crate::config::load_config(&ctx.config_path).expect("the toggle must save");
         assert!(
             saved.projects[ALIAS].driver_opt_in.is_some(),
@@ -442,45 +335,19 @@ pub(crate) mod tests {
         assert!(saved.projects[ALIAS].driver_opt_in.is_none());
     }
 
-    // ========================================================================
-    // A failed save reverts to what existed; it never approves (WR-04, SAFE-07)
-    //
-    // `registry::record_opt_in` is the ONLY function outside tests that
-    // constructs a `DriverOptIn`, and that uniqueness is what makes a
-    // `Some(record)` in a `config.json` proof of a deliberate user act (D-14).
-    // Calling it on the withdrawal-direction revert broke exactly that: it
-    // stamps a fresh `opted_in_at` and takes a fresh `current_prompt_inputs`
-    // snapshot, so a project whose `CLAUDE.md` was rewritten under a `git pull`
-    // — whose recorded digest would then no longer match (`PromptInputsDrifted`) —
-    // came back with the NEW bytes already approved, with no disclosure shown
-    // and no user act, and the next successful save persisted it.
-    //
-    // The equality assertions below are what proves the sole constructor is no
-    // longer called on a revert: `record_opt_in` cannot reproduce a record it
-    // did not write, because it re-stamps the timestamp even when nothing on
-    // disk has moved.
-    // ========================================================================
+    // A failed save must not approve: `record_opt_in` re-stamps time and digests, which would
+    // approve changed files with no disclosure. The equality assertions prove it is not called on a
+    // failure.
 
-    /// A config path `update_config` cannot read, so it fails before any
-    /// mutation runs and nothing is written.
-    ///
-    /// A **directory stands where `config.json` must be**, so reading it fails
-    /// for every user. Deterministic and portable, and deliberately not a
-    /// read-only directory: a permission bit does not stop a process running as
-    /// root, which some CI does.
+    /// A directory where `config.json` should be: unreadable even for root, unlike a permission
+    /// bit.
     fn unwritable_config_path(root: &Path) -> std::path::PathBuf {
         let path = root.join("blocked").join("config.json");
         std::fs::create_dir_all(&path).expect("a directory where the file must be");
         path
     }
 
-    /// A record a user granted, at a moment and over a file set both
-    /// distinguishable from anything `record_opt_in` would mint from a temp
-    /// directory right now.
-    ///
-    /// That distinguishability is the whole assertion: an implementation that
-    /// re-minted the record would differ in `opted_in_at` even if the disclosed
-    /// files had not moved at all.
+    /// Distinguishable from anything `record_opt_in` would mint now.
     fn granted_record() -> crate::config::DriverOptIn {
         crate::config::DriverOptIn {
             opted_in_at: "2020-01-01T00:00:00Z".to_string(),
@@ -494,10 +361,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Put `record` on the fixture project, as a prior opt-in the user granted.
-    ///
-    /// Persisted too, as a user's grant is, so the toggle's fresh read sees it. The
-    /// result is ignored where the config path is unwritable on purpose.
+    /// Persisted too, so the fresh read sees it; errors are ignored for the unwritable case.
     fn grant(ctx: &mut AppContext, record: crate::config::DriverOptIn) {
         ctx.config
             .projects
@@ -507,7 +371,6 @@ pub(crate) mod tests {
         let _ = crate::config::save_config(&ctx.config, &ctx.config_path);
     }
 
-    /// Press `y` on the opt-in toggle, which is the only way a user reaches it.
     fn toggle(ctx: &mut AppContext) {
         let mut screen = DriverConfirmScreen::new(ALIAS.to_string(), DriverAction::ToggleOptIn);
         screen.handle_key(KeyCode::Char('y'), KeyModifiers::NONE, ctx);
@@ -546,8 +409,7 @@ pub(crate) mod tests {
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         ctx.config_path = unwritable_config_path(dir.path());
 
-        // The drift the SHA-256 digests were added in plan 21-03 to catch: the
-        // approval covers bytes that are no longer the bytes on disk.
+        // The approval now covers bytes no longer on disk.
         std::fs::write(
             dir.path().join("CLAUDE.md"),
             b"# rewritten under a git pull, after the user opted in\n",
@@ -557,9 +419,7 @@ pub(crate) mod tests {
         let granted = granted_record();
         grant(&mut ctx, granted.clone());
 
-        // Non-vacuity, asserted BEFORE the act rather than inferred after: the
-        // recorded set and the on-disk set really do disagree, so "restored"
-        // and "re-baselined" are distinguishable outcomes here.
+        // Non-vacuity: recorded and on-disk sets disagree.
         assert_ne!(
             granted.prompt_inputs,
             registry::current_prompt_inputs(dir.path()),
@@ -701,10 +561,8 @@ pub(crate) mod tests {
         assert!(ctx.status_message.is_none());
     }
 
-    /// A launcher run id for the 28-07 tests.
     const RUN: &str = "20261019-0042-abcd";
 
-    /// The record a grant writes, which holds no cap.
     fn opt_in_record() -> DriverOptIn {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
@@ -738,18 +596,12 @@ pub(crate) mod tests {
             );
         }
 
-        // The two directions that take something away are red; the one that
-        // grants something is not. A prompt that warned in the wrong direction
-        // would be worse than an unstyled one.
         assert_eq!(prompt_color(DriverAction::StopLauncher, false), Color::Red);
         assert_eq!(prompt_color(DriverAction::ToggleOptIn, true), Color::Red);
         assert_eq!(prompt_color(DriverAction::ToggleOptIn, false), Color::Reset);
     }
 
-    /// C12 / D-13 (T-31-04, WR-02): neither opt-in prompt claims a gate or says a
-    /// run can or cannot start. Each states what the record feeds now, which is
-    /// the PR caps `launcher::push::policy_for` reads and nothing else, and each
-    /// still names the alias (through `render_for_terminal`).
+    /// Neither opt-in prompt claims a gate; each states only the PR caps and names the alias.
     #[test]
     fn the_opt_in_prompts_say_what_the_record_feeds_and_claim_no_gate() {
         let mut record = opt_in_record();
@@ -761,7 +613,6 @@ pub(crate) mod tests {
                  the push step falls back to the defaults. [y/n]"
             )
         );
-        // Caps from config.json go with the record, whichever of the two is set.
         for (per_24h, per_run) in [(Some(3), None), (None, Some(1))] {
             record.pr_cap_per_24h = per_24h;
             record.pr_cap_per_run = per_run;
@@ -791,8 +642,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The prompt escapes a hostile alias through the one composition, in both
-    /// opt-in directions.
     #[test]
     fn the_opt_in_prompts_escape_a_hostile_alias() {
         let hostile = "x\u{1b}[2J\u{202e}y\u{200b}z";
@@ -809,8 +658,6 @@ pub(crate) mod tests {
             );
         }
     }
-
-    // ── 28-07: the launcher stop confirmation ────────────────────────────
 
     #[test]
     fn launcher_stop_prompt_names_the_run_the_alias_and_the_whole_scope() {
@@ -868,7 +715,7 @@ pub(crate) mod tests {
 
     #[test]
     fn launcher_stop_is_not_gated_on_the_driver_opt_in() {
-        // Withdrawing an opt-in must never strand a live sandboxed run.
+        // Withdrawing must never strand a live sandboxed run.
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, mut rx) = ctx_with_project(dir.path());
         assert!(!registry::is_opted_in(&ctx.config, ALIAS));
@@ -894,7 +741,6 @@ pub(crate) mod tests {
             );
         }
 
-        // Any other key is consumed and does nothing at all.
         let mut screen = DriverConfirmScreen::new(ALIAS.to_string(), DriverAction::ToggleOptIn);
         let action = screen.handle_key(KeyCode::Char('z'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::None));
@@ -973,17 +819,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// WR-01 (T-31-26): the grant popup shows only the consent prompt. Phase 31
-    /// deleted the goal layer, so a list of "files whose bytes can reach a model
-    /// prompt", a description of the retired seams and a promised re-confirmation
-    /// would each describe a control nothing performs. Single words are asserted
-    /// because the popup wraps at word boundaries.
+    /// The grant popup shows only the consent prompt; single words are asserted since it wraps.
     #[test]
     fn the_grant_popup_shows_no_disclosure_of_retired_seams() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let dir = tempfile::tempdir().expect("temp dir");
-        // A CLAUDE.md on disk makes the old disclosure list a file.
         std::fs::write(dir.path().join("CLAUDE.md"), b"x").expect("write");
         let (ctx, _rx) = ctx_with_project(dir.path());
         let screen = DriverConfirmScreen::new(ALIAS.to_string(), DriverAction::ToggleOptIn);

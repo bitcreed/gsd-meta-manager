@@ -1,32 +1,8 @@
-//! The launcher-side egress server (Phase 28.1, plan 01; D-04, D-05, D-06, D-09).
-//!
-//! The sandbox keeps no network (28.1-10); the only path out is a unix socket this
-//! module serves from the HOST side of the boundary. One socket, one dispatch on
-//! the request-target form (RESEARCH Pattern 1):
-//!
-//! - an origin-form `POST /v1/messages[...]` is the **inference reverse proxy**:
-//!   the request is parsed, judged by [`policy`], re-serialised with the real run
-//!   token injected, sent to the upstream with `Connection: close`, and the
-//!   response is pumped back unchanged. The token exists only here, in
-//!   [`TokenProvider`]; whatever credential the driver sent is dropped.
-//! - a `CONNECT host:443` is the **tunnel proxy**: deny by default, allowed only
-//!   for names on the run's allowlist whose DNS answer is entirely public. The
-//!   name is resolved once, every denied address is dropped, and the vetted
-//!   address is dialled (no re-resolve), so a name cannot be rebound onto the
-//!   host, the LAN or a metadata service. `api.anthropic.com` is never tunnelled.
-//! - anything else is refused with a 403 and nothing is dialled.
-//!
-//! Every request leaves one header-free line in `egress.log` ([`log`]), written
-//! BEFORE the client sees the answer.
-//!
-//! Every decision is a pure function in [`policy`]; this module only does I/O and
-//! acts on the verdict. The upstream is a parameter ([`upstream::Upstream`]), so
-//! the whole path runs in CI against a plain-TCP stub of `api.anthropic.com`.
-//!
-//! The server runs on its own thread (`gsdmm-egress`) with a current-thread tokio
-//! runtime, the shape of `driverctl::serve::install_signal_handlers`: the launcher
-//! is synchronous std threads and never enters an async context. No `async fn` here
-//! holds a blocking call (`tests/async_blocking_guard.rs`).
+//! The launcher-side egress server, the sandbox's only way out: an inference reverse proxy that
+//! injects the run token, and a deny-by-default `CONNECT` proxy that dials only vetted public
+//! addresses.
+//! Decisions are pure ([`policy`]); each request is logged header-free BEFORE the client sees the
+//! answer. Runs on its own thread and runtime.
 
 pub mod http1;
 pub mod log;
@@ -52,53 +28,41 @@ use self::log::{EgressLog, Kind};
 use self::policy::{BodyVerdict, Target};
 use self::upstream::{Connector, Upstream};
 
-/// The one host inference requests go to, and the host `CONNECT` never tunnels.
+/// The one host inference goes to, and the host `CONNECT` never tunnels.
 pub const INFERENCE_HOST: &str = "api.anthropic.com";
 
-/// Connections served at once; the next one is answered `503` (RESEARCH Pitfall 6).
+/// The next connection is answered `503`.
 pub const MAX_CONNECTIONS: usize = 64;
 
-/// How long [`EgressServer::start`] waits for the listener to be live.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a stopping server waits for a blocking call in flight.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long a response to the client may take to write. A client that does not
-/// read its error does not hold a permit forever.
+/// A client that does not read its error does not hold a permit forever.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The most memory the request bodies in flight may hold, in "weighted bytes" (WR-02): a
-/// body is weighed at [`BODY_WEIGHT`] times its length, covering the second copy the
-/// forwarded request needs and the `serde_json::Value` the judge builds. The proxy runs
-/// in the launcher, outside the scope's `MemoryMax`, so without this a driver could
-/// make 64 connections hold 32 MiB each and have the judge expand each of them.
-/// 512 MiB `[inferred — audit]`: about 4 maximum-size bodies, or hundreds of ordinary ones.
+/// Bounds request bodies in flight (weighted by [`BODY_WEIGHT`]): the proxy is outside the scope's
+/// `MemoryMax`, so the driver could otherwise exhaust host memory. 512 MiB is about 4 maximum-size
+/// bodies.
 pub const BODY_MEMORY_BUDGET: u32 = 512 * 1024 * 1024;
 
-/// The weight of one body byte against [`BODY_MEMORY_BUDGET`] `[inferred — audit]`.
 const BODY_WEIGHT: usize = 4;
 
-/// How long a request waits for body memory before it is answered `503`.
+/// Then the request is answered `503`.
 const BODY_BUDGET_WAIT: Duration = Duration::from_secs(10);
 
-/// The longest a `CONNECT` tunnel may carry no byte in either direction (WR-02)
-/// `[inferred — audit]`.
+/// The longest a `CONNECT` tunnel may carry no byte in either direction.
 pub const TUNNEL_IDLE: Duration = Duration::from_secs(300);
 
-/// The longest a `CONNECT` tunnel may stay open (WR-02) `[inferred — audit]`.
 pub const TUNNEL_LIFETIME: Duration = Duration::from_secs(3600);
 
-/// The longest the upstream may stay silent before or during a response (WR-02). A
-/// non-streaming completion sends nothing until it is done, which can take minutes, so
-/// this is generous `[inferred — audit]`.
+/// Generous: a non-streaming completion sends nothing until done, which can take minutes.
 const UPSTREAM_IDLE: Duration = Duration::from_secs(600);
 
-/// How long one write of the response to the client may take. A client that stopped
-/// reading does not pin a connection slot (WR-02).
+/// A client that stopped reading does not pin a connection slot.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The longest one relayed response may take in all (WR-02) `[inferred — audit]`.
 const RELAY_LIFETIME: Duration = Duration::from_secs(7200);
 
 /// The run token as the proxy sees it. The driver never does.
@@ -126,21 +90,18 @@ impl fmt::Debug for TokenProvider {
     }
 }
 
-/// What one run's egress server is configured with.
 #[derive(Clone)]
 pub struct EgressSpec {
-    /// Hosts a `CONNECT` may name (D-07: empty by default).
+    /// Hosts a `CONNECT` may name; empty by default.
     pub allow_hosts: Vec<String>,
     pub token: TokenProvider,
     pub upstream: Upstream,
-    /// Where the header-free `egress.log` goes.
     pub log_path: PathBuf,
 }
 
 impl fmt::Debug for EgressSpec {
-    // Hand-written so the token can never be printed. Not `debug_struct`: its
-    // `.finish()` is the spelling `tests/spawn_seam_guard.rs` reserves for the
-    // journal's terminal write.
+    // Hand-written so the token is never printed. Not `debug_struct`: `tests/spawn_seam_guard.rs`
+    // reserves its `.finish()` spelling for the journal.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -150,7 +111,7 @@ impl fmt::Debug for EgressSpec {
     }
 }
 
-/// What the server did over its life, read when it stops (D-14).
+/// Read when the server stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EgressStats {
     /// `/v1/messages`-family requests whose upstream status line arrived.
@@ -179,16 +140,11 @@ impl Counters {
     }
 }
 
-/// Starts the server. A unit type: the state lives in the [`EgressHandle`].
 pub struct EgressServer;
 
 impl EgressServer {
-    /// Serve `listener` on a dedicated thread and return once it is accepting.
-    ///
-    /// `listener` is an already-bound unix listener (the launcher binds it 0600
-    /// with `driverctl::serve::bind_run_socket`; tests bind their own). The
-    /// caller blocks for at most five seconds for the readiness handshake, so the
-    /// socket is live before the sandbox that connects to it starts.
+    /// Returns once accepting (at most 5 s), so the socket is live before the sandbox starts.
+    /// `listener` is already bound.
     pub fn start(listener: StdUnixListener, spec: EgressSpec) -> io::Result<EgressHandle> {
         listener.set_nonblocking(true)?;
         let log = EgressLog::open(&spec.log_path)?;
@@ -242,11 +198,8 @@ pub struct EgressHandle {
 }
 
 impl EgressHandle {
-    /// Stop the server and return its counters.
-    ///
-    /// Open connections are cut: no request outlives the handle. Returns once
-    /// the server thread has ended. A name lookup or file read that had started may
-    /// still run on for a moment, but nothing uses its result.
+    /// Open connections are cut: no request outlives the handle. A started lookup or file read may
+    /// run on briefly, its result unused.
     pub fn stop(mut self) -> EgressStats {
         self.shutdown();
         self.counters.snapshot()
@@ -268,9 +221,8 @@ impl Drop for EgressHandle {
     }
 }
 
-/// `<dir of the driverctl socket>/egress-<hash8(run dir)>.sock`: the egress socket
-/// sits beside the driverctl socket, in the same private directory.
-/// `canonical_run_dir` must already be canonical for the hash to be stable.
+/// `<dir of the driverctl socket>/egress-<hash8(run dir)>.sock`. `canonical_run_dir` must be
+/// canonical for a stable hash.
 pub fn socket_path_for(driverctl_sock: &Path, canonical_run_dir: &Path) -> PathBuf {
     let dir = driverctl_sock
         .parent()
@@ -282,7 +234,6 @@ pub fn socket_path_for(driverctl_sock: &Path, canonical_run_dir: &Path) -> PathB
     ))
 }
 
-/// The token as the handlers keep it.
 enum TokenState {
     Static(String),
     Host {
@@ -292,7 +243,6 @@ enum TokenState {
     },
 }
 
-/// Everything a connection handler reads.
 struct Ctx {
     token: TokenState,
     allow_hosts: Vec<String>,
@@ -304,13 +254,8 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// The token to inject now.
-    ///
-    /// A host token is re-read from `<claude_dir>/.credentials.json` on every
-    /// request (a small file the host's own `claude` keeps fresh), so a long run
-    /// outlives the access token it started with. An unreadable, malformed,
-    /// missing or nearly expired file keeps the last good value (RESEARCH
-    /// Pitfall 4). The read is a blocking one and goes through `spawn_blocking`.
+    /// A host token is re-read on every request so a long run outlives the first one; an unreadable
+    /// or nearly expired file keeps the last good value.
     async fn current_token(&self) -> String {
         match &self.token {
             TokenState::Static(token) => token.clone(),
@@ -332,8 +277,7 @@ impl Ctx {
         }
     }
 
-    /// Log the request as denied, THEN answer the client, so the log line exists
-    /// by the time the client sees the answer.
+    /// Log first, THEN answer, so the line exists when the client sees the answer.
     async fn deny(&self, client: &mut UnixStream, req: &Req, status: u16, reason: &str) {
         self.log
             .record(
@@ -347,8 +291,8 @@ impl Ctx {
         send(client, &http1::error_response(status, reason)).await;
     }
 
-    /// [`Ctx::deny`] for an inference request, counting a policy refusal (400,
-    /// 403, 413) in `inference_denied`; a timeout or an upstream fault is not one.
+    /// Counts a policy refusal (400, 403, 413) in `inference_denied`; a timeout or upstream fault
+    /// is not one.
     async fn deny_inference(&self, client: &mut UnixStream, req: &Req, status: u16, reason: &str) {
         if matches!(status, 400 | 403 | 413) {
             self.counters
@@ -359,7 +303,6 @@ impl Ctx {
     }
 }
 
-/// What a log line says about the request in hand.
 struct Req {
     kind: Kind,
     /// The method, or `CONNECT host:port`.
@@ -434,8 +377,8 @@ fn admit(stream: UnixStream, permits: &Arc<Semaphore>, ctx: &Arc<Ctx>, tasks: &m
             tasks.spawn(handle(stream, ctx, permit));
         }
         Err(_) => {
-            // A fresh socket's send buffer is empty: one small non-blocking
-            // write lands or is dropped, and the accept loop never waits on it.
+            // A fresh socket's send buffer is empty: one non-blocking write lands or is dropped, so
+            // the accept loop never waits.
             let _ = stream.try_write(&http1::error_response(
                 503,
                 "too many concurrent connections",
@@ -444,8 +387,7 @@ fn admit(stream: UnixStream, permits: &Arc<Semaphore>, ctx: &Arc<Ctx>, tasks: &m
     }
 }
 
-/// Write `bytes` to the client within [`REPLY_TIMEOUT`] and close; a failure is
-/// the client's loss and is ignored.
+/// Within [`REPLY_TIMEOUT`], then close; failures are ignored.
 async fn send(client: &mut UnixStream, bytes: &[u8]) {
     let _ = tokio::time::timeout(REPLY_TIMEOUT, async {
         client.write_all(bytes).await?;
@@ -458,8 +400,8 @@ async fn handle(mut client: UnixStream, ctx: Arc<Ctx>, _permit: OwnedSemaphorePe
     let (head, leftover) = match http1::read_head(&mut client).await {
         Ok(read) => read,
         Err(e) => {
-            // A connection that never produced a complete head is not a request:
-            // it is answered where there is anyone to answer, and not logged.
+            // A connection without a complete head is not a request: answered if anyone is there,
+            // not logged.
             if let Some((status, reason)) = read_error_reply(&e) {
                 let req = Req {
                     kind: Kind::Refused,
@@ -489,8 +431,7 @@ async fn handle(mut client: UnixStream, ctx: Arc<Ctx>, _permit: OwnedSemaphorePe
     }
 }
 
-/// The status and reason to answer a failed read with, or `None` when the
-/// connection is already gone and there is nobody to answer.
+/// `None` when the connection is already gone.
 fn read_error_reply(e: &ReadError) -> Option<(u16, &'static str)> {
     match e {
         ReadError::Timeout => Some((408, "the request was not completed in time")),
@@ -537,8 +478,7 @@ async fn inference(
             return;
         }
     }
-    // WR-02: the memory the body will take is reserved before it is read, so the bodies
-    // in flight stay within `BODY_MEMORY_BUDGET`.
+    // Memory is reserved before the body is read, so bodies in flight stay within budget.
     let weight = body_weight(framing);
     let reserved = tokio::time::timeout(
         BODY_BUDGET_WAIT,
@@ -591,16 +531,15 @@ async fn inference(
     if let Err((status, reason)) = send_request(&mut up, &request, http1::BODY_TIMEOUT).await {
         return ctx.deny_inference(client, &req, status, reason).await;
     }
-    // The request is on the wire: its memory is free for the next body while the
-    // response, which can take minutes, is relayed.
+    // The request is on the wire: free its memory while the response, which can take minutes, is
+    // relayed.
     drop(request);
     drop(reservation);
     relay_response(&mut up, client, ctx, &req).await;
 }
 
-/// Write the request to the upstream within `limit`, or say with which status and reason
-/// to refuse it. Until it is written it holds a connection slot and its share of
-/// [`BODY_MEMORY_BUDGET`].
+/// Until written, the request holds a connection slot and its share of [`BODY_MEMORY_BUDGET`], so
+/// `limit` bounds that.
 async fn send_request<W>(
     up: &mut W,
     request: &[u8],
@@ -621,9 +560,8 @@ where
     }
 }
 
-/// What a body reserves of [`BODY_MEMORY_BUDGET`] before it is read: its announced
-/// length (the maximum for a chunked body, whose length is unknown) times
-/// [`BODY_WEIGHT`], at least 1 and at most the whole budget.
+/// Announced length (the maximum if chunked) times [`BODY_WEIGHT`], at least 1, at most the whole
+/// budget.
 fn body_weight(framing: policy::Framing) -> u32 {
     let announced = match framing {
         policy::Framing::Length(len) => usize::try_from(len).unwrap_or(usize::MAX),
@@ -636,7 +574,6 @@ fn body_weight(framing: policy::Framing) -> u32 {
     u32::try_from(weight).unwrap_or(BODY_MEMORY_BUDGET)
 }
 
-/// The status code of an HTTP/1.x status line, or `None`.
 fn parse_status(first: &[u8]) -> Option<u16> {
     let code = first.get(9..12)?;
     if first.get(8) != Some(&b' ') || !code.iter().all(u8::is_ascii_digit) {
@@ -645,13 +582,8 @@ fn parse_status(first: &[u8]) -> Option<u16> {
     std::str::from_utf8(code).ok()?.parse().ok()
 }
 
-/// Pump the upstream's response to the client until the upstream ends it.
-///
-/// The bytes are not interpreted beyond the status line, which is read to log and
-/// count the request as forwarded: the upstream was asked for `Connection: close`,
-/// so its end of stream is the end of the response whatever framing it used, and
-/// the client parses that framing itself. The log line is written before the first
-/// byte reaches the client.
+/// Bytes pass unread beyond the status line: the upstream was asked for `Connection: close`, so EOF
+/// ends the response. The log line is written before the client gets the first byte.
 async fn relay_response(
     up: &mut upstream::UpstreamStream,
     client: &mut UnixStream,
@@ -660,8 +592,7 @@ async fn relay_response(
 ) {
     let mut chunk = [0u8; 8192];
     let mut first: Vec<u8> = Vec::new();
-    // The first read(s) up to the end of the status line, so a non-HTTP answer is
-    // not passed on as one.
+    // Read to the end of the status line, so a non-HTTP answer is not passed on as one.
     while !first.contains(&b'\n') && first.len() < chunk.len() {
         match tokio::time::timeout(UPSTREAM_IDLE, up.read(&mut chunk)).await {
             Ok(Ok(0) | Err(_)) => break,
@@ -690,8 +621,8 @@ async fn relay_response(
             "forwarded",
         )
         .await;
-    // WR-02: no read, write or whole-response wait is unbounded, so a stalled upstream
-    // or a client that stopped reading ends here instead of pinning a connection slot.
+    // No read, write or whole-response wait is unbounded, so a stalled peer cannot pin a connection
+    // slot.
     let relayed = tokio::time::timeout(RELAY_LIFETIME, async {
         if !write_to_client(client, &first).await {
             return;
@@ -715,8 +646,7 @@ async fn relay_response(
     drop(relayed);
 }
 
-/// One write of response bytes to the client within [`CLIENT_WRITE_TIMEOUT`]; false
-/// when it failed or timed out.
+/// False when it failed or timed out ([`CLIENT_WRITE_TIMEOUT`]).
 async fn write_to_client(client: &mut UnixStream, bytes: &[u8]) -> bool {
     matches!(
         tokio::time::timeout(CLIENT_WRITE_TIMEOUT, client.write_all(bytes)).await,
@@ -724,15 +654,10 @@ async fn write_to_client(client: &mut UnixStream, bytes: &[u8]) -> bool {
     )
 }
 
-/// How long resolving an allowlisted name may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The `CONNECT` proxy (D-06): verdict on the name, ONE resolution, every denied
-/// address dropped, a dial to the first vetted address that accepts (never a
-/// second resolution), then a byte tunnel.
-///
-/// A refusal for an address names its CLASS (`loopback`) and never the address, in
-/// the response and in the log alike.
+/// One resolution, denied addresses dropped, a dial to the first vetted one, never a second
+/// resolution (no rebinding). A refusal names the address class, never the address.
 async fn connect(client: &mut UnixStream, ctx: &Ctx, leftover: Vec<u8>, host: String, port: u16) {
     let req = Req {
         kind: Kind::Connect,
@@ -798,15 +723,8 @@ async fn connect(client: &mut UnixStream, ctx: &Ctx, leftover: Vec<u8>, host: St
     }
 }
 
-/// The post-handshake pump of an allowed `CONNECT`: `leftover` (bytes the client
-/// sent past its request head, a pipelined first flight) goes to the upstream
-/// first, then both directions are copied until either side ends. Returns the
-/// bytes copied to the upstream and to the client after the leftover. Generic over the two streams
-/// so the positive path is unit-tested over `tokio::io::duplex` pairs.
-///
-/// A tunnel that carries no byte in either direction for [`TUNNEL_IDLE`], or stays open
-/// for [`TUNNEL_LIFETIME`], ends with a `TimedOut` error (WR-02). One busy direction
-/// keeps it open, also after the other one was closed.
+/// `leftover` goes upstream first; returns the bytes copied after it. Ends `TimedOut` after
+/// [`TUNNEL_IDLE`] without a byte either way or after [`TUNNEL_LIFETIME`].
 pub async fn tunnel<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -862,8 +780,7 @@ where
     }
 }
 
-/// When a tunnel last moved a byte, in either direction. The two pumps share it, so a
-/// direction with nothing to say does not end a transfer in the other one.
+/// Shared by both pumps, so a quiet direction does not end a transfer in the other one.
 struct Activity {
     start: tokio::time::Instant,
     /// Milliseconds from `start` to the last byte moved.
@@ -878,13 +795,11 @@ impl Activity {
         }
     }
 
-    /// A byte moved just now.
     fn mark(&self) {
         let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// Return once no byte has moved for `idle`.
     async fn quiet_for(&self, idle: Duration) {
         loop {
             let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
@@ -897,9 +812,8 @@ impl Activity {
     }
 }
 
-/// Copy `from` to `to` until `from` ends, then shut `to` down (a half-close, as
-/// `copy_bidirectional` does). Every read and write that moves a byte is marked in
-/// `activity`; the pump has no limit of its own.
+/// Shuts `to` down at EOF (a half-close, like `copy_bidirectional`). Marks `activity`; no limit of
+/// its own.
 async fn pump<R, W>(from: &mut R, to: &mut W, activity: &Activity) -> io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,

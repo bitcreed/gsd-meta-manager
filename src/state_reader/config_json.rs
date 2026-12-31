@@ -1,99 +1,28 @@
 use serde::{Deserialize, Serialize};
 
-/// The latest gsd-core release PUBLISHED ON NPM at or below
-/// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered.
-///
-/// **It is the conformance-oracle pin.** `scripts/install-conformance-oracle.sh`
-/// greps this declaration and npm-installs `@opengsd/gsd-core@<this>` — in the
-/// publish job (`.github/workflows/release.yml`) and in
-/// `./scripts/pre-tag-check.sh --container`. It can only name a version that is
-/// on npm, so it lags [`GSD_CORE_SYNCED_TREE_VERSION`] whenever a sync targets
-/// an unpublished, untagged tree. Here the target is a published tag, so all three
-/// constants name the same release.
-///
-/// **What a future syncer does with the trio.** gsd-core adds config keys every
-/// release, and a key this build does not model is a key the Defaults tab
-/// cannot show. Before 260916-vqw it was also a key the SAVE path deleted, and
-/// the drift was silent in both directions because nothing in the tree recorded
-/// where the last sync stopped. These constants are the machine-readable half of
-/// that record; `docs/GSD-CORE-SYNC.md` is the human-readable half and carries
-/// the per-key inventory to diff against.
-///
-/// Re-measure all three, never hand-edit, when syncing — against a REF, because
-/// the local checkout's working-tree HEAD is not necessarily the sync target:
-///
-/// ```text
-/// CORE=~/projects/oss/gsd-core REF=v1.26.0
-/// git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
-/// git -C "$CORE" show "$REF:package.json"          # -> GSD_CORE_SYNCED_TREE_VERSION
-/// npm view @opengsd/gsd-core version               # -> GSD_CORE_SYNCED_VERSION
-/// ```
+/// Latest gsd-core release on npm at or below [`GSD_CORE_SYNCED_COMMIT`];
+/// `scripts/install-conformance-oracle.sh` greps this line and installs it.
+/// When syncing, re-measure all three constants against the target ref, never hand-edit: see
+/// `docs/GSD-CORE-SYNC.md`.
 pub const GSD_CORE_SYNCED_VERSION: &str = "1.26.0";
 
-/// The exact gsd-core revision this build's config surface was synced
-/// against, as `git describe --tags --always` spells it.
-///
-/// The `v1.26.0` release tag, full sha
-/// `c155d2a20a4fab25fece28eb36655259b918cd8d`. Because the target is a tag, the
-/// describe is the bare tag name and contains [`GSD_CORE_SYNCED_VERSION`]. A
-/// future sync to an untagged tree past the last published release gets a
-/// `vX.Y.Z-N-g<sha>` describe that names the older tag — still containing the
-/// oracle pin, which is what `the_gsd_core_sync_baseline_is_recorded` checks.
+/// The gsd-core revision this build is synced to, as `git describe --tags --always` spells it; a
+/// test checks that it contains [`GSD_CORE_SYNCED_VERSION`].
 pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.26.0";
 
-/// The `package.json` version of the gsd-core tree at
-/// [`GSD_CORE_SYNCED_COMMIT`], measured with `git -C "$CORE" show
-/// "$REF:package.json"` (quick task 260926-j0a, inferred I-2).
-///
-/// It is the CEILING of the in-sync range the installed-GSD comparison uses
-/// ([`crate::state_reader::gsd_install::relation_to_synced`]);
-/// [`GSD_CORE_SYNCED_VERSION`] is the floor. README.md's `**GSD
-/// compatibility:**` paragraph must name it —
-/// `the_readme_compatibility_note_names_the_synced_baseline` fails otherwise.
-///
-/// Named so that the declaration regex `scripts/install-conformance-oracle.sh`
-/// greps for [`GSD_CORE_SYNCED_VERSION`] cannot match it: that grep must keep
-/// matching exactly one line, the oracle pin.
+/// `package.json` version at [`GSD_CORE_SYNCED_COMMIT`], the ceiling of the in-sync range;
+/// README.md must name it. Named so `scripts/install-conformance-oracle.sh`'s grep for
+/// [`GSD_CORE_SYNCED_VERSION`] still matches one line only.
 pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.26.0";
 
-/// Every key of a parsed block that this build has no typed field for.
-///
-/// The Config tab shows them as `Not modelled` rows, and a value that is saved as a
-/// whole (`parallelization`) keeps the members this build does not know. A save must
-/// not write a null the file did not carry either, because gsd-core lets a null in
-/// `defaults.json` replace its own default when it creates a project: every `Option`
-/// field of a section needs `skip_serializing_if`. A new section needs a row in the
-/// test `a_section_serializes_only_the_keys_that_are_set`.
-///
-/// `#[serde(flatten)]` removes the CONSUMED keys before filling the map, so a
-/// typed field can never also appear here and the serialised output cannot
-/// carry a duplicate. It is also why no struct in this file may use
-/// `deny_unknown_fields`: the two attributes are incompatible.
+/// Keys without a typed field, written back on save. Every typed `Option` needs
+/// `skip_serializing_if` (gsd-core lets a `null` in `defaults.json` override its default); a new
+/// section needs a row in `a_section_serializes_only_the_keys_that_are_set`. `flatten` rules out
+/// `deny_unknown_fields`.
 pub type ExtraKeys = serde_json::Map<String, serde_json::Value>;
 
-/// The value of one gsd-core search-provider slot (`brave_search`,
-/// `firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`,
-/// `jina`, `serply_search`, `keenable_search`) — upstream types each
-/// `string | boolean | null`.
-///
-/// - `Key(s)` — the provider's API KEY itself. SECRET.
-/// - `Flag(b)` — the legacy sentinel overriding auto-detection from the
-///   `<X>_API_KEY` env var or `~/.gsd/<x>_api_key` file.
-/// - JSON `null` / absent — `None` on the enclosing `Option`.
-///
-/// **The bug this fixes (T-jnf-05).** These slots were `Option<bool>`, so a
-/// project that stored its key the documented way made the WHOLE
-/// `config.json` a parse failure: no Defaults rows, no save — and the serde
-/// error, which quotes the offending value, went to the log.
-///
-/// `Flag` is listed first so an untagged JSON boolean can never become a key.
-/// A number or object in a slot is still a whole-file parse failure (INFERRED
-/// I-5, the accepted gtk I-5 divergence); the untagged-enum error names no
-/// value.
-///
-/// **`Debug` is written by hand** (T-jnf-04) so `Key` prints as
-/// `Key(<redacted>)`: `GsdConfig` derives `Debug`, and a derived one would
-/// print the key wherever a config is debug-formatted.
+/// A search-provider slot: the API key itself (SECRET) or a flag overriding auto-detection. `Flag`
+/// is first so a boolean never becomes a key; `Debug` is hand-written to redact the key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ApiKeySetting {
@@ -112,14 +41,8 @@ impl std::fmt::Debug for ApiKeySetting {
     }
 }
 
-/// The documented OBJECT form of `parallelization`
-/// (`docs/CONFIGURATION.md:996-1006` at gsd-core v1.24.0): `enabled` plus five
-/// members that no gsd-core v1.24.0 code reads (`plan_level`, `task_level`,
-/// `skip_checkpoints`, `max_concurrent_agents`, `min_plans_for_parallel`; they
-/// appear only in `gsd-core/templates/config.json`). Quick task 261201-89l.
-///
-/// Never `deny_unknown_fields`: members this build does not know land in
-/// `extra` and are written back (see [`ExtraKeys`]).
+/// Object form of `parallelization`; of its documented members gsd-core v1.24.0 reads only
+/// `enabled`. No `deny_unknown_fields`: unknown members are written back.
 #[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
 pub struct ParallelizationConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,35 +57,13 @@ pub struct ParallelizationConfig {
     pub max_concurrent_agents: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_plans_for_parallel: Option<u32>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// The value of the top-level `parallelization` key, which gsd-core v1.24.0
-/// types as "a boolean, or an object whose `enabled` field holds it"
-/// (`src/config-loader.cts:229-230`, the `CONFIG_KEY_ALIASES` entry at `:253`;
-/// resolution at `:1217-1222`: a boolean is the value, an object with an
-/// `enabled` key yields that member unvalidated, anything else yields the
-/// built-in default `true`). Quick task 261201-89l, I-89l-1, I-89l-4.
-///
-/// **The bug this fixes.** The field was `Option<bool>`, so a file carrying the
-/// object form (gsd-core's older config template still ships it) failed
-/// [`parse_gsd_config`] as a whole: no Config rows, no save.
-///
-/// - `Flag(b)`: the shorthand `config-new-project` and `config-set
-///   parallelization <bool>` write.
-/// - `Block(..)`: the object form.
-/// - `Malformed(value)`: any other non-null shape (a number, a string, an array,
-///   an object whose known member has the wrong type), kept verbatim so a save
-///   round-trips it. Upstream `config-set` stores such values (it has no
-///   `parallelization` value check), so unlike a hand-edit-only shape this one
-///   can come from gsd-core itself.
-///
-/// `Flag` is first so a JSON boolean is never captured by the catch-all. JSON
-/// `null` is `None` one level up. This build's [`NULL_BARRIER_SECTIONS`]
-/// excludes the key (`CONTEXT.md:416`: its flat spelling is a legitimate
-/// boolean, so it is outside the #5096 null barrier).
+/// `parallelization`: a boolean or an object with `enabled`. Other shapes (gsd-core's `config-set`
+/// can store them) are kept so a save round-trips them. `Flag` is first so the catch-all never
+/// takes a boolean.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum ParallelizationSetting {
@@ -197,13 +98,10 @@ pub struct GsdConfig {
     pub parallelization: Option<ParallelizationSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_gitignored: Option<bool>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brave_search: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firecrawl: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exa_search: Option<ApiKeySetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +120,6 @@ pub struct GsdConfig {
     pub intel: Option<IntelConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphify: Option<GraphifyConfig>,
-    // --- GSD 1.4–1.8 additions ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_orchestration: Option<ClaudeOrchestrationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,122 +138,79 @@ pub struct GsdConfig {
     pub claude_md_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_repos: Option<serde_json::Value>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<FeaturesConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates: Option<GatesConfig>,
-    /// gsd-core's NAMESPACED spellings of three keys this build also models at
-    /// the top level (`commit_docs`, `search_gitignored`, `sub_repos`).
-    ///
-    /// **Both are modelled on purpose.** They are distinct JSON paths, a real
-    /// project may carry either, and collapsing them would make the Defaults
-    /// tab show a value the file does not contain at the path it claims.
+    /// gsd-core's namespaced spellings of top-level keys: distinct JSON paths, so both are
+    /// modelled, else a value would show at a path the file lacks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planning: Option<PlanningConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_review: Option<PlanReviewConfig>,
-    // --- gsd-core re-sync at 1.15.0 (quick task 260926-gtk) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<PlannerConfig>,
-    // --- top-level key promotion (quick task 260926-jnf) ---
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tavily_search: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_search: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perplexity: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
     /// gsd-core treats an unset `jina` as available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jina: Option<ApiKeySetting>,
-    // --- gsd-core v1.24.0 (#4942, quick task 261130-mh5) ---
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
-    /// gsd-core auto-detects it from `SERPLY_API_KEY` or
-    /// `$GSD_HOME/.gsd/serply_api_key` when unset.
+    /// gsd-core auto-detects it from `SERPLY_API_KEY` or `$GSD_HOME/.gsd/serply_api_key` when
+    /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serply_search: Option<ApiKeySetting>,
-    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
-    /// gsd-core auto-detects it from `KEENABLE_API_KEY` or
-    /// `$GSD_HOME/.gsd/keenable_api_key` when unset.
+    /// gsd-core auto-detects it from `KEENABLE_API_KEY` or `$GSD_HOME/.gsd/keenable_api_key` when
+    /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keenable_search: Option<ApiKeySetting>,
-    // --- gsd-core v1.25.0 (#7005, quick task 261212-fpx) ---
-    /// The keyless WebRouter research provider toggle; off until true. It holds
-    /// no API key, so it is NOT an [`ApiKeySetting`] and not secret (I-fpx-2).
+    /// The keyless WebRouter research provider; off until true. No API key, so not an
+    /// [`ApiKeySetting`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webrouter_search: Option<bool>,
-    /// gsd-core's OWN runtime selector (`claude`, `codex`, or any string).
-    ///
-    /// **This manager does not read it (ID-2).** The manager's own legacy
-    /// per-project `runtime` key (`crate::config`'s `RUNTIME_KEY`) is kept in the
-    /// registry's `extra` map and written back unchanged, and selects nothing: the
-    /// launcher runs Claude only, so a project whose GSD config says `codex` is
-    /// launched the same way. Typed here only so the Defaults tab can show and
-    /// edit it.
+    /// gsd-core's runtime selector, typed only to show and edit it: the launcher runs Claude
+    /// whatever it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     /// gsd-core's execution-context preset: `dev`, `research` or `review`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_profile: Option<String>,
-    /// A map of agent type to the array of skill entries that agent gets
-    /// (`{"gsd-planner": ["skills/x"]}`); gsd-core's default is `{}`.
-    /// Surfaced read-only, like the other shape-varying values.
+    /// Agent type to its skill entries (`{"gsd-planner": ["skills/x"]}`), shown read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_skills: Option<serde_json::Value>,
-    // --- gsd-core v1.16.0 delta (quick task 261012-jqb) ---
-    // --- promoted from pass-through (quick task 261201-89m) ---
-    /// gsd-core's `refactor` block (the refactor-trigger capability). Typed
-    /// BEFORE `audit`, which stays the last typed field (I-89m-9).
+    /// Typed before `audit`, which stays the last typed field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refactor: Option<RefactorConfig>,
-    /// gsd-core's `security` block; only `injection_blocking` is documented at
-    /// v1.24.0 (I-89m-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityConfig>,
-    // --- gsd-core v1.25.0 (#7026, quick task 261212-fpx) ---
-    /// gsd-core's `autopause` block (the autopause capability), typed BEFORE
-    /// `audit`. NOT in [`NULL_BARRIER_SECTIONS`]: upstream's loader has no
-    /// barrier for it (I-fpx-3).
+    /// Typed before `audit`. Not in [`NULL_BARRIER_SECTIONS`]: upstream's loader has no barrier for
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopause: Option<AutopauseConfig>,
-    /// The LAST typed field, directly before `extra` (INFERRED I-3): a file
-    /// that already carried an `audit` block — until now emitted at the end
-    /// through the top-level pass-through map — keeps it near the end on save.
+    /// Stays the last typed field, before `extra`, so an existing `audit` block keeps its place
+    /// near the end on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditConfig>,
-    /// The top-level sections, among [`NULL_BARRIER_SECTIONS`], that the parsed
-    /// text carried as an explicit JSON `null`. gsd-core v1.23.0 (#5096,
-    /// `BLOCKED_SECTION_PROJECTIONS` in `src/config-loader.cts`) reads such a
-    /// null as an inheritance barrier. Filled by [`parse_gsd_config`].
+    /// Sections of [`NULL_BARRIER_SECTIONS`] the text set to `null`, which gsd-core reads as an
+    /// inheritance barrier.
     #[serde(skip)]
     pub null_barrier_sections: Vec<String>,
-    /// The dotted paths the parsed text carried as an explicit JSON `null`:
-    /// every top-level key, and `<key>.<field>` inside a top-level object.
-    /// gsd-core v1.24.0's `_deepMergeConfig` (`src/config-loader.cts:363-380`)
-    /// lets a project `null` replace the global value at that path and below,
-    /// and `_getConfigValue` (`:116-127`) returns a present `null`. So the
-    /// Project view shows no global value there. An edit that takes a path out
-    /// makes [`plan_config_set`](crate::state_reader::config_set::plan_config_set)
-    /// unset it, and so does the plan for the global defaults.
+    /// Dotted paths (`key`, `key.field`) the text set to `null`. gsd-core lets such a null replace
+    /// the global value, so the Project view shows none there; an edit that removes a path here
+    /// makes the save plan unset it.
     #[serde(skip)]
     pub explicit_nulls: Vec<String>,
-    /// Top-level gsd-core keys this build does not model — see [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
 impl GsdConfig {
-    /// The `parallelization` boolean gsd-core v1.24.0's loader resolves
-    /// (`src/config-loader.cts:1217-1222`): a boolean is the value, an object
-    /// holding `enabled` yields it. `None` for an absent key, a block without
-    /// `enabled` and a malformed value (the loader would then use its built-in
-    /// default `true`; the Config row shows that as the unset default).
+    /// What gsd-core's loader resolves; `None` where it would use its default `true`.
     pub fn parallelization_enabled(&self) -> Option<bool> {
         match self.parallelization.as_ref()? {
             ParallelizationSetting::Flag(b) => Some(*b),
@@ -365,12 +219,8 @@ impl GsdConfig {
         }
     }
 
-    /// The ONE writer for the `parallelization` shorthand and
-    /// `parallelization.enabled`, which are one setting in two spellings
-    /// (I-89l-1): it keeps the file's own shape. Absent or a boolean stays a
-    /// boolean; an object changes only its `enabled`. `None` clears: a boolean
-    /// key is removed, an object loses only `enabled`. A malformed value is
-    /// never touched: returns `false`.
+    /// The one writer for `parallelization` and `parallelization.enabled`, keeping the file's
+    /// shape; `None` clears. A malformed value is never touched (returns `false`).
     pub fn set_parallelization_enabled(&mut self, value: Option<bool>) -> bool {
         match (&mut self.parallelization, value) {
             (Some(ParallelizationSetting::Malformed(_)), _) => false,
@@ -389,9 +239,8 @@ impl GsdConfig {
         }
     }
 
-    /// The object form for editing one member. Absent becomes an empty block, a
-    /// boolean `b` becomes a block with `enabled: b` (lossless: the shorthand
-    /// is the member it abbreviates, I-89l-2). `None` for a malformed value.
+    /// Absent becomes an empty block, a boolean `b` becomes `enabled: b`; `None` for a malformed
+    /// value.
     pub fn parallelization_block_mut(&mut self) -> Option<&mut ParallelizationConfig> {
         let setting = self
             .parallelization
@@ -409,8 +258,7 @@ impl GsdConfig {
     }
 }
 
-/// The top-level sections gsd-core v1.23.0 reads as an inheritance barrier
-/// when present but not an object (#5096, quick task 261124-fox).
+/// gsd-core v1.23.0 reads a present non-object here as an inheritance barrier.
 pub const NULL_BARRIER_SECTIONS: &[&str] = &["workflow", "git", "planning", "planner", "review"];
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -419,31 +267,21 @@ pub struct FeaturesConfig {
     pub global_learnings: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_partner: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `gates` block.
-///
-/// gsd-core >= 1.16.0 reads exactly three gates, and each only under mode
-/// `interactive` (yolo auto-approves all of them). The six it removed in
-/// ded8b6259 (#4974) — `confirm_breakdown`, `confirm_phases`, `confirm_plan`,
-/// `confirm_project`, `confirm_roadmap`, `issues_review` — were never read by
-/// any workflow, are rejected by its `config-set`, and are no longer typed
-/// here: a pre-1.16.0 file that still carries them keeps them through
-/// [`Self::extra`] on save, like any other unmodelled key.
+/// gsd-core >= 1.16.0 reads these three gates, only under mode `interactive`; older gates survive a
+/// save through [`Self::extra`].
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GatesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_transition: Option<bool>,
-    /// Added to gsd-core's schema by ded8b6259 (#4974, first tag v1.16.0);
-    /// read by complete-milestone.md, and only under mode `interactive`.
+    /// Read by complete-milestone.md, only under mode `interactive`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_milestone_scope: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execute_next_plan: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -458,11 +296,9 @@ pub struct PlanningConfig {
     pub pr_strict: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_gitignored: Option<bool>,
-    /// A list of sub-repo paths — surfaced read-only, like the top-level
-    /// `sub_repos` it namespaces.
+    /// Sub-repo paths, shown read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_repos: Option<serde_json::Value>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -473,32 +309,13 @@ pub struct PlanReviewConfig {
     pub source_grounding: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_grounding_authority: Option<String>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `planner` block, added at 1.15.0 (#4570 / PR #4585) with one
-/// documented key, `stall_detection_enabled` (default `true`).
-///
-/// **All three documented planner keys are typed** since quick task
-/// 261103-f5i. gsd-core 1.20.0 (#3923) exposes `stall_threshold_minutes` and
-/// `stall_detect_interval_minutes` in `/gsd-config --advanced` (Planning
-/// Tuning) as whole minutes, minimum 1, defaulting to 10 and 5 (gsd-core
-/// src/config.cts). That reverses quick task 260926-gtk's INFERRED I-3
-/// ("runtime tuning knobs, pass-through") [inferred — audit]. Both keys were
-/// introduced at v1.10.0 (067a4d1c6, #2650), so that is their `since`. A
-/// non-integer hand edit of either is a whole-file parse failure, the same
-/// accepted divergence as I-5 below (I-4 of 261103-f5i).
-///
-/// **A deliberate divergence from gsd-core (INFERRED I-5, accepted).** gsd-core
-/// treats a non-boolean `stall_detection_enabled` (string, number, null) as
-/// `true` — only a real JSON boolean overrides the default. The typed
-/// `Option<bool>` here instead makes such a hand edit a whole-file parse
-/// failure, exactly like every other typed key in this file. gsd-core's own
-/// `config-set` always writes a real boolean, so only a hand edit can produce
-/// the case, and a failed parse draws no Defaults rows and therefore cannot
-/// save over (and lose) the file.
+/// A wrongly typed value fails the whole parse here (gsd-core reads a non-boolean
+/// `stall_detection_enabled` as `true`), so the file cannot be saved over.
+/// `stall_threshold_minutes` and `stall_detect_interval_minutes` default to 10 and 5.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct PlannerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,100 +324,62 @@ pub struct PlannerConfig {
     pub stall_threshold_minutes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_detect_interval_minutes: Option<u32>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `audit` block, with one documented key, `enabled` (off by
-/// default; the trail is `.planning/.gsd-trace.jsonl`).
-///
-/// af464656e (#4975, first tag v1.16.0) made the key EFFECTIVE: it registered
-/// it in the schema and wired the live dispatch seams to read it. Upstream is
-/// strict — only a real JSON `true` enables the trail (the string `"true"`
-/// leaves it off) — and `GSD_AUDIT=1` enables it independently; neither turns
-/// the other off.
-///
-/// **A deliberate divergence from gsd-core (INFERRED I-2, accepted).** gsd-core
-/// treats a non-boolean `enabled` as off. The typed `Option<bool>` here instead
-/// makes such a hand edit a whole-file parse failure, exactly like
-/// [`PlannerConfig`]'s INFERRED I-5. gsd-core's own `config-set` accepts
-/// booleans only, so only a hand edit can produce the case, and a failed parse
-/// draws no Defaults rows and therefore cannot save over (and lose) the file.
+/// `enabled` is off by default; `GSD_AUDIT=1` also enables the trail
+/// (`.planning/.gsd-trace.jsonl`). A non-boolean fails the whole parse here, where gsd-core reads
+/// it as off.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct AuditConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `refactor` block: the complexity-triggered refactor hook, an
-/// opt-in capability whose activation key is `trigger_enabled`
-/// (`capabilities/refactor-trigger/capability.json:20-41`, CONFIGURATION.md:955-958
-/// at v1.24.0; read by `src/refactor-trigger-command-router.cts:306-308`).
-///
-/// The two numeric members are [`serde_json::Number`]s because upstream's own
-/// `config-set` stores 1.5 and -3 (I-89m-2); the booleans are `Option<bool>`,
-/// the accepted divergence of [`AuditConfig`]: a non-boolean hand edit fails the
-/// whole parse (T-89m-02). Introduced at v1.11.0 (b901d1e06, #1953 / #3261),
-/// not upstream's prose "v1.10.0".
+/// gsd-core's opt-in complexity refactor hook. `Number` because `config-set` stores 1.5 and -3; a
+/// non-boolean flag fails the whole parse.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct RefactorConfig {
     /// Activates the capability; default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_enabled: Option<bool>,
-    /// Absolute per-function complexity above which a proposal is surfaced
-    /// (strictly greater, as in ESLint's `complexity` rule); default 15.
+    /// Per-function complexity, strictly greater (as ESLint's `complexity`); default 15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub complexity_threshold: Option<serde_json::Number>,
-    /// Complexity growth since the function's anchor that surfaces a proposal
-    /// even below the absolute threshold; default 5.
+    /// Growth since the function's anchor that proposes even below the threshold; default 5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub complexity_jump_delta: Option<serde_json::Number>,
     /// Records an untriaged proposal as an open deviation in the broken-windows
     /// ledger; default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_strict: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `security` block. `injection_blocking` (boolean, default false;
-/// CONFIGURATION.md:1183 at v1.24.0) lets the read-injection scanner hook halt
-/// the agent on a HIGH-confidence detection instead of only logging it; read
-/// from the project file by `hooks/gsd-read-injection-scanner.js:347`
-/// (`cfg.security?.injection_blocking === true`) and unable to block on Kimi.
-/// Introduced at v1.6.0 (a63684c22).
+/// `injection_blocking` (default false) lets the read-injection hook halt the agent on a
+/// HIGH-confidence detection instead of only logging it; it cannot block on Kimi.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct SecurityConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection_blocking: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// gsd-core's `autopause` block: asks a session near its context limit to pause
-/// and hand off. Capability-registered by `capabilities/autopause/capability.json`
-/// (#7026, PR #7035; claude-only, activation key `autopause.enabled`) and read by
-/// `hooks/lib/autopause-shared.js` `autopauseConfig`.
-///
-/// The three numbers are [`serde_json::Number`]s because upstream's own
-/// `config-set` stores 1.5 and 500 (the capability type is `number`, no range
-/// check; I-fpx-3). **The four `*_command` keys are honored only from the user
-/// defaults file (`$GSD_HOME/.gsd/defaults.json`) and `GSD_AUTOPAUSE_<KEY>`**;
-/// the reader ignores a project's value.
+/// Asks a session near its context limit to pause and hand off. `Number` because `config-set`
+/// stores 1.5 and 500. The `*_command` keys are honored only from the user defaults and
+/// `GSD_AUTOPAUSE_<KEY>`, never from a project.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct AutopauseConfig {
     /// Master switch; default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// Percent of the context window used (1..100) at which the Stop hook asks
-    /// for a pause; unset means 100 minus `hooks.context_critical_threshold`,
-    /// else 75.
+    /// Context percent (1..100) at which a pause is asked for; unset: 100 minus
+    /// `hooks.context_critical_threshold`, else 75.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold_used_pct: Option<serde_json::Number>,
     /// Minutes (1..1440) before the same session is asked again; default 30.
@@ -621,7 +400,6 @@ pub struct AutopauseConfig {
     /// Command whose output is appended to the resume context. Global only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_command: Option<String>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -634,7 +412,6 @@ pub struct ClaudeOrchestrationConfig {
     pub execution_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_agent_sdk_version: Option<String>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -647,14 +424,12 @@ pub struct StatuslineConfig {
     pub state_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_git: Option<bool>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_position: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_last_command: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_state_freshness: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -665,86 +440,56 @@ pub struct DynamicRoutingConfig {
     pub provider_escalation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_escalations: Option<u32>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalate_on_failure: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ReviewConfig {
-    /// Shape varies (count or list) — mirror the `quick_branch_template` precedent.
-    ///
-    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
-    /// a review block that lacks the key wrote an invented nested `null` into
-    /// `$GSD_HOME/.gsd/defaults.json` on a Global-scope save.
+    /// Shape varies (count or list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_instances: Option<serde_json::Value>,
-    // --- flat review.* keys promoted (quick task 261201-89m) ---
-    /// `review.default_reviewers`: `string[] | null`, default null (all
-    /// detected reviewers); the default subset for a no-flag `/gsd-review`
-    /// (gsd-core v1.24.0 CONFIGURATION.md:1220). A list, so surfaced read-only
-    /// (I-89m-1).
+    /// Default reviewers of a no-flag `/gsd-review`; unset means all detected. A list, shown
+    /// read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reviewers: Option<serde_json::Value>,
-    /// `review.max_prompt_tokens`:`number | null`, default null (gsd-core
-    /// v1.24.0 CONFIGURATION.md:1221). A lane whose prompt exceeds its cap is
-    /// refused, not trimmed; 0 turns the cap off for every lane that inherits
-    /// it. A [`serde_json::Number`], not a `u32`, because upstream's own
-    /// `config-set` stores -1 and 1.5 (I-89m-2).
+    /// A lane whose prompt exceeds the cap is refused, not trimmed; 0 turns the cap off. `Number`
+    /// because `config-set` stores -1 and 1.5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_prompt_tokens: Option<serde_json::Number>,
-    /// `review.max_prompt_tokens_per_reviewer`: an object keyed by reviewer
-    /// slug, default `{}`; -1 = unset (inherit the global cap), 0 = no cap for
-    /// that lane (CONFIGURATION.md:1222). Surfaced read-only (I-89m-1).
+    /// Per reviewer slug: -1 inherits the global cap, 0 means none. Shown read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_prompt_tokens_per_reviewer: Option<serde_json::Value>,
-    /// `review.parallel_lanes`: boolean, default false (CONFIGURATION.md:1224).
-    /// Dispatches independent reviewer lanes concurrently in one `/gsd-review`
-    /// pass instead of one after another.
+    /// Default false: dispatches independent reviewer lanes concurrently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_lanes: Option<bool>,
-    /// `review.ollama_host`: base URL of the Ollama server, default
-    /// `http://localhost:11434` (CONFIGURATION.md:1225). The review prompt is
-    /// SENT to this URL.
+    /// Default `http://localhost:11434`; the review prompt is SENT to this URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama_host: Option<String>,
-    /// `review.lm_studio_host`: base URL of the LM Studio server, default
-    /// `http://localhost:1234` (CONFIGURATION.md:1226). The review prompt is
-    /// SENT to this URL.
+    /// Default `http://localhost:1234`; the review prompt is SENT to this URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lm_studio_host: Option<String>,
-    /// `review.llama_cpp_host`: base URL of the `llama-server`, default
-    /// `http://localhost:8080` (CONFIGURATION.md:1227). The review prompt is
-    /// SENT to this URL.
+    /// Default `http://localhost:8080`; the review prompt is SENT to this URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llama_cpp_host: Option<String>,
-    /// See [`ExtraKeys`]. This block carries gsd-core's templated families
-    /// `review.models.<cli>`, `review.effort.<slug>`,
-    /// `review.context_window_tokens.<slug>` and `review.timeouts.<slug>`,
-    /// which get no typed row by design (ID-3; quick task 261201-89m).
+    /// Also carries the `review.models.<cli>`, `review.effort.<slug>`,
+    /// `review.context_window_tokens.<slug>` and `review.timeouts.<slug>` families, deliberately
+    /// without typed rows.
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// The fraction of a lane's context window a derived prompt cap allows
-/// (`CONTEXT_WINDOW_HEADROOM`, gsd-core v1.24.0
-/// `src/review-lane-invocation.cts:466`).
+/// Fraction of a lane's context window a derived prompt cap allows (gsd-core's
+/// `CONTEXT_WINDOW_HEADROOM`).
 pub const REVIEW_CONTEXT_WINDOW_HEADROOM: f64 = 0.65;
 
-/// The ten first-party prompt-fed review lanes and the context window each
-/// declares (`contextWindowTokens` in `capabilities/<dir>/capability.json` at
-/// gsd-core v1.24.0: claude :162, codex :160, kimi-code :149, qwen :142;
-/// antigravity :146, cursor :153, llama_cpp :39, lm_studio :39, ollama :39 and
-/// opencode :178 declare none), in slug order. `coderabbit` has no prompt
-/// channel and never a cap, so it is not listed. Overlay and third-party lanes
-/// are not modelled (I-89m-5); the oracle test in
-/// `tests/config_set_roundtrip.rs` pins this replica against upstream's
-/// `review-lane plan`.
+/// gsd-core v1.24.0's prompt-fed lanes and their `contextWindowTokens`, in slug order; `coderabbit`
+/// takes no prompt, third-party lanes are not modelled. Pinned against upstream in
+/// `tests/config_set_roundtrip.rs`.
 pub const REVIEW_LANE_DECLARED_WINDOWS: &[(&str, Option<u64>)] = &[
     ("antigravity", None),
     ("claude", Some(200_000)),
@@ -758,15 +503,9 @@ pub const REVIEW_LANE_DECLARED_WINDOWS: &[(&str, Option<u64>)] = &[
     ("qwen", Some(131_072)),
 ];
 
-/// The derived prompt cap of every lane that has one, in slug order: the
-/// `context-window` rung of upstream's `resolveLaneCap`
-/// (`src/review-lane-invocation.cts:496-532`).
-///
-/// A `review.context_window_tokens.<slug>` of exactly 0 removes the lane's cap,
-/// a positive finite number replaces its declared window, and anything else
-/// (negative, string, null) falls back to the declared window. The cap is
-/// `floor(window * 0.65)`. The global and per-reviewer rungs are not applied
-/// here; see [`review_effective_global_cap`].
+/// Upstream's `context-window` cap rung, `floor(window * 0.65)`. A
+/// `review.context_window_tokens.<slug>` of 0 removes the cap, a positive one replaces the window,
+/// anything else is ignored.
 pub fn review_lane_window_caps(review: Option<&ReviewConfig>) -> Vec<(&'static str, u64)> {
     let overrides = review.and_then(|r| r.extra.get("context_window_tokens"));
     let mut caps = Vec::new();
@@ -786,13 +525,8 @@ pub fn review_lane_window_caps(review: Option<&ReviewConfig>) -> Vec<(&'static s
     caps
 }
 
-/// The global prompt cap every lane without its own inherits, with the key it
-/// came from: the flat top-level `max_prompt_tokens` when it is a finite
-/// number, else `review.max_prompt_tokens`, else none.
-///
-/// The flat key WINS because upstream's `CONFIG_KEY_ALIASES`
-/// (`src/config-loader.cts:252`) applies it over the nested value (I-89m-4),
-/// although `config-set` itself refuses the flat spelling.
+/// The flat `max_prompt_tokens` wins over `review.max_prompt_tokens`, as upstream's
+/// `CONFIG_KEY_ALIASES` does, though `config-set` refuses the flat spelling.
 pub fn review_effective_global_cap(
     config: &GsdConfig,
 ) -> Option<(serde_json::Number, &'static str)> {
@@ -814,29 +548,13 @@ pub struct ExternalJobConfig {
     pub poll_timeout_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_dir: Option<String>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// The value of `capabilities.strict_known_registries`, which upstream types
-/// `array | null` (CONFIGURATION.md:1035): a list of hosts third-party
-/// capabilities may be installed from, where `null` permits any source and an
-/// empty list (`[]`) blocks every external install (quick 261019-guw).
-///
-/// **The bug this fixes.** The slot was `Option<bool>`. Toggling it wrote a
-/// bool, which gsd-core treats as a malformed policy and fails closed on
-/// (refusing every external install), and a real array made
-/// [`parse_gsd_config`] fail, so the whole Defaults tab went dark.
-///
-/// - `Hosts(v)` — upstream's allowlist; `[]` is lockdown.
-/// - `Malformed(value)` — any other non-null shape (for example a bool written
-///   by a pre-fix build), preserved verbatim so a save round-trips it instead
-///   of making `config.json` unreadable. gsd-core fails closed on these.
-///
-/// `Hosts` is listed first so an untagged JSON array of strings is never
-/// captured by the catch-all. JSON `null` and an absent key are told apart one
-/// level up, by the `Option<Option<_>>` on the field.
+/// Allowed capability hosts: `null` permits any, `[]` blocks all. gsd-core fails closed on other
+/// shapes, which are kept so a save round-trips them. `Hosts` is first so the catch-all never takes
+/// an array.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RegistryAllowlist {
@@ -849,9 +567,7 @@ fn text_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Err
     Option::<String>::deserialize(d).map(Option::unwrap_or_default)
 }
 
-/// Wrap ANY present value, JSON `null` included, in `Some`, so that with
-/// `#[serde(default)]` an absent key is `None`, `null` is `Some(None)` and a
-/// value is `Some(Some(..))`.
+/// With `#[serde(default)]`: absent is `None`, `null` is `Some(None)`, a value `Some(Some(..))`.
 fn some_even_if_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -862,8 +578,7 @@ where
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct CapabilitiesConfig {
-    /// Tri-state: absent (`None`), explicit `null` (`Some(None)`), or a value.
-    /// Read-only in the TUI; see [`RegistryAllowlist`].
+    /// Absent, explicit `null` and a value differ; read-only in the TUI.
     #[serde(
         default,
         deserialize_with = "some_even_if_null",
@@ -872,7 +587,6 @@ pub struct CapabilitiesConfig {
     pub strict_known_registries: Option<Option<RegistryAllowlist>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -889,27 +603,20 @@ pub struct GitConfig {
     pub milestone_branch_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_branch_template: Option<serde_json::Value>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_tag: Option<bool>,
-    // --- gsd-core v1.25.0 (#5231, quick task 261212-fpx) ---
-    /// Milliseconds each SDK git commit that runs hooks may take before it is
-    /// killed. Upstream's `config-set` accepts integers 1..3600000; a
-    /// hand-edited out-of-range or fractional value is kept as written (upstream
-    /// falls back to 30000 with a warning), hence a [`serde_json::Number`]
-    /// (I-fpx-1).
+    /// Milliseconds per hook-running SDK commit. `Number` keeps hand-edited out-of-range or
+    /// fractional values (upstream warns and uses 30000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_timeout_ms: Option<serde_json::Number>,
-    /// gsd-core v1.19.0 (#5706, quick task 261027-184): `single` (default) or
-    /// `per_repo`. Stored verbatim; gsd-core reads any other value as `single`.
+    /// `single` (default) or `per_repo`; gsd-core reads anything else as `single`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_tagging: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_default_branch_commits: Option<bool>,
-    /// A list of branch names — surfaced read-only.
+    /// Shown read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_branches: Option<serde_json::Value>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -964,7 +671,6 @@ pub struct WorkflowConfig {
     pub code_review_depth: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_review: Option<bool>,
-    // --- GSD 1.8 gates ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_coverage_gate: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -978,7 +684,6 @@ pub struct WorkflowConfig {
     /// When the build and test gate runs after a wave: `always` or `on_merge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_merge_gate: Option<String>,
-    // --- GSD 1.4–1.6 gates ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_guard_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -995,9 +700,6 @@ pub struct WorkflowConfig {
     pub code_review_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_chunked: Option<bool>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
-    // Every key below was documented by gsd-core and modelled NOWHERE by this
-    // build; `docs/GSD-CORE-SYNC.md` records the per-key introduction version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_content: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1006,8 +708,7 @@ pub struct WorkflowConfig {
     pub auto_prune_state: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_command: Option<String>,
-    /// Shape varies (a list of `{ paths, depth }` rules) — surfaced read-only,
-    /// the `security_block_on` precedent.
+    /// A list of `{ paths, depth }` rules, shown read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_review_depth_overrides: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1054,63 +755,43 @@ pub struct WorkflowConfig {
     pub test_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_skip_hooks: Option<bool>,
-    // --- gsd-core re-sync at 1.15.0 (quick task 260926-gtk) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_interaction_capture: Option<bool>,
-    // --- gsd-core v1.22.0 (#6302, quick task 261119-ikn) ---
-    /// Opt-in gate for dispatching a plan that declares `executor_runtime:` to
-    /// another runtime's CLI. Registered by gsd-core v1.22.0 (#6302); since
-    /// v1.23.0 `dispatch-isolation` reads it (#6303, quick task 261124-fox).
+    /// Opt-in for dispatching a plan with `executor_runtime:` to another runtime's CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_runtime_execution: Option<bool>,
-    // --- gsd-core v1.23.0 (#3858, quick task 261124-fox) ---
-    /// Opt-in agent-driven deep verification of the deep-verify capability: a
-    /// behavior-verifier step before UAT on UI phases.
+    /// Opt-in behavior-verifier step before UAT on UI phases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_verify: Option<bool>,
-    /// Widens `deep_verify` from UI phases to every phase; does nothing
-    /// without `deep_verify`.
+    /// Widens `deep_verify` to every phase; no effect without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_verify_all_phases: Option<bool>,
-    // --- gsd-core v1.24.0 (#4795, quick task 261130-mh5) ---
-    /// Opt-in advisor-prefilter capability: before the verify and ship review
-    /// gates, consult the session advisor once. Sends the transcript to the
-    /// advisor model.
+    /// Opt-in: consults the session advisor before the verify and ship review gates, sending the
+    /// transcript to the advisor model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor_prefilter: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct HooksConfig {
-    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
-    /// a hooks block that lacks the key wrote an invented nested `null` on a
-    /// Global-scope save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warnings: Option<bool>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_guard: Option<bool>,
-    /// `hooks.community`: enables the three opt-in community hooks (the STATE.md
-    /// head at session start, the Conventional Commit check on a commit and a
-    /// phase-boundary reminder); boolean, default false, read raw from the
-    /// project file by the hook scripts (quick task 261201-89m; introduced at
-    /// v1.5.0, f11462e58).
+    /// The three opt-in community hooks (STATE.md head at session start, Conventional Commit check,
+    /// phase-boundary reminder); default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warning_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_critical_threshold: Option<u32>,
-    // --- gsd-core v1.21.0 (#4432, quick task 261113-fi0) ---
-    /// Repo-relative paths of committed files the secret-read guard lets
-    /// agents read. A list, so surfaced read-only (mirrors
-    /// [`GitConfig::protected_branches`]).
+    /// Committed files (repo-relative) that the secret-read guard lets agents read. Shown
+    /// read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_read_exempt: Option<serde_json::Value>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -1119,7 +800,6 @@ pub struct HooksConfig {
 pub struct IntelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
@@ -1132,16 +812,12 @@ pub struct GraphifyConfig {
     pub build_timeout: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_path: Option<String>,
-    // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
-    /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
 }
 
-/// Parse GSD's .planning/config.json content.
-/// Returns None on invalid JSON or missing content.
 pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
     parse_or_summary(content).ok()
 }
@@ -1150,18 +826,15 @@ pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
 fn parse_or_summary(content: &str) -> Result<GsdConfig, String> {
     match serde_json::from_str::<GsdConfig>(content) {
         Ok(mut config) => {
-            // The typed parse is kept for its line/column-bearing error; the
-            // value parse only runs on text that already parsed, to record the
-            // explicit null barriers (#5096) that `Option` cannot tell from an
-            // absent key.
+            // A second, value-level parse records explicit nulls, which `Option` cannot tell from
+            // absent keys; the typed parse gives line/column errors.
             if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(content) {
                 config.null_barrier_sections = NULL_BARRIER_SECTIONS
                     .iter()
                     .filter(|name| map.get(**name).is_some_and(serde_json::Value::is_null))
                     .map(|name| (*name).to_string())
                     .collect();
-                // Display-only record of every explicit null, two levels deep
-                // (the depth of every typed global-layer row; I-aoy-4).
+                // Two levels deep, the depth of every typed global-layer row.
                 for (key, value) in &map {
                     match value {
                         serde_json::Value::Null => config.explicit_nulls.push(key.clone()),
@@ -1178,9 +851,7 @@ fn parse_or_summary(content: &str) -> Result<GsdConfig, String> {
             Ok(config)
         }
         Err(e) => {
-            // T-jnf-03 (quick task 260926-jnf): NEVER the serde Display — it
-            // quotes the offending value (`invalid type: string "sk-…"`), and
-            // that value can be an API key. Category and position only.
+            // NEVER log serde's Display: it quotes the offending value, which can be an API key.
             let summary = parse_error_summary(&e);
             tracing::warn!("Failed to parse config.json: {summary}");
             Err(summary)
@@ -1188,10 +859,7 @@ fn parse_or_summary(content: &str) -> Result<GsdConfig, String> {
     }
 }
 
-/// A value-free description of a config parse error: the serde error
-/// CATEGORY plus line and column, built only from `classify()`, `line()` and
-/// `column()` — never from the error's `Display`, which quotes the offending
-/// value (T-jnf-03).
+/// Category, line and column only: the error's `Display` quotes the offending value.
 pub fn parse_error_summary(e: &serde_json::Error) -> String {
     use serde_json::error::Category;
     let category = match e.classify() {
@@ -1203,11 +871,8 @@ pub fn parse_error_summary(e: &serde_json::Error) -> String {
     format!("{category} at line {}, column {}", e.line(), e.column())
 }
 
-/// A config as pretty-printed JSON, for tests: a save sends gsd-tools only what changed.
-///
-/// It holds no key the parsed file did not carry. The nulls of
-/// [`GsdConfig::null_barrier_sections`] are in it while their section is unset; the
-/// output is then sorted by key, else it has the struct order.
+/// For tests: a save sends gsd-tools only what changed. Adds no key the file lacked; with unset
+/// barrier nulls the keys come out sorted.
 #[cfg(test)]
 pub(crate) fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Error> {
     if config.null_barrier_sections.is_empty() {
@@ -1222,11 +887,9 @@ pub(crate) fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_j
     serde_json::to_string_pretty(&value)
 }
 
-/// The 26 top-level names gsd-core's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
-/// (`src/config-loader.cts:622` at v1.26.0) merges per key from
-/// `$GSD_HOME/.gsd/defaults.json` beneath a project config. A global
-/// `parallelization` that is neither a boolean nor an object is no setting
-/// there (`isUnreadGlobalDefault`).
+/// gsd-core's `GLOBAL_DEFAULTS_RESOLUTION_KEYS` (v1.26.0), merged per key from
+/// `$GSD_HOME/.gsd/defaults.json` beneath a project. A global `parallelization` that is neither
+/// boolean nor object is ignored there.
 const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_profile",
     "commit_docs",
@@ -1256,8 +919,7 @@ const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_policy",
 ];
 
-/// gsd-core's `CONFIG_KEY_ALIASES` as `(flat key, section, field)`: the flat
-/// spelling and the nested one the loader also reads for the same setting.
+/// gsd-core's `CONFIG_KEY_ALIASES` as `(flat key, section, field)`.
 const CONFIG_KEY_ALIASES: &[(&str, &str, &str)] = &[
     ("commit_docs", "planning", "commit_docs"),
     ("search_gitignored", "planning", "search_gitignored"),
@@ -1293,16 +955,8 @@ const NESTED_ONLY_GLOBAL_KEYS: &[(&str, &str, &str)] = &[(
     "research_before_questions",
 )];
 
-/// Does gsd-core v1.23.0 merge this dotted config key from
-/// `$GSD_HOME/.gsd/defaults.json` beneath a project that leaves it unset?
-///
-/// A faithful port of upstream's `honorsGlobalDefaults` (`src/config-loader.cts`;
-/// gsd-core #4071 / #6030, PR #6540; quick task 261124-fox): `runtime` is the
-/// installer's identity stamp and never fills in; a top-level name in
-/// `GLOBAL_DEFAULTS_RESOLUTION_KEYS` other than the `planning` section is true
-/// for itself and every path under it; a `<section>.<field>` path is true when
-/// it is the nested spelling of an aliased key that is in that table. Everything
-/// else, the whole `git.*` namespace included, is project-scoped.
+/// Port of gsd-core's `honorsGlobalDefaults`: does `$GSD_HOME/.gsd/defaults.json` fill this dotted
+/// key into a project? `runtime` never does; `git.*` and other unlisted keys are project-scoped.
 pub fn gsd_core_honors_global_default(dotted: &str) -> bool {
     let top = dotted.split('.').next().unwrap_or(dotted);
     if top == "runtime" {
@@ -1323,22 +977,9 @@ pub fn gsd_core_honors_global_default(dotted: &str) -> bool {
         })
 }
 
-/// Is this dotted pass-through path one of the families gsd-core v1.24.0's
-/// loader merges whole from `$GSD_HOME/.gsd/defaults.json` beneath a project?
-///
-/// `_globalDefaultsLayer` (`src/config-loader.cts:583-605`) copies every
-/// UNALIASED key of `GLOBAL_DEFAULTS_RESOLUTION_KEYS` (`effort`,
-/// `model_overrides`, `models`, `granularities`, `fast_mode`, `dynamic_routing`,
-/// `model_profile_overrides`, `model_policy`, ...) as a whole family, and
-/// `_underGlobalDefaults` deep-merges it beneath the project (`:703-710`). So
-/// the first segment must be a top-level table name other than `planning`
-/// (a section, not a family) and `runtime`, and must not be the flat spelling
-/// of an aliased key (`plan_checker`, `research`, `parallelization`, ...) or a
-/// nested-only one (`research_before_questions`): the loader restates those
-/// under their nested section, which is the typed row's business. A path that
-/// only [`gsd_core_honors_global_default`] accepts through its nested spelling
-/// (`planning.commit_docs`, `workflow.plan_check`) is therefore refused too.
-/// Quick task 261201-89j.
+/// Whether gsd-core's loader merges this path's whole family from the global defaults: unaliased
+/// top-level names except `planning` and `runtime`. Aliased nested spellings are the typed rows'
+/// business.
 pub fn gsd_core_merges_global_family(dotted: &str) -> bool {
     let top = dotted.split('.').next().unwrap_or(dotted);
     gsd_core_honors_global_default(dotted)
@@ -1350,26 +991,9 @@ pub fn gsd_core_merges_global_family(dotted: &str) -> bool {
             .any(|(flat, _, _)| *flat == top)
 }
 
-/// What gsd-core v1.24.0's `_deepMergeConfig` (`src/config-loader.cts:363-380`,
-/// applied as `_underGlobalDefaults`, `:703-710`) keeps of the `global` value
-/// beneath the `project` value at the same path.
-///
-/// The project's object wins member by member, recursively: a project scalar,
-/// array or `null` replaces the global member of that name, and arrays never
-/// concatenate. `Some` only when the project value is a JSON object and at
-/// least one global member survives; global `null` members are left out, as no
-/// consumer reads them differently from an absent one (I-aoy-2).
-///
-/// A global array beneath a project object is read as its index members
-/// (`"0"`, `"1"`, ...), which is what `_deepMergeConfig`'s `{ ...base }` yields
-/// for an array base (`src/config-loader.cts:363-380`); the same holds at every
-/// recursion step, because the loader recurses with `base[key] ?? {}`. A global
-/// string, number or boolean is never spread (`typeof base !== 'object'`).
-/// Quick task 261201-nhf, I-nhf-1.
-///
-/// Accepted divergence (I-aoy-3, I-nhf-2): upstream's skip of the project keys
-/// `__proto__`, `constructor` and `prototype` is not ported. Recursion depth is
-/// bounded by serde_json's parse recursion limit. Quick task 261201-aoy.
+/// Port of gsd-core's `_deepMergeConfig`: what of `global` survives beneath `project`. Project
+/// members win (arrays never concatenate), global nulls are dropped, and a global array beneath a
+/// project object reads as index members. Upstream's skip of `__proto__`-like keys is not ported.
 pub fn global_members_beneath(
     global: &serde_json::Value,
     project: &serde_json::Value,
@@ -1408,18 +1032,10 @@ pub fn global_members_beneath(
     (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
 }
 
-/// Name of the environment variable that roots GSD's own store. Production
-/// code and tests reference this one literal.
 pub const GSD_HOME_ENV: &str = "GSD_HOME";
 
-/// Resolve the absolute path to the user-level GSD defaults file,
-/// `$GSD_HOME/.gsd/defaults.json`.
-///
-/// The GSD home is decided by [`resolve_gsd_home_from`]; this is the single
-/// env-reading wrapper over it. Returns None when neither `GSD_HOME` nor `HOME`
-/// is usable, and the defaults file is then not loaded. The semantics live in
-/// [`user_defaults_path_from`], which tests drive without touching the process
-/// environment.
+/// `$GSD_HOME/.gsd/defaults.json`; the env-reading wrapper over [`user_defaults_path_from`], which
+/// tests use.
 pub fn user_defaults_path() -> Option<std::path::PathBuf> {
     user_defaults_path_from(
         std::env::var_os(GSD_HOME_ENV).as_deref(),
@@ -1427,23 +1043,9 @@ pub fn user_defaults_path() -> Option<std::path::PathBuf> {
     )
 }
 
-/// The one GSD-home rule, shared by [`user_defaults_path`] and
-/// `launcher::host_dirs::HostDirs::resolve` (quick 261113-epo, I-1).
-///
-/// Mirrors gsd-core's own rule, `process.env.GSD_HOME || os.homedir()`
-/// (gsd-core `src/runtime-homes.cts` `resolveGsdHome`, v1.18.0, #5017;
-/// upstream's `fallbackHome` parameter defaults to `os.homedir()`, and since
-/// v1.18.0 the config loader and every other defaults-store reader and writer
-/// call that one function): a non-empty `GSD_HOME` roots the store; an unset or
-/// empty `GSD_HOME` falls back to `home`.
-///
-/// An empty `gsd_home` is treated as unset, matching JS `||`. Any other value
-/// is used verbatim, with no trimming and no relative-path normalization,
-/// because upstream joins whatever it gets, and normalizing would make the TUI
-/// and gsd-core disagree about which file is live. The `home` fallback keeps
-/// the pre-GSD_HOME semantics exactly (`$HOME` only; upstream's passwd lookup
-/// when HOME is unset is a known, out-of-scope divergence). None when neither
-/// is usable.
+/// gsd-core's rule, `process.env.GSD_HOME || os.homedir()`: a non-empty `GSD_HOME`, used verbatim
+/// (normalizing could make the two disagree on the live file), else `$HOME` (no passwd lookup,
+/// unlike upstream).
 pub fn resolve_gsd_home_from(
     gsd_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -1454,8 +1056,6 @@ pub fn resolve_gsd_home_from(
         .map(std::path::PathBuf::from)
 }
 
-/// Pure resolver behind [`user_defaults_path`]: the GSD home from
-/// [`resolve_gsd_home_from`], then `.gsd/defaults.json`.
 fn user_defaults_path_from(
     gsd_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
@@ -1466,14 +1066,12 @@ fn user_defaults_path_from(
     Some(p)
 }
 
-/// The largest config file [`read_bounded`] accepts.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CONFIG_READ_CAP: u64 = 4 * 1024 * 1024;
 
-/// Read the config file at `path`, which anything running in a project may have
-/// planted: `O_NONBLOCK`, so that a FIFO without a writer cannot hang the open, a
-/// regular-file check on the open handle, and no more than `cap` bytes. A link is
-/// followed: a user can keep the file elsewhere.
+/// A project may plant anything here: `O_NONBLOCK` so a FIFO cannot hang the open, a regular-file
+/// check on the handle, at most `cap` bytes. Links are followed: a user can keep the file
+/// elsewhere.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
@@ -1498,13 +1096,8 @@ pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> std::io::Result<
     Ok(raw)
 }
 
-/// Read one of the two files behind the Config tab: a project's
-/// `.planning/config.json` or the global defaults file.
-///
-/// `Ok(None)` only for a file that does not exist. A file that is there and cannot be
-/// used gives the reason, which reads on from the file's name: `cannot be read: ..` or
-/// `does not parse: ..`. It holds our own words, a position and the operating system's
-/// error text, never a value from the file, which can hold API keys.
+/// `Ok(None)` only for a missing file. The error reads on from the file's name and never holds a
+/// value from the file, which can be an API key.
 pub fn load_config_file(path: &std::path::Path) -> Result<Option<GsdConfig>, String> {
     match super::disk_status::read_text_file(path) {
         Ok(content) => parse_or_summary(&content)
@@ -1720,7 +1313,6 @@ mod tests {
         let hooks = config.hooks.as_ref().unwrap();
         assert_eq!(hooks.context_warnings, Some(true));
 
-        // Round-trip: serialize and re-parse
         let serialized = serialize_gsd_config(&config).unwrap();
         let reparsed = parse_gsd_config(&serialized).unwrap();
         assert_eq!(reparsed.mode, "yolo");
@@ -1802,8 +1394,6 @@ mod tests {
         assert_eq!(config.claude_md_path, Some("./CLAUDE.md".to_string()));
         assert!(config.sub_repos.as_ref().unwrap().is_array());
     }
-
-    // --- quick 261019-guw: capabilities.strict_known_registries is array|null ---
 
     fn registries(raw: &str) -> Option<Option<RegistryAllowlist>> {
         parse_gsd_config(raw)
@@ -1945,7 +1535,6 @@ mod tests {
         let gf = config.graphify.as_ref().unwrap();
         assert_eq!(gf.graph_path, Some(".planning/graphs".to_string()));
 
-        // Round-trip: serialize, re-parse, values survive
         let serialized = serialize_gsd_config(&config).unwrap();
         let reparsed = parse_gsd_config(&serialized).unwrap();
         let rwf = reparsed.workflow.as_ref().unwrap();
@@ -1963,7 +1552,6 @@ mod tests {
     fn test_new_workflow_gates_default_none() {
         let config = parse_gsd_config("{}").unwrap();
         assert!(config.workflow.is_none());
-        // A workflow block present but without the new keys leaves them None.
         let config2 = parse_gsd_config(r#"{"workflow": {"research": true}}"#).unwrap();
         let wf = config2.workflow.as_ref().unwrap();
         assert!(wf.api_coverage_gate.is_none());
@@ -1978,20 +1566,16 @@ mod tests {
         assert!(wf.mvp_mode.is_none());
         assert!(wf.code_review_command.is_none());
         assert!(wf.plan_chunked.is_none());
-        // graphify graph_path also None when absent
         let config3 = parse_gsd_config(r#"{"graphify": {"enabled": true}}"#).unwrap();
         assert!(config3.graphify.as_ref().unwrap().graph_path.is_none());
     }
-
-    // ── Unknown-key preservation (quick task 260916-vqw, T-VQW-02) ────────
 
     fn saved_value(text: &str) -> serde_json::Value {
         let config = parse_gsd_config(text).expect("parses");
         serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap()
     }
 
-    /// gsd-core v1.23.0 (#5096) reads a top-level `null` section as an
-    /// inheritance barrier, so a save must never invent a blank key.
+    /// gsd-core reads a `null` section as an inheritance barrier, so a save must never invent one.
     #[test]
     fn a_save_never_invents_a_null_or_empty_top_level_key() {
         let keys = |text: &str| -> Vec<String> {
@@ -2037,8 +1621,7 @@ mod tests {
             let input = json!({section: {key: value}});
             assert_eq!(saved_value(&input.to_string()), input, "{section}.{key}");
         }
-        // One key with nothing else set, in the sections whose row above is one of several
-        // fields that used to be written as null.
+        // One key set alone: the unset fields must not be written as null.
         for section in ["intel", "graphify", "external_job", "capabilities"] {
             let input = json!({section: {"a_key_of_a_later_release": 1}});
             assert_eq!(saved_value(&input.to_string()), input, "{section}");
@@ -2084,7 +1667,6 @@ mod tests {
         assert!(saved["workflow"].is_object(), "{saved}");
     }
 
-    /// The predicate is a port of upstream's `honorsGlobalDefaults` at v1.23.0.
     #[test]
     fn gsd_core_honors_global_default_matches_the_v1_23_0_loader() {
         for yes in [
@@ -2119,8 +1701,6 @@ mod tests {
         }
     }
 
-    /// `global_members_beneath` ports what `_deepMergeConfig` keeps of the
-    /// global value beneath the project's (quick task 261201-aoy).
     #[test]
     fn global_members_beneath_follows_deep_merge_config() {
         use serde_json::json;
@@ -2156,41 +1736,35 @@ mod tests {
         // A global null member is left out.
         assert_eq!(b(json!({"a":null,"b":1}), json!({})), Some(json!({"b":1})));
         assert_eq!(b(json!({"a":null}), json!({})), None);
-        // Non-object on either side.
         assert_eq!(b(json!({"a":1}), json!(null)), None);
         assert_eq!(b(json!({"a":1}), json!("opus")), None);
-        // Nothing survives.
         assert_eq!(b(json!({"a":1}), json!({"a":2})), None);
     }
 
-    /// A global array beneath a project object reads as its index members,
-    /// each case taken from gsd-core v1.24.0's installed `loadConfig` on
-    /// scratch configs (quick task 261201-nhf, I-nhf-1).
+    /// Expected values come from gsd-core v1.24.0's `loadConfig` on scratch configs.
     #[test]
     fn global_members_beneath_spreads_a_global_array_like_deep_merge_config() {
         use serde_json::json;
         let b = |g: serde_json::Value, p: serde_json::Value| global_members_beneath(&g, &p);
-        // loadConfig: fast_mode {"0":"a","1":"b","x":1}
         assert_eq!(
             b(json!(["a", "b"]), json!({"x":1})),
             Some(json!({"0":"a","1":"b"}))
         );
-        // loadConfig: fast_mode {"0":"z","1":"b"} (the project's index key wins)
+        // The project's index key wins.
         assert_eq!(
             b(json!(["a", "b"]), json!({"0":"z"})),
             Some(json!({"1":"b"}))
         );
-        // loadConfig: fast_mode {"x":1} (an empty array keeps nothing)
+        // An empty array keeps nothing.
         assert_eq!(b(json!([]), json!({"x":1})), None);
-        // loadConfig: {"0":null,"1":"b","x":1}; the null element is left out (I-aoy-2)
+        // The null element is left out.
         assert_eq!(
             b(json!([null, "b"]), json!({"x":1})),
             Some(json!({"1":"b"}))
         );
-        // loadConfig: fast_mode {"x":1} (typeof base !== 'object': never spread)
+        // A string is never spread.
         assert_eq!(b(json!("ab"), json!({"x":1})), None);
         assert_eq!(b(json!(5), json!({"x":1})), None);
-        // loadConfig: effort {"agent_overrides":{"0":"lo","1":"hi","gsd-planner":"max"}}
         assert_eq!(
             b(
                 json!({"agent_overrides":["lo","hi"]}),
@@ -2198,12 +1772,10 @@ mod tests {
             ),
             Some(json!({"agent_overrides":{"0":"lo","1":"hi"}}))
         );
-        // loadConfig: models {"0":{"a":1,"b":2},"1":"s"}
         assert_eq!(
             b(json!([{"a":1},"s"]), json!({"0":{"b":2}})),
             Some(json!({"0":{"a":1},"1":"s"}))
         );
-        // loadConfig: model_overrides {"gsd-planner":{"0":"g1","1":"g2","k":"v"}}
         assert_eq!(
             b(
                 json!({"gsd-planner":["g1","g2"]}),
@@ -2211,13 +1783,12 @@ mod tests {
             ),
             Some(json!({"gsd-planner":{"0":"g1","1":"g2"}}))
         );
-        // loadConfig: fast_mode ["z"] (a project array replaces)
+        // A project array replaces.
         assert_eq!(b(json!(["a"]), json!(["z"])), None);
         assert_eq!(b(json!(["a"]), json!({"0":["z"]})), None);
     }
 
-    /// `explicit_nulls` records the project's nulls for the display only
-    /// (quick task 261201-aoy, I-aoy-4, T-aoy-03).
+    /// `explicit_nulls` is for display only.
     #[test]
     fn parse_gsd_config_records_explicit_nulls_for_the_display() {
         let config = parse_gsd_config(
@@ -2250,7 +1821,7 @@ mod tests {
         assert!(parse_gsd_config("{}").unwrap().explicit_nulls.is_empty());
     }
 
-    /// The families `_globalDefaultsLayer` copies whole (quick task 261201-89j).
+    /// The families `_globalDefaultsLayer` copies whole.
     #[test]
     fn gsd_core_merges_global_family_matches_the_v1_24_0_loader() {
         for yes in [
@@ -2289,12 +1860,8 @@ mod tests {
         }
     }
 
-    /// A key this build does not model must survive the parse, or a value saved as
-    /// a whole would lose it.
-    ///
-    /// The assertion is byte equality of two successive serialisations rather
-    /// than a key spot-check, because a spot-check passes on a writer that
-    /// keeps the key and mangles its value.
+    /// Unmodelled keys must survive. Byte equality of two serialisations, because a key spot-check
+    /// passes a writer that mangles the value.
     #[test]
     fn unknown_keys_survive_serialize_and_reparse() {
         let content = r#"{
@@ -2349,8 +1916,6 @@ mod tests {
         assert!(serialized.contains("\"codex\""));
     }
 
-    /// The tracer key of quick task 260916-vqw: the one gsd-core 1.14 key the
-    /// todo named by hand, modelled end to end.
     #[test]
     fn compact_content_is_a_modelled_workflow_key() {
         let config = parse_gsd_config(r#"{"workflow": {"compact_content": true}}"#).unwrap();
@@ -2367,12 +1932,6 @@ mod tests {
         );
     }
 
-    /// The tracer key of the gsd-core release-1.15.0 re-sync (quick task
-    /// 260926-gtk), widened at the v1.20.0 sync (quick task 261103-f5i):
-    /// `planner` is a typed block carrying all three documented keys. The two
-    /// stall-tuning knobs used to stay in the pass-through map (260926-gtk
-    /// I-3); gsd-core 1.20.0 (#3923) exposes them in `/gsd-config --advanced`,
-    /// so they are typed now and nothing is left in `extra` for this fixture.
     #[test]
     fn planner_stall_keys_are_modelled_planner_keys() {
         let content = r#"{"planner":{"stall_detection_enabled":false,"stall_detect_interval_minutes":5,"stall_threshold_minutes":10}}"#;
@@ -2413,8 +1972,6 @@ mod tests {
         assert!(!planner_obj.contains_key("stall_detect_interval_minutes"));
     }
 
-    /// The second gsd-core release-1.15.0 key (#4223, capability-registered in
-    /// capabilities/ui/capability.json rather than the schema manifest).
     #[test]
     fn ui_interaction_capture_is_a_modelled_workflow_key() {
         let config = parse_gsd_config(r#"{"workflow": {"ui_interaction_capture": true}}"#).unwrap();
@@ -2439,10 +1996,6 @@ mod tests {
         );
     }
 
-    /// The two keys gsd-core v1.16.0 added (quick task 261012-jqb):
-    /// `gates.confirm_milestone_scope` (ded8b6259, #4974) and `audit.enabled`
-    /// (af464656e, #4975). Both are typed, neither leaks into a pass-through
-    /// map, and the save path is a fixed point over them.
     #[test]
     fn the_gsd_core_1_16_0_keys_are_modelled() {
         let content =
@@ -2486,23 +2039,16 @@ mod tests {
         );
         assert!(parse_gsd_config("{}").unwrap().audit.is_none());
 
-        // INFERRED I-2 (accepted divergence, pinned): gsd-core reads a string
-        // "true" as off; this build refuses to parse the file at all, and a
-        // failed parse draws no rows and so cannot save over it.
+        // gsd-core reads a string "true" as off; refusing the parse means the file cannot be saved
+        // over.
         assert!(
             parse_gsd_config(r#"{"audit":{"enabled":"true"}}"#).is_none(),
             "a non-boolean audit.enabled became lenient — make that deliberate"
         );
     }
 
-    /// The six `gates.*` keys gsd-core v1.16.0 removed (ded8b6259, #4974) and
-    /// the two `safety.*` keys removed with them are no longer typed, but a
-    /// pre-1.16.0 file that carries them must keep every one, with its exact
-    /// value, through a save (T-jqb-01).
-    ///
-    /// Compared through `serde_json::to_value(..).pointer(..)` rather than
-    /// struct fields: the struct no longer HAS those fields, and the property
-    /// that matters is what the written file contains.
+    /// Retired `gates.*` and `safety.*` keys of an older file must survive a save with their
+    /// values.
     #[test]
     fn the_gates_keys_gsd_core_1_16_0_removed_round_trip_through_extra() {
         let content = r#"{
@@ -2580,13 +2126,8 @@ mod tests {
         );
     }
 
-    /// Every `workflow.*` key the gsd-core 1.14.0 re-sync added, parsed from
-    /// GSD's own spelling and round-tripped.
-    ///
-    /// The round trip is the load-bearing half: a field that parses and then
-    /// serialises under a different name, or not at all, is a key the Defaults
-    /// tab can read and cannot save — which is the failure mode the whole quick
-    /// task exists to remove.
+    /// The round trip is the point: a key that parses but saves differently can be read and not
+    /// saved.
     #[test]
     fn the_resynced_workflow_keys_parse_and_round_trip() {
         let content = r#"{
@@ -2694,9 +2235,7 @@ mod tests {
         );
     }
 
-    /// A `workflow` block that names none of the new keys leaves every one of
-    /// them unset, so an untouched project's config is not rewritten with
-    /// defaults this build invented.
+    /// An untouched project's config must not gain invented defaults.
     #[test]
     fn the_resynced_workflow_keys_default_to_unset() {
         let config = parse_gsd_config(r#"{"workflow": {"research": true}}"#).unwrap();
@@ -2719,10 +2258,6 @@ mod tests {
         assert!(!serialized.contains("smart_zone_tokens"));
     }
 
-    /// The 30 non-`workflow` keys the gsd-core 1.14.0 re-sync added, including
-    /// four blocks this build had never seen at all — less the six `gates.*`
-    /// keys since retired at v1.16.0 (quick task 261012-jqb), which are covered
-    /// by `the_gates_keys_gsd_core_1_16_0_removed_round_trip_through_extra`.
     #[test]
     fn the_resynced_non_workflow_keys_parse_and_round_trip() {
         let content = r#"{
@@ -2782,8 +2317,7 @@ mod tests {
         assert_eq!(planning.pr_strict, Some(true));
         assert_eq!(planning.search_gitignored, Some(true));
         assert!(planning.sub_repos.as_ref().unwrap().is_array());
-        // The namespaced spellings are a DIFFERENT path from the top-level
-        // ones, and modelling both is deliberate — see `GsdConfig::planning`.
+        // Namespaced spellings are distinct paths from the top-level ones.
         assert!(
             config.commit_docs.is_none() && config.search_gitignored.is_none(),
             "planning.* leaked into the top-level keys, so the tab would show a \
@@ -2833,9 +2367,7 @@ mod tests {
         );
     }
 
-    /// The re-synced blocks are omitted entirely from a default config, so
-    /// saving an untouched project does not invent `gates` / `features` /
-    /// `planning` / `plan_review` / `planner` sections gsd-core never saw.
+    /// Saving an untouched project must not invent sections gsd-core never saw.
     #[test]
     fn the_resynced_blocks_are_absent_from_a_default_config() {
         let serialized = serialize_gsd_config(&GsdConfig::default()).unwrap();
@@ -2863,8 +2395,7 @@ mod tests {
         assert!(empty.audit.is_none());
     }
 
-    /// ID-1: the baseline a future sync diffs from has to be measured, and a
-    /// placeholder left in it is worse than no constant at all.
+    /// The baseline must be measured: a placeholder is worse than no constant.
     #[test]
     fn the_gsd_core_sync_baseline_is_recorded() {
         assert!(
@@ -2886,9 +2417,7 @@ mod tests {
              measured at different times"
         );
 
-        // The installed-GSD comparison (quick 260926-j0a) uses these two as the
-        // floor and ceiling of the in-sync range, and `relation_to_synced`
-        // `.expect()`s that both parse.
+        // `relation_to_synced` `.expect()`s both to parse.
         use crate::state_reader::gsd_install::GsdVersion;
         let floor = GsdVersion::parse(GSD_CORE_SYNCED_VERSION)
             .expect("GSD_CORE_SYNCED_VERSION must be a semver version");
@@ -2902,10 +2431,7 @@ mod tests {
         );
     }
 
-    /// Quick task 260926-jnf (T-jnf-05, T-jnf-04). gsd-core types the three
-    /// search-provider slots `string | boolean | null` — a string is the API
-    /// key itself. Typed `Option<bool>` here, a key made the WHOLE file a parse
-    /// failure (no Defaults rows, and the serde error quoted it into the log).
+    /// A string in a provider slot is the API key and must not fail the parse.
     #[test]
     fn a_search_provider_slot_holding_an_api_key_parses_and_round_trips_secret() {
         let content = r#"{"brave_search":"BSA-SECRET-Q7Z9","firecrawl":true,"exa_search":null}"#;
@@ -2933,9 +2459,6 @@ mod tests {
         );
     }
 
-    /// Quick task 260926-jnf: the seven real top-level gsd-core keys that were
-    /// still pass-through are TYPED, so none of them lands in `extra`, and an
-    /// untouched config does not invent them on save.
     #[test]
     fn the_promoted_top_level_keys_are_typed_not_extra() {
         let config = parse_gsd_config(
@@ -2974,9 +2497,6 @@ mod tests {
         }
     }
 
-    /// Quick task 261130-mh5 (gsd-core v1.24.0, #4942): `serply_search` is a
-    /// search-provider slot that may hold an API key, typed like its
-    /// neighbours, never pass-through, and never printed.
     #[test]
     fn serply_search_is_an_api_key_slot_not_extra() {
         let config = parse_gsd_config(r#"{"serply_search":"S-SECRET-N2N2"}"#)
@@ -3032,9 +2552,6 @@ mod tests {
         }
     }
 
-    /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
-    /// `webrouter_search` and the `autopause` block are typed fields, never
-    /// pass-through, and unmodelled members survive.
     #[test]
     fn commit_timeout_webrouter_and_autopause_are_typed_not_extra() {
         let text = r#"{
@@ -3080,7 +2597,7 @@ mod tests {
             "the v1.25.0 keys do not round-trip"
         );
 
-        // I-fpx-1: hand-edited out-of-range or fractional values are kept.
+        // Hand-edited out-of-range or fractional values are kept.
         for raw in ["1.5", "0", "-1", "3600001"] {
             let c = parse_gsd_config(&format!(r#"{{"git":{{"commit_timeout_ms":{raw}}}}}"#))
                 .unwrap_or_else(|| panic!("commit_timeout_ms {raw} did not parse"));
@@ -3089,7 +2606,7 @@ mod tests {
         let c = parse_gsd_config(r#"{"autopause":{"threshold_used_pct":500}}"#).unwrap();
         assert!(c.autopause.unwrap().threshold_used_pct.is_some());
 
-        // The accepted I-5 divergence: a wrongly typed value fails the whole parse.
+        // A wrongly typed value fails the whole parse.
         assert!(parse_gsd_config(r#"{"git":{"commit_timeout_ms":"60000"}}"#).is_none());
         assert!(parse_gsd_config(r#"{"autopause":{"enabled":"yes"}}"#).is_none());
 
@@ -3123,9 +2640,7 @@ mod tests {
         }
     }
 
-    /// T-jnf-03: serde's Display quotes the offending value, so logging it
-    /// would put a mistyped secret into the log file. The summary carries
-    /// only the error category and position.
+    /// Logging serde's Display would put a mistyped secret in the log file.
     #[test]
     fn a_config_parse_error_summary_never_quotes_the_value_secret() {
         let e = serde_json::from_str::<GsdConfig>(r#"{"workflow":{"research":"sk-SECRET-F6Y4"}}"#)
@@ -3158,8 +2673,6 @@ mod tests {
         assert!(!serialized.contains("security"));
     }
 
-    /// Quick task 261201-89l: the documented object form of `parallelization`
-    /// used to fail the whole file (the field was a plain boolean).
     #[test]
     fn parallelization_object_form_parses_and_round_trips() {
         let input = serde_json::json!({
@@ -3272,7 +2785,7 @@ mod tests {
         assert_eq!(c.parallelization_enabled(), None);
         assert!(c.parallelization_block_mut().is_none());
 
-        // The loader's reading of each shape (config-loader.cts:1217-1222).
+        // The loader's reading of each shape.
         let read = |text: &str| parse_gsd_config(text).unwrap().parallelization_enabled();
         assert_eq!(read(r#"{"parallelization": false}"#), Some(false));
         assert_eq!(
@@ -3287,7 +2800,7 @@ mod tests {
         assert_eq!(read(r#"{"parallelization": null}"#), None);
         assert_eq!(read("{}"), None);
 
-        // A member edit on a boolean converts it losslessly (I-89l-2).
+        // A member edit on a boolean converts it losslessly.
         let mut c = GsdConfig {
             parallelization: Some(ParallelizationSetting::Flag(false)),
             ..GsdConfig::default()
@@ -3300,8 +2813,6 @@ mod tests {
         );
     }
 
-    /// Quick task 261201-89m: the flat `review.*` keys are typed fields, the
-    /// templated families stay in `extra`, and the whole block round-trips.
     #[test]
     fn the_promoted_review_keys_parse_and_round_trip_losslessly() {
         let input = serde_json::json!({
@@ -3368,22 +2879,18 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&config).unwrap(), input);
 
-        // Upstream's own config-set stores -1 and 1.5 (I-89m-2).
+        // Upstream's own `config-set` stores -1 and 1.5.
         for n in ["-1", "1.5", "0"] {
             let text = format!(r#"{{"review":{{"max_prompt_tokens":{n}}}}}"#);
             assert!(parse_gsd_config(&text).is_some(), "{n} must parse");
         }
 
-        // No invented nested null (I-89m-14).
+        // No invented nested null.
         let only_cap = parse_gsd_config(r#"{"review":{"max_prompt_tokens":5}}"#).unwrap();
         let text = serialize_gsd_config(&only_cap).unwrap();
         assert!(!text.contains("reviewer_instances"), "{text}");
     }
 
-    /// Quick task 261201-89m: `refactor.*`, `security.injection_blocking` and
-    /// `hooks.community` are typed fields; an unknown member stays in its
-    /// block's `extra`, the retired `safety.*` keys stay in the top-level
-    /// `extra`, and the whole file round-trips.
     #[test]
     fn the_refactor_security_and_community_keys_parse_and_round_trip() {
         let input = serde_json::json!({
@@ -3420,16 +2927,13 @@ mod tests {
         let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&again).unwrap(), input);
 
-        // No invented nested null (I-89m-14).
+        // No invented nested null.
         let only = parse_gsd_config(r#"{"hooks":{"community":true}}"#).unwrap();
         let text = serialize_gsd_config(&only).unwrap();
         assert!(!text.contains("context_warnings"), "{text}");
     }
 
-    /// Quick task 261201-89m: the derived prompt-cap replica and the effective
-    /// global cap, on the fixtures the planner measured against upstream's
-    /// `review-lane plan` (the oracle test pins them again against the
-    /// installed gsd-core).
+    /// Fixtures measured against upstream's `review-lane plan`.
     #[test]
     fn review_lane_window_caps_follow_the_declared_windows_and_overrides() {
         let caps = |text: &str| {

@@ -1,25 +1,7 @@
-//! The TUI's project loader: one priority queue, a few worker threads.
-//!
-//! Everything the TUI parses on behalf of a project goes through here: the
-//! startup batch, the re-parse after a file change and the digest-only first
-//! fill of the owner inbox.
-//!
-//! * [`Queue`] decides what runs next. It owns no thread and does no I/O, so
-//!   every ordering rule is a plain unit test.
-//! * [`LoaderPool`] is 2 to 4 detached std threads that take jobs from it. They
-//!   are not tokio blocking tasks on purpose: the runtime waits on exit for
-//!   every blocking task that has started, and quitting must not wait for a
-//!   parse nobody will see.
-//! * [`Loads`] is what `AppContext` holds: the pool plus which projects are
-//!   still loading and which failed to.
-//!
-//! The rules (quick 261222-ih3, D-02, D-03):
-//!
-//! 1. A promoted project comes first, the latest promotion before earlier ones.
-//! 2. Then summaries, then first full parses, then digests, then re-parses,
-//!    each in the order they were asked for.
-//! 3. One project never has two jobs running. Requests made while its parse
-//!    runs collapse into one more parse after it.
+//! The TUI's project loader: [`Queue`] (pure) orders the work, [`LoaderPool`] threads run it,
+//! deliberately not tokio blocking tasks, so quitting never waits for a parse.
+//! Order: promoted first (latest wins), then summaries, full parses, digests, re-parses; one job
+//! per project at a time, and requests during it collapse into one more parse.
 
 use crate::action::Action;
 use crate::background::BACKGROUND_THREAD_PREFIX;
@@ -32,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// What a [`Job`] reads.
 #[derive(Debug, Clone)]
 pub enum JobKind {
     /// What the dashboard row can show from STATE.md and ROADMAP.md alone.
@@ -44,7 +25,6 @@ pub enum JobKind {
     Digest(Box<ProjectState>),
 }
 
-/// One unit of work for a worker.
 #[derive(Debug, Clone)]
 pub struct Job {
     pub alias: String,
@@ -55,7 +35,7 @@ pub struct Job {
     pub kind: JobKind,
 }
 
-/// What is queued for one project. Never empty while it is in the map.
+/// Never empty while it is in the map.
 #[derive(Debug)]
 struct Waiting {
     root: PathBuf,
@@ -86,8 +66,7 @@ impl Waiting {
     }
 }
 
-/// The loader's work list, keyed by alias. Thread-free: see the module doc for
-/// the order [`Queue::next`] follows.
+/// Keyed by alias and thread-free; [`Queue::next`]'s order is in the module doc.
 #[derive(Debug, Default)]
 pub struct Queue {
     waiting: HashMap<String, Waiting>,
@@ -134,9 +113,8 @@ impl Queue {
         waiting.full.get_or_insert((true, sequence));
     }
 
-    /// Ask for a re-parse. A queued full parse becomes that re-parse and keeps
-    /// its place among the re-parses; while one runs, any number of requests is
-    /// one more parse after it.
+    /// A queued full parse becomes the re-parse; while one runs, any number of requests is one more
+    /// parse.
     pub fn request_reparse(&mut self, alias: &str, root: &Path, stale_days: u32) {
         let (waiting, sequence) = self.entry(alias, root, stale_days);
         waiting.full.get_or_insert((false, sequence)).0 = false;
@@ -156,10 +134,8 @@ impl Queue {
         waiting.digest = Some((sequence, Box::new(state)));
     }
 
-    /// Move `alias` to the front. It only reorders: an alias with nothing queued
-    /// or running is left alone. The promotion lasts until the project's digest
-    /// is handed out, so an opened project does not fall back behind the others
-    /// between its parse and its digest.
+    /// Only reorders. Lasts until the project's digest is handed out, so an opened project does not
+    /// fall back between its parse and digest.
     pub fn promote(&mut self, alias: &str) {
         if !self.waiting.contains_key(alias) && !self.running.contains(alias) {
             return;
@@ -364,8 +340,7 @@ fn panicked(job: &Job) -> Option<Action> {
 /// The production reader: files only, nothing in a project is written.
 pub(crate) fn read_job(job: &Job) -> Option<Action> {
     let planning_dir = job.root.join(".planning");
-    // The owner reader has its own guard, so its panic never loses a parsed state
-    // (WR-04).
+    // Its own guard, so a panic never loses a parsed state.
     let digest_of = |state: &ProjectState| {
         AppContext::guarded_owner_digest(&job.alias, || {
             crate::state_reader::owner_items::read_owner_digest(
@@ -403,7 +378,6 @@ pub(crate) fn read_job(job: &Job) -> Option<Action> {
     })
 }
 
-/// Where a project's first load stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadPhase {
     /// Its state has not arrived yet. Nothing about the project is known, so
@@ -415,7 +389,6 @@ pub enum LoadPhase {
     Settled,
 }
 
-/// The loading side of `AppContext`.
 #[derive(Default)]
 pub struct Loads {
     /// Created on first use from `event_tx` (see `AppContext::loader`).
@@ -426,9 +399,8 @@ pub struct Loads {
     /// Projects whose parse panicked before any state arrived. A later parse that
     /// succeeds clears the mark.
     pub(crate) failed: HashSet<String>,
-    /// The projects of the startup batch whose attention rank is not known yet: the
-    /// owner digest counts, and it arrives after the state. The dashboard keeps its
-    /// alphabetical order until this is empty, then ranks once.
+    /// Startup projects whose attention rank awaits the owner digest; the dashboard stays
+    /// alphabetical until this is empty, then ranks once.
     pub(crate) unranked: HashSet<String>,
     /// The early values of projects that have no full state yet.
     pub(crate) summaries: HashMap<String, ProjectSummary>,
@@ -437,7 +409,6 @@ pub struct Loads {
 }
 
 impl Loads {
-    /// Drop everything held for an alias that left the registry.
     pub(crate) fn forget(&mut self, alias: &str) {
         self.pending.remove(alias);
         self.failed.remove(alias);
@@ -448,7 +419,6 @@ impl Loads {
         }
     }
 
-    /// The same for every alias `registered` rejects.
     pub(crate) fn retain(&mut self, registered: impl Fn(&str) -> bool) {
         self.pending.retain(|alias| registered(alias));
         self.failed.retain(|alias| registered(alias));
@@ -467,7 +437,6 @@ impl AppContext {
         }))
     }
 
-    /// Queue a project's first load: the summary, then the full parse.
     pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) {
         let stale_days = self.config.preferences.owner_stale_days();
         let Some(loader) = self.loader() else {
@@ -509,7 +478,6 @@ impl AppContext {
         self.loads.summaries.get(alias)
     }
 
-    /// Where the first load of `alias` stands.
     pub fn load_phase(&self, alias: &str) -> LoadPhase {
         if self.project_states.contains_key(alias) || !self.config.projects.contains_key(alias) {
             LoadPhase::Settled

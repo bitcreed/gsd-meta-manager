@@ -59,38 +59,15 @@ impl Screen for DeleteConfirmScreen {
         }
     }
 
-    // The confirmation prompt below is deliberately UNCHANGED by the guard in
-    // `do_remove_project` (CR-06). Its reassurance — "This only unregisters it —
-    // project files are not deleted" — is true of every removal the guard now
-    // permits, and restating the guard here would put the rule in a place that
-    // cannot enforce it. The refusal is a message the user sees *after* pressing
-    // `y`, which is where it belongs: this screen is reached from more than one
-    // route, and only the removal function is on all of them.
+    // The prompt does not restate the live-run guard of `do_remove_project`: only the removal is on
+    // every route to it.
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // The dashboard the user was just looking at stays rendered, dimmed,
-        // behind the popup (todo 2026-08-18: never an empty block).
+        // The dashboard stays rendered, dimmed, behind the popup, never an empty block.
         super::normal::NormalScreen::new().render(frame, area, ctx);
         confirm_popup::dim_background(frame, area);
 
-        // Popup body for the delete confirmation.
-        //
-        // **The split, stated here so a maintainer reading the diff sees the
-        // rule rather than the instance:** the value a HUMAN READS goes through
-        // `crate::text::render_for_terminal`; the value used for the removal, the
-        // map keys and the config lookup — `self.alias`, untouched, in
-        // `do_remove_project` below — stays RAW.
-        //
-        // This is the highest-consequence identity render in the tree
-        // (T-21-21-01). The operator confirms the name they READ, so a rendered
-        // name that is not the key is a confirmation of a different thing than
-        // was asked. Measured: ratatui's buffer DROPS the zero-width bytes of a
-        // legacy key, so `"gsd-\u{200b}run"` reads as `gsd-run` and can collide
-        // with a real project of that name.
-        //
-        // Both halves, through the ONE composition (WR-05): a registry key an
-        // older build accepted can carry a raw `ESC` as easily as a `U+200B`,
-        // and this is the last thing a human reads before an irreversible act.
-        // See `crate::ui::tests` for the census that keeps this true.
+        // Only the shown name is escaped; the removal uses the raw `self.alias`. The user confirms
+        // the name read: a legacy key `"gsd-\u{200b}run"` would read as the real `gsd-run`.
         let prompt = format!(
             "Remove \"{}\"? This only unregisters it \u{2014} project files are not deleted. [y/n]",
             crate::text::render_for_terminal(&self.alias)
@@ -120,13 +97,9 @@ impl Screen for DeleteConfirmScreen {
 }
 
 fn do_remove_project(ctx: &mut AppContext, alias: &str) -> ScreenAction {
-    // WR-03 (D-13): refuse to unregister a project whose launcher run still
-    // holds its run lock. After an unregister the project drops out of
-    // `launcher_markers_for`, so the Driven badge and the Driver tab vanish
-    // while the detached launcher and its sandbox scope keep running. The
-    // marker is the cached one (at most one slow tick stale, and `None` until
-    // the first scan lands); like every driver surface it is gated on the
-    // experimental flag, which is also the only time the scan populates it.
+    // Refuses a project whose launcher run holds its run lock: unregistering would hide the Driven
+    // badge and Driver tab while the detached launcher and sandbox keep running. Uses the cached
+    // marker.
     let has_live_run = ctx.experimental
         && ctx
             .view_cache
@@ -142,21 +115,9 @@ fn do_remove_project(ctx: &mut AppContext, alias: &str) -> ScreenAction {
         return ScreenAction::None;
     }
 
-    // Applied to `config.json` as it is on disk now, then adopted (quick
-    // 261125-kfc): an entry another process added meanwhile is kept, and
-    // `adopt_config` drops this alias's watch and per-alias maps (through
-    // `forget_project`, the immediate path; `App::prune_driver_maps` is the
-    // backstop for every removal that does not come through this screen, D-27).
-    //
-    // An alias another process already removed counts as removed: the user's
-    // intent is met and nothing is written.
-    //
-    // Wrapped at the CALL, not stored: this is a registry key being looked up
-    // and thrown away, which is exactly what `LegacyRegistryKey` is for
-    // (`21-24`). The raw bytes still reach the removal through
-    // `as_raw_for_lookup_only` inside `remove_project`, so a legacy row an
-    // older build accepted is still removable from this screen (D-17-3); what
-    // the type buys is that the FAILURE echo cannot be written raw.
+    // Applied to `config.json` as on disk now, so another process's entries are kept; an alias
+    // already removed counts as removed. Wrapped at the call, so a failure echo cannot be written
+    // raw.
     const REMOVE: Job = Job::write("remove project");
     let shown = crate::text::render_for_terminal(alias);
     ctx.status_message = Some((format!("Removing \"{shown}\""), std::time::Instant::now()));
@@ -169,9 +130,7 @@ fn do_remove_project(ctx: &mut AppContext, alias: &str) -> ScreenAction {
             }
             registry::remove_project(config, &registry::LegacyRegistryKey::from_argv(alias))
         },
-        // Read, not looked up: the map removals in `forget_project` key off the RAW
-        // alias; only this toast is escaped, because only this toast is read by a
-        // person.
+        // Map removals key off the raw alias; only this toast is escaped.
         move |ctx, ()| {
             ctx.status_message = Some((format!("Removed \"{shown}\""), std::time::Instant::now()));
             ScreenAction::None
@@ -189,10 +148,7 @@ mod tests {
 
     const ALIAS: &str = "proj";
 
-    /// An `AppContext` with one registered project, a live event channel, and a
-    /// config path inside `root`, with the registry also saved there (memory
-    /// mirrors disk, as in production) so the removal re-reads and writes a real
-    /// file and is exercised end to end.
+    /// The registry is also saved in `root`, so removal is exercised end to end.
     fn ctx_with_project(root: &Path) -> (AppContext, UnboundedReceiver<Action>) {
         let mut config = Config::new();
         config.projects.insert(
@@ -217,7 +173,6 @@ mod tests {
         (ctx, rx)
     }
 
-    /// Press `y` on the delete-confirmation screen for [`ALIAS`].
     fn confirm_removal(ctx: &mut AppContext) -> ScreenAction {
         let mut screen = DeleteConfirmScreen::new(ALIAS.to_string());
         screen.handle_key(KeyCode::Char('y'), KeyModifiers::NONE, ctx)
@@ -225,10 +180,6 @@ mod tests {
 
     #[test]
     fn unregistering_a_project_removes_it_with_no_refusal() {
-        // The refusal for a run of the retired `drive` subcommand is gone. The one for
-        // a live launcher run stays in `do_remove_project`, and
-        // `unregistering_a_project_with_a_live_launcher_run_is_refused` covers it.
-        // This pins a project without such a run: it is removed and no error is shown.
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
 
@@ -245,9 +196,7 @@ mod tests {
         );
     }
 
-    /// WR-02: the owner digest and the Owner block's view state leave with the
-    /// project, so an alias registered again before the next prune does not show
-    /// (or refuse to replace) the removed project's numbers.
+    /// An alias registered again must not show the removed project's numbers.
     #[test]
     fn unregistering_a_project_drops_its_owner_digest_and_block_state() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -280,7 +229,6 @@ mod tests {
         assert!(!ctx.view_cache.contains_key(ALIAS));
     }
 
-    /// A view cache entry carrying only the given launcher marker.
     fn cache_with_marker(
         marker: crate::ui::screens::driver_run::LauncherMarker,
     ) -> crate::ui::screens::ProjectViewCache {
@@ -352,8 +300,7 @@ mod tests {
 
     #[test]
     fn folder_presence_unregistering_a_project_whose_folder_is_gone_removes_it() {
-        // quick-260922-hdh: a red "(missing)" row exists so the user can find
-        // the stale entry and remove it. The removal must not need the folder.
+        // A "(missing)" row exists to be removed: removal must not need the folder.
         use crate::state_reader::{parse_project_state, ProjectPresence};
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -491,7 +438,6 @@ mod tests {
         assert!(matches!(act, ScreenAction::Pop));
         assert!(ctx.config.projects.contains_key(ALIAS));
 
-        // Tab moves focus to Yes without acting; Enter then confirms.
         let mut screen = DeleteConfirmScreen::new(ALIAS.to_string());
         let act = screen.handle_key(KeyCode::Tab, KeyModifiers::NONE, &mut ctx);
         assert!(matches!(act, ScreenAction::None));
@@ -541,7 +487,6 @@ mod tests {
         assert!(matches!(act, ScreenAction::Pop));
         assert!(ctx.config.projects.contains_key(ALIAS));
 
-        // A click away from the buttons is inert.
         let mut screen = DeleteConfirmScreen::new(ALIAS.to_string());
         render_rows(&screen, &ctx);
         let act = screen.handle_mouse(

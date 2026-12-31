@@ -1,28 +1,6 @@
-//! Pure readers (and, in later plans, transforms) over a `DIRECTION.md` **body**.
-//!
-//! The Driver tab shows each item with the fields only the human's body carries: its
-//! id, its title, its `hold` flag and its `answer` (D-06). Everything else about an
-//! item (state, dispatches, outcome) is tool-written frontmatter and never read here.
-//!
-//! This module shares the readers of [`crate::driver::direction`] instead of copying
-//! them (WR-01): comments are blanked by [`blank_comments`], sections come from
-//! [`section_heading`] and `### I-NN` headings from the one [`item_re`]. A commented-
-//! out item, or one outside `## Items`, is therefore invisible here exactly as it is
-//! to the store's parser and to the `driver check` lint.
-//!
-//! The same module also holds the **transforms** the Driver tab's steering keys apply
-//! to a body ([`set_control`], and in the next task `answer` and `unhold`) and the one
-//! blocking helper that writes them, [`steer_run`]. Every transform is a pure
-//! `&str -> Result<String, SteerError>`: no file, no clock, no platform facility, so
-//! they compile and are tested everywhere. [`steer_run`] feeds them to
-//! [`write_body`], which is Linux-only and reports `UnsupportedPlatform` elsewhere
-//! (the App refuses before it ever gets there).
-//!
-//! **Every write the tab makes to `DIRECTION.md` is a [`write_body`] closure** (D-14):
-//! the shared `DIRECTION.lock`, the exchange-verify loop, and the `---` tool block
-//! kept byte-for-byte. `write_body` may run its closure more than once on a fresh body
-//! when a human save raced the write, so every transform here is idempotent and a
-//! closure never carries state from one call to the next.
+//! Pure readers and transforms over a `DIRECTION.md` body, plus [`steer_run`], which writes them
+//! through [`write_body`]. `write_body` may rerun a closure after a raced save, so every transform
+//! is idempotent.
 
 use std::path::Path;
 
@@ -37,8 +15,7 @@ use crate::driver_templates::lint::lint_direction;
 pub struct BodyItem {
     /// The item id, e.g. `I-01`.
     pub id: String,
-    /// The heading text after the id, trimmed, with any trailing HTML comment
-    /// removed. Untrusted display text: sanitise before drawing.
+    /// A trailing HTML comment is removed. Untrusted: sanitize before drawing.
     pub title: String,
     /// The value of the item's first uncommented `- hold:` line, trimmed; `None`
     /// when the line is absent or empty.
@@ -57,9 +34,7 @@ impl BodyItem {
     }
 }
 
-/// The value of a `- <key>: <value>` line, or `None` when `line` is not one for
-/// `key`. The key matches in any letter case and the line may be indented, the same
-/// looseness `parse_direction` allows the `control` line.
+/// The key matches in any case and indentation, as loosely as `parse_direction` reads `control`.
 fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let rest = line.trim_start().strip_prefix('-')?;
     let rest = rest.strip_prefix([' ', '\t'])?.trim_start();
@@ -67,13 +42,8 @@ fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     name.trim().eq_ignore_ascii_case(key).then(|| value.trim())
 }
 
-/// The items of a DIRECTION body in document order.
-///
-/// Comments are blanked first, `### I-NN` headings count only under `## Items`, and
-/// an item's segment runs to the next `### ` or `## ` heading. `hold` and `answer`
-/// are the first uncommented line of each in the segment. The title is read from the
-/// original text at the heading's own byte offsets (the blanked copy has the same
-/// length and char boundaries), minus a trailing comment.
+/// Comments are blanked, and items count only under `## Items`. The title is sliced from the
+/// original at the same byte offsets.
 pub fn read_items(body: &str) -> Vec<BodyItem> {
     let blanked = blank_comments(body);
     let mut items: Vec<BodyItem> = Vec::new();
@@ -136,16 +106,13 @@ pub fn read_items(body: &str) -> Vec<BodyItem> {
     items
 }
 
-// ── Steering transforms (DTAB-03, D-15) ─────────────────────────────────────
-
 /// One edit the Driver tab's steering keys ask for. Plain data, so it travels inside
 /// an `Action`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerOp {
     /// Set every uncommented `- control:` line to this word (`run`, `pause`, `stop`).
     SetControl(String),
-    /// Answer the item: set its `- answer:` to `text` and its `- hold:` to `false`
-    /// in the same write (D-15).
+    /// Set `- answer:` to `text` and `- hold:` to `false` in one write.
     Answer { item: String, text: String },
     /// Take the item off hold: its `- hold:` becomes `false`.
     Unhold { item: String },
@@ -192,10 +159,7 @@ impl std::fmt::Display for SteerError {
 
 impl std::error::Error for SteerError {}
 
-/// `body` with each `(start, end, replacement)` range replaced, in order. `None` when
-/// a range is out of order or off a char boundary: offsets read from the comment-
-/// blanked copy are the body's own (the blanking keeps byte offsets), but a wrong
-/// one must refuse the edit rather than panic a blocking task.
+/// `None` when a range is out of order or off a char boundary: refuse the edit rather than panic.
 fn splice_ranges(body: &str, edits: &[(usize, usize, &str)]) -> Option<String> {
     let mut out = String::with_capacity(body.len() + 32);
     let mut last = 0usize;
@@ -211,7 +175,6 @@ fn splice_ranges(body: &str, edits: &[(usize, usize, &str)]) -> Option<String> {
     Some(out)
 }
 
-/// The line terminator `raw` (one `split_inclusive('\n')` piece) ends with.
 fn eol_of(raw: &str) -> &'static str {
     if raw.ends_with("\r\n") {
         "\r\n"
@@ -223,16 +186,8 @@ fn eol_of(raw: &str) -> &'static str {
 /// A control line up to its value, as the lint wants it spelled.
 const EMPTY_CONTROL: &str = "- control:";
 
-/// Set the human's control word to `word` (`run`, `pause` or `stop`).
-///
-/// Every uncommented `- control:` line is rewritten at the byte offsets of its word
-/// (the rest of each line, its indentation and a trailing comment included, is kept).
-/// With none, the first empty `- control:` line under `## Direction` gets the word;
-/// without such a line `- control: {word}` is inserted directly after the first
-/// `## Direction` heading. The post-condition is the store's own reading of the new body:
-/// `parse_direction(&new).control == Some(word)`, which also proves that a second
-/// `- control:` line cannot hold the run (`parse_direction` lets `pause`/`stop` win).
-/// Idempotent: `set_control(set_control(b, w), w) == set_control(b, w)`.
+/// Rewrites the word on every uncommented `- control:` line, else adds one under `## Direction`.
+/// Checked with `parse_direction`, where `pause`/`stop` win, so no second line can hold the run.
 pub fn set_control(body: &str, word: &str) -> Result<String, SteerError> {
     if !CONTROL_WORDS.contains(&word) {
         return Err(SteerError::BadControlWord(word.to_string()));
@@ -287,10 +242,7 @@ pub fn set_control(body: &str, word: &str) -> Result<String, SteerError> {
     Ok(new)
 }
 
-// ── Answer and un-hold (D-15, D-16) ─────────────────────────────────────────
-
-/// How many `char`s an answer may hold. Counted in `char`s, not bytes, so a CJK
-/// answer gets the same room as an ASCII one (`[inferred — audit]`, UI-SPEC).
+/// Counted in `char`s, not bytes, so a CJK answer gets the same room as an ASCII one.
 pub const DIRECTION_ANSWER_MAX_CHARS: usize = 500;
 
 /// Why an answer was refused. The class decides the copy the screen shows.
@@ -324,13 +276,8 @@ impl std::fmt::Display for AnswerRule {
     }
 }
 
-/// Trim `text` and check it can be written as the value of one `- answer:` line.
-///
-/// Refused: empty, any control character (`char::is_control`: tab, CR, LF, DEL and
-/// the C1 range), U+2028, U+2029, `<!--`, `-->`, and more than
-/// [`DIRECTION_ANSWER_MAX_CHARS`] characters. `|` is allowed (an answer is not a log
-/// field, unlike the `one_line` predicate this mirrors). The check runs before any
-/// write, so a refused answer touches nothing (T-30-11).
+/// No control characters, U+2028, U+2029 or comment markers, at most
+/// [`DIRECTION_ANSWER_MAX_CHARS`]. `|` is allowed: an answer is not a log field.
 pub fn validate_answer(text: &str) -> Result<String, AnswerRule> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -360,9 +307,7 @@ struct Segment {
     eol: &'static str,
 }
 
-/// The segment of the FIRST `### {id}` heading under `## Items`, read from the
-/// comment-blanked body exactly as [`read_items`] walks it (a repeated id keeps its
-/// first heading, as the merged list does).
+/// The FIRST `### {id}` heading under `## Items`, as [`read_items`] walks it.
 fn item_segment(blanked: &str, id: &str) -> Option<Segment> {
     let mut section = Section::Preamble;
     let mut found: Option<Segment> = None;
@@ -443,9 +388,8 @@ fn field_line(blanked: &str, segment: &Segment, key: &str) -> Option<FieldLine> 
     first_empty
 }
 
-/// Set `- {key}: {value}` in the segment of `id`: the value of the line `read_items`
-/// reads is rewritten in place (the rest of the line is kept); with no such line,
-/// `- {key}: {value}` is appended after the segment's last non-blank line.
+/// Rewrites the line `read_items` reads, else appends `- {key}: {value}` after the segment's last
+/// non-blank line.
 fn set_item_field(body: &str, id: &str, key: &str, value: &str) -> Result<String, SteerError> {
     let blanked = blank_comments(body);
     let segment =
@@ -463,9 +407,7 @@ fn set_item_field(body: &str, id: &str, key: &str, value: &str) -> Result<String
     // Append after the last non-blank line of the segment (or the heading itself).
     let mut at = segment.start;
     let mut offset = segment.start;
-    // The segment starts after the heading line. When that line has no terminator
-    // (it is the last line of the body) there is nothing to append after yet, so the
-    // new line must open with the segment's line end (IN-01).
+    // A heading on the unterminated last line: the appended line must open with a line end.
     let mut terminated =
         segment.start == 0 || body.as_bytes().get(segment.start - 1) == Some(&b'\n');
     let lines = body.get(segment.start..segment.end).ok_or_else(offsets)?;
@@ -514,17 +456,14 @@ fn check_item(
     Ok(new)
 }
 
-/// Take item `id` off hold: its first uncommented `- hold:` value becomes `false`, or
-/// `- hold: false` is appended to its segment. Idempotent; item order and ids are
-/// untouched (checked, not assumed).
+/// Sets the first uncommented `- hold:` to `false`, or appends it. Idempotent; checked to keep
+/// every item.
 pub fn unhold(body: &str, id: &str) -> Result<String, SteerError> {
     let new = set_item_field(body, id, "hold", "false")?;
     check_item(body, new, id, None)
 }
 
-/// Answer item `id` with `text` and lift its hold in the same write: the first
-/// `- answer:` line takes the validated text (or one is appended), then [`unhold`].
-/// A refused answer is an error before any byte moves.
+/// Answers and lifts the hold in one write; a refused answer changes nothing.
 pub fn answer(body: &str, id: &str, text: &str) -> Result<String, SteerError> {
     let text = validate_answer(text).map_err(SteerError::AnswerRejected)?;
     let with_answer = set_item_field(body, id, "answer", &text)?;
@@ -532,7 +471,6 @@ pub fn answer(body: &str, id: &str, text: &str) -> Result<String, SteerError> {
     check_item(body, new, id, Some(&text))
 }
 
-/// Apply one [`SteerOp`] to a body.
 pub fn apply_op(body: &str, op: &SteerOp) -> Result<String, SteerError> {
     match op {
         SteerOp::SetControl(word) => set_control(body, word),
@@ -544,9 +482,8 @@ pub fn apply_op(body: &str, op: &SteerOp) -> Result<String, SteerError> {
 /// How a [`steer_run`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerOutcome {
-    /// The new body is in place. `lock_timed_out` is true when `DIRECTION.lock` could
-    /// not be taken within its budget and the write went ahead without it (27 D-20):
-    /// the exchange-verify check still kept every save.
+    /// `lock_timed_out`: written without `DIRECTION.lock`; the exchange-verify check still kept
+    /// every save.
     Written { lock_timed_out: bool },
     /// The body already said it; nothing changed.
     Unchanged,
@@ -558,15 +495,8 @@ pub enum SteerOutcome {
     Failed(String),
 }
 
-/// Write one steering edit to `<run_dir>/DIRECTION.md`'s body, under
-/// `DIRECTION.lock`, keeping the tool block verbatim (D-14).
-///
-/// **Blocking: call it only inside `spawn_blocking`.** The closure handed to
-/// [`write_body`] may run more than once; each run recomputes from the live body and
-/// forgets the previous run's verdict. A closure that returns the live body unchanged
-/// (the control word is already set, or the transform refused) makes `write_body`
-/// skip the file entirely, so [`SteerOutcome::Unchanged`] and
-/// [`SteerOutcome::Refused`] leave `DIRECTION.md` byte-, inode- and mtime-identical.
+/// **Blocking: `spawn_blocking` only.** The closure may run more than once; an unchanged body is
+/// not written, so `Unchanged` and `Refused` leave the file untouched.
 pub fn steer_run(run_dir: &Path, op: &SteerOp) -> SteerOutcome {
     let mut refusal: Option<SteerError> = None;
     let mut changed = false;
@@ -597,16 +527,11 @@ pub fn steer_run(run_dir: &Path, op: &SteerOp) -> SteerOutcome {
     }
 }
 
-// ── The editor flow: a body-only temp that never clobbers (D-17, D-24) ──────
-
-/// The edit temp's file name, inside the run directory. It does **not** start with the
-/// splice prefix `.DIRECTION.md.fm.` (so `sweep_stale_temps` never deletes a user's
-/// unsaved text) and the watcher classifies it `Ignored` (D-24). The name is the
-/// UI-SPEC's; the `.DIRECTION.edit.md` refinement is not taken (`[inferred — audit]`).
+/// Not the splice prefix `.DIRECTION.md.fm.`, so `sweep_stale_temps` never deletes unsaved text;
+/// the watcher ignores it.
 pub const EDIT_TEMP_NAME: &str = ".DIRECTION.md.edit";
 
-/// The largest `DIRECTION.md` or edit temp the flow reads: 1 MiB. A body past it is
-/// refused rather than slurped (T-30-12).
+/// 1 MiB; a larger body or temp is refused rather than slurped.
 pub const EDIT_TEMP_MAX_BYTES: u64 = 1 << 20;
 
 /// What [`prepare_edit`] made: the temp the editor opens, and the body it was filled
@@ -620,8 +545,7 @@ pub struct PreparedEdit {
 /// Why [`prepare_edit`] made no temp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
-    /// A temp is already there (an edit a crashed TUI never applied, or something
-    /// planted). It is never overwritten: the user's text may be in it.
+    /// Never overwritten: it may hold an edit that was not applied.
     StaleTemp(std::path::PathBuf),
     /// `DIRECTION.md` could not be read, or is over [`EDIT_TEMP_MAX_BYTES`].
     Read(String),
@@ -629,10 +553,8 @@ pub enum PrepareError {
     Create(String),
 }
 
-/// Read `<run_dir>/DIRECTION.md` whole, refusing one past [`EDIT_TEMP_MAX_BYTES`].
-///
-/// Public so the Driver tab's launch preflight and new-run check read the file under
-/// the same cap the edit flow uses (30-05). **Blocking: `spawn_blocking` only.**
+/// Public so the Driver tab's launch checks read under the edit flow's cap. **Blocking:
+/// `spawn_blocking` only.**
 pub fn read_direction(run_dir: &Path) -> Result<String, String> {
     let path = run_dir.join(crate::driver::direction::DIRECTION_FILE);
     let file = crate::state_reader::driver_frontmatter::open_run_file(&path)
@@ -653,10 +575,8 @@ fn read_capped(file: std::fs::File, path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
-/// The live body of `<run_dir>/DIRECTION.md` (the text after the tool block), for the
-/// re-open path: the base a kept edit is checked against from now on.
-///
-/// **Blocking: `spawn_blocking` only.**
+/// The text after the tool block, the base a kept edit is checked against on re-open. **Blocking:
+/// `spawn_blocking` only.**
 pub fn live_body(run_dir: &Path) -> Result<String, String> {
     let text = read_direction(run_dir)?;
     Ok(crate::driver::direction::split_frontmatter(&text)
@@ -664,16 +584,8 @@ pub fn live_body(run_dir: &Path) -> Result<String, String> {
         .to_string())
 }
 
-/// Write the live body of `<run_dir>/DIRECTION.md` (never the `---` tool block) to
-/// `<run_dir>/.DIRECTION.md.edit` for the user's editor.
-///
-/// The temp is created with `create_new` (`O_EXCL`: it fails on any existing path,
-/// a planted symlink included) and mode 0600, so a sandboxed process that can write the
-/// run directory cannot pre-place it and cannot read the user's text. An existing
-/// temp is [`PrepareError::StaleTemp`] and is left exactly as it was.
-///
-/// **Blocking: `spawn_blocking` only.** No lock is taken or held: the editor session
-/// can last hours and the lock exists for single writes (D-17).
+/// Never writes the tool block. `O_EXCL` and 0600, so a sandboxed process cannot pre-place or read
+/// the user's text. No lock: an edit can last hours. **Blocking: `spawn_blocking` only.**
 pub fn prepare_edit(run_dir: &Path) -> Result<PreparedEdit, PrepareError> {
     use std::io::Write;
     let text = read_direction(run_dir).map_err(PrepareError::Read)?;
@@ -707,11 +619,8 @@ pub fn prepare_edit(run_dir: &Path) -> Result<PreparedEdit, PrepareError> {
     Ok(PreparedEdit { temp, base })
 }
 
-/// Remove the edit temp of `run_dir` (the user chose to discard it). The path is built
-/// here from the run directory, never taken from a caller, so this can only ever
-/// remove `<run_dir>/.DIRECTION.md.edit`. An absent temp is fine.
-///
-/// **Blocking: `spawn_blocking` only.**
+/// The path is built here, never taken from a caller. An absent temp is fine. **Blocking:
+/// `spawn_blocking` only.**
 pub fn discard_edit(run_dir: &Path) -> Result<(), String> {
     let temp = run_dir.join(EDIT_TEMP_NAME);
     match std::fs::remove_file(&temp) {
@@ -727,7 +636,7 @@ pub fn discard_edit(run_dir: &Path) -> Result<(), String> {
 pub enum EditOutcome {
     /// The editor saved nothing new; the temp was removed and nothing was written.
     Unchanged,
-    /// The live body is no longer the base the user started from: nothing was written.
+    /// The live body differs from the base the user started from: nothing was written.
     Conflict,
     /// The edited body lacks `## Direction` or `## Items`: nothing was written.
     Insane,
@@ -750,26 +659,11 @@ fn not_written_reason(outcome: SpliceOutcome) -> &'static str {
     }
 }
 
-/// Apply the user's saved edit (`temp`) to `<run_dir>/DIRECTION.md`'s body, **only if
-/// the live body still equals `base`**, the text the editor session started from.
-///
-/// The base is compared before the write and again inside the [`write_body`] closure
-/// (which sees the body under `DIRECTION.lock`, and again on a fresh body after a
-/// raced human save), so a change made while the editor was open is never overwritten:
-/// the outcome is [`EditOutcome::Conflict`], the other change stands and the temp is
-/// kept (T-30-10); a conflict returns the live body unchanged, so `write_body` leaves
-/// `DIRECTION.md` untouched (same inode, no temp). The `---` tool block is never touched.
-///
-/// `temp` must be a regular file (not a symlink; refused on the open handle) of at most [`EDIT_TEMP_MAX_BYTES`]
-/// holding UTF-8. `accept_lint` is the user's "apply it anyway" after a
-/// [`EditOutcome::LintProblems`].
-///
-/// **Blocking: `spawn_blocking` only.**
+/// Applies **only if the live body still equals `base`**, rechecked under the lock, so a change
+/// made while the editor was open is never overwritten. `temp` must be a regular file, not a
+/// symlink. **Blocking.**
 pub fn apply_edit(run_dir: &Path, temp: &Path, base: &str, accept_lint: bool) -> EditOutcome {
-    // One open for the whole check-and-read (T-30-24): the type is checked on the
-    // handle `open_run_file` returns, the size comes from it, and `read_capped` reads
-    // it. The path is never opened a second time, so a link swapped in after the
-    // check is never followed.
+    // One open for check and read, so a link swapped in after the check is never followed.
     let file = match crate::state_reader::driver_frontmatter::open_run_file(temp) {
         Ok(file) => file,
         Err(e) => return EditOutcome::Failed(format!("{}: {e}", temp.display())),
@@ -942,8 +836,6 @@ pub(crate) mod tests {
         assert!(read_items("## Direction\n\n- control: run\n").is_empty());
     }
 
-    // ── set_control (Task 1) ────────────────────────────────────────────────
-
     use crate::driver_templates::DIRECTION_TEMPLATE;
 
     #[test]
@@ -969,8 +861,7 @@ pub(crate) mod tests {
 
     #[test]
     fn launcher_steer_two_control_lines_both_follow_the_word() {
-        // Edge E7: `parse_direction` lets a `pause` win over a `run`, so setting only
-        // one line would leave the run held (or not) by the other.
+        // `parse_direction` lets `pause` win over `run`, so setting only one line would not decide.
         let body = "## Direction\n\n- control: run\n- control: pause\n\n## Items\n";
         let stopped = set_control(body, "stop").expect("steers");
         assert_eq!(
@@ -1095,8 +986,6 @@ pub(crate) mod tests {
         let new = set_control(body, "stop").expect("steers");
         assert_eq!(new, body.replace("control: run", "control: stop"));
     }
-
-    // ── steer_run: the write goes through write_body (Linux) ────────────────
 
     /// A run dir holding an emitted frontmatter block and `body`; returns the block.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1276,11 +1165,8 @@ pub(crate) mod tests {
         assert_eq!(text, format!("{block}# half a save\n"));
     }
 
-    // ── validate_answer, answer, unhold (Task 2) ────────────────────────────
-
     #[test]
     fn launcher_steer_validate_answer_table() {
-        // (input, verdict)
         let ok = |input: &str, expected: &str| {
             assert_eq!(validate_answer(input).as_deref(), Ok(expected), "{input:?}");
         };
@@ -1381,7 +1267,7 @@ pub(crate) mod tests {
 
     #[test]
     fn launcher_steer_a_missing_hold_or_answer_line_is_appended_to_the_segment() {
-        // Edge E8: the template's item has no `- hold:` change to make, so strip the lines.
+        // The template's item has no `- hold:` change to make, so strip the lines.
         let body = "## Direction\n\n## Items\n\n### I-01 first\n\n- intent: x\n\n### I-02 second\n\n- intent: y\n";
         let new = answer(body, "I-01", "yes").expect("steers");
         assert_eq!(
@@ -1467,7 +1353,7 @@ pub(crate) mod tests {
 
     #[test]
     fn launcher_steer_transforms_are_idempotent_and_keep_every_item() {
-        // Edge E9: write_body may run the closure again on a fresh body.
+        // `write_body` may run the closure again on a fresh body.
         for body in [TWO_ITEMS, DIRECTION_TEMPLATE] {
             let ids = item_ids(body);
             let first = read_items(body)[0].id.clone();
@@ -1583,18 +1469,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// The lock-timeout case (orchestrator decision 3): another writer holds
-    /// `DIRECTION.lock` past the 2 s budget, the write goes ahead without it, lands
-    /// exactly once, leaves the tool block byte-identical, and is reported.
+    /// A writer holds `DIRECTION.lock` past the 2 s budget: the write goes ahead, lands once and is
+    /// reported.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_steer_a_held_lock_past_the_budget_still_writes_once_and_says_so() {
         use crate::driver::direction::direction_lock;
         let dir = tempfile::tempdir().expect("temp dir");
         let block = write_run(dir.path(), TWO_ITEMS);
-        // The lock is held by a different thread until the main thread signals, so
-        // `lock_timed_out` depends only on steer's own 2 s budget. The guard is
-        // reached only if `steer_run` never returns.
+        // The holder waits for a signal, so `lock_timed_out` depends only on steer's budget; the
+        // guard fires only if `steer_run` never returns.
         const HOLDER_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
         let (taken_tx, taken_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1647,8 +1531,6 @@ pub(crate) mod tests {
         );
     }
 
-    // ── The editor flow (Task 3) ────────────────────────────────────────────
-    //
     // The editor is simulated by writing the temp: no process is spawned in `src/`
     // (`tests/spawn_seam_guard.rs`).
 
@@ -1738,7 +1620,6 @@ pub(crate) mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_edit_an_unchanged_save_writes_nothing_and_removes_the_temp() {
-        // Edge E8.
         let dir = tempfile::tempdir().expect("temp dir");
         write_run(dir.path(), &clean_body());
         let before = live_text(dir.path());
@@ -1752,7 +1633,7 @@ pub(crate) mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_edit_a_change_made_while_editing_is_never_overwritten() {
-        // Edge E7: a base that differs by a single byte is a conflict.
+        // A base that differs by a single byte is a conflict.
         let dir = tempfile::tempdir().expect("temp dir");
         write_run(dir.path(), &clean_body());
         let prepared = prepare_edit(dir.path()).expect("prepares");
@@ -1781,12 +1662,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The second comparison, inside the write: `apply_edit`'s pre-check passes, then a
-    /// human save lands while `write_body` waits for `DIRECTION.lock`. The closure sees
-    /// the new body under the lock, writes nothing, and the racing change stands.
-    /// (If the scheduler delays the apply past the save, the pre-check reports the same
-    /// conflict, so the assertion cannot flake; it only exercises the inner check in
-    /// the common case.)
+    /// The second comparison, under the lock: the save lands while `write_body` waits. A delayed
+    /// apply hits the pre-check instead, so this cannot flake.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_edit_a_save_landing_while_the_write_waits_for_the_lock_is_kept() {
@@ -1931,7 +1808,7 @@ pub(crate) mod tests {
         assert!(crate::driver::direction::direction_lock(dir.path()).is_ok());
     }
 
-    /// WR-08: a symlinked DIRECTION.lock is refused and its target left alone.
+    /// A symlinked `DIRECTION.lock` is refused and its target left alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn steer_run_with_a_symlinked_direction_lock_fails_and_leaves_the_target_alone() {
@@ -1964,7 +1841,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// WR-09: a DIRECTION.md one byte past the 1 MiB cap fails the steer.
+    /// A `DIRECTION.md` one byte past the 1 MiB cap fails the steer.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn steer_run_over_a_direction_md_just_past_the_cap_fails() {

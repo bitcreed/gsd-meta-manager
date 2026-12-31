@@ -5,9 +5,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-/// The channels the main loop serves (`gsd_meta_manager::main_loop::pump` has the
-/// order). Input and ticks do not go through `tx`: a key must not queue behind
-/// background work, and ticks must not pile up during a stall.
+/// Input and ticks do not go through `tx`: a key must not queue behind background work, and ticks
+/// must not pile up during a stall.
 pub struct EventBus {
     pub rx: mpsc::UnboundedReceiver<Action>,
     pub tx: mpsc::UnboundedSender<Action>,
@@ -32,15 +31,13 @@ impl EventBus {
         }
     }
 
-    /// Start the app-owned tty reader (see `gsd_meta_manager::input`). The
-    /// returned handle suspends it around interactive shell-outs.
+    /// The returned handle suspends the reader around interactive shell-outs.
     pub fn spawn_input_reader(&self) -> std::io::Result<InputReader> {
         InputReader::spawn(CrosstermSource::from_stdin(), self.input_tx.clone())
     }
 
-    /// Report a SIGHUP, which is how the system says that the terminal is gone, as a
-    /// lost terminal. It replaces the signal's default action, so it also starts the
-    /// time limit on the way out.
+    /// SIGHUP means the terminal is gone: report it as lost. This replaces the default action, so
+    /// it also starts the time limit on the way out.
     #[cfg(unix)]
     pub fn spawn_hang_up_listener(&self) {
         use tokio::signal::unix::{signal, SignalKind};
@@ -60,13 +57,9 @@ impl EventBus {
         });
     }
 
-    /// Turn a SIGTERM into Ctrl-C, which quits in every mode and is never dropped as
-    /// stale: the loop ends, the terminal is restored and pending writes are finished.
-    ///
-    /// The signal's default action is gone from here on. While an editor is open the
-    /// loop waits for it, so the signal takes effect when the editor closes. While the
-    /// app finishes its writes, a second signal ends it at once
-    /// ([`crate::tui::stop_creations_when_interrupted`]).
+    /// SIGTERM becomes Ctrl-C, so the terminal is restored and pending writes finish. With an
+    /// editor open it takes effect on close; a second signal during the final writes ends the app
+    /// at once.
     #[cfg(unix)]
     pub fn spawn_terminate_listener(&self) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -90,8 +83,7 @@ impl EventBus {
         });
     }
 
-    /// Tick every `interval_ms`. A tick the loop has not taken yet is not followed by
-    /// a second one, so a stall or an open editor leaves one behind, not hundreds.
+    /// At most one untaken tick is queued, so a stall or open editor does not leave hundreds.
     pub fn spawn_tick(&self, interval_ms: u64) {
         let tx = self.tick_tx.clone();
         tokio::spawn(async move {
@@ -106,7 +98,6 @@ impl EventBus {
         });
     }
 
-    /// The receiving ends, for the main loop.
     pub fn into_sources(self) -> Sources {
         Sources {
             input: self.input_rx,

@@ -1,14 +1,7 @@
-//! The LFS objects of landed commits on their way from a run's clone into the project.
-//!
-//! git stores a small text, the pointer, for a file that is kept in LFS. The content lies in
-//! `lfs/objects` of the git directory, and no fetch brings it along. Without it the owner's
-//! git-lfs cannot write such a file into his checkout, and the landing fails.
-//!
-//! An agent wrote the clone, so nothing in it is trusted. Only the pointers in the landed
-//! commits say which objects are looked for. They are read in the project, and neither a git in
-//! the clone nor git-lfs is started. An object is a regular file, reached without a link, and
-//! its size and sha256 are checked while it is copied. In the project nothing is replaced and
-//! nothing is written behind a link.
+//! LFS objects of landed commits, copied into the project (no fetch brings them). An agent wrote
+//! the clone: no git or git-lfs starts there, only pointers read in the project say what is looked
+//! for, and each object is a regular file reached without a link, checked for size and sha256.
+//! In the project nothing is replaced or written behind a link.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -113,15 +106,9 @@ impl From<String> for Not {
     }
 }
 
-/// Put the LFS objects that the commits from `tip` to `new` point to, that the project lacks
-/// and that one of the clones `sources` has, into the project's LFS objects. All commits count,
-/// also when a later one takes the file away again: a clone goes only once the project has its
-/// objects.
-///
-/// Returns what to say about objects that could not be put there; that is no reason not to
-/// land. The error is the user's wish to stop. What is there by then is whole and stays.
-///
-/// Without objects in the clones no git is started.
+/// All commits count: a clone goes only once the project has its objects. Failed ones are lines to
+/// say, no reason not to land; the error is the user's stop. Without objects in the clones no git
+/// is started.
 pub(super) fn carry(
     project: &Path,
     sources: &[PathBuf],
@@ -209,7 +196,6 @@ fn storage(project: &Path) -> Result<Option<String>, String> {
     Ok(Some(asked.stdout).filter(|place| !place.is_empty()))
 }
 
-/// The lines for the objects that were not put into the project.
 fn lines_of(not_put: &[(&Pointer, String)]) -> Vec<String> {
     let line = |(pointer, why): &(&Pointer, String)| {
         format!(
@@ -229,10 +215,9 @@ fn lines_of(not_put: &[(&Pointer, String)]) -> Vec<String> {
     lines
 }
 
-/// After git could not take the checkout of `project` from `tip` to `new`: the LFS objects that
-/// the project lacks for that. `None` when it has all of them.
-///
-/// The text fits into a reason with at least 80 characters of git's own words.
+/// After git could not take the checkout from `tip` to `new`: the LFS objects the project lacks,
+/// `None` when it has all. The text fits into a reason with at least 80 characters of git's own
+/// words.
 pub(super) fn missing(project: &Path, tip: &str, new: &str) -> Option<String> {
     let pointers = match missing_pointers(project, tip, new) {
         Ok(pointers) => pointers,
@@ -287,8 +272,6 @@ fn missing_pointers(project: &Path, tip: &str, new: &str) -> Result<Vec<Pointer>
     });
     unclear.map_or(Ok(pointers), Err)
 }
-
-// ------------------------------------------------------------- the pointers of the commits
 
 /// The LFS objects that files name which the commits from `tip` to `new` add or change. The
 /// project has the commits.
@@ -401,7 +384,6 @@ fn size_of_blob(line: &str, id: &str) -> Option<u64> {
     size.parse().ok()
 }
 
-/// `git cat-file <how>` in the project for `ids`.
 fn cat_file<'a>(
     project: &Path,
     how: &str,
@@ -420,7 +402,6 @@ fn cat_file<'a>(
     git_listing("cat-file", args, Some(list))
 }
 
-/// What the git `command` with `args` prints.
 fn git_listing(command: &str, args: Vec<OsString>, input: Option<File>) -> Result<File, String> {
     may_ask_git(command)?;
     let made = tempfile::tempfile().and_then(|out| Ok((out.try_clone()?, out)));
@@ -441,8 +422,6 @@ fn unreadable(e: io::Error) -> String {
     format!("could not read what git listed: {e}")
 }
 
-// -------------------------------------------------------------------------- folders and files
-
 /// Read a folder, which is not a link.
 const FOLDER: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -456,9 +435,8 @@ enum Absent {
     Tell,
 }
 
-/// Open the folder `names` below `root` one name after the other, each relative to the one
-/// before, so that no link is followed, also not one that is put there meanwhile. `None` when
-/// one is not there.
+/// Opened one name at a time, each relative to the one before, so no link is followed, also one put
+/// there meanwhile. `None` when one is not there.
 fn folder(root: &Path, names: &[&str], absent: Absent) -> Result<Option<OwnedFd>, String> {
     let said = |shown: &str, e: Errno| {
         if [Errno::NOTDIR, Errno::LOOP].contains(&e) {
@@ -536,8 +514,6 @@ fn may_have(clone: &Path) -> bool {
         entries.any(|entry| entry.map_or(true, |entry| !is_own(entry.file_name().to_bytes())))
     })
 }
-
-// ------------------------------------------------------------------------------ one object
 
 /// See to it that the project, whose common git directory is `common`, has the object of
 /// `pointer`. `Ok` also when nobody has it: git-lfs may fetch it from the remote.
@@ -631,12 +607,8 @@ fn read_whole(
     Ok((read, id))
 }
 
-/// Copy the object of `pointer` from the clone's file `from` to its place in `common`, the
-/// project's common git directory.
-///
-/// The bytes are proved in a temporary file, which then gets the name of the object. It lies
-/// where git-lfs keeps its own ones, under such a name, so git-lfs clears away what a killed
-/// landing leaves there.
+/// The bytes are proved in a temporary file, which then gets the object's name. It lies and is
+/// named like git-lfs's own, so git-lfs clears away what a killed landing leaves.
 fn put(common: &Path, pointer: &Pointer, from: &File, limits: Limits<'_>) -> Result<(), Not> {
     let made = |names: &[&str]| {
         let gone = || format!("{} is gone", common.display());
@@ -684,7 +656,6 @@ fn put(common: &Path, pointer: &Pointer, from: &File, limits: Limits<'_>) -> Res
     placed.map(drop)
 }
 
-/// How an object came to its name.
 enum Placed {
     Renamed,
     /// The temporary file still has its own name.
@@ -765,8 +736,6 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------------- the copy
-
     /// A project, and a folder that stands in for a clone and has the object of `pointer`.
     struct Bench {
         world: World,
@@ -791,7 +760,6 @@ mod tests {
             bench
         }
 
-        /// The place of the object below `git_dir`.
         fn place(&self, git_dir: &Path) -> PathBuf {
             let [two, four] = self.pointer.folders();
             let folder = git_dir.join("lfs/objects").join(two).join(four);
@@ -1126,8 +1094,6 @@ mod tests {
             assert!(read(text.to_owned()).is_err(), "{text}");
         }
     }
-
-    // ---------------------------------------------------------------------- the landings
 
     fn land(world: &World) -> Result<String, String> {
         merge(&world.project, RUN, &LandOptions::new(Vec::new())).map_err(String::from)

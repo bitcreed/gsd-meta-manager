@@ -100,8 +100,7 @@ impl AddProjectScreen {
     }
 }
 
-/// The alias in the input field, by the rules of the registry: the path is asked for only
-/// when it can be registered.
+/// The path is asked for only when the alias can be registered.
 fn judged_alias(ctx: &AppContext) -> Result<registry::Alias, String> {
     let typed = ctx.input_buffer.trim();
     if typed.is_empty() {
@@ -133,17 +132,14 @@ fn handle_path_key(code: KeyCode, ctx: &mut AppContext, alias: &registry::Alias)
     }
 }
 
-/// Register `path` as `alias`. The prompt closes only when that succeeded; otherwise the
-/// error stands below the path as it was typed.
+/// The prompt closes only on success; otherwise the error stands below the typed path.
 fn do_add_project(ctx: &mut AppContext, alias: registry::Alias, path: PathBuf) -> ScreenAction {
     const ADD: Job = Job::write("add project").one_at_a_time("Still adding the project");
 
     ctx.error_message = None;
     let name = alias.as_str().to_string();
     ctx.status_message = Some((format!("Adding \"{name}\""), std::time::Instant::now()));
-    // Applied to `config.json` as it is on disk now, then adopted (quick
-    // 261125-kfc): an entry another process added or removed meanwhile is kept,
-    // and the new project's state is loaded and its `.planning/` watched.
+    // Applied to `config.json` as on disk now, so another process's add or remove is kept.
     ctx.update_registry(
         ADD,
         move |config| {
@@ -194,14 +190,12 @@ mod tests {
         }
     }
 
-    /// The frame with every run of white space as one space.
     fn frame(app: &App) -> String {
         let (rows, _) = drawn(app.screen_stack.last().unwrap().as_ref(), &app.ctx);
         let text = rows.join(" ");
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// An app with an empty registry in `root`, on the path field for `name`.
     fn on_the_path_field(root: &Path, name: &str) -> App {
         let mut app = App::new(root.join("config.json")).unwrap();
         press(&mut app, KeyCode::Char('a'));

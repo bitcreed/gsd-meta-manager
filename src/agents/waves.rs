@@ -1,29 +1,8 @@
-//! The per-project wave model (AGENT-02): which wave a phase's run is in, and
-//! which of its plans are running, queued, finished or done.
-//!
-//! **Pure.** Nothing here reads a file, runs git or looks at a clock. Every fact
-//! it needs arrives already gathered: the agent rows from the scan
-//! ([`super::scan_project_with`] attributes each row to a plan and stats its
-//! worktree SUMMARY while it is scanning), and the plan files' own waves and
-//! summaries from the disk inference the refresh already computed
-//! ([`DiskInference::plan_waves`], [`DiskInference::summarized_plans`]).
-//! [`derive`] therefore runs in the handler on the scan cadence and never at
-//! render time — the doctrine `crate::state_reader::plan_waves` states for the
-//! wave grouping it reuses.
-//!
-//! **Frontmatter `wave:` is the only authority on waves** (D-A10). GSD's
-//! `waves.json` and the orchestrator's `WAVE_WORKTREE_MANIFEST` are never
-//! consulted (D-A09), and a plan's NUMBER never orders or groups waves (D-A02):
-//! plan 13-02 may run in wave 3 while 13-09 runs in wave 1.
-//!
-//! **Agent text is never a path.** A plan id captured from a description,
-//! branch, commit subject or ledger name becomes a join key only after
-//! [`PlanRef::from_id`] accepts it, which admits digits, dots between digits and
-//! one dash — nothing that can walk a directory.
-//!
-//! **Transparency over flattery.** A plan whose SUMMARY sits only in its
-//! agent's worktree is [`PlanState::Finished`], never [`PlanState::Done`]: the
-//! orchestrator has not merged it, and the model always keeps the two apart.
+//! The per-project wave model. Pure: every fact arrives already gathered, so it runs on the scan
+//! cadence, never at render. Frontmatter `wave:` is the only authority on waves, not `waves.json`,
+//! the orchestrator manifest or plan numbers.
+//! A captured plan id becomes a join key only after [`PlanRef::from_id`] accepts it, so agent text
+//! is never a path. A worktree-only SUMMARY is `Finished`, never `Done`.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -41,13 +20,8 @@ use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::workstreams::WorkstreamState;
 use crate::state_reader::ProjectState;
 
-/// The phase half of a [`PlanRef`] (D-15, D-16): a numeric, decimal or `M-NN`
-/// [`PhaseNum`], or the reader-validated id of a custom phase (`AUTH`) or the
-/// qualified key of a bracket phase (`GSD.02-05`) that is not a number.
-///
-/// `Num` orders before `Id`, so every numeric ordering is the one `PhaseNum`
-/// gave. An `Id` is only ever produced by [`IdentityContext::plan_scope`], which
-/// returns a declared or canonical spelling and never the third-party text.
+/// A numeric `PhaseNum` or a reader-validated custom or bracket id. `Num` orders before `Id`; an
+/// `Id` only comes from [`IdentityContext::plan_scope`], never raw third-party text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlanPhase {
     Num(PhaseNum),
@@ -73,7 +47,6 @@ impl PlanPhase {
         }
     }
 
-    /// The number, when the phase is one.
     pub fn as_num(&self) -> Option<&PhaseNum> {
         match self {
             PlanPhase::Num(num) => Some(num),
@@ -82,9 +55,7 @@ impl PlanPhase {
     }
 }
 
-/// The canonical, unpadded spelling: [`PhaseNum`]'s for a number, the id for
-/// an id. This is also what a phase lookup (`find_phase_dir_with`,
-/// `roadmap_phase`) takes.
+/// Canonical, unpadded; also what a phase lookup takes.
 impl std::fmt::Display for PlanPhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -94,33 +65,28 @@ impl std::fmt::Display for PlanPhase {
     }
 }
 
-/// A number equals the phase only when the phase is that number.
 impl PartialEq<PhaseNum> for PlanPhase {
     fn eq(&self, other: &PhaseNum) -> bool {
         matches!(self, PlanPhase::Num(num) if num == other)
     }
 }
 
-/// The other direction of [`PlanPhase`]` == `[`PhaseNum`], so `phase == plan.phase`
-/// compiles with the number on the left (`ui::screens::detail`).
+/// Lets `phase == plan.phase` compile with the number on the left.
 impl PartialEq<PlanPhase> for PhaseNum {
     fn eq(&self, other: &PlanPhase) -> bool {
         other == self
     }
 }
 
-/// A validated plan identity: the pad-insensitive join key every attribution
-/// tier resolves to. `13-1` and `13-01` are one `PlanRef`.
+/// The join key every attribution tier resolves to: `13-1` and `13-01` are one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlanRef {
     pub phase: PlanPhase,
     pub plan: u32,
 }
 
-/// `^[0-9]+(\.[0-9]+)*(-[0-9]+)?$` — the only shape a captured id may have
-/// before it becomes a join key (D-C10). A phase can have several decimal parts:
-/// `15.2.1` is inserted into `15.2`. [`PlanRef::from_id`] additionally requires the
-/// dash.
+/// The only shape a captured id may have before it becomes a join key; [`PlanRef::from_id`] also
+/// requires the dash.
 fn plan_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-9]+(\.[0-9]+)*(-[0-9]+)?$").expect("static regex"))
@@ -162,9 +128,8 @@ fn commit_scope_wide_re() -> &'static Regex {
     })
 }
 
-/// Whether plan ids are read through the identity layer: a custom, bracket or
-/// milestone-prefixed project. Every other project keeps the numeric-only grammar
-/// byte for byte.
+/// Custom, bracket or milestone-prefixed project; others keep the numeric-only grammar byte for
+/// byte.
 fn reads_identity(identity: &IdentityContext) -> bool {
     identity.is_custom() || identity.is_bracket() || identity.is_milestone_prefixed()
 }
@@ -175,10 +140,7 @@ impl PlanRef {
         format!("{}-{:02}", self.phase.padded(), self.plan)
     }
 
-    /// Parse a captured id. Only `^[0-9]+(\.[0-9]+)*-[0-9]+$` is accepted; the
-    /// numbers then go through `disk_status::plan_index`, the same key the
-    /// summary pairing uses, so `13-1` equals `13-01`. Anything else — a slug,
-    /// a path, a bare plan number, an overflowing number — is `None`.
+    /// `13-1` equals `13-01`; anything but `N[.N]-N` is `None`.
     pub fn from_id(id: &str) -> Option<PlanRef> {
         if !id.contains('-') || !plan_id_re().is_match(id) {
             return None;
@@ -199,12 +161,8 @@ impl PlanRef {
         })
     }
 
-    /// The plan a commit scope or plan id names under the project's identity
-    /// (D-16): [`IdentityContext::plan_scope`], so a custom `{id}-NN`, an
-    /// unqualified bracket `05-01` (the active milestone's `05`) and a numeric
-    /// `05-01` all resolve, a milestone-prefixed `03-01-02` is plan 2 of `3-01`, and
-    /// an ambiguous text (`02-01` with `SETUP-2` and `2` both declared) abstains. A
-    /// numeric project answers [`PlanRef::from_id`] exactly.
+    /// Resolves custom, unqualified bracket, milestone-prefixed (`03-01-02` is plan 2 of `3-01`)
+    /// and numeric ids; an ambiguous text (`02-01` with `SETUP-2` and `2` declared) gives none.
     pub fn from_scope(identity: &IdentityContext, text: &str) -> Option<PlanRef> {
         if !reads_identity(identity) {
             return PlanRef::from_id(text);
@@ -217,12 +175,8 @@ impl PlanRef {
     }
 }
 
-/// The plan a `*-PLAN.md` / `*-SUMMARY.md` stem names under the project's
-/// identity. A numeric project reads the stem by its index ([`plan_index`]); a
-/// custom, bracket or milestone-prefixed one reads the longest prefix of the stem
-/// that is a scope (`AUTH-2-01-login` is plan 1 of `AUTH-2`, never of `AUTH`,
-/// `05-01-setup` is plan 1 of the active milestone's `05`, `03-01-02-api` is plan 2
-/// of `3-01`).
+/// Reads the longest prefix of the stem that is a scope (`AUTH-2-01-login` is plan 1 of `AUTH-2`,
+/// never of `AUTH`).
 pub(crate) fn plan_ref_of_stem(identity: &IdentityContext, stem: &str) -> Option<PlanRef> {
     if !reads_identity(identity) {
         return PlanRef::from_stem(stem);
@@ -239,14 +193,11 @@ pub(crate) fn plan_ref_of_stem(identity: &IdentityContext, stem: &str) -> Option
     })
 }
 
-/// [`plan_ref_of_stem`], or the bare index for a stem the identity reads as no plan.
-/// For joining the ids of one pane.
+/// Falls back to the bare index; for joining one pane's ids.
 pub(crate) fn plan_ref_or_index(identity: &IdentityContext, stem: &str) -> Option<PlanRef> {
     plan_ref_of_stem(identity, stem).or_else(|| PlanRef::from_stem(stem))
 }
 
-/// The plan `p` is when `stem` names it: [`plan_ref_of_stem`] without an
-/// identity for a numeric ref, the owner's own stem forms for an id.
 fn plan_matches_stem(p: &PlanRef, stem: &str) -> bool {
     match &p.phase {
         PlanPhase::Num(_) => PlanRef::from_stem(stem).as_ref() == Some(p),
@@ -259,9 +210,7 @@ fn plan_matches_stem(p: &PlanRef, stem: &str) -> bool {
     }
 }
 
-/// The plan of the bracket phase `key` (`GSD.02-05`) that `stem` names: the qualified
-/// stem (`GSD.02-05-01-x`), or the unqualified one (`05-01-x`) when its phase token is
-/// the key's.
+/// The qualified (`GSD.02-05-01-x`) or unqualified (`05-01-x`) stem of the bracket phase `key`.
 pub(super) fn plan_of_bracket_stem(key: &str, stem: &str) -> Option<u32> {
     let (_, token) = phase_identity::split_canonical(key)?;
     if let Some(rest) = stem.strip_prefix(&format!("{key}-")) {
@@ -271,9 +220,7 @@ pub(super) fn plan_of_bracket_stem(key: &str, stem: &str) -> Option<u32> {
     (PhaseNum::parse(&token)? == phase).then_some(plan)
 }
 
-/// The `(phase, plan)` index of a milestone-qualified bracket label
-/// (`GSD.02-05-01` is (`5`, `1`)): the index of the text after `CODE.MM-`.
-/// `None` for anything that does not start with such a qualifier.
+/// `GSD.02-05-01` is (`5`, `1`); `None` without a `CODE.MM-` qualifier.
 fn unqualified_plan_index(id: &str) -> Option<(PhaseNum, u32)> {
     let (qualifier, rest) = id.split_once('-')?;
     let (code, milestone) = qualifier.split_once('.')?;
@@ -289,8 +236,7 @@ fn unqualified_plan_index(id: &str) -> Option<(PhaseNum, u32)> {
     plan_index(rest)
 }
 
-/// Whether two ids name one custom or bracket phase (a declared spelling folded
-/// as the identity layer folds it, or one bracket key).
+/// A declared spelling folded as the identity layer folds it, or one bracket key.
 fn same_id(a: &str, b: &str) -> bool {
     if let (Some(x), Some(y)) = (
         phase_identity::bracket_key(a),
@@ -301,15 +247,12 @@ fn same_id(a: &str, b: &str) -> bool {
     phase_identity::custom_fold(a) == phase_identity::custom_fold(b)
 }
 
-/// The one state each plan of the active phase is in (D-C10, amended by
-/// RESEARCH Pattern 5 with `Finished`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlanState {
     /// Its SUMMARY is paired in the main worktree.
     Done,
-    /// Not done in main, but its agent's worktree holds its SUMMARY, its
-    /// agent reads `Finished`, or the scan lists it as unmerged worktree work
-    /// in either state (quick 260929-szq, I-8): complete, not yet merged.
+    /// Complete but not merged: its SUMMARY is in a worktree, its agent reads `Finished`, or the
+    /// scan lists it as unmerged.
     Finished,
     /// A `Live` or `Idle` agent is attributed to it.
     Running,
@@ -319,22 +262,16 @@ pub enum PlanState {
     Queued,
 }
 
-/// One plan's state as [`derive`] computed it (quick 260926-2l4, D-02).
-///
-/// `id` is the plan's stem exactly as the disk inference carries it
-/// (`13-02-slug`), or, for a plan known only from an agent's attribution,
-/// [`PlanRef::label`]. It is third-party filename text: a renderer puts it
-/// through the UI's `shown()` escape.
+/// `id` is the plan's stem, or [`PlanRef::label`] when only an agent names it; third-party text,
+/// drawn through `shown()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanStatus {
     pub id: String,
     pub state: PlanState,
 }
 
-/// One wave's plan-state counts.
-///
-/// `wave` is `None` for the trailing bucket of plans with no readable `wave:`,
-/// which is shown but is never the current wave and never the denominator.
+/// `wave` is `None` for plans with no readable `wave:`: shown, but never the current wave or the
+/// denominator.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WaveRow {
     pub wave: Option<u32>,
@@ -344,16 +281,13 @@ pub struct WaveRow {
     pub stalled: u32,
     pub queued: u32,
     pub current: bool,
-    /// Every plan of the wave with its state, in the wave's plan order. The
-    /// counts above are a tally of exactly these states, so the two can never
-    /// disagree. The Phases-tab Waves pane looks states up here (via
-    /// [`AgentView::plan_state`]) and never re-derives them.
+    /// In wave plan order; the counts tally exactly these, and the UI looks states up via
+    /// [`AgentView::plan_state`].
     pub plans: Vec<PlanStatus>,
 }
 
 impl WaveRow {
-    /// `w2` for a numbered wave, `w?` for the unknown bucket — the stored
-    /// number, never a position (`PlanWave::label`'s rule).
+    /// `w2`, or `w?` for the unknown bucket; the stored number, never a position.
     pub fn label(&self) -> String {
         match self.wave {
             Some(n) => format!("w{n}"),
@@ -362,29 +296,18 @@ impl WaveRow {
     }
 }
 
-/// One project's agents joined with its active phase's waves, as of one scan.
-///
-/// Everything a renderer needs, and nothing it has to compute: the dashboard
-/// (25-04) and the Agents sub-view (25-05) read these fields and
-/// [`AgentView::summary_forms`] only.
+/// Everything a renderer needs; it computes nothing.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AgentView {
-    /// The active phase when it is a number (the vote's winner, else the
-    /// project's active phase); `None` for a custom or bracket phase, which
-    /// [`Self::active_phase_id`] carries.
+    /// `None` for a custom or bracket phase; see [`Self::active_phase_id`].
     pub active_phase: Option<PhaseNum>,
-    /// The active phase as an id: the vote's winner, else
-    /// `ProjectState::active_phase_id()` (never `completed_phases + 1` for a
-    /// custom project). Always set by [`derive`]; for a numeric project it is
-    /// `active_phase`'s canonical spelling.
+    /// Always set by [`derive`]; never `completed_phases + 1` for a custom project.
     pub active_phase_id: Option<String>,
-    /// [`Self::active_phase_id`] as the project writes it, when that differs
-    /// from the id: the bracket display form `[GSD.02] 05` (phase 40 D-17).
-    /// Display only; `None` for every numeric and custom phase.
+    /// Bracket display form (`[GSD.02] 05`) when it differs from the id; display only.
     pub active_phase_display: Option<String>,
     /// The lowest numbered wave holding a plan not done in main.
     pub current_wave: Option<u32>,
-    /// The highest numbered wave; the `w?` bucket never counts.
+    /// Highest numbered wave; `w?` never counts.
     pub max_wave: Option<u32>,
     /// `DiskInference.plan_count` — surviving plans only.
     pub plan_total: u32,
@@ -394,64 +317,37 @@ pub struct AgentView {
     pub stalled: u32,
     pub queued: u32,
     pub waves: Vec<WaveRow>,
-    /// The per-plan states of a phase with no `wave:` metadata — the same
-    /// plans, with the same states, the totals above count. Empty whenever
-    /// `waves` is not.
+    /// For a phase without `wave:` metadata; empty whenever `waves` is not.
     pub unwaved_plans: Vec<PlanStatus>,
     /// Agent rows in display order (liveness, then plan, then path).
     pub agents: Vec<AgentRow>,
     pub worktreeless: Vec<ChildAgent>,
     pub scanned_at: Option<SystemTime>,
-    /// The code-review fix-run estimate, copied from
-    /// [`ProjectAgents::fixer_estimate`]; drives the fixer summary forms.
+    /// Drives the fixer summary forms.
     pub fixers: Option<FixerEstimate>,
-    /// Unmerged worktree work, copied from [`ProjectAgents::unmerged`]
-    /// (quick 260929-szq). Every UI surface reads this one scan-time list.
+    /// Every UI surface reads this one scan-time list.
     pub unmerged: Vec<UnmergedItem>,
-    /// Phases only a linked worktree holds, copied from
-    /// [`ProjectAgents::worktree_phases`].
     pub worktree_phases: Vec<super::worktree_phases::WorktreePhase>,
-    /// Phases whose plans only a linked worktree holds, copied from
-    /// [`ProjectAgents::worktree_plans`] (quick 261014-0jv). The Phases tab and
-    /// the Roadmap read this scan-time list; it never reaches `ProjectState`.
+    /// Scan-time list; never reaches `ProjectState`.
     pub worktree_plans: Vec<super::worktree_plans::WorktreePlans>,
-    /// The workstream directory name this view describes; `None` for the
-    /// project's own view. Identity only, never drawn.
+    /// `None` for the project's own view. Never drawn.
     pub workstream: Option<String>,
-    /// How this scope's phase and plan ids are read, from the state the view was
-    /// derived from. A lookup by stem has to read the stem as the scan read the plans.
+    /// A stem lookup must read it as the scan did.
     pub identity: IdentityContext,
-    /// Each workstream's own view, keyed by directory name (quick
-    /// 261023-05i, I-1). Empty for a project with no workstream agent data and
-    /// always empty inside a workstream's view. A workstream phase reads its
-    /// own scope's view and never the project's bare-number one.
+    /// Keyed by directory name; a workstream phase reads its own view, never the project's. Empty
+    /// inside a workstream's view.
     pub workstreams: BTreeMap<String, AgentView>,
-    /// The workstreams only a linked worktree holds, in name order: the scopes their
-    /// phases are listed under. Each is empty but for its name and the project's
-    /// identity, because the worktree's own planning files are not read; its phases
-    /// and plans are in [`Self::workstreams`]. They stay out of
-    /// [`ProjectState::workstreams`], which the driver and the inbox read: unmerged
-    /// work must not steer a run in main. Always empty inside a workstream's view.
+    /// Scopes only a linked worktree holds, kept out of [`ProjectState::workstreams`]: unmerged
+    /// work must not steer a run in main.
     pub worktree_workstreams: Vec<WorkstreamState>,
 }
 
-/// Strip the punctuation a sentence wraps around a captured token.
 fn strip_trailing_punct(s: &str) -> &str {
     s.trim_end_matches(['.', ',', ';', ':', ')'])
 }
 
-/// Attribute one agent to a plan (D-C10), trying each source in priority order:
-///
-/// 1. the description, `plan X of phase Y` — a digits-only `X` means `Y-X`;
-/// 2. the description, `plan(s) N-M`;
-/// 3. the `p{plan}` component of a Codex-style branch (D-A06);
-/// 4. the plan scope of the worktree's own commit subjects;
-/// 5. GSD's `gsd-plan-head-before-*` ledger (confirmation only; often absent).
-///
-/// The first tier that yields a valid [`PlanRef`] wins; a tier whose capture
-/// fails validation falls through to the next rather than ending the search.
-///
-/// The numeric-only form: [`attribute_with`] reads custom and bracket ids too.
+/// Tiers in order: description (`plan X of phase Y`, then `plan(s) N-M`), Codex-style branch, own
+/// commit scopes, GSD's `gsd-plan-head-before-*` ledger. An invalid capture falls through.
 pub fn attribute(
     description: Option<&str>,
     branch_plan: Option<&str>,
@@ -467,16 +363,8 @@ pub fn attribute(
     )
 }
 
-/// [`attribute`] under the project's identity (D-16, best effort).
-///
-/// Tiers 1, 2, 4 and 5 resolve their text through [`PlanRef::from_scope`], so a
-/// custom `feat(PRODUCT-BOUNDARY-01)`, `Execute plan 01 of phase
-/// PRODUCT-BOUNDARY` or `plan PRODUCT-BOUNDARY-01` attributes to plan 1 of
-/// `PRODUCT-BOUNDARY`, an unqualified bracket `05-01` to the active milestone's
-/// `05`, a milestone-prefixed `03-01-02` to plan 2 of `3-01`, and an ambiguous text
-/// (`02-01` with `SETUP-2` and `2` declared) to nothing. Tier 3, the Codex branch's
-/// `p{plan}`, stays numeric: the branch component is numeric by construction, one
-/// phase and one plan. A numeric project answers [`attribute`] exactly.
+/// [`attribute`] reading custom, bracket and milestone-prefixed ids too; an ambiguous one gives
+/// nothing. The Codex branch stays numeric.
 pub fn attribute_with(
     identity: &IdentityContext,
     description: Option<&str>,
@@ -516,20 +404,15 @@ pub fn attribute_with(
         .or_else(|| ledger_plan.and_then(|text| PlanRef::from_scope(identity, text)))
 }
 
-/// The plan named by the first subject carrying a `type(N-M):` scope, newest
-/// first as `git log` lists them. `None` when no subject names a plan
-/// (`fix: typo`, `chore(release): v1.8.0`).
+/// Newest first; `None` when no subject has a `type(N-M):` scope.
 pub fn commit_scope_plan(subjects: &[String]) -> Option<String> {
     subjects
         .iter()
         .find_map(|s| commit_scope_re().captures(s).map(|c| c[1].to_string()))
 }
 
-/// [`commit_scope_plan`] under the project's identity: a custom, bracket or
-/// milestone-prefixed project also accepts a `[A-Za-z0-9._-]+-NN` scope, but only one
-/// [`IdentityContext::plan_scope`] resolves (`feat(app-2)` is no plan, and an
-/// ambiguous `feat(02-01)` abstains, D-16). A numeric project answers
-/// [`commit_scope_plan`] exactly.
+/// Also accepts a custom or bracket scope that [`IdentityContext::plan_scope`] resolves; ambiguous
+/// ones abstain.
 pub fn commit_scope_plan_with(identity: &IdentityContext, subjects: &[String]) -> Option<String> {
     if !reads_identity(identity) {
         return commit_scope_plan(subjects);
@@ -552,9 +435,7 @@ fn liveness_rank(liveness: AgentLiveness) -> u8 {
     }
 }
 
-/// The total display order of agent rows: liveness rank, then plan (an
-/// attributed row before an unattributed one), then path — which is unique per
-/// worktree, so two derivations of one scan always order identically.
+/// Path is unique per worktree, so the order is deterministic.
 fn display_key(row: &AgentRow) -> (u8, bool, Option<&PlanRef>, &std::path::Path) {
     (
         liveness_rank(row.liveness),
@@ -564,10 +445,7 @@ fn display_key(row: &AgentRow) -> (u8, bool, Option<&PlanRef>, &std::path::Path)
     )
 }
 
-/// The disk inference for `phase`, pad-insensitively. `disk_status_for`
-/// resolves through the roadmap; a map populated with another spelling of the
-/// same phase (`5` for `05`) is found by the sorted key scan, so the choice is
-/// deterministic whatever the `HashMap`'s order.
+/// Pad-insensitive fallback over sorted keys, so the choice is deterministic.
 fn disk_for<'a>(state: &'a ProjectState, phase: &PlanPhase) -> Option<&'a DiskInference> {
     // A custom id or a bracket key resolves through the roadmap alone (its
     // spelling is the roadmap's).
@@ -586,9 +464,6 @@ fn disk_for<'a>(state: &'a ProjectState, phase: &PlanPhase) -> Option<&'a DiskIn
     })
 }
 
-/// The state of one plan, from its main-worktree SUMMARY, whether the scan
-/// lists it as unmerged worktree work (`listed`, either state), and the rows
-/// attributed to it.
 fn plan_state(done_in_main: bool, listed: bool, rows: &[&AgentRow]) -> PlanState {
     if done_in_main {
         return PlanState::Done;
@@ -612,7 +487,6 @@ fn plan_state(done_in_main: bool, listed: bool, rows: &[&AgentRow]) -> PlanState
     PlanState::Queued
 }
 
-/// Add one plan's state to a set of counts.
 fn tally(row: &mut WaveRow, state: PlanState) {
     match state {
         PlanState::Done => row.done += 1,
@@ -623,34 +497,11 @@ fn tally(row: &mut WaveRow, state: PlanState) {
     }
 }
 
-/// Join one project's scan with its parsed state into an [`AgentView`].
-///
-/// * **Active phase (WR-01, CR-01):** a tiered vote, ties to the higher phase.
-///   First the phase most attributed running (`Live` or `Idle`) rows name;
-///   only when no attributed row is running, the phase most attributed
-///   `Finished` or `Stalled` rows name; with neither,
-///   `ProjectState::active_phase_number()`. `Ended` and `Unknown` never vote.
-///   So an aborted run's leftovers from another phase never replace a live
-///   wave's phase.
-/// * **Plan universe:** every plan of that phase's `plan_waves` (the `w?`
-///   bucket included). A phase whose plans carry no `wave:` has no waves to
-///   draw; its universe is then the attributed plans plus the summarized ones.
-/// * **Plan state:** see [`PlanState`]; each plan has exactly one.
-/// * **Current wave:** the lowest numbered wave with a plan not `Done`.
-///
-/// Deterministic: two derivations of the same inputs compare equal.
-///
-/// **Scopes (quick 261023-05i).** The returned view is the project's: its
-/// vote, plan states and wave counts read only rows with no workstream, while
-/// its display list keeps every row (I-3). Each workstream that has scan data
-/// or rows gets its own nested view in [`AgentView::workstreams`], derived the
-/// same way from that workstream's parsed state (I-4: with no attributed row
-/// its active phase falls back to that state's own).
-///
-/// A workstream the scan flags as only on a linked worktree, and that `state` does not
-/// have, becomes a scope of its own in [`AgentView::worktree_workstreams`] with a nested
-/// view, when it has a phase to show. The flag decides, not the absence from `state`:
-/// while the project's state is not loaded yet, none of its workstreams are in it.
+/// Active phase: the vote of running attributed rows, else of `Finished`/`Stalled`, else the
+/// state's; ties to the higher phase, so an aborted run's leftovers never replace a live wave.
+/// Each workstream gets its own nested view; the project's vote and counts ignore workstream rows.
+/// A workstream is worktree-only by the scan's flag, not by absence from `state`, which may not be
+/// loaded yet.
 pub fn derive(agents: &ProjectAgents, state: &ProjectState) -> AgentView {
     let mut view = derive_scope(agents, state, None);
     for ws in &state.workstreams {
@@ -704,8 +555,7 @@ fn workstream_view(agents: &ProjectAgents, name: &str, state: &ProjectState) -> 
     Some(derive_scope(&scoped, state, Some(name)))
 }
 
-/// One scope's view: attribution rows are those whose `workstream` equals
-/// `workstream`; the display list is every row `agents` carries.
+/// Attribution uses rows of this `workstream` only; the display list keeps every row.
 fn derive_scope(
     agents: &ProjectAgents,
     state: &ProjectState,
@@ -728,8 +578,7 @@ fn derive_scope(
                 }
             }
         }
-        // The most votes wins and a tie goes to the later phase under the
-        // identity order (the numeric order for a numeric project, D-05).
+        // Ties go to the later phase in identity order.
         by_phase
             .into_iter()
             .reduce(|best, next| match next.1.cmp(&best.1) {
@@ -780,8 +629,7 @@ fn derive_scope(
     let mut waves: Vec<WaveRow> = Vec::new();
     let mut unwaved_plans: Vec<PlanStatus> = Vec::new();
     if di.plan_waves.is_empty() {
-        // No wave metadata: count the plans something is known about, keyed by
-        // PlanRef so a summarized `13-01-slug` and an agent on `13-01` are one.
+        // Without wave metadata, count the plans something is known about, keyed by PlanRef.
         let mut universe: BTreeMap<Result<PlanRef, String>, bool> = BTreeMap::new();
         for stem in &di.summarized_plans {
             let key = plan_ref_of_stem(identity, stem).ok_or_else(|| stem.clone());
@@ -804,7 +652,6 @@ fn derive_scope(
             let listed = key.as_ref().is_ok_and(is_listed);
             let s = plan_state(*done, listed, &rows);
             tally(&mut totals, s);
-            // The summarized stem when one names this plan, else the label.
             let id = match key {
                 Ok(plan) => di
                     .summarized_plans
@@ -876,9 +723,8 @@ fn derive_scope(
     }
 }
 
-/// Wrap an active ladder with the unmerged count (I-7): the widest form gains
-/// ` ∙ ∆N unmerged`, then every form gains ` ∙ ∆N`, then the narrowest form
-/// stands bare. `n == 0` returns `forms` unchanged.
+/// The widest form gains ` ∙ ∆N unmerged`, then every form ` ∙ ∆N`, then the narrowest stands bare;
+/// `n == 0` changes nothing.
 fn with_unmerged(forms: Vec<String>, n: u32) -> Vec<String> {
     if n == 0 || forms.is_empty() {
         return forms;
@@ -898,8 +744,7 @@ fn with_unmerged(forms: Vec<String>, n: u32) -> Vec<String> {
 }
 
 impl AgentView {
-    /// The worktree-held plans for `phase_number` (pad-insensitive: `09` finds
-    /// key `9`), if a linked worktree holds plans main lacks (quick 261014-0jv).
+    /// Pad-insensitive: `09` finds key `9`.
     pub fn worktree_plans_for(
         &self,
         phase_number: &str,
@@ -908,19 +753,12 @@ impl AgentView {
         self.worktree_plans.iter().find(|wp| wp.key == key)
     }
 
-    /// The plan `stem` names in this view's scope.
     pub fn plan_ref(&self, stem: &str) -> Option<PlanRef> {
         plan_ref_of_stem(&self.identity, stem)
     }
 
-    /// The state [`derive`] computed for the plan `stem` names, looked up in
-    /// the waves (or, for a phase without wave metadata, the unwaved list).
-    ///
-    /// Matches the exact id first, then any id with the same `NN-MM` plan
-    /// index, so `13-02` finds `13-02-slug` and `13-2` finds `13-02`. In a
-    /// milestone-prefixed project that index is the same for every plan of a phase,
-    /// so the whole [`Self::plan_ref`] is compared instead. `None` when this view
-    /// says nothing about that plan.
+    /// Exact id first, then the same `NN-MM` index (`13-2` finds `13-02`); a milestone-prefixed
+    /// project compares the whole [`Self::plan_ref`], as the index repeats within a phase.
     pub fn plan_state(&self, stem: &str) -> Option<PlanState> {
         let all = || {
             self.waves
@@ -946,9 +784,7 @@ impl AgentView {
                 return Some(found.state);
             }
         }
-        // A plan known only from an agent carries its `PlanRef::label` (a
-        // custom `AUTH-02`, a qualified bracket `GSD.02-05-01`); a stem follows
-        // the label with its slug.
+        // An agent-only plan carries its `PlanRef::label`; a stem follows the label with its slug.
         all()
             .find(|p| {
                 stem.strip_prefix(p.id.as_str())
@@ -957,16 +793,13 @@ impl AgentView {
             .map(|p| p.state)
     }
 
-    /// Every unmerged item the scan listed — plans and quick tasks, in both
-    /// states (I-7): the dashboard's `∆N`.
+    /// Plans and quick tasks in both states: the dashboard's `∆N`.
     pub fn pending_unmerged(&self) -> u32 {
         u32::try_from(self.unmerged.len()).unwrap_or(u32::MAX)
     }
 
-    /// How many phases exist only in a linked worktree: the scope's own, and those of the
-    /// workstreams main does not have ([`Self::worktree_workstreams`]). A phase that a
-    /// workstream of main's lacks is not counted: that workstream has a dashboard line of
-    /// its own.
+    /// Counts the scope's own and worktree-only workstreams; a main workstream has a dashboard line
+    /// of its own.
     pub fn pending_worktree_phases(&self) -> u32 {
         let in_workstreams: usize = self
             .worktree_workstreams
@@ -977,8 +810,7 @@ impl AgentView {
         u32::try_from(self.worktree_phases.len() + in_workstreams).unwrap_or(u32::MAX)
     }
 
-    /// The unmerged item for the plan `stem` names (`13-02-slug` finds
-    /// `Plan(13-02)`), in either state.
+    /// `13-02-slug` finds `Plan(13-02)`, in either state.
     pub fn unmerged_plan(&self, stem: &str) -> Option<&UnmergedItem> {
         let names = |p: &PlanRef| {
             if self.identity.is_milestone_prefixed() {
@@ -992,10 +824,8 @@ impl AgentView {
             .find(|i| matches!(&i.key, UnmergedKey::Plan(p) if names(p)))
     }
 
-    /// How many unmerged plans (either state) belong to the phase `phase_key`
-    /// names, pad-insensitively. A key that is not a number names a custom id or
-    /// a bracket key: it counts the plans of that one phase (`AUTH` and `AUTH-2`
-    /// stay apart: the ids are compared whole, never by prefix).
+    /// Pad-insensitive; a non-numeric key matches whole (`AUTH` and `AUTH-2` stay apart), never by
+    /// prefix.
     pub fn unmerged_in_phase(&self, phase_key: &str) -> u32 {
         let numeric = PhaseNum::parse(phase_key);
         let wanted = phase_key.trim();
@@ -1013,65 +843,29 @@ impl AgentView {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
-    /// Whether the worktree at `path` is the holder of an item that is
-    /// awaiting merge (I-9).
     pub fn awaiting_merge_at(&self, path: &std::path::Path) -> bool {
         self.unmerged
             .iter()
             .any(|i| i.state == UnmergedState::AwaitingMerge && i.worktree == path)
     }
 
-    /// Whether anything is running: a row that is `Live` or `Idle`
-    /// ([`AgentLiveness::is_running`]), or any worktree-less agent (the scan
-    /// keeps only live ones).
-    ///
-    /// `Finished` alone never switches the summary on (CR-01, amending RESEARCH
-    /// Pattern 6's "live, idle or finished" per D-C14's "while agents are
-    /// running"): an aborted run's leftovers must not hide the project's real
-    /// status. A consequence: between a wave's last finisher and the
-    /// orchestrator's merge nothing is running, so the Status cell shows the
-    /// project's normal status.
+    /// `Finished` alone never switches the summary on: leftovers must not hide the project's real
+    /// status.
     pub fn is_active(&self) -> bool {
         self.agents.iter().any(|r| r.liveness.is_running()) || !self.worktreeless.is_empty()
     }
 
-    /// The dashboard Status-cell summary, widest form first (RESEARCH
-    /// Pattern 6). The renderer takes the first form that fits its cell.
-    ///
-    /// Reads only this view's fields, so a UI test can build the view as a
-    /// literal. `∙` is U+2219 BULLET OPERATOR, EAW Neutral and one cell wide.
-    ///
-    /// `P13` is the FIRST segment dropped [inferred — RESEARCH A3, deviating
-    /// from D-C14's "drop from the right"]: the Phase column beside the cell
-    /// already shows the phase, and at the common 13-cell width a right-drop
-    /// would keep `P13 ∙ w2/11` and hide the running count, which is the point.
-    ///
-    /// A running view ([`Self::is_active`], CR-01) picks a ladder.
-    /// Executor mode (the active phase has plans, and some Live or Idle row is
-    /// attributed to one of them) yields the wave ladder, whose `done` counts
-    /// plans summarized in MAIN only (quick 260929-szq, UX-SPEC (d));
-    /// otherwise fixer mode (an estimate with at least one fixer,
-    /// [`Self::fixer_forms`]) yields the fixer ladder; otherwise the view
-    /// yields `N agents`, counting running rows and worktree-less agents only.
-    /// So a leftover — `Finished`, or `Stalled` inside the age bound — beside
-    /// a live worktree-less agent never picks the ladder.
-    ///
-    /// Unmerged worktree work (N = [`Self::pending_unmerged`], I-7) wraps any
-    /// active ladder: `forms[0] ∙ ∆N unmerged`, then each form `∙ ∆N`, then
-    /// the narrowest form bare. An inactive view yields `∆N unmerged`, `∆N`;
-    /// with S stalled rows `∆N unmerged ∙ S stalled`, `∆N ∙ S stalled`,
-    /// `S stalled`; with only stalled rows `S stalled`; with neither, no forms, and
-    /// the cell is left alone. The word `stalled` is in no form of a running view:
-    /// the dashboard draws every form that contains it in yellow. Phases that only a
-    /// worktree has ([`Self::pending_worktree_phases`]) add a wider form in front,
-    /// `forms[0] ∙ N wt phases`.
+    /// Widest first; the renderer takes the first that fits. `P13` is dropped first, as the Phase
+    /// column shows it and the running count must survive.
+    /// Running: wave ladder if a Live or Idle row is on the phase's plans, else fixer ladder, else
+    /// `N agents`; unmerged work wraps it. Not running: unmerged and stalled counts only.
+    /// `stalled` is in no running form, as the dashboard draws such forms yellow.
     pub fn summary_forms(&self) -> Vec<String> {
         let mut forms = self.base_summary_forms();
         let w = self.pending_worktree_phases();
         if w > 0 {
             let tag = format!("{w} wt phase{}", if w == 1 { "" } else { "s" });
             match forms.first().cloned() {
-                // A wider form in front; every narrower form is untouched.
                 Some(first) => forms.insert(0, format!("{first} \u{2219} {tag}")),
                 None => forms.push(tag),
             }
@@ -1104,10 +898,8 @@ impl AgentView {
         with_unmerged(self.active_forms(), n)
     }
 
-    /// The ladder of a running view, before the unmerged count is appended.
     fn active_forms(&self) -> Vec<String> {
-        // A custom or bracket active phase has no `PhaseNum`; its id is the
-        // phase the executor ladder keys on (`active_phase_id`, 40-05).
+        // A custom or bracket phase has no `PhaseNum`; the ladder keys on its id.
         let active = match &self.active_phase {
             Some(num) => Some(PlanPhase::Num(num.clone())),
             None => self.active_phase_id.as_deref().map(PlanPhase::from_id),
@@ -1140,16 +932,14 @@ impl AgentView {
             }];
         }
 
-        // `P13` for a number; a non-numeric id reads as the project writes it
-        // (`AUTH`, `[GSD.02] 05`), since `P` stands for a phase number.
+        // `P` stands for a phase number, so other ids read as the project writes them.
         let p = match &active {
             Some(PlanPhase::Num(num)) => format!("P{}", num.padded()),
             Some(PlanPhase::Id(id)) => self.active_phase_display.clone().unwrap_or(id.clone()),
             None => String::new(),
         };
         let r = self.running;
-        // Main only (UX-SPEC (d)): work finished on a worktree is the separate
-        // `∆N` segment, never folded into `done`.
+        // `done` is main only; worktree work is the separate `∆N`.
         let d = self.done;
         let t = self.plan_total;
         match (self.current_wave, self.max_wave) {
@@ -1170,13 +960,8 @@ impl AgentView {
         }
     }
 
-    /// The fixer ladder (AGENT-07, D-C12, D-C14), widest first, or `None`
-    /// when there is no estimate or it counts no fixer.
-    ///
-    /// With both counts: `3 fixers ∙ ~5/48 fixed`, `3 fixers ∙ ~5/48`,
-    /// `3fix ~5/48`, `3fix`. Without: `3 fixers`, `3fix`. `fixer` is singular
-    /// for one. The count is an estimate and every form carrying it says so
-    /// with `~`; the widest keeps the word `fixed` (T-25-26).
+    /// `None` without an estimate or a fixer. Every form with a count carries `~`, the widest also
+    /// `fixed`.
     fn fixer_forms(&self) -> Option<Vec<String>> {
         let est = self.fixers.as_ref().filter(|e| e.fixers >= 1)?;
         let n = est.fixers;
@@ -1233,7 +1018,6 @@ mod tests {
         }
     }
 
-    /// `13-{first:02}` ..= `13-{last:02}`.
     fn ids(first: u32, last: u32) -> Vec<String> {
         (first..=last).map(|n| format!("13-{n:02}")).collect()
     }
@@ -1262,9 +1046,7 @@ mod tests {
         }
     }
 
-    /// Phase 13 as observed: 35 plans; wave 1's 8 all done in main; wave 2's
-    /// 14 plans (13-09..13-22); waves 3..11 holding the other 13 (13-23..13-27
-    /// in wave 3, one plan in each of waves 4..11).
+    /// Phase 13: 35 plans, wave 1's 8 done, wave 2's 14 (13-09..13-22), waves 3..11 the other 13.
     fn phase_13_state() -> ProjectState {
         let mut waves = vec![wave(Some(1), &ids(1, 8)), wave(Some(2), &ids(9, 22))];
         waves.push(wave(Some(3), &ids(23, 27)));
@@ -1290,8 +1072,6 @@ mod tests {
     fn width(form: &str) -> usize {
         Line::from(form).width()
     }
-
-    // --- attribution ------------------------------------------------------
 
     #[test]
     fn attribution_tiers_in_priority_order() {
@@ -1463,8 +1243,6 @@ mod tests {
         assert_eq!(view.queued, 1);
     }
 
-    // --- the three observed run shapes -------------------------------------
-
     #[test]
     fn a_single_executor_in_a_single_plan_wave() {
         let st = state(
@@ -1558,8 +1336,7 @@ mod tests {
         assert_eq!(view.finished, 2);
         assert_eq!(view.running, 11);
         assert_eq!(view.done, 8, "finished is never folded into done");
-        // Quick 260929-szq (UX-SPEC (d)): `d` counts main only; unmerged work
-        // is its own `∆N` segment, driven by the scan's unmerged list.
+        // `d` counts main only; unmerged work is its own `∆N` segment.
         assert_eq!(
             view.summary_forms()[0],
             format!("P13 {SEP} w2/11 {SEP} 11 run {SEP} 8/35 done")
@@ -1582,9 +1359,8 @@ mod tests {
         }
     }
 
-    /// CR-01: `Finished` is done work. It counts inside a ladder something
-    /// running switched on, but never switches the summary on by itself, and
-    /// a leftover never selects the executor ladder.
+    /// `Finished` counts inside a running ladder but never switches the summary on or selects the
+    /// executor ladder.
     #[test]
     fn a_finished_row_alone_never_switches_the_summary_on() {
         let finished: Vec<AgentRow> = (9..=10)
@@ -1639,8 +1415,7 @@ mod tests {
         st
     }
 
-    /// WR-01: running rows choose the active phase; `Finished` and `Stalled`
-    /// rows vote only when nothing attributed is running.
+    /// Running rows choose the active phase; `Finished` and `Stalled` vote only when none runs.
     #[test]
     fn running_agents_outvote_orphans_for_the_active_phase() {
         let orphans = vec![
@@ -1833,8 +1608,6 @@ mod tests {
         assert_eq!(width(SEP), 1, "U+2219 is one cell");
     }
 
-    // --- unmerged worktree work (quick 260929-szq) -----------------------
-
     const DELTA: &str = "\u{2206}";
 
     fn unmerged_item(
@@ -1979,11 +1752,8 @@ mod tests {
         );
     }
 
-    /// Quick 261111-ixj: the Status cell is a fixed-width table cell, and a
-    /// glyph the terminal font lacks falls back to a font that may draw it
-    /// wider than a cell, over the character after it. Every form of every
-    /// ladder branch draws only ASCII and registry glyphs, no U+00B7, and a
-    /// non-ASCII char touches text only if it is `FLUSH_SAFE`.
+    /// A glyph missing from the font may render wider than its cell, so forms use only ASCII and
+    /// registry glyphs, no U+00B7, and non-ASCII touches text only if `FLUSH_SAFE`.
     #[test]
     fn every_status_cell_form_is_width_safe_and_flush_safe() {
         use super::super::fixers::FixerEstimate;
@@ -2018,18 +1788,15 @@ mod tests {
             ..AgentView::default()
         };
         let views = [
-            // Active executor with waves, plus unmerged.
             AgentView {
                 unmerged: unmerged.clone(),
                 ..executor.clone()
             },
-            // Active executor without waves.
             AgentView {
                 current_wave: None,
                 max_wave: None,
                 ..executor.clone()
             },
-            // The 999 extreme.
             AgentView {
                 active_phase: PhaseNum::parse("999.12"),
                 current_wave: Some(99),
@@ -2040,7 +1807,6 @@ mod tests {
                 agents: vec![live(Some("999.12-01"))],
                 ..AgentView::default()
             },
-            // Fixers with counts, plus unmerged.
             AgentView {
                 agents: (0..3).map(fixer_row).collect(),
                 fixers: Some(FixerEstimate {
@@ -2052,12 +1818,10 @@ mod tests {
                 unmerged: unmerged.clone(),
                 ..AgentView::default()
             },
-            // `N agents`.
             AgentView {
                 agents: vec![fixer_row(0), fixer_row(1)],
                 ..AgentView::default()
             },
-            // Idle: unmerged only, unmerged plus stalled, stalled only.
             AgentView {
                 unmerged: unmerged.clone(),
                 ..AgentView::default()
@@ -2071,7 +1835,6 @@ mod tests {
                 agents: vec![row("/wt/s", AgentLiveness::Stalled, None)],
                 ..AgentView::default()
             },
-            // The worktree-phase tag, in front of a ladder and alone.
             AgentView {
                 worktree_phases: vec![ghost.clone()],
                 ..executor.clone()
@@ -2203,8 +1966,6 @@ mod tests {
         assert_eq!(derive(&agents(view.agents.clone()), &st), view);
     }
 
-    // --- workstream scopes (quick 261023-05i) ------------------------------
-
     #[test]
     fn derive_gives_each_workstream_its_own_view_of_its_unmerged_work() {
         use super::super::unmerged::UnmergedState::AwaitingMerge;
@@ -2326,8 +2087,7 @@ mod tests {
         );
     }
 
-    /// Custom and bracket attribution, the active-phase vote and the phase-dir joins
-    /// (PID-04, D-15, D-16).
+    /// Custom and bracket attribution, the active-phase vote and the phase-dir joins.
     mod identity_tests {
         use super::*;
         use crate::state_reader::parse_project_state;
@@ -2596,7 +2356,6 @@ mod tests {
             assert_eq!(plan_ref_of_stem(identity, "03-01-02-slug"), second);
             assert_eq!(prefixed_plan("3-01", 2).label(), "03-01-02");
 
-            // A phase without a prefix reads as before.
             let plain = Some(prefixed_plan("5", 2));
             let subjects = vec!["feat(05-02): x".to_string()];
             let scope = commit_scope_plan_with(identity, &subjects);
@@ -2745,8 +2504,8 @@ mod tests {
                 &state,
             );
             assert_eq!(view.active_phase_id.as_deref(), Some("GSD.02-05"));
-            // The dashboard cell heads the ladder with the display form, as the
-            // label beside it does (phase-40 review IN-02).
+            // The dashboard cell heads the ladder with the display form, as the label beside it
+            // does.
             assert_eq!(view.active_phase_display.as_deref(), Some("[GSD.02] 05"));
             assert!(
                 view.summary_forms()[0].starts_with("[GSD.02] 05 \u{2219} "),
@@ -2756,8 +2515,8 @@ mod tests {
             assert_eq!(view.plan_total, 2);
             assert_eq!(view.running, 1);
             assert_eq!(view.plan_state("05-01"), Some(PlanState::Running));
-            // Without `wave:` metadata the unwaved list holds only the plans
-            // something is known about (as for a numeric phase).
+            // Without `wave:` metadata the unwaved list holds only the plans something is known
+            // about.
             assert_eq!(view.plan_state("05-02"), None);
         }
 

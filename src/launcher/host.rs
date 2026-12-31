@@ -1,35 +1,6 @@
-//! What the host can do for a launch (Phase 28 plan 28-04; D-28, D-29, D-31).
-//!
-//! The launcher refuses to run a driver unsandboxed unless that launch carries
-//! `--unsandboxed`. This module is the half of that rule that looks at the host:
-//! [`detect`] runs the probes, [`decide`] turns the answer and the flag into a
-//! [`Posture`] or a typed refusal. A `which` is not a probe (RESEARCH §1): a
-//! copied or AppArmor-blocked `bwrap` is on `PATH` and cannot create a user
-//! namespace, so `bwrap` is only counted when it actually runs a trivial command.
-//!
-//! * `bwrap --unshare-pid --unshare-net --unshare-ipc --unshare-uts --ro-bind / /
-//!   --dev /dev -- true` must exit 0. The probe carries the namespaces the 28.1
-//!   profile unshares, so a host whose policy forbids them (an AppArmor rule that
-//!   allows a plain user namespace only) is refused as `bwrap` missing instead of
-//!   failing at spawn (RESEARCH Pitfall 12);
-//! * overlay support, probed only when `bwrap` ran: `bwrap --version` at least
-//!   [`BWRAP_OVERLAY_MIN`] (0.11.0, when `--overlay-src` / `--tmp-overlay` landed,
-//!   RESEARCH Q2) AND a dry `--overlay-src /usr --tmp-overlay /usr -- true` that
-//!   exits 0. It never refuses a launch; it only decides whether
-//!   `registry-overlay` is in [`protections_absent`];
-//! * `systemd-run --version` must exit 0;
-//! * `systemctl --user is-system-running` must print `running` or `degraded`: the
-//!   EXIT CODE is ignored, because a perfectly usable user manager that reports
-//!   `degraded` (one failed unit) exits 1 (RESEARCH §2);
-//! * `claude --version` must answer a version of at least [`MIN_CLAUDE_VERSION`]
-//!   (the first Claude Code with the hook `onFailure` field the gate relies on,
-//!   RESEARCH §3). That is checked in BOTH modes: the degraded driver runs the same
-//!   gate hooks.
-//!
-//! Every probe goes through [`process::run_bounded`](super::process::run_bounded)
-//! (the one launcher spawn file) with a [`PROBE_BUDGET`], so a hung tool cannot
-//! hang the launch. `claude --version` gets the longer [`CLAUDE_BUDGET`], and why it
-//! gave no version is kept for the refusal. The parsers are pure.
+//! [`detect`] probes the host; [`decide`] picks the [`Posture`] or refuses. A `which` is not a
+//! probe (a blocked `bwrap` is on `PATH` but cannot create a namespace), so each tool must actually
+//! run, within a budget.
 
 use std::ffi::OsString;
 use std::time::Duration;
@@ -38,23 +9,19 @@ use super::process::{run_bounded, try_run_bounded_with_stderr_env};
 use super::LauncherError;
 use crate::bounded_output::BoundedFailure;
 
-/// The oldest Claude Code whose hooks understand `onFailure` (RESEARCH §3).
+/// The first with the hook `onFailure` field the gate relies on.
 pub const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 295);
 
-/// The first bubblewrap with `--overlay-src` / `--tmp-overlay` (RESEARCH Q2; CONTEXT
-/// D-15's "0.10" was outdated).
+/// The first with `--overlay-src` / `--tmp-overlay`.
 pub const BWRAP_OVERLAY_MIN: (u32, u32, u32) = (0, 11, 0);
 
-/// How long each probe may take.
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
 
-/// How long `claude --version` may take: a cold start on a busy machine needs more than
-/// the other probes, and without an answer nothing launches.
+/// Longer than the other probes: a cold start on a busy machine needs it, and without an answer
+/// nothing launches.
 pub(crate) const CLAUDE_BUDGET: Duration = Duration::from_secs(20);
 
-/// The longest [`detect`] can take: `bwrap`, `bwrap --version`, the overlay probe,
-/// `systemd-run` and `systemctl` at [`PROBE_BUDGET`] each, one after another, and then
-/// `claude --version`.
+/// Worst case of [`detect`]: every probe, one after another.
 pub(crate) const DETECT_BUDGET: Duration =
     PROBE_BUDGET.saturating_mul(5).saturating_add(CLAUDE_BUDGET);
 
@@ -63,28 +30,18 @@ pub const MISSING_BWRAP: &str = "bwrap";
 pub const MISSING_SYSTEMD_RUN: &str = "systemd-run";
 pub const MISSING_USER_MANAGER: &str = "user-systemd";
 
-// The protection vocabulary lives in the ungated `launcher` module root so the TUI,
-// which also builds on Windows, can compare against it. Re-exported so every
-// `host::PROTECTIONS` / `host::ABSENT_*` path keeps resolving.
+// Defined in the ungated `launcher` root so the TUI, which also builds on Windows, can use it.
 pub use super::{
     ABSENT_EGRESS_PROXY, ABSENT_HOME_ALLOWLIST, ABSENT_MANAGED_SETTINGS, ABSENT_NET_ISOLATION,
     ABSENT_PLANTED_FILE_RO, ABSENT_REGISTRY_OVERLAY, ABSENT_RUN_TMPFS, ABSENT_TOKEN_INJECTION,
     PROTECTIONS,
 };
 
-/// Whether this build can ever contain a launch in a sandbox.
-///
-/// `bwrap` and `systemd-run --user --scope` are Linux tools. Off Linux (macOS,
-/// where a `bwrap` or `systemd-run` shim could sit on `PATH`), [`detect`] does not
-/// probe at all and reports all three sandbox pieces missing, so
-/// [`decide`]`(_, false)` always refuses and [`Posture::BwrapScope`] is unreachable
-/// by construction: `decide` is the only producer of a [`Posture`]. A const rather
-/// than a `cfg` block, so both arms are compiled (and the off-platform one tested)
-/// on Linux.
+/// Off Linux nothing is probed and every sandbox piece is missing (a `bwrap` shim could be on
+/// `PATH`), so [`Posture::BwrapScope`] is unreachable. A const, so both arms compile on Linux.
 pub const SANDBOX_SUPPORTED: bool = cfg!(target_os = "linux");
 
-/// The sandbox pieces [`detect`] reports missing on a host that cannot sandbox at
-/// all, in probe order.
+/// In probe order.
 pub fn off_platform_missing() -> Vec<String> {
     vec![
         MISSING_BWRAP.to_owned(),
@@ -93,34 +50,29 @@ pub fn off_platform_missing() -> Vec<String> {
     ]
 }
 
-/// What the probes found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCaps {
     /// The sandbox pieces that do not work, in probe order.
     pub missing: Vec<String>,
-    /// The version `claude --version` answered, `None` when it could not be read.
     pub claude_version: Option<(u32, u32, u32)>,
     /// Why there is no `claude_version`, for the refusal.
     pub claude_problem: Option<String>,
-    /// Whether `bwrap` can build the cargo-registry overlay (version at least
-    /// [`BWRAP_OVERLAY_MIN`] and a working dry overlay probe). Probed only when
-    /// `bwrap` works; `false` off-platform and on a failed `bwrap`.
+    /// Needs [`BWRAP_OVERLAY_MIN`] and a working dry probe; `false` off-platform or without
+    /// `bwrap`.
     pub overlay: bool,
 }
 
-/// How a launch is contained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Posture {
     /// `systemd-run --user --scope` around `bwrap` (the default).
     BwrapScope,
-    /// `--unsandboxed`: the driver runs as a supervised process group, with no
-    /// `bwrap` and no scope. `missing` is what the probes found absent.
+    /// `--unsandboxed`: a supervised process group, no `bwrap` or scope.
     Degraded { missing: Vec<String> },
 }
 
 impl Posture {
-    /// The word recorded as `sandbox:` in state.json and the DIRECTION frontmatter
-    /// (D-30) and as the launcher connection's mode.
+    /// Recorded as `sandbox:` in state.json and the frontmatter, and as the launcher connection's
+    /// mode.
     pub fn as_str(&self) -> &'static str {
         match self {
             Posture::BwrapScope => "bwrap-scope",
@@ -128,7 +80,7 @@ impl Posture {
         }
     }
 
-    /// What was missing, for a degraded launch; empty otherwise.
+    /// Empty unless degraded.
     pub fn missing(&self) -> &[String] {
         match self {
             Posture::BwrapScope => &[],
@@ -137,10 +89,8 @@ impl Posture {
     }
 }
 
-/// Whether `systemctl --user is-system-running` stdout says the user manager can
-/// run a scope: the first trimmed line is `running` or `degraded`.
-///
-/// The exit code is deliberately not an input (RESEARCH §2).
+/// First trimmed line `running` or `degraded`. The exit code is deliberately ignored: `degraded`
+/// exits 1.
 pub fn parse_user_manager(stdout: &str) -> bool {
     matches!(
         stdout.lines().next().map(str::trim),
@@ -148,12 +98,12 @@ pub fn parse_user_manager(stdout: &str) -> bool {
     )
 }
 
-/// The first `N.N.N` in `claude --version` output (`2.1.303 (Claude Code)`).
+/// The first `N.N.N` (`2.1.303 (Claude Code)`).
 pub fn parse_claude_version(stdout: &str) -> Option<(u32, u32, u32)> {
     first_dotted_triple(stdout)
 }
 
-/// The first `N.N.N` in `bwrap --version` output (`bubblewrap 0.11.1`).
+/// The first `N.N.N` (`bubblewrap 0.11.1`).
 pub fn parse_bwrap_version(stdout: &str) -> Option<(u32, u32, u32)> {
     first_dotted_triple(stdout)
 }
@@ -178,8 +128,8 @@ fn run_probe(program: &str, args: &[&str]) -> Option<(bool, String)> {
     })
 }
 
-/// The bwrap argv of the "does it run here" probe: the namespaces the 28.1 profile
-/// unshares, so a host that forbids them refuses the launch up front (Pitfall 12).
+/// Carries the namespaces the profile unshares, so a host that forbids them refuses the launch up
+/// front.
 const BWRAP_PROBE_ARGS: [&str; 11] = [
     "--unshare-pid",
     "--unshare-net",
@@ -194,8 +144,7 @@ const BWRAP_PROBE_ARGS: [&str; 11] = [
     "true",
 ];
 
-/// The dry overlay probe: the same two options the profile uses for the cargo
-/// registry, against a directory every host has.
+/// The same two overlay options the profile uses, on a directory every host has.
 const BWRAP_OVERLAY_PROBE_ARGS: [&str; 10] = [
     "--ro-bind",
     "/",
@@ -209,7 +158,6 @@ const BWRAP_OVERLAY_PROBE_ARGS: [&str; 10] = [
     "--",
 ];
 
-/// Whether this `bwrap` can build overlay mounts: version floor AND a dry probe.
 fn probe_overlay() -> bool {
     let version_ok = run_probe("bwrap", &["--version"])
         .filter(|(ok, _)| *ok)
@@ -223,7 +171,6 @@ fn probe_overlay() -> bool {
     run_probe("bwrap", &args).is_some_and(|(ok, _)| ok)
 }
 
-/// Whether `bwrap` can start a command in a sandbox here.
 pub(crate) fn bwrap_works() -> bool {
     SANDBOX_SUPPORTED && run_probe("bwrap", &BWRAP_PROBE_ARGS).is_some_and(|(ok, _)| ok)
 }
@@ -288,10 +235,7 @@ fn probe_claude() -> Result<(u32, u32, u32), String> {
     )
 }
 
-/// Run the probes on this host. Writes nothing.
-///
-/// Off Linux ([`SANDBOX_SUPPORTED`] is false) the sandbox probes are skipped and
-/// every sandbox piece is reported missing; only `claude --version` still runs.
+/// Writes nothing. Off Linux only `claude --version` runs.
 pub fn detect() -> HostCaps {
     let (missing, overlay) = if SANDBOX_SUPPORTED {
         probe_sandbox_pieces()
@@ -307,18 +251,9 @@ pub fn detect() -> HostCaps {
     }
 }
 
-/// The protections a launch with this `posture` lacks, in [`PROTECTIONS`] order, each
-/// once (D-27, corrected by RESEARCH Q2). Derived from the posture and the MEASURED
-/// `overlay` fact, never from an assumed default (LNCH-15):
-///
-/// * a degraded run lists all eight: no `bwrap` profile, no namespaces, no proxy
-///   wiring, no tmpfs `$HOME`, no managed settings;
-/// * a bwrap-scope run lists `registry-overlay` only, and only when `overlay` is
-///   false. `managed-settings` is never listed for a bwrap run: the profile
-///   re-binds `/etc/claude-code` over a tmpfs `/etc` on every bwrap version.
-///
-/// Kept apart from `sandbox_missing` (host tool pieces, the causes): the two lists
-/// are never merged.
+/// From the posture and the MEASURED `overlay`, never an assumed default. Degraded lacks all;
+/// bwrap-scope only `registry-overlay`, when `overlay` is false. Kept apart from `sandbox_missing`,
+/// the causes.
 pub fn protections_absent(posture: &Posture, overlay: bool) -> Vec<&'static str> {
     match posture {
         Posture::Degraded { .. } => PROTECTIONS.to_vec(),
@@ -334,16 +269,8 @@ fn version_text((major, minor, patch): (u32, u32, u32)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-/// Turn the probes and the `--unsandboxed` flag into how this launch is contained.
-///
-/// * a `claude` that is absent, silent, unparseable or older than
-///   [`MIN_CLAUDE_VERSION`] is refused in both modes, saying which
-///   `[inferred — audit]`;
-/// * with the flag, the launch is degraded whatever the probes found (the flag is
-///   the operator's explicit choice, D-29), recording what was missing;
-/// * without it, anything missing refuses the launch, naming each piece and the
-///   flag (D-28). There is no other path to a degraded run: no config default and
-///   no automatic fallback.
+/// Refuses a bad `claude` in both modes, and anything missing unless `--unsandboxed`, the only way
+/// to a degraded run (no default or fallback).
 pub fn decide(caps: &HostCaps, unsandboxed: bool) -> Result<Posture, LauncherError> {
     let minimum = version_text(MIN_CLAUDE_VERSION);
     match caps.claude_version {

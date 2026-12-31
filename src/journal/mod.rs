@@ -1,187 +1,35 @@
-//! The journal module's surviving helpers.
-//!
-//! **Phase 31 trimmed this module to what live code still reads.** The run
-//! journal itself - the append-only `journal.jsonl` writer, `run.json`, the
-//! `active` pointer, `RunPaths`, `JournalEvent`, `RunRecord`, `JournalRun` and the
-//! tolerant record reader - was the legacy `drive` run directory's storage and
-//! went with the envelope guard that was its last live writer. Runs a previous
-//! version left under `.planning/meta-manager/runs/` stay on disk, ignored. What
-//! stays:
-//!
-//! - [`is_plain_path_component`]: the one identity-seam predicate (aliases, run
-//!   ids and phase tokens are interpolated into filesystem paths through it);
-//! - [`classify_change`] and [`ChangeKind`]: the change classifier the watcher
-//!   uses;
-//! - [`sha256_digest`]: the digest of the files the opt-in records;
-//! - [`redact`]: the SAFE-04 capture-path redactor. The launcher passes a run's
-//!   live output through it (`launcher::process`), and the push step the child
-//!   output it captured;
-//! - [`reader::tail_file`] and [`reader::TailCursor`]: the byte-offset tail the
-//!   Driver tab uses to follow a launcher run's `LOG.md`.
-//!
-//! **Parsing is tolerant by construction and never fatal (D-30).** Serde's
-//! strict unknown-field rejection attribute (`deny_unknown_fields`) is never
-//! opted into anywhere under `src/`, and that absence is enforced by a test
-//! rather than asserted by this paragraph:
-//! `tests/spawn_seam_guard.rs::no_executable_line_in_src_opts_into_strict_unknown_field_rejection`
-//! walks every non-comment line in the tree and fails if the attribute appears.
+//! Helpers for path components, watcher changes, digests, redaction and log tailing.
+//! Parsing is tolerant: nothing under `src/` opts into `deny_unknown_fields`, enforced by
+//! `tests/spawn_seam_guard.rs`.
 
 pub mod reader;
 pub mod redact;
 
 use std::path::{Component, Path};
 
-/// Upper bound on the bytes one tail read will consume (D-13).
-///
-/// 4 MiB, far above any single line of a run's log, because one tail
-/// legitimately batches many lines;
-/// the branch that handles it is pure defence against a corrupted file, and
-/// without it a line that can never complete would stall the cursor forever and
-/// make every later line invisible.
-///
-/// A defensible starting value with **no tuning data behind it** - it is a named
-/// constant so tuning is a one-line change.
+/// Bytes one tail read consumes at most; a line that cannot complete within it would stall the
+/// cursor forever. 4 MiB is untuned.
 pub const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Whether `value` names **exactly one plain path component** (D-27, WR-02).
-///
-/// Non-empty, `Path::new(value).components()` yields exactly one item, that
-/// item is a [`Component::Normal`], and its text is the whole of `value`.
-///
-/// **The property is general, and it has several consumers** (D-03): a
-/// **registry alias** joined under the envelope directory by
-/// [`crate::envelope::envelope_dir`], a launcher **run id**, and a **target
-/// phase** token. All are user-typed strings interpolated into a filesystem
-/// path, which is the whole of what this predicate is about - the name says the
-/// property rather than the first caller that needed it. (The legacy journal
-/// writer that first needed it was deleted in Phase 31.)
-///
-/// **The failure it exists to prevent was reproduced, not imagined.**
-/// `--run-id '../../../../escaped'` created `run.json` and `journal.jsonl`
-/// outside the project, in a directory with no `.gitignore`, **with exit 0**
-/// (WR-02, against the legacy journal writer).
-///
-/// **The alternative D-03 declined: a second, alias-specific validator.**
-/// Keeping this one named for run ids and adding another for aliases is exactly
-/// how the next caller escapes validation — the argument the (since deleted)
-/// `run_paths` signature made about infallible variants. Two predicates for one
-/// property is one predicate plus a hole. So the predicate was **promoted** and
-/// every caller swept in the same commit; the compiler enumerated the set.
-///
-/// **The final equality is not redundant belt-and-braces.** `components()`
-/// silently normalises a leading `./` and a trailing `/` away, so `"./escape"`
-/// and `"escape/"` both yield one `Normal` — comparing the component back
-/// against the original string is what refuses a value whose written form is not
-/// the plain name it resolves to.
-///
-/// Modelled on [`classify_change`], which already rejects every non-`Normal`
-/// component and, like this, **refuses to normalise**: normalising means asking
-/// the filesystem, and asking the filesystem is precisely what a traversal check
-/// must not depend on. `..` is rejected as a *token*, not resolved.
-///
-/// The alternative that was declined: canonicalising the joined path and
-/// checking it is a descendant of the runs root. That reads the filesystem
-/// (so it answers differently for a path that does not exist yet, which is
-/// every new run), it follows symlinks (so a symlink planted by the driven
-/// agent decides the answer), and it cannot run on the `notify` callback
-/// thread. A token check has none of those properties.
-///
-/// **Two shapes it used to accept, and the correction rides the commit that
-/// falsified the old text** (a precedent the retired dry-run preview set):
-///
-/// * **Whitespace-only.** Only the *empty* string was short-circuited, so
-///   `"   "` yielded exactly one [`Component::Normal`] whose text was the whole
-///   of the value and the predicate returned `true`. `--run-id '   '` therefore
-///   passed the seam and named a run directory made of spaces. Worse, the
-///   round-3 review cited this predicate as the reason a blank `--target-phase`
-///   needed no check of its own — a justification that was simply false, and
-///   the exemption it bought is what let round-4's Critical through.
-/// * **Embedded control characters.** `"a\nEVIL"` is one `Normal` component, so
-///   it passed, and the dry-run render then printed the newline verbatim inside
-///   what reads as a pasteable command line.
-/// * **Zero-width and format characters only**, which `str::trim` cannot see. A
-///   value of one `U+200B` passed every check above and was reproduced end to
-///   end by pass 5: a **complete run** whose directory name was one invisible
-///   character, and two visually identical registry aliases resolving to two
-///   different envelope paths. The blank half of this predicate now delegates to
-///   [`crate::text::carries_visible_content`] — the one production spelling of
-///   the judgment — instead of carrying a second, weaker one of its own. Refused
-///   as of that commit; the correction rides it.
-/// * **EMBEDDED invisible formatting** — a value that renders exactly like a
-///   sibling and carries different bytes. The shape above closes values that are
-///   *wholly* invisible; this one carries visible content too, so
-///   [`crate::text::carries_visible_content`] accepts it **by construction** and
-///   the blank half above can never see it. Pass 5 named the harm ("two visually
-///   identical aliases resolve to two different envelope and credential paths"),
-///   round 5 claimed to close it with the emptiness judgment alone, and pass 6
-///   reproduced it unchanged: `"demo"` and `"demo\u{200b}"` both accepted, two
-///   envelope roots rendering as one; `"…-aaaa"` and `"…-aaaa\u{200b}"` both
-///   accepted, two run directories, one rendering — a terminal record no human
-///   can tell from its sibling. Refused as of D-17-1 by delegating to
-///   [`crate::text::carries_invisible_formatting`], the second judgment over the
-///   same class spelling; the correction rides that commit.
-///
-/// * **ANY value outside the identity alphabet** — the fifth shape, and the one
-///   that subsumes every character shape above it by construction (D-19-2,
-///   Premise 8). The four corrections above were all deny-list widenings, and
-///   this phase widened the deny-list at three successive levels while each new
-///   level stayed a subset: pass 7 measured `"demo\u{202e}"`, `"2\u{202e}0"`,
-///   `"2\u{e0041}0"` and `"2\u{ad}0"` all ACCEPTED here, and `run_paths` (since
-///   deleted) handing back a directory for them. An identity needs no script at all, so the
-///   direction inverts: the accepted set is the finite, printable
-///   `[A-Za-z0-9._-]` ([`crate::text::is_identity_char`]), which cannot be one
-///   code point short. Bidi controls, the tag block, variation selectors and
-///   homoglyphs all fall out of one clause. The recorded product trade lives on
-///   `is_identity_char`.
-///
-/// All five are now refused. None was ever a legitimate run id, alias, or phase
-/// name; every value the suite pins as acceptable (`"20"`, `"2.1"`, real
-/// timestamped run ids, registered aliases) still passes.
-///
-/// **The clause layering, stated honestly rather than tidied.** The blank,
-/// control and invisible-formatting clauses below are now REDUNDANT for
-/// refusal — nothing they reject survives the alphabet clause. They are kept
-/// anyway, and not out of caution: message-bearing consumers read them
-/// (`crate::registry::Alias::new` gives `NotVisible` and `InvisibleFormatting`
-/// their own honest wording by asking the same questions in the same order), and
-/// the two-judgments drift pins in `crate::text` assert on them directly.
-/// Deleting them would couple those consumers to this function's internals,
-/// which is the coupling this module was split up to remove.
-///
-/// **The named trade (D-17-1).** An identity may not carry ZWJ/ZWNJ, which are
-/// load-bearing in some scripts. Free text — goals, commands — is unaffected,
-/// because only identity seams consult this predicate; a directory whose *name*
-/// carries format characters registers under an explicitly chosen alias.
+/// Whether `value` is exactly one plain path component usable as an identity (alias, run id,
+/// phase). Only `[A-Za-z0-9._-]` passes, so blank, control and look-alike characters cannot.
+/// Comparing back to the input refuses `./x` and `x/`, which `components()` normalises away. No
+/// filesystem access: it would follow symlinks an agent can plant.
 pub fn is_plain_path_component(value: &str) -> bool {
-    // Blank rather than merely empty, and judged by the ONE production spelling
-    // of blankness rather than by a `trim` of this function's own. A component
-    // with nothing visible in it names nothing a reader could identify, and it
-    // reached a run directory.
+    // Redundant with the alphabet clause below, but kept: `crate::registry::Alias::new` asks the
+    // same questions for its messages. Blankness uses the one shared predicate, not `trim`.
     if !crate::text::carries_visible_content(value) {
         return false;
     }
-    // A control character has no business in a path component, and one that
-    // reaches a rendered preview breaks the line the preview appears to be.
-    //
-    // **This is a SEPARATE question from the one above and is kept.** Visibility
-    // asks whether anything can be seen at all; this asks whether a control
-    // character is EMBEDDED in otherwise-visible text — `"a\nEVIL"` carries
-    // plenty of visible content and is still not a name.
+    // A separate question from visibility: `"a\nEVIL"` is visible and still no name.
     if value.chars().any(|c| c.is_control()) {
         return false;
     }
-    // Identity, not emptiness — a THIRD question, and the one the two above
-    // structurally cannot ask. Both of them are satisfied by `"demo\u{200b}"`:
-    // it carries visible content and no control character. What it also carries
-    // is a byte that renders as nothing, so it names the same thing on screen as
-    // `"demo"` while naming a different directory on disk (D-17-1).
+    // `"demo\u{200b}"` renders as `"demo"` but names a different directory.
     if crate::text::carries_invisible_formatting(value) {
         return false;
     }
-    // The FINITE direction, and the one that structurally cannot be one code
-    // point short (D-19-2). Everything above this line is a deny-list; this is
-    // the allow-list. It subsumes them all for refusal purposes — see the doc
-    // above for why they are nonetheless kept.
+    // The allow-list: unlike the deny-lists above, it cannot be one code point short.
     if !value.chars().all(crate::text::is_identity_char) {
         return false;
     }
@@ -195,23 +43,10 @@ pub fn is_plain_path_component(value: &str) -> bool {
     name == std::ffi::OsStr::new(value)
 }
 
-/// A collision-resistant digest of arbitrary bytes, rendered as `sha256:` plus
-/// 64 lowercase hex digits.
-///
-/// It backs the prompt files the driver opt-in records, which is a security
-/// affordance: the tool drives other people's cloned repositories, whose
-/// `CLAUDE.md` can change under a `git pull` the user never read, so the question
-/// "did these bytes change?" has to survive someone who wants the answer to be no.
-///
-/// The prefix is not decoration. A recorded digest is compared as a whole
-/// string, so a `fnv1a64:` value of an old version can never compare equal to
-/// a freshly computed `sha256:` one — the upgrade cannot be defeated by leaving
-/// an old record in place, and no user's `config.json` needs a migration.
-///
-/// The hex rendering is written out by hand rather than through a `hex` crate:
-/// `sha2` 0.11 returns a `hybrid_array::Array`, which — unlike 0.10's
-/// `GenericArray` — does not implement `LowerHex`, and one `write!` per byte is
-/// a smaller thing to own than another dependency.
+/// `sha256:` plus 64 hex digits, for the opt-in's prompt files: a `git pull` can change them, so
+/// this must resist crafted collisions. The prefix keeps a recorded `fnv1a64:` value from comparing
+/// equal.
+/// Hex by hand: `sha2` 0.11's output has no `LowerHex`.
 pub fn sha256_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -221,80 +56,32 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
 
     let mut out = String::from("sha256:");
     for byte in hasher.finalize() {
-        // `write!` to a String is infallible; the result is discarded rather
-        // than unwrapped so this cannot panic on a path with no error to report.
+        // Writing to a String cannot fail.
         let _ = write!(out, "{byte:02x}");
     }
     out
 }
 
-/// What kind of write a watched path change represents (D-11).
-///
-/// `Hash` is load-bearing, not decorative: the watcher's debounce dedup becomes
-/// per-`(root, classification)` rather than per-root, and this value is half of
-/// that key (D-10).
+/// `Hash` is load-bearing: the watcher's debounce dedups per `(root, classification)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChangeKind {
-    /// A change to a launcher run's own files under
-    /// `.planning/meta-manager/drivers/<run-id>/` (30-01, D-24): the run directory
-    /// itself appearing or disappearing, its `DIRECTION.md`, or its `LOG.md`.
-    /// Routes to a launcher-run refresh for that run, never to a project re-parse
-    /// (OBS-06): the launcher writes these files often, and none of them is
-    /// planning state.
+    /// A launcher run's directory, `DIRECTION.md` or `LOG.md`: refreshes that run and never
+    /// re-parses the project, since the launcher writes these often.
     DriverRun {
         /// The run directory's name, which is the run id.
         run_id: String,
     },
-    /// A path under `.planning/meta-manager/drivers/` that no consumer reads: the
-    /// splice temps `.DIRECTION.md.fm.*`, `.DIRECTION.md.edit`, `state.json`,
-    /// `launcher.lock`, `DIRECTION.lock`, editor swap files, anything deeper, and
-    /// the bare `drivers` directory itself. Dropped before an action is built
-    /// (T-30-03): the splice alone rewrites its temp and `state.json` on every
-    /// heartbeat, and a re-parse per heartbeat is the denial of service this
-    /// variant exists to stop.
-    ///
-    /// **Also every path at or below `.planning/meta-manager/runs/`** (Phase 31, D-03):
-    /// the legacy `drive` journal-run directory, which nothing in the TUI reads any
-    /// more. Runs a previous version left on disk stay there (they are not migrated or
-    /// deleted) and are inert: they trigger neither a journal tail nor a re-parse.
+    /// Paths under `drivers/` that nothing reads (a re-parse per heartbeat would be a denial of
+    /// service), and everything under `.planning/meta-manager/runs/`, which is inert.
     Ignored,
-    /// Everything else. Keeps today's re-parse behaviour.
+    /// Everything else: the project is re-parsed.
     Planning,
 }
 
-/// Classify a changed path as a launcher-run write, an ignorable write or a planning
-/// write.
-///
-/// **A pure function with no filesystem access (D-11).** It must not stat,
-/// canonicalise or read anything, because it runs on the `notify` debouncer's
-/// callback thread, which has no runtime and no `App`. Purity is also what lets
-/// it be tested exhaustively against path shapes the way `extract_project_root`
-/// already is at `src/watcher.rs:97-116`.
-///
-/// Two aspects of the rule are deliberate:
-///
-/// - **`Planning` is the default**, so any path shape this function does not
-///   recognise keeps today's behaviour rather than silently losing a re-parse.
-/// - **It anchors on the full three-component `.planning/meta-manager/runs/`
-///   prefix, never on a bare `runs` component.** A project that happens to keep
-///   `.planning/runs/` for its own purposes must not have its writes
-///   misclassified as ignorable, because a misclassified planning write is a
-///   dashboard that silently stops updating (RESEARCH Security Domain, tampering
-///   row; T-16-07).
-///
-/// **`.planning/meta-manager/runs/` is inert (Phase 31, D-03).** It held the legacy
-/// `drive` journal runs, which nothing in the TUI reads any more, and previous
-/// versions' runs stay on disk. Every path at or below it is [`ChangeKind::Ignored`]:
-/// the shared `.gitignore`, the `active` pointer, `run.lock`, the run directory
-/// itself and everything deeper. Before this, writes under it routed to a journal
-/// tail, and the shallower ones to a full re-parse.
-///
-/// **`.planning/meta-manager/drivers/` is an ALLOWLIST (30-01, D-24).** The
-/// run directory (`drivers/<id>`), `drivers/<id>/DIRECTION.md` and
-/// `drivers/<id>/LOG.md` are [`ChangeKind::DriverRun`]; every other shape under
-/// `drivers/` is [`ChangeKind::Ignored`], so a file added to a run directory later
-/// is silent until someone decides it should not be. The same three-component
-/// anchor applies: a project's own `.planning/drivers/` stays `Planning`.
+/// Pure, no filesystem access: it runs on the `notify` debouncer thread. `Planning` is the default,
+/// so an unknown shape never silently loses a re-parse.
+/// Ignoring anchors on the full `.planning/meta-manager/` prefix, never a bare `runs`; `drivers/`
+/// is an allowlist.
 pub fn classify_change(project_root: &Path, changed_path: &Path) -> ChangeKind {
     let Ok(relative) = changed_path.strip_prefix(project_root) else {
         // Not under this project at all.
@@ -309,9 +96,8 @@ pub fn classify_change(project_root: &Path, changed_path: &Path) -> ChangeKind {
                 // Non-UTF-8 component: unrecognised, so it takes the default.
                 None => return ChangeKind::Planning,
             },
-            // `..`, a root, or a prefix inside the relative remainder means the
-            // path is not a plain descendant. Do not try to normalise it here —
-            // normalising is exactly the filesystem access this function forbids.
+            // `..`, a root or a prefix: not a plain descendant. Normalising would be the filesystem
+            // access this function forbids.
             _ => return ChangeKind::Planning,
         }
     }
@@ -396,8 +182,7 @@ mod tests {
     fn classify_change_does_not_treat_a_bare_runs_directory_as_inert() {
         let root = Path::new("/home/user/projects/myapp");
         let cases = [
-            // A project that keeps its own `runs/` under `.planning/`. The inert
-            // prefix is `meta-manager/runs/`, never a bare `runs`.
+            // A project's own `runs/` under `.planning/`: the inert prefix is `meta-manager/runs/`.
             ".planning/runs/2026-07-28T14-03-11Z-a3f9/journal.jsonl",
             ".planning/runs/anything",
             ".planning/runs/x",
@@ -448,7 +233,7 @@ mod tests {
             // Deeper paths named like the allowed files are still deeper paths.
             format!("{run}/a/DIRECTION.md"),
             format!("{run}/LOG.md/x"),
-            // The bare drivers directory itself (inferred: it names no run).
+            // The bare drivers directory itself names no run.
             ".planning/meta-manager/drivers".to_string(),
         ];
         for case in cases {
@@ -499,8 +284,7 @@ mod tests {
 
     #[test]
     fn sha256_digest_is_prefixed_and_is_sixty_four_lowercase_hex_digits() {
-        // A known vector, so this fails if the function ever stops being
-        // SHA-256 rather than merely stops being stable against itself.
+        // A known vector, so this fails if the function stops being SHA-256.
         let digest = sha256_digest(b"abc");
         assert_eq!(
             digest, "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
@@ -523,8 +307,7 @@ mod tests {
     #[test]
     fn two_different_inputs_produce_different_sha256_digests() {
         assert_ne!(sha256_digest(b"one"), sha256_digest(b"two"));
-        // A single flipped byte must move the digest — the whole point of the
-        // upgrade is that a crafted near-identical file does not slip through.
+        // A single flipped byte must move the digest.
         assert_ne!(
             sha256_digest(b"CLAUDE.md v1"),
             sha256_digest(b"CLAUDE.md v2")
@@ -533,18 +316,11 @@ mod tests {
 
     #[test]
     fn only_a_single_plain_component_is_accepted_as_a_run_id() {
-        // WR-02's write side, at the predicate. Every rejected case below is a
-        // shape the reproduction in `17-REVIEW.md` reached or a near neighbour
-        // of it.
         assert!(is_plain_path_component("2026-07-28T14-03-11Z-a3f9"));
         assert!(is_plain_path_component("RID"));
 
-        // **Both directions, and the acceptances come first on purpose.** The
-        // predicate was tightened twice in this commit; a tightening that
-        // regressed a legitimate value would be a worse defect than the two it
-        // closes, so every shape the tree actually passes through this seam —
-        // a bare phase number, a decimal phase, a timestamped run id, a
-        // registered alias — is pinned as accepted.
+        // Acceptances first: a tightening that refused a legitimate value would be the worse
+        // defect.
         for legitimate in ["20", "2.1", "2026-08-19T12-00-00Z-aaaa", "demo", "99"] {
             assert!(
                 is_plain_path_component(legitimate),
@@ -553,18 +329,8 @@ mod tests {
             );
         }
 
-        // **The blank half consumes the SHARED const, and the structural half
-        // stays literal.** Pass 5 found this pin carrying a hand-copied
-        // `["   ", "\t", "\n  \n"]` — three of the six blank shapes defined in
-        // the very commit that defined six — so the two zero-width shapes were
-        // never asserted at the one seam where they were reachable end to end,
-        // and `--run-id '\u{200b}'` drove a complete run. Every blank-shape pin
-        // in the tree now reads `test_support::DEGENERATE`, so a NEW shape lands
-        // here without anybody remembering to copy it — which is how D-19-4's
-        // four outside-the-old-ranges payloads arrived at this seam. The
-        // traversal,
-        // separator and embedded-control hostiles below are NOT blank shapes and
-        // stay written out.
+        // Blank shapes come from the shared `test_support::DEGENERATE`, so a new shape lands here
+        // without copying.
         let structural_hostiles = [
             ".",
             "..",
@@ -576,12 +342,7 @@ mod tests {
             "./escaped",
             "escaped/",
             "a/../b",
-            // A control character embedded in an otherwise plain component.
-            // `"a\nEVIL"` reached the dry-run render verbatim, breaking the line
-            // the preview appears to be. It carries plenty of VISIBLE content,
-            // so it is refused by the control-character half rather than by the
-            // blankness half — which is why that half is composed with the
-            // shared predicate rather than replaced by it.
+            // An embedded control character: refused by the control clause, not the blankness one.
             "a\nEVIL",
         ];
         for hostile in crate::test_support::DEGENERATE
@@ -596,36 +357,8 @@ mod tests {
         }
     }
 
-    /// Two identities that render identically must not both resolve.
-    ///
-    /// **The tracer for pass-6 gap 1.** Pass 5 wrote the sentence "two visually
-    /// identical aliases resolve to two different envelope and credential
-    /// paths", 21-15 truth 5 claimed to close it, and the fix structurally could
-    /// not: [`crate::text::carries_visible_content`] asks "is anything visible?",
-    /// which refuses `"\u{200b}"` and accepts `"demo\u{200b}"`. Every payload in
-    /// `DEGENERATE` is wholly invisible, so no fixture in the tree could express
-    /// the harm — hence [`crate::test_support::LOOK_ALIKE_PAIRS`], consumed here
-    /// rather than hand-spelled.
-    ///
-    /// The four seams asserted are the four a look-alike reached at pass 6: the
-    /// predicate itself, the run directory, the envelope root, and (through the
-    /// envelope root) the credential scope.
-    ///
-    /// **Red arm, observed verbatim against the unfixed tree** (this commit;
-    /// the `#[ignore]` comes off in the fix commit, so the committed tree stays
-    /// green while the red evidence is in history):
-    ///
-    /// ```text
-    /// running 1 test
-    /// test journal::tests::a_look_alike_identity_never_resolves_beside_its_visible_twin ... FAILED
-    ///
-    /// ---- journal::tests::a_look_alike_identity_never_resolves_beside_its_visible_twin stdout ----
-    ///
-    /// thread 'journal::tests::a_look_alike_identity_never_resolves_beside_its_visible_twin' (123442) panicked at src/journal/mod.rs:2801:13:
-    /// "demo\u{200b}" renders exactly as "demo" and carries different bytes; accepting both is how two identities that no reader can distinguish both resolve
-    ///
-    /// test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1031 filtered out; finished in 0.00s
-    /// ```
+    /// `"demo\u{200b}"` renders as `"demo"`: accepting both gives two envelope and credential paths
+    /// no reader can tell apart.
     #[test]
     fn a_look_alike_identity_never_resolves_beside_its_visible_twin() {
         let envelope_root = Path::new("/data/envelope");
@@ -656,21 +389,8 @@ mod tests {
         }
     }
 
-    /// **The finite direction at this seam, and every value pass 7 measured
-    /// ACCEPTED here** (D-19-2).
-    ///
-    /// The look-alike sweep above refuses by deny-list, and pass 7 measured what
-    /// that costs: with the class spelled as three literal ranges, this
-    /// predicate returned `true` for `"demo\u{202e}"`, `"2\u{202e}0"`,
-    /// `"2\u{e0041}0"` and `"2\u{ad}0"`, and `run_paths` handed back a real
-    /// directory for each. Every one of those is outside the ranges and inside
-    /// the class the doc claimed. The alphabet ends that regress: the accepted
-    /// set is finite, so there is no "next code point" for a later pass to find.
-    ///
-    /// The phase-token case is the sharpest. `"2\u{202e}0"` was safe only
-    /// because no roadmap happens to declare it — a fact about roadmap
-    /// *contents* that the next roadmap could falsify. Here it is a property of
-    /// the value (21-17 truth 6, SAFE-08).
+    /// Invisible characters outside a short list of ranges (bidi override, tag character, soft
+    /// hyphen); the finite alphabet refuses them all.
     #[test]
     fn an_identity_outside_the_alphabet_names_nothing_at_any_seam() {
         let envelope_root = Path::new("/data/envelope");
@@ -694,9 +414,7 @@ mod tests {
             );
         }
 
-        // The accepting direction, unchanged. Every value the suite pins as a
-        // legitimate identity is drawn from the alphabet already, which is why
-        // the inversion costs the tool nothing it was using.
+        // Every legitimate identity the suite pins is drawn from the alphabet.
         for accepted in [
             "20",
             "2.1",

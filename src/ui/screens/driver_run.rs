@@ -1,25 +1,9 @@
-//! The launcher-first Driver tab (Phase 30, plan 30-01): the project's launcher
-//! runs as the run list, and the selected run's status header.
-//!
-//! **Every word, glyph and colour here comes from [`DerivedStatus`]** and nothing
-//! else (D-04, D-09, T-30-01). `DerivedStatus` is the frontmatter's written status
-//! corrected by a probe of the run lock, so a run whose frontmatter says `running`
-//! while its lock is free reads `crashed`, and a forged `done` is shown only as the
-//! word the file wrote. No glyph, colour or sort key is chosen from `status_reason`,
-//! from a connection's `state`, from a heartbeat's freshness or from any text the
-//! driver wrote (the Replit rule, 18-CONTEXT D-13): the frontmatter is display data,
-//! because a sibling run directory is writable from inside a sandbox (28-SECURITY).
-//!
-//! **No file I/O happens in this module** (D-25). The rows arrive in
-//! `ProjectViewCache::launcher_runs`, filled off the render thread by
-//! `AppContext::schedule_launcher_refresh`; every function below is a pure
-//! function of that cache.
-//!
-//! Untrusted text is composed `shown_capped` FIRST (control characters and the
-//! invisible class) and cut with [`fit_cells`] SECOND, to the room left after the
-//! spans already placed. The cut is by display width rather than by `char` count
-//! (orchestrator decision 2, `[inferred — audit]`), so a CJK or emoji run id can
-//! never overflow its row.
+//! The Driver tab's run list and selected-run header.
+//! Status words, glyphs and colors come from [`DerivedStatus`] alone (the lock probe corrects the
+//! written status): a run directory is writable from inside a sandbox, so nothing the driver wrote
+//! picks them.
+//! No file I/O here; rows arrive in `ProjectViewCache::launcher_runs`. Untrusted text goes through
+//! `shown_capped` first, then [`fit_cells`] cuts by display width.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -44,120 +28,82 @@ use crate::state_reader::driver_frontmatter::{
     RunStatus,
 };
 
-// ── Run-status glyphs (fixed `&'static str`, `\u{…}` per PATTERNS S7) ───────
-//
-// A fixed `&'static str` is the *mechanism* enforcing "no glyph is derived from
-// file content": no byte read off disk can be assigned to one of these, so a
-// forged frontmatter cannot reach a run row through its glyph.
-//
-// Each is an alias of a `crate::ui::glyphs` registry constant, the single place
-// the width-safety rule is stated and tested (quick 261021-1id).
+// Fixed `&'static str`s: no byte read off disk can become a run-row glyph. Aliases of
+// `crate::ui::glyphs`, where width safety is tested.
 
-/// `⧫` U+29EB — a run whose lock is held (`running`, `starting`).
+/// `⧫` U+29EB: run lock held (`running`, `starting`).
 pub const GLYPH_RUN_LIVE: &str = crate::ui::glyphs::LOZENGE_BLACK;
-/// `✗` U+2717 — crashed, stalled. The word disambiguates the failure family.
+/// `✗` U+2717: crashed, stalled; the word tells them apart.
 pub const GLYPH_RUN_CRASHED: &str = crate::ui::glyphs::BALLOT_X;
-/// `◊` U+25CA — liveness unknown, an unknown status word, an unreadable run.
+/// `◊` U+25CA: liveness unknown, unknown status word, unreadable run.
 pub const GLYPH_RUN_UNKNOWN: &str = crate::ui::glyphs::LOZENGE_WHITE;
-/// `◦` U+25E6 — a minted run that has never been launched.
+/// `◦` U+25E6: minted, never launched.
 pub const GLYPH_RUN_UNLAUNCHED: &str = crate::ui::glyphs::CIRCLE_OPEN;
-/// `❢` U+2762 — parked: the run needs a human.
+/// `❢` U+2762: parked, needs a human.
 pub const GLYPH_RUN_PARKED: &str = crate::ui::glyphs::ATTENTION;
-/// `ǁ` U+01C1 — paused.
+/// `ǁ` U+01C1: paused.
 pub const GLYPH_RUN_PAUSED: &str = crate::ui::glyphs::DOUBLE_BAR;
-/// `▮` U+25AE — stopped.
+/// `▮` U+25AE: stopped.
 pub const GLYPH_RUN_STOPPED: &str = crate::ui::glyphs::BLACK_RECT;
-/// `◍` U+25CD — done.
+/// `◍` U+25CD: done.
 pub const GLYPH_RUN_DONE: &str = crate::ui::glyphs::CIRCLE_FILLED;
 
-// ── Measured layout constants (the `STATUS_COLUMN_MIN_CELLS` discipline) ────
-
-/// Width of the list-word column. Derived: the longest list word is `unlaunched`
-/// (10 cells).
+/// The longest list word is `unlaunched` (10 cells).
 pub const RUN_WORD_CELLS: usize = 10;
 
-/// Inner list width at which the word column appears.
-///
-/// Derived: highlight 2 + glyph 1 + gap 1 + word 10 + gap 1 + posture 1 = 16 cells
-/// of fixed columns, plus a 20-cell run-id floor = 36.
+/// Highlight 2 + glyph 1 + gap 1 + word 10 + gap 1 + posture 1 = 16, plus a 20-cell run-id floor.
 pub const RUN_ROW_WORD_MIN_CELLS: u16 = 36;
 
-/// The width of the label column in the header rows: a 2-cell indent, the 7-cell
-/// label (`reason`) and a 1-cell gap, so every value starts at column 10.
+/// 2 indent + 7-cell label (`reason`) + 1 gap.
 const HEADER_LABEL_CELLS: usize = 10;
 
-/// Posture cell: the run's frontmatter says `sandbox: degraded`.
+/// The frontmatter says `sandbox: degraded`.
 const POSTURE_DEGRADED: &str = "!";
 
-/// `∙` U+2219 — an item that is in the DIRECTION body but that the driver has not
-/// recorded a state for yet.
+/// `∙` U+2219: in the DIRECTION body, no state recorded yet.
 pub const GLYPH_ITEM_UNSEEN: &str = crate::ui::glyphs::BULLET_OPERATOR;
 
-/// Item rows shown before the `… {k} more items` row (UI-SPEC `ITEMS_MAX_ROWS`).
 pub const ITEMS_MAX_ROWS: usize = 8;
 
-/// The item id column: `I-NNN` is five cells.
+/// `I-NNN` is five cells.
 const ITEM_ID_CELLS: usize = 5;
 
-/// The item state-word column: `unseen`/`pending`/`running` are at most seven
-/// cells, padded to eight so the dispatch count has a gap before it.
+/// `unseen`/`pending`/`running` are at most seven cells, padded to eight for a gap.
 const ITEM_WORD_CELLS: usize = 8;
 
-/// `⬖` U+2B16 — a run whose lock is held but whose heartbeat is older than the
-/// file's own threshold (D-08). Never `crashed`: the lock is the liveness authority.
+/// `⬖` U+2B16: lock held but heartbeat stale. Never `crashed`: the lock decides liveness.
 pub const GLYPH_RUN_STALE: &str = crate::ui::glyphs::DIAMOND_HALF_BLACK;
 
-/// `█` U+2588 — a filled cap-bar cell.
 const GLYPH_BAR_FILLED: &str = "\u{2588}";
-/// `░` U+2591 — an empty cap-bar cell.
 const GLYPH_BAR_EMPTY: &str = "\u{2591}";
 
-/// Cells in a cap bar: one cell is 10 % of the limit.
 pub const CAP_BAR_CELLS: usize = 10;
 
-/// The fixed cells of a cap row: indent 2 + label 10 + gap 1 + value 9 (`9999/9999`,
-/// right-aligned) + gap 1 + bar 10 = 33. Must stay `<= DRIVER_DETAIL_MIN_CELLS` (39)
-/// so the bar is complete at the narrowest detail pane; a test asserts it.
+/// 2 + 10 + 1 + 9 (`9999/9999`) + 1 + 10 = 33; must stay `<= DRIVER_DETAIL_MIN_CELLS` (39).
 pub const CAP_ROW_FIXED_CELLS: u16 = 33;
 
-/// The value column of a cap row, wide enough for `9999/9999`.
 const CAP_VALUE_CELLS: usize = 9;
 
-/// Connection rows shown before the `… {k} more` row.
 pub const CONNECTED_MAX_ROWS: usize = 3;
 
-/// LOG tail content rows, below its rule (the layout tiers of plan 30-03 reserve it).
 pub const LOG_MIN_ROWS: usize = 3;
 
-/// The role column of a connection row (`launcher`, `driver`).
 const CONNECTED_ROLE_CELLS: usize = 9;
-/// The state column of a connection row.
 const CONNECTED_STATE_CELLS: usize = 12;
 
-/// The separator between the two halves of a header row.
 const HEADER_SEP: &str = "  \u{B7}  ";
 
-/// The marker after a frontmatter-only item's (empty) title.
 const NOT_IN_DIRECTION: &str = "[not in DIRECTION]";
 
-/// The cells every item row spends before its title, from the UI-SPEC row
-/// `cursor(2) · id(5) · glyph(1) · gap(1) · word(8) · "{n}d" in 3 · gap(1) · flag(4)
-/// · gap(2)`: `2 + 5 + 1 + 1 + 8 + 3 + 1 + 4 + 2 = 27`. The title gets whatever the
-/// pane has beyond this, measured from the rendered spans rather than from the
-/// constant, so a wider dispatch count cannot push it off the row.
+/// `2 + 5 + 1 + 1 + 8 + 3 + 1 + 4 + 2 = 27`; the title takes the rest, measured from the rendered
+/// spans.
 pub const ITEM_ROW_FIXED_CELLS: usize = 27;
 
-// ── Status vocabulary (D-04) ────────────────────────────────────────────────
-
-/// What one run's status looks like: glyph, list word, detail word and style.
-///
-/// `glyph` is always one of the fixed `GLYPH_RUN_*` constants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusCell {
     pub glyph: &'static str,
-    /// The word in the run-list row, at most [`RUN_WORD_CELLS`] cells.
+    /// At most [`RUN_WORD_CELLS`] cells.
     pub list_word: String,
-    /// The word in the detail header.
     pub detail_word: String,
     pub style: Style,
 }
@@ -171,7 +117,6 @@ fn plain_cell(glyph: &'static str, word: &str, color: Color) -> StatusCell {
     }
 }
 
-/// `✗ crashed`, Red and BOLD: the one status that must not be skimmed past.
 fn crashed_cell() -> StatusCell {
     StatusCell {
         style: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -179,19 +124,13 @@ fn crashed_cell() -> StatusCell {
     }
 }
 
-/// The UI-SPEC run status table, derived **only** from [`DerivedStatus`].
-///
-/// The raw `status:` line is never shown as the status (D-04): `Crashed` and
-/// `LivenessUnknown` carry the written word for the header's reason row, not for
-/// this cell. An entry that could not be read is `unreadable`, Yellow.
+/// Derived only from [`DerivedStatus`]; the raw `status:` line is never shown as the status.
 pub fn status_cell(entry: &DriverRunEntry) -> StatusCell {
     status_cell_at(entry, SystemTime::now())
 }
 
-/// [`status_cell`] at a given instant: the same table, plus the stale case (D-08). A
-/// run whose lock is held (`running`/`starting`) and whose heartbeat is older than the
-/// file's own `heartbeat_stale_after_s` reads `⬖ stale` in Yellow, with the written
-/// word kept for the detail header. It is never called crashed.
+/// Adds the stale case: lock held but heartbeat older than the file's `heartbeat_stale_after_s`.
+/// Never called crashed.
 pub fn status_cell_at(entry: &DriverRunEntry, now: SystemTime) -> StatusCell {
     let cell = base_status_cell(entry);
     match &entry.1 {
@@ -243,8 +182,6 @@ fn base_status_cell(entry: &DriverRunEntry) -> StatusCell {
     }
 }
 
-// ── Run-list rows ───────────────────────────────────────────────────────────
-
 fn selection_style() -> Style {
     Style::default()
         .fg(Color::Cyan)
@@ -257,7 +194,6 @@ fn posture_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Whether the entry's frontmatter records the degraded (unsandboxed) posture.
 fn is_degraded(entry: &DriverRunEntry) -> bool {
     entry
         .1
@@ -265,22 +201,12 @@ fn is_degraded(entry: &DriverRunEntry) -> bool {
         .is_ok_and(|view| view.frontmatter.sandbox.as_deref() == Some("degraded"))
 }
 
-/// One launcher-run row:
-/// `highlight(2) · glyph(1) · space · [word padded to 10 · space] · run id · posture(1)`.
-///
-/// The selected row's highlight and run id take the Selection style (Cyan, BOLD)
-/// while the glyph and word keep the status colour, so the selection never
-/// replaces the status triple. The word column appears only when `inner_width` is
-/// at least [`RUN_ROW_WORD_MIN_CELLS`]. The run id is sanitised with
-/// `shown_capped` and then cut with [`fit_cells`] to the room measured from the
-/// spans already placed, so no run id can push the posture cell off the row. The
-/// posture cell is `!` (Yellow, BOLD) when the frontmatter says `sandbox:
-/// degraded`, else a space.
+/// The highlight never recolors the glyph and word; the run id is cut so the posture cell (`!` for
+/// `sandbox: degraded`) stays on the row.
 pub fn run_row(entry: &DriverRunEntry, selected: bool, inner_width: u16) -> Line<'static> {
     run_row_at(entry, selected, inner_width, SystemTime::now())
 }
 
-/// [`run_row`] at a given instant (the stale word depends on it).
 pub fn run_row_at(
     entry: &DriverRunEntry,
     selected: bool,
@@ -311,7 +237,7 @@ pub fn run_row_at(
         spans.push(Span::raw(" "));
         used += RUN_WORD_CELLS + 1;
     }
-    // One cell is always reserved for the posture column.
+    // One cell is reserved for the posture column.
     let room = usize::from(inner_width).saturating_sub(used + 1);
     spans.push(Span::styled(
         fit_cells(&shown_capped(&entry.0), room),
@@ -325,10 +251,7 @@ pub fn run_row_at(
     Line::from(spans)
 }
 
-// ── Control, heartbeat and the stale rule (D-05, D-08) ──────────────────────
-
-/// Whether a derived status is a live one: the run lock is held and the written
-/// status is `running` or `starting`. The only liveness the stale rule accepts.
+/// Lock held and written `running`/`starting`: the only liveness the stale rule accepts.
 pub fn is_live(derived: &DerivedStatus) -> bool {
     matches!(
         derived,
@@ -336,28 +259,21 @@ pub fn is_live(derived: &DerivedStatus) -> bool {
     )
 }
 
-/// Where a heartbeat stamp came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatSource {
-    /// The `last_heartbeat` of the current launch's driver ([`latest_driver`]).
     Driver,
-    /// The newest `last_heartbeat` of any connection: the launcher's own, which is
-    /// all there is until the driver's first heartbeat lands (the store records the
-    /// driver entry at launch with `last_heartbeat: None`). `[inferred — audit]`
+    /// Fallback: the store records the driver entry at launch with `last_heartbeat: None`.
     LauncherStart,
 }
 
-/// The driver connection of the current launch: the last entry with `role: driver`.
-/// `connected[]` is in launch order, and the drivers of earlier launches stay in it for
-/// display only, so an earlier entry never speaks for the run.
+/// The last `role: driver` entry; `connected[]` is in launch order, so earlier drivers never speak
+/// for the run.
 pub(super) fn latest_driver(fm: &DriverFrontmatter) -> Option<&Connection> {
     fm.connected.iter().rev().find(|c| c.role == "driver")
 }
 
-/// The heartbeat stamp to age: the `last_heartbeat` of the [`latest_driver`], else the
-/// newest stamp among all connections, tagged [`HeartbeatSource::LauncherStart`].
-/// `None` when no connection carries a stamp. "Newest" compares parsed instants; a
-/// stamp that does not parse ranks below any that does.
+/// The [`latest_driver`]'s stamp, else the newest of all connections; unparseable stamps rank
+/// lowest.
 pub fn heartbeat_source(fm: &DriverFrontmatter) -> Option<(String, HeartbeatSource)> {
     if let Some(stamp) = latest_driver(fm).and_then(|c| c.last_heartbeat.as_deref()) {
         return Some((stamp.to_owned(), HeartbeatSource::Driver));
@@ -376,8 +292,7 @@ pub fn heartbeat_source(fm: &DriverFrontmatter) -> Option<(String, HeartbeatSour
     newest.map(|stamp| (stamp.to_owned(), HeartbeatSource::LauncherStart))
 }
 
-/// `now − stamp` in whole seconds, rounded down. A stamp in the future (clock skew)
-/// is `0`; one that does not parse is `None`, never a panic.
+/// A future stamp (clock skew) is `0`; an unparseable one `None`.
 pub fn heartbeat_age_secs(stamp: &str, now: SystemTime) -> Option<u64> {
     let at = crate::driverctl::log::epoch_seconds(stamp)?;
     let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
@@ -389,8 +304,6 @@ pub fn heartbeat_age_secs(stamp: &str, now: SystemTime) -> Option<u64> {
     })
 }
 
-/// An age in seconds as `m:ss` under an hour, `h:mm:ss` under a day, `{d}d {h}h`
-/// beyond.
 pub fn format_age(secs: u64) -> String {
     match secs {
         0..=3599 => format!("{}:{:02}", secs / 60, secs % 60),
@@ -399,16 +312,13 @@ pub fn format_age(secs: u64) -> String {
     }
 }
 
-/// An RFC 3339 UTC stamp `ago_secs` before now. Test fixtures use it because the
-/// shared fixture file's heartbeats are fixed dates, which a live run would read as
-/// stale against the real clock.
+/// The shared fixture's heartbeats are fixed dates, which read as stale against the real clock.
 #[cfg(test)]
 pub(crate) fn stamp_ago(ago_secs: u64) -> String {
     let at = SystemTime::now() - std::time::Duration::from_secs(ago_secs);
     crate::driverctl::log::utc_string(chrono::DateTime::<chrono::Utc>::from(at))
 }
 
-/// Give every connection of a fixture frontmatter a heartbeat of right now.
 #[cfg(test)]
 pub(crate) fn refresh_heartbeats(fm: &mut DriverFrontmatter) {
     for conn in &mut fm.connected {
@@ -416,12 +326,8 @@ pub(crate) fn refresh_heartbeats(fm: &mut DriverFrontmatter) {
     }
 }
 
-/// The one stale rule (D-08), reused by the run list, the header and the status
-/// tokens: the run is live (`AsWritten(Running | Starting)`, which the reader returns
-/// only while the run lock is held) **and** its heartbeat is older than the file's own
-/// `heartbeat_stale_after_s`. The threshold is never a TUI constant, and a run that is
-/// not live is never judged: its age is information, not a verdict. No heartbeat
-/// stamp, or one that does not parse, is not stale either: there is nothing to age.
+/// The one stale rule: the run is live (lock held) and its heartbeat is older than the file's
+/// `heartbeat_stale_after_s`. A missing or unparseable stamp is not stale.
 pub fn heartbeat_stale(fm: &DriverFrontmatter, derived: &DerivedStatus, now: SystemTime) -> bool {
     is_live(derived)
         && heartbeat_source(fm)
@@ -429,44 +335,27 @@ pub fn heartbeat_stale(fm: &DriverFrontmatter, derived: &DerivedStatus, now: Sys
             .is_some_and(|age| age > fm.heartbeat_stale_after_s)
 }
 
-// ── Dashboard markers (30-03, D-12) ─────────────────────────────────────────
-
-/// The class one launcher run contributes to its project's dashboard marker (D-12).
-///
-/// Declared in precedence order, **highest first**, so the derived `Ord` ranks
-/// `Crashed` lowest and the project marker is the [`Ord::min`] of its runs' classes:
-/// crashed > parked > driven > stale > unknown. The classes are exclusive per run
-/// (first match in [`run_marker_class`]): a live run with a stale heartbeat is
-/// `Stale`, never `Driven`, or the stale marker could never light.
+/// Declared highest precedence first, so the project marker is the `Ord::min` of its runs. A live
+/// run with a stale heartbeat is `Stale`, never `Driven`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MarkerClass {
-    /// The launcher is gone without a final status (free lock), or the launcher
-    /// itself wrote `crashed`.
+    /// Free lock without a final status, or the launcher wrote `crashed`.
     Crashed,
-    /// The run stopped for a human, or is live with an item parked.
     Parked,
-    /// The run's lock is held and its heartbeat is fresh.
     Driven,
-    /// The run's lock is held but its heartbeat is older than the file's threshold.
     Stale,
-    /// The lock probe could not tell whether the run is alive.
     Unknown,
 }
 
-/// One project's launcher-run marker (D-12): the highest class among the runs
-/// considered, and whether any of them holds its run lock (the tab-bar `D:Drive⧫`
-/// light). Plain data, so it travels in an `Action` and sits in the view cache.
+/// The highest class among considered runs, and whether any holds its run lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LauncherMarker {
-    /// `None` when no considered run has a class: nothing to flag.
     pub class: Option<MarkerClass>,
-    /// Whether any considered run derives `AsWritten(Running | Starting)`.
     pub any_live: bool,
 }
 
 impl LauncherMarker {
-    /// Whether the marker raises the attention flag (OBS-07, D-12): crashed, parked
-    /// or stale. `Unknown` never counts, and neither does `Driven` (a healthy run).
+    /// Crashed, parked or stale; never `Unknown` or `Driven`.
     pub fn needs_attention(&self) -> bool {
         matches!(
             self.class,
@@ -475,21 +364,15 @@ impl LauncherMarker {
     }
 }
 
-/// The class one run contributes, by the first match of the UI-SPEC table: crashed,
-/// parked, stale, driven, unknown. `None` for a run that is none of those (not
-/// launched, paused, stopped, done, stalled, an unknown status word, or an entry that
-/// could not be read `[inferred — audit]`).
-///
-/// Chosen only from [`DerivedStatus`] (the lock probe), the closed [`ItemState`] enum
-/// and the file's own heartbeat threshold; no text the driver wrote picks a class
-/// (the Replit rule). A merely stale, liveness-unknown, not-launched or paused run is
-/// never `Crashed`: a false crash invites a relaunch over a live run.
+/// First match: crashed, parked, stale, driven, unknown. No driver-written text picks a class.
+/// Never `Crashed` for a merely stale or unknown run: a false crash invites a relaunch over a live
+/// one.
 pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<MarkerClass> {
     let view = entry.1.as_ref().ok()?;
     let fm = &view.frontmatter;
     match &view.derived {
-        // `AsWritten(Crashed)` is the launcher's own record, a terminal status, which
-        // `launcher_marker` lets through only for the first and the last updated run.
+        // The launcher's own terminal record; `launcher_marker` lets it through only for the first
+        // and last-updated runs.
         DerivedStatus::Crashed { .. } | DerivedStatus::AsWritten(RunStatus::Crashed) => {
             Some(MarkerClass::Crashed)
         }
@@ -513,8 +396,6 @@ pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<Marke
     }
 }
 
-/// The index of the readable run with the newest `updated_at`; the first of equal ones.
-/// A stamp that does not parse never counts.
 fn last_updated(entries: &[DriverRunEntry]) -> Option<usize> {
     let mut newest: Option<(usize, f64)> = None;
     for (index, (_, entry)) in entries.iter().enumerate() {
@@ -532,16 +413,8 @@ fn last_updated(entries: &[DriverRunEntry]) -> Option<usize> {
     newest.map(|(index, _)| index)
 }
 
-/// Reduce a project's newest-first run listing to its [`LauncherMarker`] (D-12).
-///
-/// The runs considered are every run whose **written** status is not terminal, plus
-/// the first run (`entries[0]`) and the run with the newest `updated_at`
-/// ([`last_updated`]), so an older run that is still going, or was launched again, is
-/// not hidden behind a newer finished one. `updated_at` moves with every write and is
-/// text a run can write, so it only ever adds a run and never takes the first one out.
-/// The class is the maximum by precedence; `any_live` is true when any considered run
-/// derives `AsWritten(Running | Starting)`. An empty listing is no class. Pure: the
-/// lock probes already happened in the listing.
+/// Considers non-terminal runs plus `entries[0]` and the last updated. `updated_at` is run-writable
+/// text, so it only adds a run, never removes the first.
 pub fn launcher_marker(entries: &[DriverRunEntry], now: SystemTime) -> LauncherMarker {
     let mut marker = LauncherMarker::default();
     let updated = last_updated(entries);
@@ -561,14 +434,8 @@ pub fn launcher_marker(entries: &[DriverRunEntry], now: SystemTime) -> LauncherM
     marker
 }
 
-/// The control word to show, and its pending suffix (D-05, D-28). `body_control` is
-/// the LIVE word from the DIRECTION body; `fm_control` is what the frontmatter last
-/// echoed.
-///
-/// Equal words (case-insensitive) show the word alone. Different words show the BODY
-/// word with `(pending)` on a live run (the driver reads it before its next dispatch)
-/// or `(at next launch)` on one that is not live; never `paused` or `stopped` for a
-/// write nothing has echoed. No `control:` line in the body is `(no control line)`.
+/// `body_control` is the LIVE word from the DIRECTION body. On disagreement shows it as pending,
+/// never `paused`/`stopped` for a write nothing has echoed.
 pub fn control_shown(
     body_control: Option<&str>,
     fm_control: Option<&str>,
@@ -586,12 +453,8 @@ pub fn control_shown(
     (shown_capped(body), suffix)
 }
 
-// ── Caps (D-07) ─────────────────────────────────────────────────────────────
-
-/// A 10-cell bar: `filled = min(10, used * 10 / limit)` with floor division. A limit
-/// of `0` is a full bar (and at-limit), never a division by zero. `[inferred — audit]`
+/// A limit of `0` is a full bar, never a division by zero.
 pub fn cap_bar(used: u64, limit: u64) -> String {
-    // A limit of 0 has no ratio: the bar is full rather than a division by zero.
     let filled = used
         .saturating_mul(10)
         .checked_div(limit)
@@ -607,12 +470,10 @@ pub fn cap_bar(used: u64, limit: u64) -> String {
     )
 }
 
-/// Whether a cap is at or over its limit: `used >= limit`, and a limit of `0` always.
 pub fn cap_at_limit(used: u64, limit: u64) -> bool {
     limit == 0 || used >= limit
 }
 
-/// A fractional minutes figure as whole minutes, rounded down.
 fn whole_minutes(value: f64) -> u64 {
     if value.is_finite() && value > 0.0 {
         value.floor() as u64
@@ -621,10 +482,7 @@ fn whole_minutes(value: f64) -> u64 {
     }
 }
 
-/// One cap row: `indent 2 · label 10 · gap · value right-aligned 9 · gap · bar 10`,
-/// then `extra` after the bar. A cap at or over its limit is Yellow throughout with
-/// the value BOLD; a cap with no limit shows `{used}/–` and `no limit` muted instead
-/// of a bar.
+/// A cap at or over its limit is Yellow; no limit shows `{used}/–` instead of a bar.
 fn cap_row(
     label: &str,
     used: u64,
@@ -662,10 +520,8 @@ fn cap_row(
     clip_line(Line::from(spans), width)
 }
 
-/// The audit row (D-07): `logged · observed · denied`. `logged != observed` makes the
-/// whole row Red followed by ` MISMATCH` (Red, BOLD); `denied > 0` makes the denied
-/// value Yellow. The widest form that fits `width` with its `MISMATCH` is used, so
-/// the flag is never clipped off a narrow pane.
+/// `logged != observed` turns the row Red with `MISMATCH`, using a form narrow enough that the flag
+/// is never clipped.
 fn audit_row(
     audit: &crate::state_reader::driver_frontmatter::DispatchAudit,
     width: usize,
@@ -725,9 +581,6 @@ fn audit_row(
     clip_line(Line::from(spans), width)
 }
 
-/// The three cap rows, each self-labelled (`dispatches`, `minutes`, `gap rounds`).
-/// The MEDIUM tier draws exactly these (no rule, no audit row: the audit lives in the
-/// status tokens); the FULL tier wraps them in [`caps_section`].
 pub fn cap_rows(fm: &DriverFrontmatter, width: usize) -> Vec<Line<'static>> {
     let caps = &fm.caps;
     vec![
@@ -758,8 +611,7 @@ pub fn cap_rows(fm: &DriverFrontmatter, width: usize) -> Vec<Line<'static>> {
     ]
 }
 
-/// Whether any cap is at or over its limit, judged on the displayed whole numbers
-/// exactly as [`cap_row`] judges it (the `cap!` status token).
+/// Judged on the displayed whole numbers, like [`cap_row`].
 fn any_cap_at_limit(fm: &DriverFrontmatter) -> bool {
     let caps = &fm.caps;
     caps.dispatches
@@ -777,7 +629,6 @@ fn any_cap_at_limit(fm: &DriverFrontmatter) -> bool {
             .is_some_and(|limit| cap_at_limit(u64::from(caps.gap_rounds.used), u64::from(limit)))
 }
 
-/// The caps section (FULL): its rule, the three caps, and the audit row.
 pub fn caps_section(fm: &DriverFrontmatter, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![section_rule("caps", width)];
     lines.extend(cap_rows(fm, width));
@@ -785,12 +636,7 @@ pub fn caps_section(fm: &DriverFrontmatter, width: usize) -> Vec<Line<'static>> 
     lines
 }
 
-// ── Connected (D-09) ────────────────────────────────────────────────────────
-
-/// One connection row: `role (9) · state (12) · model · pid {pid} · hb {age} ·
-/// {scope_unit} · {session_id first 8}`, absent fields omitted, every field through
-/// `shown_capped`. No connection field decides liveness (D-09); `state` is the
-/// driver's own word, shown as content.
+/// No connection field decides liveness; `state` is the driver's own word.
 fn connection_row(conn: &Connection, now: SystemTime, width: usize) -> Line<'static> {
     let cut = |text: &str, cells: usize| pad_cells(&fit_cells(&shown_capped(text), cells), cells);
     let mut text = format!(
@@ -824,9 +670,6 @@ fn connection_row(conn: &Connection, now: SystemTime, width: usize) -> Line<'sta
     clip_line(Line::from(text), width)
 }
 
-/// The connected section: its rule, at most [`CONNECTED_MAX_ROWS`] rows, the latest
-/// connection first, then `… {k} more` for the older ones, or `(none recorded)` for an
-/// empty list.
 pub fn connected_section(
     fm: &DriverFrontmatter,
     now: SystemTime,
@@ -835,11 +678,7 @@ pub fn connected_section(
     connected_section_fit(fm, now, width, usize::MAX)
 }
 
-/// [`connected_section`] in at most `rows` lines (the rule counts). With room for
-/// everything it is the full section; with less, `… {k} more` takes the last line and
-/// the connections before it shrink to fit; with room for the rule and one line, it
-/// shows the latest connection alone. `rows` below 2 would be a bare rule, which the
-/// tiers never allot (D-29).
+/// `rows` below 2 would be a bare rule, which the tiers never allot.
 pub fn connected_section_fit(
     fm: &DriverFrontmatter,
     now: SystemTime,
@@ -874,9 +713,6 @@ pub fn connected_section_fit(
     lines
 }
 
-// ── The selected run's header (rows 1-6) ────────────────────────────────────
-
-/// Header row 1: `glyph · detail word · run id`.
 fn header_row_1(entry: &DriverRunEntry, now: SystemTime, width: usize) -> Line<'static> {
     let cell = status_cell_at(entry, now);
     let lead = format!("{} {}  ", cell.glyph, cell.detail_word);
@@ -887,13 +723,7 @@ fn header_row_1(entry: &DriverRunEntry, now: SystemTime, width: usize) -> Line<'
     ])
 }
 
-/// Header row 2: the `reason` label and the UI-SPEC reason text.
-///
-/// A crashed run reads `run lock released without a final status (file says
-/// {written})` in Red, a liveness-unknown run `lock probe failed (file says
-/// {written})` in Yellow, and any other run its `status_reason` or `(none
-/// recorded)` muted. The `{written}` word is the frontmatter's own status line,
-/// shown here and nowhere else as the thing the lock contradicts.
+/// The written status word appears only here, as what the lock contradicts.
 fn header_row_2(view: &DriverRunView, width: usize) -> Line<'static> {
     let room = width.saturating_sub(HEADER_LABEL_CELLS);
     let (text, style) = match &view.derived {
@@ -927,27 +757,18 @@ fn header_row_2(view: &DriverRunView, width: usize) -> Line<'static> {
     ])
 }
 
-/// `  {label:<7} ` — the label column of a header row; values start at column 10.
 fn label_span(label: &str) -> Span<'static> {
     Span::styled(format!("  {label:<7} "), label_style())
 }
 
-/// How much of the heartbeat half to draw, widest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeartbeatForm {
-    /// `heartbeat 3:10 ago (launcher start) stale (after 5:00)`.
     Full,
-    /// `heartbeat 3:10 ago stale`: the tags that are context, not flags, dropped.
     Short,
-    /// `hb 3:10 stale`: for the narrowest detail pane.
     Tiny,
 }
 
-/// The heartbeat half of header row 3 (D-08): `heartbeat {age} ago` with the
-/// `(launcher start)` tag after a fallback stamp, and on a stale live run ` stale`
-/// (Yellow, BOLD) and ` (after {threshold})` (DarkGray). A run that is not live shows
-/// the age DarkGray with no judgement. No usable stamp is `heartbeat (none recorded)`.
-/// The narrower forms drop the context tags and never the `stale` flag.
+/// Narrower forms drop context tags, never the `stale` flag.
 fn heartbeat_spans(
     view: &DriverRunView,
     now: SystemTime,
@@ -996,15 +817,8 @@ fn heartbeat_spans(
     spans
 }
 
-/// Header row 3: the live control word (from the body) and the heartbeat.
-///
-/// While the body has not been read (`Loading`) the value is `Loading...` in DarkGray;
-/// `(no control line)` in Yellow is only for a body that was read and has none (D-28:
-/// loading is not a warning).
-///
-/// When the pair does not fit, the control word gives way before the heartbeat does:
-/// first the heartbeat sheds its context tags (never `stale`), and the control word
-/// is cut to the room left, so a flag outlives a benign word.
+/// `(no control line)` only for a body that was read. When short, the control word gives way before
+/// the heartbeat's `stale` flag.
 fn header_row_3(
     view: &DriverRunView,
     body_control: BodyControl<'_>,
@@ -1035,8 +849,7 @@ fn header_row_3(
         let cells: usize = heartbeat.iter().map(Span::width).sum();
         width.saturating_sub(HEADER_LABEL_CELLS + sep_cells + cells)
     };
-    // The widest form that leaves the whole control word room; failing that, the
-    // widest that leaves it six cells; failing that, the narrowest.
+    // The widest form leaving the control word room, else six cells, else the narrowest.
     let candidates: Vec<Vec<Span<'static>>> = forms
         .iter()
         .map(|form| heartbeat_spans(view, now, *form))
@@ -1065,14 +878,8 @@ fn header_row_3(
     clip_line(Line::from(spans), width)
 }
 
-/// Header row 4: the sandbox posture and the prompt version. `UNSANDBOXED` (Yellow,
-/// BOLD) with the `missing:` list (DarkGray) for a degraded run; a `custom:` prompt is
-/// Yellow. Absent values are `(not recorded)` muted.
-///
-/// `clip_line` cuts from the right, so the order is the importance order: the posture
-/// word, `PLANTED`, `absent:`, then the `missing:` list. With no 28.1 security group the
-/// list follows the word directly (the pre-28.1 row); with one it comes after the groups,
-/// so three missing pieces (every macOS run) cannot push them off a narrow header (WR-09).
+/// `clip_line` cuts from the right, so order is importance: posture, `PLANTED`, `absent:`,
+/// `missing:`. The `missing:` list must not push the security groups off a narrow header.
 fn header_row_4(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     let mut spans = vec![label_span("sandbox")];
     let mut missing_list: Option<String> = None;
@@ -1137,15 +944,12 @@ fn header_row_4(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     clip_line(Line::from(spans), width)
 }
 
-/// The copy-pasteable command shown beside a `host-token` run: a stored setup token
-/// narrows the server-side scope of the credential the agent holds (28.1, D-10).
+/// A stored setup token narrows the server-side scope of the agent's credential.
 pub const AUTH_SETUP_HINT: &str = "run: gsd-meta-manager driver auth setup";
 
-/// How many planted findings `planted` stands for: one per item, except a final
-/// `+N more` overflow item, which counts as N (D-22).
+/// One per item, except a final `+N more` counts as N.
 fn planted_count(items: &[String]) -> usize {
-    // The writer emits exactly `+{n} more`; no trimming, so a file name that merely
-    // contains such text cannot forge the count (IN-01, T-28.1-49).
+    // Exactly `+{n} more`, untrimmed, so a file name containing that text cannot forge the count.
     let overflow = |item: &String| -> Option<usize> {
         let digits = item.strip_prefix('+')?.strip_suffix(" more")?;
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -1159,9 +963,7 @@ fn planted_count(items: &[String]) -> usize {
     }
 }
 
-/// Whether `absent` is exactly the protections vocabulary: the same length and every
-/// vocabulary word present once. Any other list (a repeat, an unknown word, a missing
-/// word) is not a summary candidate and is shown verbatim (T-28.1-50).
+/// Any other list (repeat, unknown, missing word) is shown verbatim, not summarized.
 fn is_whole_vocabulary(absent: &[String]) -> bool {
     let vocabulary = crate::launcher::PROTECTIONS;
     absent.len() == vocabulary.len()
@@ -1170,7 +972,6 @@ fn is_whole_vocabulary(absent: &[String]) -> bool {
             .all(|word| absent.iter().filter(|item| item.as_str() == *word).count() == 1)
 }
 
-/// Whether [`push_security_groups`] adds anything for `fm`.
 fn has_security_groups(fm: &DriverFrontmatter) -> bool {
     fm.planted.as_ref().is_some_and(|p| !p.is_empty())
         || fm
@@ -1179,11 +980,7 @@ fn has_security_groups(fm: &DriverFrontmatter) -> bool {
             .is_some_and(|a| !a.is_empty())
 }
 
-/// The security groups of header row 4, in importance order so that `clip_line`
-/// removes the least important text first (SC7, T-28.1-48): `PLANTED <n>` (Yellow,
-/// BOLD), then `absent: <a, b>` or `absent: all <n>` (Yellow) (D-22, D-27). Each group
-/// present starts with a [`HEADER_SEP`]; a missing or empty one adds neither text nor
-/// separator. Every value goes through `shown_capped`.
+/// Importance order, so `clip_line` removes the least important first.
 fn push_security_groups(spans: &mut Vec<Span<'static>>, fm: &DriverFrontmatter) {
     let warn = Style::default().fg(Color::Yellow);
     if let Some(planted) = fm.planted.as_ref().filter(|p| !p.is_empty()) {
@@ -1208,8 +1005,6 @@ fn push_security_groups(spans: &mut Vec<Span<'static>>, fm: &DriverFrontmatter) 
     }
 }
 
-/// `auth <word>` of header row 4, with the [`AUTH_SETUP_HINT`] for `host-token`
-/// (D-10): after the security groups and the `missing:` list.
 fn push_auth(spans: &mut Vec<Span<'static>>, fm: &DriverFrontmatter) {
     let warn = Style::default().fg(Color::Yellow);
     if let Some(auth) = fm.auth.as_deref() {
@@ -1221,8 +1016,6 @@ fn push_auth(spans: &mut Vec<Span<'static>>, fm: &DriverFrontmatter) {
     }
 }
 
-/// Header row 5: `current_item · phase {current_phase} · {current_step}`, absent
-/// parts omitted; none at all is `(no item in progress)` muted.
 fn header_row_5(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(item) = fm.current_item.as_deref() {
@@ -1242,8 +1035,6 @@ fn header_row_5(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     clip_line(Line::from(vec![label_span("at"), value]), width)
 }
 
-/// Header row 6: `{HH:MM local} {item} {event}: {summary}`; the time DarkGray, the
-/// rest default; none at all is `(no events yet)` muted.
 fn header_row_6(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     let event = &fm.last_event;
     let time = event.at.as_deref().and_then(|at| {
@@ -1279,18 +1070,13 @@ fn header_row_6(fm: &DriverFrontmatter, width: usize) -> Line<'static> {
     clip_line(Line::from(spans), width)
 }
 
-/// What the FULL header knows about the selected run's live body control (D-05, D-28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyControl<'a> {
-    /// The body has not been read yet.
     Loading,
-    /// The body was read and has no `- control:` line.
     NoLine,
-    /// The body was read and its control word is this.
     Word(&'a str),
 }
 
-/// The six header rows of the FULL tier (UI-SPEC "Header — FULL").
 pub fn header_rows(
     entry: &DriverRunEntry,
     view: &DriverRunView,
@@ -1308,33 +1094,18 @@ pub fn header_rows(
     ]
 }
 
-// ── The selected run's detail: one read of its own files (D-06, D-25) ──────
-
-/// Everything the selected-run view needs from one read of the run's `DIRECTION.md`:
-/// the frontmatter with its derived status, the live `control` word and the items
-/// from the body.
-///
-/// Plain data (`Clone`, no handle), because it travels from a background thread
-/// to the app as an `Action` payload. It is display data only: the frontmatter in it
-/// is as forgeable as any other (28-SECURITY), so nothing here decides liveness.
+/// Plain data sent from a background thread. Display only: the frontmatter is forgeable, so nothing
+/// here decides liveness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunDetail {
-    /// The run directory name the read was made for.
     pub run_id: String,
-    /// The frontmatter and the status derived from the run lock.
     pub view: DriverRunView,
-    /// The live `control` word of the DIRECTION **body** (`parse_direction`,
-    /// lower-cased), not the frontmatter's echo of it (D-05).
+    /// From the DIRECTION body, lower-cased, not the frontmatter's echo.
     pub body_control: Option<String>,
-    /// The body's items in document order: ids, titles, `hold`, `answer`.
     pub items: Vec<BodyItem>,
 }
 
-/// Read `run_dir` once and split it into [`RunDetail`].
-///
-/// **Blocking file I/O (the file read and the lock probe): call it only on a
-/// background thread** (D-25), never from a render function or a key handler. The
-/// error is the reader's own display text, shown as the unreadable copy.
+/// **Blocking file I/O: background thread only.**
 pub fn load_run_detail(run_dir: &Path, run_id: &str) -> Result<RunDetail, String> {
     let (view, text) = crate::state_reader::driver_frontmatter::read_driver_run_text(run_dir)
         .map_err(|error| error.to_string())?;
@@ -1347,37 +1118,27 @@ pub fn load_run_detail(run_dir: &Path, run_id: &str) -> Result<RunDetail, String
     })
 }
 
-/// How an item row relates the two sources (D-06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemMark {
-    /// In the body, and the driver recorded this state for it.
     Seen(ItemState),
-    /// In the body only: the driver has not recorded a state for it.
     Unseen,
-    /// In the frontmatter only: the driver knows it, the body no longer lists it.
     NotInDirection(ItemState),
 }
 
-/// One row of the merged item list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRow {
     pub id: String,
-    /// The `### I-NN` heading text; `None` for a frontmatter-only item.
+    /// `None` for a frontmatter-only item.
     pub title: Option<String>,
     pub mark: ItemMark,
-    /// Dispatches the frontmatter counted for this item (0 when unseen).
     pub dispatches: u32,
-    /// The body says `- hold: true`.
     pub hold: bool,
-    /// The frontmatter's `outcome` for this item.
     pub outcome: Option<String>,
-    /// The body's non-empty `- answer:`.
     pub answer: Option<String>,
 }
 
-/// Merge the body's items with the frontmatter's `item_states` (D-06): body items in
-/// body order, then frontmatter-only items in `item_states` order. An id in both is
-/// one row. A repeated body id keeps its first heading (the lint flags the repeat).
+/// Body items in body order, then frontmatter-only ones; a repeated body id keeps its first
+/// heading.
 pub fn merged_items(detail: &RunDetail) -> Vec<ItemRow> {
     let states = &detail.view.frontmatter.item_states.0;
     let state_of = |id: &str| states.iter().find(|(key, _)| key == id).map(|(_, e)| e);
@@ -1415,7 +1176,6 @@ pub fn merged_items(detail: &RunDetail) -> Vec<ItemRow> {
 }
 
 impl ItemRow {
-    /// The driver recorded this item as parked.
     pub fn is_parked(&self) -> bool {
         matches!(
             self.mark,
@@ -1423,20 +1183,17 @@ impl ItemRow {
         )
     }
 
-    /// The item has a `### I-NN` heading in the body, so a steering edit has a segment
-    /// to write into. A frontmatter-only item has none.
+    /// A frontmatter-only item has no segment for a steering edit.
     pub fn in_body(&self) -> bool {
         !matches!(self.mark, ItemMark::NotInDirection(_))
     }
 
-    /// `a` has something to answer: the item is parked or on hold.
     pub fn answerable(&self) -> bool {
         self.is_parked() || self.hold
     }
 }
 
-/// Where the item cursor starts on selecting a run: the first `parked` item, else
-/// `current_item` when it is listed, else the first row (UI-SPEC, D-06).
+/// First `parked`, else `current_item` if listed, else the first row.
 pub fn item_cursor_default(rows: &[ItemRow], current_item: Option<&str>) -> Option<String> {
     rows.iter()
         .find(|row| row.is_parked())
@@ -1445,7 +1202,6 @@ pub fn item_cursor_default(rows: &[ItemRow], current_item: Option<&str>) -> Opti
         .map(|row| row.id.clone())
 }
 
-/// The item cursor id to use: `cursor` when it is still listed, else the default.
 pub fn resolved_item_cursor(
     rows: &[ItemRow],
     cursor: Option<&str>,
@@ -1457,28 +1213,21 @@ pub fn resolved_item_cursor(
         .or_else(|| item_cursor_default(rows, current_item))
 }
 
-/// The detail of the run `run_id`, when the cache holds one **for that run**. A
-/// detail left over from the previously selected run is never shown under another.
+/// A previous run's detail is never shown under another.
 pub fn detail_for<'a>(cache: Option<&'a ProjectViewCache>, run_id: &str) -> Option<&'a RunDetail> {
     cache
         .and_then(|c| c.launcher_detail.as_deref())
         .filter(|detail| detail.run_id == run_id)
 }
 
-/// The index the selection lands on after `runs` replaced the listing: the row of
-/// the pinned run id when it is still listed, else the old index clamped into range
-/// (0 for an empty list). The one rule both the off-thread task (to choose which
-/// run's detail to read) and the app handler (to move the selection) apply, so the
-/// detail read is always for the run the handler then selects.
+/// Both the off-thread task and the app handler use this, so the detail read is for the run then
+/// selected.
 pub fn pinned_index(runs: &[DriverRunEntry], pinned_id: Option<&str>, old_index: usize) -> usize {
     pinned_id
         .and_then(|id| runs.iter().position(|(run_id, _)| run_id == id))
         .unwrap_or_else(|| old_index.min(runs.len().saturating_sub(1)))
 }
 
-/// Keep the item cursor on a listed item of the cached detail: when the stored id is
-/// not one of its rows, pin the default (first parked, else `current_item`, else the
-/// first row). Called after the detail or the selection changed; pure.
 pub fn settle_item_cursor(cache: &mut ProjectViewCache) {
     let Some(detail) = cache.launcher_detail.as_deref() else {
         return;
@@ -1491,9 +1240,7 @@ pub fn settle_item_cursor(cache: &mut ProjectViewCache) {
     cache.launcher_item_cursor = settled;
 }
 
-/// Store `detail` as the selected run's when it is for the selected run; a result
-/// for any other run is dropped. A cached detail that is not the selected run's is
-/// cleared either way, so a run's items are never drawn under another run.
+/// Results for unselected runs are dropped.
 pub fn store_detail(cache: &mut ProjectViewCache, detail: Option<Box<RunDetail>>) {
     let selected = cache.launcher_selected_id.clone();
     if let Some(detail) = detail.filter(|d| Some(&d.run_id) == selected.as_ref()) {
@@ -1508,9 +1255,6 @@ pub fn store_detail(cache: &mut ProjectViewCache, detail: Option<Box<RunDetail>>
     settle_item_cursor(cache);
 }
 
-/// Move the item cursor of the selected launcher run by `delta` rows, clamped at
-/// both ends. Inert (returns `false`) with no items or no detail for the selected
-/// run. Pure: it touches the cache and nothing else.
 pub fn move_item_cursor(cache: &mut ProjectViewCache, delta: isize) -> bool {
     let Selection::Launcher(index) = selection(Some(cache)) else {
         return false;
@@ -1541,9 +1285,6 @@ pub fn move_item_cursor(cache: &mut ProjectViewCache, delta: isize) -> bool {
     true
 }
 
-// ── The items section (D-06) ────────────────────────────────────────────────
-
-/// A section rule: `── {name} ───…`, DarkGray, padded to `width` cells.
 fn section_rule(name: &str, width: usize) -> Line<'static> {
     let lead = format!("\u{2500}\u{2500} {name} ");
     let fill = width.saturating_sub(Span::raw(lead.as_str()).width());
@@ -1553,14 +1294,12 @@ fn section_rule(name: &str, width: usize) -> Line<'static> {
     ))
 }
 
-/// `text` padded with spaces to `cells` display cells (never cut).
 fn pad_cells(text: &str, cells: usize) -> String {
     let pad = cells.saturating_sub(Span::raw(text).width());
     format!("{text}{}", " ".repeat(pad))
 }
 
-/// The glyph, word and colour of an item mark. Fixed constants and the closed
-/// `ItemState` enum only: nothing a file wrote reaches a glyph or a colour.
+/// Fixed constants and the closed `ItemState` only: nothing a file wrote reaches a glyph or color.
 fn item_look(mark: ItemMark) -> (&'static str, &'static str, Color) {
     let state = match mark {
         ItemMark::Unseen => return (GLYPH_ITEM_UNSEEN, "unseen", Color::DarkGray),
@@ -1575,14 +1314,7 @@ fn item_look(mark: ItemMark) -> (&'static str, &'static str, Color) {
     }
 }
 
-/// One item row (UI-SPEC D-06):
-/// `cursor(2) · id(5) · glyph · word(8) · "{n}d"(3) · gap · hold(4) · gap(2) · title`.
-///
-/// The title is sanitised first (`shown_capped`) and cut by display width second
-/// (`fit_cells`) to the room measured from the spans already placed, never to a
-/// fixed number: when `room > 1` it is cut to `room - 1`, and when `room <= 1` the
-/// title span is dropped entirely, so an orphan `…` cannot appear. A
-/// frontmatter-only item carries ` [not in DIRECTION]` in DarkGray after its title.
+/// The title is cut to the measured room; dropped at `room <= 1`, so no orphan `…`.
 pub fn item_row(row: &ItemRow, selected: bool, width: usize) -> Line<'static> {
     let (glyph, word, color) = item_look(row.mark);
     let state_style = Style::default().fg(color);
@@ -1620,7 +1352,6 @@ pub fn item_row(row: &ItemRow, selected: bool, width: usize) -> Line<'static> {
         .as_deref()
         .map(shown_capped)
         .filter(|title| !title.is_empty());
-    // A separating space only when a title precedes the marker.
     let room = width.saturating_sub(used + marker_cells + usize::from(foreign));
     let mut placed_title = false;
     if let Some(title) = title {
@@ -1638,10 +1369,6 @@ pub fn item_row(row: &ItemRow, selected: bool, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The cursor-item row under the item rows: `{id} {state}: {outcome}` plus
-/// `  answer: {answer}` when the body has one, else `{id}: no outcome recorded`
-/// muted (UI-SPEC). A parked item also names the rule that parked it: `{state} by
-/// {rule}`.
 fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Line<'static> {
     let (_, word, color) = item_look(row.mark);
     let id = shown_capped(&row.id);
@@ -1677,8 +1404,6 @@ fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Lin
     clip_line(line, width)
 }
 
-/// `line` cut to `width` display cells, the cut marked with `…`. Spans keep their
-/// styles; text is only ever dropped from the right.
 fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     if line.width() <= width {
         return line;
@@ -1698,13 +1423,6 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The lines of the items section for the selected run: its rule, the item rows
-/// (at most [`ITEMS_MAX_ROWS`], the window keeping the cursor visible, then `… {k}
-/// more items`), and the cursor-item row.
-///
-/// With no detail yet the section reads `Loading...`; with no items in either
-/// source, `No items in DIRECTION.md yet. Add one with [e].`, so the section is
-/// never header-only (D-29).
 pub fn items_section(
     detail: Option<&RunDetail>,
     cursor: Option<&str>,
@@ -1714,15 +1432,7 @@ pub fn items_section(
     items_section_fit(detail, cursor, park_rules, width, usize::MAX, true)
 }
 
-/// [`items_section`] in at most `rows` lines (the rule counts), with or without the
-/// trailing cursor-item row (FULL draws it, MEDIUM does not).
-///
-/// With room for every item row (at most [`ITEMS_MAX_ROWS`]) and the `… {k} more
-/// items` row, that is the whole section. With less, the last item line becomes `…
-/// {k} more items` and the item rows before it shrink to fit, the window keeping the
-/// cursor on screen; with room for one line only, it is the cursor's own row. A
-/// section is never header-only: the rule always has at least one line under it, and
-/// the callers never allot fewer than two rows (D-29).
+/// The rule always has a line under it; callers allot at least two rows.
 pub fn items_section_fit(
     detail: Option<&RunDetail>,
     cursor: Option<&str>,
@@ -1753,7 +1463,6 @@ pub fn items_section_fit(
         .unwrap_or(0);
     let want = rows.len().min(ITEMS_MAX_ROWS);
     let demand = want + usize::from(rows.len() > want);
-    // The lines under the rule that the item rows (and the `more` row) may use.
     let avail = rows_budget
         .saturating_sub(1 + usize::from(cursor_row))
         .max(1);
@@ -1764,7 +1473,6 @@ pub fn items_section_fit(
     } else {
         (1, false)
     };
-    // The smallest window that keeps the cursor row on screen.
     let start = (at + 1).saturating_sub(shown);
     for (offset, row) in rows[start..start + shown].iter().enumerate() {
         lines.push(item_row(row, start + offset == at, width));
@@ -1784,11 +1492,7 @@ pub fn items_section_fit(
     lines
 }
 
-// ── The LOG.md tail (D-23, D-16, D-25) ─────────────────────────────────────
-
-/// The `rule=` values the LOG template documents for a `status state=parked` event.
-/// A park rule is recorded only from this closed set (T-30-06): anything else a
-/// log line claims is ignored, never shown as a reason.
+/// A park rule is recorded only from this closed set; other claims in the log are ignored.
 pub const PARK_RULES: [&str; 8] = [
     "budget",
     "gap-rounds",
@@ -1800,47 +1504,32 @@ pub const PARK_RULES: [&str; 8] = [
     "launcher-cap",
 ];
 
-/// How many park rules one tail remembers. A log is tool-written, but a hostile run
-/// directory could name any number of items; the map stays bounded (T-30-07).
+/// Bounds the map against a hostile run directory.
 const PARK_RULES_MAX: usize = 256;
 
-/// How many `tail_file` calls one refresh makes: each reads at most
-/// `MAX_TAIL_BYTES` (4 MiB), so a refresh reads at most 16 MiB (T-30-07).
+/// Each reads at most 4 MiB, so 16 MiB per refresh.
 const LOG_READS_PER_REFRESH: usize = 4;
 
-/// The name of the log file inside a run directory. The pane reads this file and
-/// nothing else: not the stream-json transcript, not the launcher's own log (D-23).
+/// Only this file is read, not the transcript or launcher log.
 const LOG_FILE_NAME: &str = "LOG.md";
 
-/// What one blocking read of `LOG.md` found: plain data carried by the refresh
-/// actions to the app (D-25).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRead {
-    /// The run the file belongs to.
     pub run_id: String,
-    /// The cursor offset this read **started from**, as the cache held it when the
-    /// read was scheduled. The app applies a result only if the cache's cursor is
-    /// still exactly here, so a duplicated or stale read shows no line twice.
+    /// The app applies a result only if the cache cursor is still here, so stale reads show no line
+    /// twice.
     pub from_offset: u64,
-    /// Where the next read starts.
     pub cursor: TailCursor,
-    /// `(dev, ino)` of the file read (unix; `None` elsewhere).
+    /// Unix only.
     pub ident: Option<(u64, u64)>,
-    /// The complete new lines, the template preamble already dropped.
     pub lines: Vec<String>,
-    /// The file was truncated, or replaced by another file: the ring starts over.
+    /// Truncated or replaced: the ring starts over.
     pub reset: bool,
-    /// The run has no `LOG.md`.
     pub missing: bool,
-    /// Why the log could not be read to its end; `None` for a good read and for a
-    /// missing file.
     pub error: Option<String>,
 }
 
-/// The cursor and file identity to read from for `run_id`, given the tail's run and
-/// its own place: that place when it is the tail of this run, else the start of the
-/// file. The one rule the blocking tasks apply, so a read for a newly selected run can
-/// never inherit another run's offset.
+/// A read for a newly selected run never inherits another run's offset.
 pub(super) fn log_place(
     tail_run: &str,
     cursor: TailCursor,
@@ -1854,28 +1543,14 @@ pub(super) fn log_place(
     }
 }
 
-/// [`log_place`] over the tail the cache holds.
 pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Option<(u64, u64)>) {
     let tail = &cache.launcher_log;
     log_place(&tail.run_id, tail.cursor, tail.ident, run_id)
 }
 
-/// Read what was appended to `<run_dir>/LOG.md` since `cursor` (D-23).
-///
-/// **Blocking file I/O: call it only on a background thread** (D-25). It reads the
-/// log by byte offset, so an append costs only the new bytes. A file that is gone
-/// is `missing`; a file shorter than the cursor (`restarted`) or whose `(dev, ino)`
-/// differs from the known `ident` (replaced) sets `reset` and is read from the
-/// start. Any other failure sets `error`, with what was read before it still in the
-/// result. On a read from offset 0 the template preamble is dropped by discarding
-/// lines until the first one `driverctl::log::parse_log` recognises as an event
-/// header. `LOG.md` is opened once with `open_run_file` (no link followed, no FIFO
-/// waited on); the type check, the `(dev, ino)` and every tail read use that one
-/// handle, so a path that is not a regular file is unreadable and nothing is
+/// **Blocking: background thread only.** Truncation or a new `(dev, ino)` (unix only) resets to the
+/// start; a read from 0 drops the template preamble. One handle from `open_run_file`, so nothing is
 /// re-opened by name after a check.
-///
-/// The `(dev, ino)` read is `#[cfg(unix)]`; elsewhere `ident` is `None` and only
-/// truncation is detected.
 pub fn read_log_delta(
     run_dir: &Path,
     run_id: &str,
@@ -1893,9 +1568,8 @@ pub fn read_log_delta(
         missing: false,
         error: None,
     };
-    // One open, vetted on the handle (T-30-23, T-30-24): `open_run_file` refuses a
-    // link (`O_NOFOLLOW`), never blocks on a FIFO (`O_NONBLOCK`) and checks the type
-    // of what it opened. A missing log is `missing`; any other refusal is the `error`.
+    // `open_run_file` refuses links (`O_NOFOLLOW`), never blocks on a FIFO and checks the type on
+    // the handle.
     let mut file = match crate::state_reader::driver_frontmatter::open_run_file(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1939,7 +1613,7 @@ pub fn read_log_delta(
             }
         };
         if batch.restarted {
-            // Whatever was gathered came from the file as it was before it shrank.
+            // The lines gathered predate the truncation.
             lines.clear();
             read.reset = true;
             from_start = true;
@@ -1952,7 +1626,7 @@ pub fn read_log_delta(
         }
     }
     if from_start {
-        // The template preamble: everything before the first event header.
+        // Everything before the first event header is template preamble.
         let first = lines
             .iter()
             .position(|line| !crate::driverctl::log::parse_log(line).is_empty())
@@ -1964,22 +1638,14 @@ pub fn read_log_delta(
     read
 }
 
-/// Whether `item` is plausibly an item id from the log (`I-NN`), bounded so a
-/// hostile log cannot grow the park-rule map with arbitrary keys.
+/// Bounded so a hostile log cannot grow the park-rule map.
 fn is_item_key(item: &str) -> bool {
     item.len() <= 32
         && item.starts_with("I-")
         && item.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Append one log line to the tail's ring through `push_record`, the only
-/// sanitising append, and record a park rule when the line is a `status` event
-/// with `state=parked` and a `rule` from [`PARK_RULES`].
-///
-/// An event header is rewritten as `{HH:MM:SS local} {item} {event} {k=v ...}` and
-/// pushed as [`DriverLineKind::Output`]; any other line (a worker report's detail
-/// line) as [`DriverLineKind::Stderr`] with its own four-space indent removed. No
-/// colour or glyph is ever chosen from the text: the kinds only say header or not.
+/// `push_record` is the only sanitizing append; no color or glyph comes from the text.
 fn push_log_line(tail: &mut LauncherLogTail, line: &str) {
     let Some(event) = crate::driverctl::log::parse_log(line).into_iter().next() else {
         tail.ring.push_record(
@@ -2009,13 +1675,8 @@ fn push_log_line(tail: &mut LauncherLogTail, line: &str) {
     tail.ring.push_record(DriverLineKind::Output, &text);
 }
 
-/// Apply one off-thread read to the cache. Returns whether it was applied.
-///
-/// A read is dropped unless its run is the selected launcher run **and** it started
-/// where the cache's cursor now stands (a read for a run the tail has not seen
-/// starts a fresh tail, and must itself have started at 0). A `reset` replaces the
-/// ring and sets the notice. Selecting another run starts the new run's tail with
-/// follow on and the scroll at the tail (D-23).
+/// Dropped unless its run is selected and it started at the cache's cursor; `reset` replaces the
+/// ring.
 pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
     if cache.launcher_selected_id.as_deref() != Some(read.run_id.as_str()) {
         return false;
@@ -2051,11 +1712,8 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
     true
 }
 
-/// The log body: the reset notice, the ring-overflow notice, then the ring's lines
-/// (or the empty-state copy), then why the log could not be read, last because a
-/// following pane shows the end. A header line is a DarkGray `HH:MM:SS` then the rest
-/// in the default style; any other line is indented 4 cells and DarkGray. The
-/// ring's text reaches a `Span` only through [`crate::text::Untrusted::shown`].
+/// The read error comes last, since a following pane shows the end. Ring text reaches a `Span` only
+/// through [`crate::text::Untrusted::shown`].
 fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if tail.reset_notice {
@@ -2093,7 +1751,6 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
         let text: String = line.text.shown().into();
         match line.kind {
             DriverLineKind::Output => {
-                // `HH:MM:SS` is 8 ASCII cells written by `push_log_line`.
                 let split = text.char_indices().nth(8).map_or(text.len(), |(at, _)| at);
                 let (time, rest) = text.split_at(split);
                 lines.push(Line::from(vec![
@@ -2112,17 +1769,8 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
     lines
 }
 
-/// Draw the LOG pane into `area` (its rule row, then the scrolling body).
-///
-/// The viewer is the legacy output pane's shape: the whole `Vec<Line>` is built,
-/// `total_lines` taken from it, the metrics recorded into `viewport` during the
-/// render pass, and `Paragraph::scroll` applied with **no `Wrap`**. The follow bit
-/// resolves here through the one shared [`clamp_scroll`]/[`tail_offset`]; the keys
-/// (`PgUp`/`PgDn`/`f`/`G`) read the same `driver_scroll_offset`, `driver_follow` and
-/// viewport the legacy pane uses, so the UIFIX-04 clamp order is not re-implemented.
-///
-/// The indicator is `[following]` (Green) or `[scrolled +N]` (Yellow, capped) for a
-/// live run and `[not live]` (DarkGray) otherwise. It never says `paused`.
+/// Scrolls with no `Wrap`, sharing [`clamp_scroll`]/[`tail_offset`] and the viewport with the
+/// legacy output pane. The indicator never says `paused`.
 fn render_log_section(
     frame: &mut Frame,
     area: Rect,
@@ -2140,7 +1788,6 @@ fn render_log_section(
         height: area.height - 1,
         ..area
     };
-    // A tail left over from another run is never drawn under this one.
     let tail = cache
         .map(|c| &c.launcher_log)
         .filter(|tail| tail.run_id == run_id);
@@ -2179,10 +1826,7 @@ fn render_log_section(
     }
 }
 
-// ── Status tokens (D-10, shared by MEDIUM header row 2 and the SUMMARY rows) ──
-
-/// One status token: its spans, and whether it is a flag (something the operator
-/// should not miss) rather than a benign fact.
+/// A flag is something the operator should not miss.
 struct Token {
     spans: Vec<Span<'static>>,
     flag: bool,
@@ -2194,7 +1838,6 @@ impl Token {
     }
 }
 
-/// The separator between two status tokens.
 const TOKEN_SEP: &str = "  ";
 
 fn flag_style() -> Style {
@@ -2203,20 +1846,8 @@ fn flag_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Every status token a readable run has, in the UI-SPEC order:
-///
-/// 1. `ctl {word}` (+ ` (pending)` / ` (at next launch)`)
-/// 2. `hb {age}` (+ ` stale`, Yellow BOLD)
-/// 3. `audit {l}/{o}/{d} MISMATCH` (Red, `MISMATCH` BOLD)
-/// 4. `UNSANDBOXED` (Yellow BOLD)
-/// 5. `cap!` (Yellow BOLD)
-/// 6. `audit {l}/{o}/{d}` (DarkGray)
-/// 7. `prompt custom` (Yellow)
-///
-/// `detail` is the cached read of THIS run (the caller passes it only when its run id
-/// matches), whose body gives the live `control` word. Without it the frontmatter's
-/// echo is all there is, so a run with neither shows no `ctl` token rather than a
-/// claim about a body nobody read `[inferred — audit]`. An unreadable run has none.
+/// `detail` must be the cached read of THIS run; without it only the frontmatter's `control` echo
+/// is shown, else no `ctl` token.
 fn status_token_list(
     entry: &DriverRunEntry,
     detail: Option<&RunDetail>,
@@ -2229,7 +1860,6 @@ fn status_token_list(
     let live = is_live(&view.derived);
     let mut tokens: Vec<Token> = Vec::new();
 
-    // 1. control.
     let control = match detail {
         Some(detail) => Some(control_shown(
             detail.body_control.as_deref(),
@@ -2257,7 +1887,6 @@ fn status_token_list(
         tokens.push(Token { spans, flag: false });
     }
 
-    // 2. heartbeat age, with the stale flag.
     if live {
         if let Some(age) =
             heartbeat_source(fm).and_then(|(stamp, _)| heartbeat_age_secs(&stamp, now))
@@ -2271,7 +1900,6 @@ fn status_token_list(
         }
     }
 
-    // 3 / 6. the audit: a mismatch is a flag, a match is a benign fact.
     let audit = &fm.dispatch_audit;
     let counts = format!("{}/{}/{}", audit.logged, audit.observed, audit.denied);
     let mismatch = audit.logged != audit.observed;
@@ -2288,7 +1916,6 @@ fn status_token_list(
         });
     }
 
-    // 4. the sandbox posture.
     if fm.sandbox.as_deref() == Some("degraded") {
         tokens.push(Token {
             spans: vec![Span::styled("UNSANDBOXED", flag_style())],
@@ -2296,7 +1923,6 @@ fn status_token_list(
         });
     }
 
-    // 5. a cap at or over its limit.
     if any_cap_at_limit(fm) {
         tokens.push(Token {
             spans: vec![Span::styled("cap!", flag_style())],
@@ -2311,7 +1937,6 @@ fn status_token_list(
         });
     }
 
-    // 7. an operator-supplied prompt.
     if fm
         .prompt_version
         .as_deref()
@@ -2328,14 +1953,8 @@ fn status_token_list(
     tokens
 }
 
-/// The status tokens that fit `cells` whole, joined by two spaces, never split.
-///
-/// When they do not all fit, benign tokens are dropped first and flag tokens last,
-/// each group from the end of the UI-SPEC order, so `MISMATCH`, `UNSANDBOXED`, `cap!`
-/// and a stale heartbeat outlive `audit {l}/{o}/{d}`, `prompt custom`, a fresh
-/// heartbeat and even the `ctl` token that heads the order `[inferred — audit]` (the
-/// UI-SPEC says both "dropped from the end" and "a flag always outlives a benign one",
-/// and only this reading satisfies both). With room for none of them, nothing is drawn.
+/// Whole tokens only; benign ones drop first and flags last, so a flag always outlives a benign
+/// token.
 pub fn status_tokens(
     entry: &DriverRunEntry,
     detail: Option<&RunDetail>,
@@ -2372,7 +1991,6 @@ pub fn status_tokens(
     spans
 }
 
-/// MEDIUM header row 2: the status tokens behind a two-cell indent.
 fn token_row(
     entry: &DriverRunEntry,
     detail: Option<&RunDetail>,
@@ -2384,19 +2002,10 @@ fn token_row(
     Line::from(spans)
 }
 
-// ── SUMMARY rows (D-10) ─────────────────────────────────────────────────────
-
-/// Cells the run id keeps before the status tokens may take the rest of a SUMMARY row.
 const SUMMARY_ID_MIN_CELLS: usize = 12;
 
-/// One SUMMARY row, `> ⧫ running    20261020-driver-tab  ctl pause (pending)  hb 3:10
-/// stale`: highlight, glyph, word padded to [`RUN_WORD_CELLS`], the run id cut by
-/// display width, then the status tokens that fit whole.
-///
-/// The run id yields to the tokens down to [`SUMMARY_ID_MIN_CELLS`] cells, so a flag
-/// token is not pushed off a narrow row by a long id. An unreadable run reads
-/// `unreadable` with no tokens. Everything untrusted goes through `shown_capped`
-/// first and `fit_cells` second.
+/// The run id yields to the tokens down to [`SUMMARY_ID_MIN_CELLS`], so a long id cannot push off a
+/// flag.
 pub fn summary_row(
     entry: &DriverRunEntry,
     detail: Option<&RunDetail>,
@@ -2447,22 +2056,14 @@ pub fn summary_row(
         spans.push(Span::raw(TOKEN_SEP));
         spans.extend(tokens);
     }
-    // Below the fixed part's own width (a pane no tab ever gives) the row is cut, not
-    // allowed to spill.
+    // Cut rather than spill on a pane narrower than the fixed part.
     clip_line(Line::from(spans), width)
 }
 
-// ── Height tiers (D-10, D-29) ───────────────────────────────────────────────
-
-/// Detail **inner** height (the pane's rows below its one-row title) at which the FULL
-/// tier starts: header 6, items 3 (rule + one item + the cursor-item row), caps 5
-/// (rule + three caps + audit), connected 2 (rule + one row), LOG 4 (rule +
-/// [`LOG_MIN_ROWS`]): `6 + 3 + 5 + 2 + 4 = 20`.
+/// Header 6, items 3, caps 5, connected 2, LOG 4 = 20 inner rows.
 pub const DRIVER_FULL_MIN_ROWS: u16 = 20;
 
-/// Detail inner height at which the MEDIUM tier starts: header 2, caps 3 (self-labelled,
-/// no rule), items 2 (rule + one item), LOG 4: `2 + 3 + 2 + 4 = 11`. Below it the tab
-/// is one summary row per run.
+/// Header 2, caps 3, items 2, LOG 4 = 11; below that, one summary row per run.
 pub const DRIVER_MEDIUM_MIN_ROWS: u16 = 11;
 
 const FULL_HEADER_ROWS: usize = 6;
@@ -2472,7 +2073,6 @@ const FULL_CONNECTED_FLOOR: usize = 2;
 const MEDIUM_HEADER_ROWS: usize = 2;
 const MEDIUM_CAPS_ROWS: usize = 3;
 const MEDIUM_ITEMS_FLOOR: usize = 2;
-/// The LOG section's floor in both tiers: its rule and [`LOG_MIN_ROWS`] body rows.
 const LOG_FLOOR_ROWS: usize = 1 + LOG_MIN_ROWS;
 
 const _: () = assert!(
@@ -2484,23 +2084,15 @@ const _: () = assert!(
         == DRIVER_MEDIUM_MIN_ROWS as usize
 );
 
-/// Which layout the tab area's height selects (D-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeightTier {
-    /// `H == 0`: nothing is drawn.
     None,
-    /// `1 <= H <= 11`: no sections, one summary row per run across the whole width.
     Summary,
-    /// `12 <= H <= 20`.
     Medium,
-    /// `H >= 21`.
     Full,
 }
 
-/// The tier for a tab area `h` rows tall. The detail pane's title takes one row, so its
-/// inner height is `h - 1`, and the tiers are named by that: FULL at
-/// [`DRIVER_FULL_MIN_ROWS`] inner rows (`h >= 21`), MEDIUM at [`DRIVER_MEDIUM_MIN_ROWS`]
-/// (`h >= 12`).
+/// `h` is the tab area; the detail inner height is `h - 1` (title row).
 pub fn height_tier(h: u16) -> HeightTier {
     let inner = h.saturating_sub(1);
     if h == 0 {
@@ -2514,25 +2106,15 @@ pub fn height_tier(h: u16) -> HeightTier {
     }
 }
 
-/// How the rows of a tier are shared out (the rest are fixed: header, caps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TierRows {
-    /// Rows of the items section, its rule included.
     pub items: usize,
-    /// Rows of the connected section, its rule included (always 0 in MEDIUM).
     pub connected: usize,
-    /// Rows of the LOG section, its rule included.
     pub log: usize,
 }
 
-/// Share `inner` rows between the sections of `tier` (D-10, D-29).
-///
-/// Every section first gets its floor (or its whole demand when that is smaller, so a
-/// section with nothing to show does not hold rows back). Spare rows then go to the items
-/// (up to what they can show), then, in FULL only, to the connections, and every row
-/// that remains goes to the LOG. A section that cannot get its floor is dropped by the
-/// tier, never squeezed: the callers use FULL only from [`DRIVER_FULL_MIN_ROWS`] and
-/// MEDIUM only from [`DRIVER_MEDIUM_MIN_ROWS`], where every floor fits.
+/// Floors (or smaller demand) first; spare rows go to items, then connections (FULL), then the LOG.
+/// A section is never squeezed below its floor.
 pub fn allocate_rows(
     tier: HeightTier,
     inner: usize,
@@ -2575,15 +2157,11 @@ pub fn allocate_rows(
     }
 }
 
-/// What the tiered composition draws for the selected launcher run: the lines above
-/// the LOG, and whether the LOG takes the rows below them.
 struct Composition {
     top: Vec<Line<'static>>,
     log: bool,
 }
 
-/// An unreadable run's detail: the error in Red and the promise that the run is read
-/// again on the next change to its directory (UI-SPEC). No sections, so no LOG.
 fn unreadable_lines(
     entry: &DriverRunEntry,
     error: &crate::state_reader::driver_frontmatter::FrontmatterError,
@@ -2607,12 +2185,6 @@ fn unreadable_lines(
     ]
 }
 
-/// The tiered detail composition for the selected launcher run (D-10, D-29).
-///
-/// FULL: header 6, items (rule + item rows + the cursor-item row), caps 5, connected,
-/// then the LOG. MEDIUM: header 2 (row 1 and the status tokens), the three self-labelled
-/// caps, items (rule + item rows), then the LOG. `inner_height` is the pane's rows
-/// below its title; `tier` is FULL or MEDIUM (SUMMARY has its own renderer).
 fn compose_selected(
     entry: &DriverRunEntry,
     cache: Option<&ProjectViewCache>,
@@ -2632,7 +2204,6 @@ fn compose_selected(
     };
     let detail = detail_for(cache, &entry.0);
     let cursor = cache.and_then(|c| c.launcher_item_cursor.as_deref());
-    // The log's park rules, only from the tail of THIS run.
     let rules = cache
         .map(|c| &c.launcher_log)
         .filter(|tail| tail.run_id == entry.0)
@@ -2682,17 +2253,10 @@ fn compose_selected(
     Composition { top, log: true }
 }
 
-/// What `i` says on the Driver tab since Phase 30 (D-02): the injection input is
-/// retired, and these are the keys that steer a run now. 54 cells, so it fits the
-/// 62-cell status room of an 80-column tab bar for the alias `proj` and the three keys
-/// stay visible (UI D4). `[inferred — audit]`
+/// What `i` says on the Driver tab. 54 cells, inside the 62-cell status room at 80 columns.
 pub const INJECTION_RETIRED: &str = "Injection is retired: use [c]ontrol, [a]nswer, [e]dit.";
 
-// ── Kill (D-22) ─────────────────────────────────────────────────────────────
-
-/// Whether `x` may kill a run with this derived status: it is live, it crashed
-/// (its scope may outlive the launcher), or the lock probe could not tell. A run
-/// that is positively not running has nothing to kill.
+/// Live, crashed (its scope may outlive the launcher) or unknown liveness.
 pub fn kill_available(derived: &DerivedStatus) -> bool {
     matches!(
         derived,
@@ -2702,12 +2266,8 @@ pub fn kill_available(derived: &DerivedStatus) -> bool {
     )
 }
 
-/// Whether `x` may kill this row. An unreadable row has no derived status, so
-/// nothing establishes that it is not running: it is treated like
-/// `LivenessUnknown` rather than denied a kill key, because a runaway scope whose
-/// `DIRECTION.md` was corrupted or grown past the read cap must still be
-/// stoppable from here (`[inferred — audit]`; `stop_run` itself reports
-/// "the run is not running" when the lock is free).
+/// An unreadable row counts as killable: a runaway scope with a corrupt `DIRECTION.md` must still
+/// be stoppable.
 pub fn entry_killable(entry: &DriverRunEntry) -> bool {
     entry
         .1
@@ -2715,18 +2275,12 @@ pub fn entry_killable(entry: &DriverRunEntry) -> bool {
         .map_or(true, |view| kill_available(&view.derived))
 }
 
-// ── Selection across the launcher rows (D-01) ───────────────────────────────
-
-/// What the highlight is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    /// A launcher run: an index into `launcher_runs`.
     Launcher(usize),
-    /// Nothing: the project has no launcher run (or its listing has not landed).
     Nothing,
 }
 
-/// Where the highlight is.
 pub fn selection(cache: Option<&ProjectViewCache>) -> Selection {
     let Some(cache) = cache else {
         return Selection::Nothing;
@@ -2737,8 +2291,7 @@ pub fn selection(cache: Option<&ProjectViewCache>) -> Selection {
     }
 }
 
-/// Whether the highlighted row is a launcher run whose lock is held
-/// (`AsWritten(Running | Starting)`). The input of the heartbeat-age redraw gate.
+/// Gates the heartbeat-age redraw.
 pub fn selected_run_is_live(cache: Option<&ProjectViewCache>) -> bool {
     match (selection(cache), cache) {
         (Selection::Launcher(index), Some(cache)) => cache.launcher_runs[index]
@@ -2749,27 +2302,18 @@ pub fn selected_run_is_live(cache: Option<&ProjectViewCache>) -> bool {
     }
 }
 
-// ── What a steering key acts on (30-04) ─────────────────────────────────────
-
-/// What `c`, `a`, `u` and `e` act on for the current selection.
-///
-/// Owned data, so a key handler can read it and then set a status message on the
-/// same context without a borrow outliving the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerTarget {
-    /// A readable launcher run: its id and the control word its cached body holds
-    /// (`None` when no detail is cached for it yet, or the body has no control line).
     Run {
         run_id: String,
         body_control: Option<String>,
     },
-    /// A launcher run whose `DIRECTION.md` could not be read: nothing to steer.
-    Unreadable { run_id: String },
-    /// No run is highlighted.
+    Unreadable {
+        run_id: String,
+    },
     Nothing,
 }
 
-/// The steering target for `cache`'s current selection. Pure over the cache.
 pub fn steer_target(cache: Option<&ProjectViewCache>) -> SteerTarget {
     match (selection(cache), cache) {
         (Selection::Launcher(index), Some(cache)) => {
@@ -2790,9 +2334,7 @@ pub fn steer_target(cache: Option<&ProjectViewCache>) -> SteerTarget {
     }
 }
 
-/// What a steering key says when the highlighted run cannot be steered: `None` for a
-/// readable launcher run (the key proceeds), the refusal copy otherwise. A key on a
-/// build that cannot write DIRECTION.md says so first.
+/// `None` when the run can be steered; an unsupported platform is reported first.
 pub fn steer_refusal(target: &SteerTarget) -> Option<String> {
     if !super::driver_steer::can_steer() && !matches!(target, SteerTarget::Nothing) {
         return Some(super::driver_steer::STEERING_UNSUPPORTED_PLATFORM.to_string());
@@ -2806,10 +2348,6 @@ pub fn steer_refusal(target: &SteerTarget) -> Option<String> {
     }
 }
 
-/// The item under the item cursor of the selected launcher run: the merged row the
-/// cursor resolves to (the first parked item, else `current_item`, else the first,
-/// until `[`/`]` moved it). `None` with no launcher selection, no cached detail for
-/// the selected run, or no items.
 pub fn cursor_item_row(cache: Option<&ProjectViewCache>) -> Option<ItemRow> {
     let cache = cache?;
     let Selection::Launcher(index) = selection(Some(cache)) else {
@@ -2822,8 +2360,7 @@ pub fn cursor_item_row(cache: Option<&ProjectViewCache>) -> Option<ItemRow> {
     rows.into_iter().find(|row| row.id == id)
 }
 
-/// The rule the selected run's LOG recorded for `item`'s last park, valid only while
-/// the cached tail speaks for `run_id` (30-02, D-16).
+/// Valid only while the cached tail speaks for `run_id`.
 pub fn park_rule_for(cache: Option<&ProjectViewCache>, run_id: &str, item: &str) -> Option<String> {
     cache
         .filter(|cache| cache.launcher_log.run_id == run_id)
@@ -2831,7 +2368,6 @@ pub fn park_rule_for(cache: Option<&ProjectViewCache>, run_id: &str, item: &str)
         .cloned()
 }
 
-/// The highlight's place in the order `j`/`k` walk: the launcher rows, newest first.
 pub fn selection_position(cache: Option<&ProjectViewCache>) -> usize {
     match selection(cache) {
         Selection::Launcher(index) => index,
@@ -2839,14 +2375,10 @@ pub fn selection_position(cache: Option<&ProjectViewCache>) -> usize {
     }
 }
 
-/// The position of list row `row` (as drawn), or `None` for rows past the end. The
-/// mouse's way into the same order.
 pub fn position_for_row(cache: &ProjectViewCache, row: usize) -> Option<usize> {
     (row < cache.launcher_runs.len()).then_some(row)
 }
 
-/// Move the highlight `delta` places along the launcher rows, clamped at both ends,
-/// and keep the pins coherent. Pure: it touches the cache and nothing else.
 pub fn move_selection(cache: &mut ProjectViewCache, delta: isize) {
     let total = cache.launcher_runs.len();
     if total == 0 {
@@ -2863,56 +2395,33 @@ pub fn move_selection(cache: &mut ProjectViewCache, delta: isize) {
     cache.launcher_selected = next;
     let id = cache.launcher_runs.get(next).map(|(id, _)| id.clone());
     if id != cache.launcher_selected_id {
-        // Another run: its items, its cursor and its LOG are not this run's.
-        // The detail and the tail are read again for the new selection.
         cache.launcher_item_cursor = None;
         if cache.launcher_detail.as_deref().map(|d| &d.run_id) != id.as_ref() {
             cache.launcher_detail = None;
         }
-        // The pane starts at its tail with follow on (D-23): the scroll state
-        // belongs to no run in particular.
         cache.driver_scroll_offset = 0;
         cache.driver_follow = true;
     }
     cache.launcher_selected_id = id;
 }
 
-// ── Which keys act on the current selection (the footer's input) ───────────
-
-/// Which Driver-tab keys are available for the current selection, so the footer
-/// names only keys that do something and no hint promises a no-op. A build can steer
-/// and launch on Linux and macOS (`driver_steer::can_steer`).
+/// So the footer names only keys that do something.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverKeys {
-    /// `x`: a launcher row is selected and its run may be killed.
     pub kill: bool,
-    /// `s`: start a new run (30-05, D-18); Linux and macOS only, because creating the
-    /// run and editing its body are writes only those builds make.
+    /// Linux and macOS only: the writes exist only there.
     pub start: bool,
-    /// `PgUp`/`PgDn`/`f`: there is a pane to scroll: the LOG tail of a launcher run
-    /// (30-02).
     pub scroll: bool,
-    /// `[` / `]`: the selected launcher run has items to move the cursor over.
     pub item: bool,
-    /// `c`: a readable launcher run is selected and this build can steer.
     pub control: bool,
-    /// `a`: the item under the cursor is parked or on hold, is in the body, and this
-    /// build can steer.
     pub answer: bool,
-    /// `u`: the item under the cursor is on hold and this build can steer.
     pub unhold: bool,
-    /// `e`: a readable launcher run is selected and this build can steer.
     pub edit: bool,
-    /// This build cannot steer (neither Linux nor macOS): `c`, `a`, `u`, `e` are absent
-    /// and the footer says why (D-14).
     pub read_only_platform: bool,
-    /// `R`: the selected launcher run may be launched (`Launch`, never launched) or
-    /// relaunched (`Relaunch`), and this build can launch (30-05, D-21). `None` for a
-    /// running run, an unknown liveness, a done run or a build that cannot steer.
+    /// `None` for a running run, unknown liveness, a done run or a build that cannot steer.
     pub launch: Option<super::driver_launch::LaunchKind>,
 }
 
-/// The keys available for `alias`'s current selection. Pure over the context.
 pub fn driver_keys(ctx: &AppContext, alias: &str) -> DriverKeys {
     let cache = ctx.view_cache.get(alias);
     let sel = selection(cache);
@@ -2953,11 +2462,7 @@ pub fn driver_keys(ctx: &AppContext, alias: &str) -> DriverKeys {
     }
 }
 
-// ── The help legend ─────────────────────────────────────────────────────────
-
-/// One row of the `Driver Run States` help legend per UI-SPEC run status: the glyph
-/// (a fixed constant), the detail word, and a one-line gloss that promises no more
-/// than the lock probe and the written status can establish.
+/// Glosses promise no more than the lock probe and written status establish.
 pub const RUN_STATES_LEGEND: [(&str, &str, &str); 13] = [
     (
         GLYPH_RUN_LIVE,
@@ -3018,9 +2523,7 @@ pub const RUN_STATES_LEGEND: [(&str, &str, &str); 13] = [
     ),
 ];
 
-/// One row of the `Driver Item States` help legend per UI-SPEC item row: the glyph
-/// (a fixed constant), the word, and a one-line gloss that claims no more than the
-/// body and the driver's recorded state can establish.
+/// Glosses claim no more than the body and recorded state establish.
 pub const ITEM_STATES_LEGEND: [(&str, &str, &str); 7] = [
     (
         GLYPH_RUN_UNLAUNCHED,
@@ -3047,19 +2550,14 @@ pub const ITEM_STATES_LEGEND: [(&str, &str, &str); 7] = [
     ),
 ];
 
-// ── The composition ─────────────────────────────────────────────────────────
-
-/// The narrow tier's pane title: ` {run id} ({i}/{n}) `, sanitised and cut to the
-/// width the pane has.
 fn narrow_title(entry: &DriverRunEntry, index: usize, total: usize, width: u16) -> String {
     let suffix = format!(" ({}/{}) ", index + 1, total);
     let room = usize::from(width).saturating_sub(Span::raw(suffix.as_str()).width() + 1);
     format!(" {}{suffix}", fit_cells(&shown_capped(&entry.0), room))
 }
 
-/// The empty state: a bordered block with the UI-SPEC heading and body.
 fn render_empty_state(frame: &mut Frame, area: Rect, alias: &str) {
-    // The registry key is drawn here: both escape classes, composed.
+    // Registry key: both escape classes.
     let alias = shown_capped(alias);
     let body = if super::driver_steer::can_steer() {
         "Press [s] to start one: name it, edit its DIRECTION, check it, then launch."
@@ -3078,17 +2576,8 @@ fn render_empty_state(frame: &mut Frame, area: Rect, alias: &str) {
     frame.render_widget(message, area);
 }
 
-/// Render the launcher-first Driver tab: the run list (two panes from
-/// `DRIVER_TWO_PANE_MIN_CELLS` columns) and the selected run's detail.
-///
-/// The list is the launcher runs, newest first. The detail pane shows the selected
-/// launcher run's header, or the empty state. Phase 31 (D-03) removed the read-only
-/// "legacy runs" section Phase 30 had put beneath the list.
-///
-/// Reads only `cache`; opens no file (D-25). Before the first
-/// `Action::LauncherRunsRefreshed` for the alias lands, the detail pane shows
-/// `Loading...` and no status glyph: an empty state there would claim there are no
-/// runs when nobody has looked yet. The list's rows are recorded for the mouse.
+/// Reads only `cache`, opens no file. Until the first listing lands it shows `Loading...`, since an
+/// empty state would claim there are no runs.
 pub(super) fn render_launcher_tab(
     frame: &mut Frame,
     area: Rect,
@@ -3101,13 +2590,11 @@ pub(super) fn render_launcher_tab(
     if area.width == 0 || area.height == 0 {
         return regions;
     }
-    // One clock read per frame: the heartbeat ages and the stale flag of every row
-    // and of the header are judged against the same instant. No file is touched.
+    // One clock read per frame, so all ages are judged against one instant.
     let now = SystemTime::now();
     let runs: &[DriverRunEntry] = cache.map_or(&[], |c| c.launcher_runs.as_slice());
     let listed = cache.is_some_and(|c| c.launcher_listed);
 
-    // Nothing to list and the listing has landed: the whole tab is the empty state.
     if listed && runs.is_empty() {
         render_empty_state(frame, area, alias);
         return regions;
@@ -3117,14 +2604,10 @@ pub(super) fn render_launcher_tab(
     let tier = height_tier(area.height);
     let (list_area, detail_area) = driver_panes(area);
 
-    // SUMMARY (D-10): no sections, so no header can be orphaned. Both panes give way
-    // to one row per run across the whole width, windowed to keep the selection on
-    // screen.
     if tier == HeightTier::Summary {
-        // No LOG is drawn, so the scroll keys must not act on a stale viewport.
+        // No LOG is drawn, so scroll keys must not act on a stale viewport.
         viewport.set(ViewportMetrics::default());
         if runs.is_empty() {
-            // Nothing listed yet (the listed-and-empty case returned above).
             let loading = Line::from(Span::styled(DRY_RUN_LOADING, muted_style()));
             frame.render_widget(Paragraph::new(loading), area);
             return regions;
@@ -3175,8 +2658,7 @@ pub(super) fn render_launcher_tab(
             })
             .collect();
         let len = items.len();
-        // The row carries its own `"> "` highlight, so the widget needs none; the
-        // state exists for the persisted offset, so a clicked row stays put.
+        // The list state exists only for the persisted offset, so a clicked row stays put.
         let mut list_state = ListState::default().with_offset(list_offset.get());
         list_state.select(match sel {
             Selection::Launcher(index) => Some(index),
@@ -3195,8 +2677,6 @@ pub(super) fn render_launcher_tab(
         });
     }
 
-    // At the narrow tier the selection has nowhere else to go, so its identity
-    // becomes the pane's title. `j`/`k` still move it.
     let title = match (list_area, sel) {
         (None, Selection::Launcher(index)) => {
             narrow_title(&runs[index], index, runs.len(), detail_area.width)
@@ -3218,8 +2698,6 @@ pub(super) fn render_launcher_tab(
                 usize::from(inner.height),
                 tier,
             );
-            // The sections take the rows the tier gave them; the LOG tail takes every
-            // row below, its rule and at least [`LOG_MIN_ROWS`] under it (D-29).
             let top_rows = u16::try_from(comp.top.len())
                 .unwrap_or(u16::MAX)
                 .min(inner.height);
@@ -3240,7 +2718,6 @@ pub(super) fn render_launcher_tab(
             }
         }
         Selection::Nothing => {
-            // Not listed yet.
             let loading = Line::from(Span::styled(DRY_RUN_LOADING, muted_style()));
             frame.render_widget(Paragraph::new(loading), inner);
         }
@@ -3270,10 +2747,9 @@ mod tests {
         frontmatter.run_id = id.to_owned();
         frontmatter.sandbox = sandbox.map(str::to_owned);
         frontmatter.status_reason = reason.map(str::to_owned);
-        // The fixture's own stamps are fixed dates: a live run would read stale.
+        // The fixture's dates are fixed; a live run would read stale.
         refresh_heartbeats(&mut frontmatter);
-        // And its last event's summary says `status=crashed`, which a test that asserts
-        // a run is never called crashed must not trip over.
+        // The fixture's summary says `status=crashed`, which would trip never-crashed assertions.
         frontmatter.last_event.summary = Some("rc=0".to_owned());
         (
             id.to_owned(),
@@ -3346,8 +2822,6 @@ mod tests {
             .find(|row| row.contains(needle))
             .unwrap_or_else(|| panic!("no row contains {needle:?}:\n{}", rows.join("\n")))
     }
-
-    // ── status_cell: the UI-SPEC table ─────────────────────────────────────
 
     #[test]
     fn status_cell_follows_the_ui_spec_table_for_every_derived_status() {
@@ -3478,8 +2952,6 @@ mod tests {
 
     #[test]
     fn the_status_never_comes_from_the_written_word_or_the_reason() {
-        // A forged `done` reason and a `running` written word on a free lock:
-        // the cell reads crashed and nothing the file said changes that.
         let forged = entry_with("a", None, Some("all done, healthy, running"), crashed());
         let cell = status_cell(&forged);
         assert_eq!(
@@ -3487,8 +2959,6 @@ mod tests {
             (GLYPH_RUN_CRASHED, "crashed")
         );
     }
-
-    // ── run_row ────────────────────────────────────────────────────────────
 
     fn text_of(line: &Line<'_>) -> String {
         line.spans
@@ -3568,8 +3038,6 @@ mod tests {
         assert!(!text.contains('\u{202e}'), "{text:?}");
     }
 
-    // ── the composition ────────────────────────────────────────────────────
-
     #[test]
     fn three_runs_render_their_derived_glyph_and_word() {
         let rows_in = || {
@@ -3579,8 +3047,7 @@ mod tests {
                 entry("20261018-fresh", DerivedStatus::NotLaunched),
             ])
         };
-        // 80 columns: the list's inner width (31) is below the word column's
-        // floor (36), so each row carries its glyph and run id only.
+        // At 80 columns the list's inner width (31) is under the word column floor (36).
         let (rows, _) = render(rows_in(), 80, 24);
         assert!(row_with(&rows, "20261020-crashed").contains("\u{2717} 20261020-crashed"));
         assert!(row_with(&rows, "20261019-running").contains("\u{29EB} 20261019-running"));
@@ -3589,7 +3056,6 @@ mod tests {
             .iter()
             .any(|row| row.contains("Driver \u{2014} EXPERIMENTAL")));
 
-        // 100 columns: the word column appears.
         let (rows, _) = render(rows_in(), 100, 24);
         let crashed_row = row_with(&rows, "20261020-crashed");
         assert!(crashed_row.contains("\u{2717} crashed"), "{crashed_row:?}");
@@ -3597,7 +3063,6 @@ mod tests {
         assert!(running_row.contains("\u{29EB} running"), "{running_row:?}");
         let fresh_row = row_with(&rows, "20261018-fresh");
         assert!(fresh_row.contains("\u{25E6} unlaunched"), "{fresh_row:?}");
-        // The first row is selected.
         assert!(crashed_row.contains("> "), "{crashed_row:?}");
     }
 
@@ -3639,7 +3104,6 @@ mod tests {
             !reason.contains("driver dispatched"),
             "the file's own reason must not replace the lock's verdict: {reason:?}"
         );
-        // The reason is Red.
         let y = rows.iter().position(|row| row.contains("reason")).unwrap();
         let x = rows[y].find("run lock").unwrap();
         let col = u16::try_from(rows[y][..x].chars().count()).unwrap();
@@ -3766,7 +3230,6 @@ mod tests {
         cache.launcher_selected = 1;
         let (rows, _) = render(cache, 50, 12);
         assert!(rows[0].contains("20261019-second (2/2)"), "{:?}", rows[0]);
-        // No list pane at this width: only the one run's header is drawn.
         assert!(!rows.iter().any(|row| row.contains("20261020-first")));
     }
 
@@ -3818,8 +3281,6 @@ mod tests {
             assert!(!row.contains('\u{202e}'), "{row:?}");
         }
     }
-
-    // ── kill availability and selection ─────────────────────────────────────
 
     #[test]
     fn kill_is_available_for_live_crashed_and_unknown_runs_only() {
@@ -3876,8 +3337,6 @@ mod tests {
         assert_eq!(position_for_row(&cache, 1), Some(1));
         assert_eq!(position_for_row(&cache, 2), None, "past the end");
     }
-
-    // ── the merged item list (D-06) ────────────────────────────────────────
 
     use crate::state_reader::driver_frontmatter::{ItemStateEntry, ItemStates};
 
@@ -4005,7 +3464,6 @@ mod tests {
             "an unlisted current item falls to the first row"
         );
         assert_eq!(item_cursor_default(&[], Some("I-01")), None);
-        // A stored cursor wins while it is listed, and re-defaults when it is not.
         assert_eq!(
             resolved_item_cursor(&parked, Some("I-01"), None).as_deref(),
             Some("I-01")
@@ -4060,9 +3518,7 @@ mod tests {
             "{:?}",
             text[4]
         );
-        // The cursor-item row: the parked item, its outcome.
         assert_eq!(text[5], "  I-03 parked: which socket path?");
-        // Colours come from the closed enum only.
         let parked = &lines[1];
         assert_eq!(parked.spans[0].style.fg, Some(Color::Cyan));
         assert_eq!(
@@ -4076,7 +3532,6 @@ mod tests {
             "the hold flag"
         );
         assert_eq!(lines[3].spans[2].style.fg, Some(Color::DarkGray), "unseen");
-        // `[not in DIRECTION]` is the Muted role: DIM on the default foreground.
         let not_in_direction = lines[4].spans.last().unwrap();
         assert_eq!(not_in_direction.style.fg, None);
         assert!(not_in_direction.style.add_modifier.contains(Modifier::DIM));
@@ -4106,7 +3561,6 @@ mod tests {
             none.last().unwrap().trim_end(),
             "  I-02: no outcome recorded"
         );
-        // The rule from the LOG, when one is known, is named.
         let mut rules = std::collections::BTreeMap::new();
         rules.insert("I-01".to_owned(), "needs-human".to_owned());
         let by = text_lines(&items_section(
@@ -4188,10 +3642,8 @@ mod tests {
                     text_of(&line)
                 );
             }
-            // Room 1 or 0: no title span and no orphan ellipsis.
             let cramped = text_of(&item_row(&row, false, ITEM_ROW_FIXED_CELLS + 1));
             assert!(!cramped.contains('\u{2026}'), "{cramped:?}");
-            // Room 2: one cell of title plus the ellipsis is the smallest cut.
             let tight = text_of(&item_row(&row, false, ITEM_ROW_FIXED_CELLS + 3));
             assert!(tight.contains('\u{2026}'), "{tight:?}");
         }
@@ -4236,8 +3688,6 @@ mod tests {
         }
     }
 
-    // ── the selected run's items through the composition ───────────────────
-
     fn cache_with_detail(detail: RunDetail) -> ProjectViewCache {
         let run = detail.run_id.clone();
         let mut cache = cache_of(vec![entry(&run, running())]);
@@ -4264,7 +3714,6 @@ mod tests {
             "{rows:#?}"
         );
 
-        // A detail left over from another run is not drawn under this one.
         let mut stale = cache_with_detail(detail);
         stale.launcher_detail.as_mut().unwrap().run_id = "20261019-other".to_owned();
         let (rows, _) = render(stale, 100, 24);
@@ -4294,8 +3743,7 @@ mod tests {
         );
         let second = row_with(&rows, "I-02");
         assert!(second.contains('\u{2026}'), "{second:?}");
-        // The pane floor is 39 cells; no item row is wider than the pane, whatever the
-        // title's script (a wide glyph counts two cells).
+        // A wide glyph counts two cells.
         for width in [39usize, 45, 60] {
             for line in items_section(Some(&detail), None, None, width)
                 .iter()
@@ -4323,7 +3771,6 @@ mod tests {
         assert_eq!(cache.launcher_item_cursor.as_deref(), Some("I-03"));
         assert!(move_item_cursor(&mut cache, -9));
         assert_eq!(cache.launcher_item_cursor.as_deref(), Some("I-01"));
-        // Inert with no detail, and with no items.
         cache.launcher_detail = None;
         assert!(!move_item_cursor(&mut cache, 1));
         let mut empty = cache_with_detail(detail_of("20261020-a", vec![], vec![], None));
@@ -4363,11 +3810,9 @@ mod tests {
             Some("I-02"),
             "first parked"
         );
-        // A stored cursor that is still listed stays put.
         cache.launcher_item_cursor = Some("I-01".to_owned());
         store_detail(&mut cache, Some(Box::new(detail.clone())));
         assert_eq!(cache.launcher_item_cursor.as_deref(), Some("I-01"));
-        // A detail for another run is dropped.
         let mut other = detail.clone();
         other.run_id = "20261019-other".to_owned();
         store_detail(&mut cache, Some(Box::new(other)));
@@ -4375,7 +3820,6 @@ mod tests {
             cache.launcher_detail.as_deref().map(|d| d.run_id.as_str()),
             Some("20261020-a")
         );
-        // The selection moved: the old run's detail is cleared, not shown.
         cache.launcher_selected_id = Some("20261018-new".to_owned());
         store_detail(&mut cache, None);
         assert!(cache.launcher_detail.is_none());
@@ -4403,7 +3847,6 @@ mod tests {
             (true, 0),
             "another run's LOG starts at its tail with follow on"
         );
-        // Staying on the same run leaves the pane where the user put it.
         cache.driver_follow = false;
         cache.driver_scroll_offset = 4;
         move_selection(&mut cache, 0);
@@ -4413,10 +3856,6 @@ mod tests {
         );
     }
 
-    // ── Task 2: control, heartbeat, caps, audit, connected ─────────────────
-
-    /// An entry built from the fixture with `edit` applied to its frontmatter (after
-    /// the heartbeats were refreshed), for the header, caps and connected tests.
     fn entry_edit(
         id: &str,
         derived: DerivedStatus,
@@ -4434,7 +3873,6 @@ mod tests {
 
     #[test]
     fn the_control_table_follows_the_ui_spec() {
-        // Equal words, case-insensitively: the word alone, live or not.
         assert_eq!(
             control_shown(Some("pause"), Some("pause"), true),
             ("pause".into(), None)
@@ -4443,27 +3881,22 @@ mod tests {
             control_shown(Some("pause"), Some("Pause"), false),
             ("pause".into(), None)
         );
-        // Different, live: the body word, pending.
         assert_eq!(
             control_shown(Some("pause"), Some("run"), true),
             ("pause".into(), Some("(pending)"))
         );
-        // Different, not live: the body word, at next launch. [inferred — audit]
         assert_eq!(
             control_shown(Some("stop"), Some("run"), false),
             ("stop".into(), Some("(at next launch)"))
         );
-        // The frontmatter never echoed one: still different.
         assert_eq!(
             control_shown(Some("run"), None, true),
             ("run".into(), Some("(pending)"))
         );
-        // No control line in the body.
         assert_eq!(
             control_shown(None, Some("run"), true),
             ("(no control line)".into(), None)
         );
-        // Never the words the driver has not echoed.
         for (body, fm, live) in [
             ("pause", "run", true),
             ("stop", "run", false),
@@ -4502,12 +3935,9 @@ mod tests {
             heartbeat_age_secs(&stamp(1_000_000_000 - 190), now),
             Some(190)
         );
-        // A fraction of a second is rounded down.
-        let fractional = "2001-09-09T01:46:39.900Z"; // 999_999_999.9 s after the epoch
+        let fractional = "2001-09-09T01:46:39.900Z";
         assert_eq!(heartbeat_age_secs(fractional, now), Some(0));
-        // A heartbeat stamped in the future (clock skew) is 0:00, never negative.
         assert_eq!(heartbeat_age_secs(&stamp(1_000_000_500), now), Some(0));
-        // An unparseable stamp is None, never a panic.
         for garbage in ["", "yesterday", "2026-13-45T99:00:00Z", "\u{1b}[2J"] {
             assert_eq!(heartbeat_age_secs(garbage, now), None, "{garbage:?}");
         }
@@ -4538,10 +3968,8 @@ mod tests {
             heartbeat_stale(&fm_with(301, 300), &running(), now),
             "301 s is stale"
         );
-        // The threshold is the file's, not a constant.
         assert!(heartbeat_stale(&fm_with(121, 120), &running(), now));
         assert!(!heartbeat_stale(&fm_with(121, 600), &running(), now));
-        // Starting counts as live; nothing else does.
         assert!(heartbeat_stale(
             &fm_with(999, 300),
             &DerivedStatus::AsWritten(RunStatus::Starting),
@@ -4562,7 +3990,6 @@ mod tests {
                 "{derived:?} is not live, so it is never judged stale"
             );
         }
-        // No stamp at all: nothing to age.
         let (_, none) = entry_edit("20261020-a", running(), |fm| {
             for conn in &mut fm.connected {
                 conn.last_heartbeat = None;
@@ -4578,9 +4005,8 @@ mod tests {
     #[test]
     fn the_heartbeat_comes_from_the_driver_entry_else_the_newest_stamp_tagged_launcher_start() {
         let (_, e) = entry_edit("20261020-a", running(), |fm| {
-            fm.connected[0].last_heartbeat = Some("2026-10-20T10:00:05Z".into()); // launcher
+            fm.connected[0].last_heartbeat = Some("2026-10-20T10:00:05Z".into());
             fm.connected[1].last_heartbeat = Some("2026-10-20T10:00:01Z".into());
-            // driver, OLDER
         });
         let fm = e.unwrap().frontmatter;
         assert_eq!(
@@ -4590,7 +4016,7 @@ mod tests {
         );
         let (_, e) = entry_edit("20261020-a", running(), |fm| {
             fm.connected[0].last_heartbeat = Some("2026-10-20T10:00:05Z".into());
-            fm.connected[1].last_heartbeat = None; // the driver has not beaten yet
+            fm.connected[1].last_heartbeat = None;
         });
         assert_eq!(
             heartbeat_source(&e.unwrap().frontmatter),
@@ -4605,8 +4031,6 @@ mod tests {
         assert_eq!(heartbeat_source(&e.unwrap().frontmatter), None);
     }
 
-    /// The connections of a run after its second launch: the first launch's driver, kept
-    /// as `lost`, then the launcher and the driver of the current one.
     fn relaunched(id: &str, lost: &str, launcher: &str, driver: Option<&str>) -> DriverRunEntry {
         let conn = |role: &str, state: &str, stamp: Option<&str>| Connection {
             role: role.to_owned(),
@@ -4639,7 +4063,6 @@ mod tests {
         assert_eq!(marker.class, Some(MarkerClass::Driven));
         assert!(!marker.needs_attention());
 
-        // The current driver has not beaten yet: the launcher's start stands in.
         let launcher = stamp_ago(2);
         let run = relaunched("20261020-a", &lost, &launcher, None);
         assert_eq!(
@@ -4681,7 +4104,6 @@ mod tests {
                 .to_owned()
         };
         assert!(find("reason").contains("driver dispatched I-03"));
-        // No body detail yet: the body is still loading, which is not a warning.
         let control = find("control ");
         assert!(control.contains("Loading..."), "{control}");
         assert!(!control.contains("(no control line)"), "{control}");
@@ -4706,7 +4128,6 @@ mod tests {
         );
     }
 
-    /// The fixture with the five 28.1 keys written as the frontmatter emitter writes them.
     fn posture_fm(auth: &str) -> DriverFrontmatter {
         let text = FIXTURE.replacen(
             "launches: 1\n",
@@ -4804,8 +4225,6 @@ mod tests {
         assert!(!text.contains(&format!("{HEADER_SEP}  ")), "{text}");
     }
 
-    /// A degraded fixture: `sandbox: degraded` with `bwrap, systemd-run` missing and
-    /// `absent` recorded as given.
     fn degraded_fm(absent: &[&str], planted: Option<&[&str]>) -> DriverFrontmatter {
         let mut fm = parse_driver_frontmatter(FIXTURE).expect("fixture");
         fm.sandbox = Some("degraded".into());
@@ -4838,7 +4257,7 @@ mod tests {
 
     #[test]
     fn three_missing_pieces_do_not_push_the_security_groups_off_a_narrow_row() {
-        // WR-09: `off_platform_missing()` reports three pieces on every macOS run.
+        // `off_platform_missing()` reports three pieces on every macOS run.
         let three = || {
             let mut fm = degraded_fm(&crate::launcher::PROTECTIONS, None);
             fm.sandbox_missing = Some(vec![
@@ -4858,7 +4277,6 @@ mod tests {
             assert!(text.contains("PLANTED 1"), "{width}: {text}");
             assert!(text.contains("absent: all 8"), "{width}: {text}");
         }
-        // Wide enough, the list is still there, after the groups.
         let text = text_of(&header_row_4(&three(), 200));
         assert!(
             text.contains("missing: bwrap, systemd-run, user-systemd"),
@@ -4905,7 +4323,6 @@ mod tests {
 
     #[test]
     fn posture_row_is_unchanged_without_the_28_1_keys() {
-        // The pre-28.1 golden of `the_full_header_has_six_rows_with_the_ui_spec_content`.
         let mut fm = parse_driver_frontmatter(FIXTURE).expect("fixture");
         fm.sandbox = Some("degraded".into());
         fm.sandbox_missing = Some(vec!["bwrap".into(), "systemd-run".into()]);
@@ -4975,7 +4392,6 @@ mod tests {
         );
         assert!(list.contains("stale"), "{list}");
         assert!(!rows.iter().any(|r| r.contains("crashed")), "{rows:#?}");
-        // `stale` is Yellow and BOLD in the header.
         let (_, buffer) = render(
             cache_of(vec![entry_edit("20261020-a", running(), |fm| {
                 fm.heartbeat_stale_after_s = 120;
@@ -5039,7 +4455,6 @@ mod tests {
         let control = row_with(&rows, "control ");
         assert!(control.contains("pause (pending)"), "{control}");
         assert!(!control.contains("paused"), "{control}");
-        // `(pending)` is the Muted role: DIM on the default foreground.
         let y = rows
             .iter()
             .position(|r| r.contains("pause (pending)"))
@@ -5055,7 +4470,6 @@ mod tests {
         assert!(cell.modifier.contains(Modifier::DIM), "{cell:?}");
     }
 
-    /// The `y`, column and cells of the first row containing `needle`.
     fn cells_of(rows: &[String], buffer: &Buffer, needle: &str) -> Vec<ratatui::buffer::Cell> {
         let y = rows
             .iter()
@@ -5079,7 +4493,6 @@ mod tests {
             fm.control = Some("run".into());
             fm.connected[1].last_heartbeat = Some(stamp_ago(42));
         });
-        // The run is selected but its body has not arrived.
         let (rows, buffer) = render(cache_of(vec![entry]), 100, 30);
         let control = row_with(&rows, "control ");
         assert!(control.contains("control Loading..."), "{control}");
@@ -5171,7 +4584,6 @@ mod tests {
 
     #[test]
     fn the_cap_row_arithmetic_fits_the_detail_floor() {
-        // indent 2 + label 10 + gap 1 + value 9 + gap 1 + bar 10.
         assert_eq!(
             usize::from(CAP_ROW_FIXED_CELLS),
             2 + 10 + 1 + CAP_VALUE_CELLS + 1 + CAP_BAR_CELLS
@@ -5309,7 +4721,6 @@ mod tests {
         let lines = caps_section(&bad, 70);
         let audit = text_of(&lines[4]);
         assert!(audit.ends_with(" MISMATCH"), "{audit}");
-        // The whole row is Red; MISMATCH is also BOLD; the denied value is Yellow.
         let last = lines[4].spans.last().unwrap();
         assert_eq!(last.style.fg, Some(Color::Red));
         assert!(last.style.add_modifier.contains(Modifier::BOLD));
@@ -5320,7 +4731,6 @@ mod tests {
             .find(|s| s.content == "2")
             .expect("the denied value");
         assert_eq!(denied.style.fg, Some(Color::Yellow));
-        // Denied alone is Yellow on a clean row.
         let denied_only = fm_with_caps(|fm| {
             fm.dispatch_audit = crate::state_reader::driver_frontmatter::DispatchAudit {
                 logged: 3,
@@ -5350,7 +4760,6 @@ mod tests {
             }
             let audit = text_of(&lines[4]);
             assert!(audit.ends_with("MISMATCH"), "{width}: {audit:?}");
-            // Every cap row's bar is complete at the floor.
             for row in &lines[1..4] {
                 let t = text_of(row);
                 assert_eq!(
@@ -5370,7 +4779,6 @@ mod tests {
             pid,
             ..Default::default()
         };
-        // Two retained drivers of earlier launches, then the current launch.
         let fm = fm_with_caps(|fm| {
             fm.connected = vec![
                 conn("driver", "lost", Some(33)),
@@ -5461,7 +4869,6 @@ mod tests {
         fm.launches = 1;
         fm.heartbeat_stale_after_s = 300;
         fm.last_event.summary = Some("rc=0".to_owned());
-        // The fixture's own stamps are weeks old.
         std::fs::write(
             run_dir.join("DIRECTION.md"),
             format!(
@@ -5488,8 +4895,8 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("crashed")), "{rows:#?}");
 
         drop(lock);
-        // A sibling test's forked child holds the guard's descriptor until its exec, and
-        // the reader below would otherwise still see the lock held and draw `stale`.
+        // A sibling test's forked child holds the guard's descriptor until exec, so the lock would
+        // still read held.
         assert_eq!(
             probe_after_release(&run_lock_path(&run_dir)),
             LockProbe::Free,
@@ -5504,11 +4911,8 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("stale")), "{rows:#?}");
     }
 
-    // ── Task 3: the LOG.md tail (launcher_log_) ────────────────────────────
-
     const LOG_RUN: &str = "20261020-log";
 
-    /// The parts of a cache the render reads, copied (the cache is not `Clone`).
     fn copy_of(cache: &ProjectViewCache) -> ProjectViewCache {
         ProjectViewCache {
             launcher_runs: cache.launcher_runs.clone(),
@@ -5539,7 +4943,6 @@ mod tests {
         cache
     }
 
-    /// One scheduled-and-delivered refresh: read from the cache's cursor, apply.
     fn refresh_log(cache: &mut ProjectViewCache, dir: &Path) -> bool {
         let (cursor, ident) = log_cursor_for(cache, LOG_RUN);
         apply_log_read(cache, read_log_delta(dir, LOG_RUN, cursor, ident))
@@ -5589,7 +4992,6 @@ mod tests {
         .unwrap();
         let mut cache = log_cache();
         assert!(refresh_log(&mut cache, dir.path()));
-        // The template preamble is skipped; the two events are the whole ring.
         assert_eq!(
             ring_texts(&cache),
             vec![
@@ -5609,7 +5011,6 @@ mod tests {
             (template_log().len() + first.len() + second.len()) as u64
         );
 
-        // Nothing appended: nothing new, nothing repeated.
         assert!(refresh_log(&mut cache, dir.path()));
         assert_eq!(ring_texts(&cache).len(), 2);
 
@@ -5684,7 +5085,6 @@ mod tests {
         assert_eq!(ring_texts(&cache).len(), 2);
         assert!(!cache.launcher_log.reset_notice);
 
-        // Rewritten shorter, in place (the same inode).
         let small = log_header("2026-10-20T15:00:00Z", "RUN", "start", "");
         assert!(small.len() < big.len());
         std::fs::write(dir.path().join("LOG.md"), &small).unwrap();
@@ -5724,8 +5124,7 @@ mod tests {
         refresh_log(&mut cache, dir.path());
         let known = cache.launcher_log.ident.expect("the identity is recorded");
 
-        // A NEW file, as long as the old one plus one event, renamed over LOG.md:
-        // the length alone would read as an ordinary append.
+        // Length alone would read as an append.
         let replacement = format!(
             "{}{}{}",
             template_log(),
@@ -5758,19 +5157,15 @@ mod tests {
         );
         std::fs::write(dir.path().join("LOG.md"), text).unwrap();
         let mut cache = log_cache();
-        // Two reads scheduled from the same cursor (0): the first applies...
         let a = read_log_delta(dir.path(), LOG_RUN, TailCursor::default(), None);
         let b = read_log_delta(dir.path(), LOG_RUN, TailCursor::default(), None);
         assert!(apply_log_read(&mut cache, a));
         let shown = ring_texts(&cache).len();
-        // ...the second started at 0 but the cursor has moved: discarded, no repeat.
         assert!(!apply_log_read(&mut cache, b));
         assert_eq!(ring_texts(&cache).len(), shown);
-        // A read for a run that is not the selected one is dropped too.
         let mut other = read_log_delta(dir.path(), LOG_RUN, cache.launcher_log.cursor, None);
         other.run_id = "20261019-other".to_owned();
         assert!(!apply_log_read(&mut cache, other));
-        // And a first read for a newly selected run must have started at 0.
         cache.launcher_selected_id = Some("20261019-new".to_owned());
         let mut fresh = read_log_delta(dir.path(), LOG_RUN, TailCursor { offset: 5 }, None);
         fresh.run_id = "20261019-new".to_owned();
@@ -5880,7 +5275,6 @@ mod tests {
         );
         assert_eq!(rules.get("RUN"), None, "only item ids");
         assert_eq!(rules.len(), 1);
-        // And the cursor-item row names it.
         let mut detail = detail_of(
             LOG_RUN,
             vec![body_item("I-01", "a", None, None)],
@@ -5957,7 +5351,6 @@ mod tests {
     #[test]
     fn launcher_log_a_log_that_is_not_a_regular_file_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
-        // A directory named LOG.md: not a file, opened by nobody.
         std::fs::create_dir(dir.path().join("LOG.md")).unwrap();
         let read = read_log_delta(dir.path(), LOG_RUN, TailCursor::default(), None);
         assert!(read.lines.is_empty() && !read.missing && !read.reset);
@@ -5981,7 +5374,7 @@ mod tests {
         }
     }
 
-    // Unix-only: only there does opening a directory succeed and then say what it is.
+    // Only on Unix does opening a directory succeed.
     #[cfg(unix)]
     #[test]
     fn launcher_log_an_unreadable_log_says_why() {
@@ -5998,7 +5391,6 @@ mod tests {
             "{rows:#?}"
         );
 
-        // A good read clears it.
         std::fs::remove_dir(&log).unwrap();
         append(
             dir.path(),
@@ -6007,7 +5399,6 @@ mod tests {
         assert!(refresh_log(&mut cache, dir.path()));
         assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
 
-        // The log becomes unreadable: the lines stay and the last one says why.
         let kept = dir.path().join("kept.md");
         std::fs::rename(&log, &kept).unwrap();
         std::fs::create_dir(&log).unwrap();
@@ -6026,7 +5417,7 @@ mod tests {
         assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
     }
 
-    // Linux-only: the FIFO helper needs mknodat, which macOS does not expose.
+    // The FIFO helper needs `mknodat`, which macOS does not expose.
     #[cfg(target_os = "linux")]
     #[test]
     fn read_log_delta_skips_a_fifo_log_without_blocking() {
@@ -6043,8 +5434,6 @@ mod tests {
         assert_eq!(read.cursor, cursor, "the cursor is untouched");
         assert_eq!(read.ident, None);
 
-        // A regular log still tails incrementally on the one handle, and a replaced
-        // one (a different inode) still resets.
         let plain = tempfile::tempdir().unwrap();
         let log = plain.path().join("LOG.md");
         std::fs::write(&log, log_header("2026-10-20T14:02:11Z", "I-01", "one", "")).unwrap();
@@ -6053,15 +5442,8 @@ mod tests {
         assert!(first.ident.is_some());
         let again = read_log_delta(plain.path(), LOG_RUN, first.cursor, first.ident);
         assert!(again.lines.is_empty() && !again.reset);
-        // The replacement is a NEW file renamed over the log, never remove-then-
-        // create. Both versions here are the same length, so the inode is the only
-        // thing that tells them apart, and a freed inode number is handed straight
-        // back by ext4 and overlayfs (a container's `/tmp`, the runner's `/tmp`):
-        // the unlinked log's number came back as the new log's, the identity
-        // matched, and the replacement read as an unchanged file. tmpfs numbers
-        // never recur, which is the only reason that passed on a developer machine.
-        // Staging first keeps the old inode alive while the new one is allocated,
-        // so the two cannot share a number on any filesystem.
+        // Stage and rename, never remove-then-create: ext4 and overlayfs reuse a freed inode at
+        // once, and equal lengths leave only the inode to tell the files apart.
         let staged = plain.path().join("LOG.md.new");
         std::fs::write(
             &staged,
@@ -6116,7 +5498,6 @@ mod tests {
         let mut cache = log_cache();
         refresh_log(&mut cache, dir.path());
 
-        // Following: Green `[following]`, and the newest line is on screen.
         let mut following = copy_of(&cache);
         following.driver_follow = true;
         let (rows, buffer) = render(following, 140, 30);
@@ -6133,7 +5514,6 @@ mod tests {
             .unwrap();
         assert_eq!(cell.fg, Color::Green);
 
-        // Scrolled to the top: Yellow `[scrolled +N]` and the oldest line shows.
         let mut scrolled = copy_of(&cache);
         scrolled.driver_follow = false;
         scrolled.driver_scroll_offset = 0;
@@ -6147,7 +5527,6 @@ mod tests {
             "{rows:#?}"
         );
 
-        // A run that is not live: DarkGray `[not live]`.
         let mut dead = copy_of(&cache);
         dead.launcher_runs = vec![entry(LOG_RUN, DerivedStatus::AsWritten(RunStatus::Done))];
         let (rows, buffer) = render(dead, 140, 30);
@@ -6176,7 +5555,6 @@ mod tests {
         let mut cache = log_cache();
         refresh_log(&mut cache, dir.path());
         let lines = log_body_lines(&cache.launcher_log);
-        // Header: margin, the time DIM on the default foreground, then the rest in the default style.
         let time = local_hms("2026-10-20T14:02:11Z");
         assert_eq!(
             text_of(&lines[0]),
@@ -6188,7 +5566,6 @@ mod tests {
             lines[0].spans[2].style.fg, None,
             "no colour chosen from log content"
         );
-        // Detail: indented 4 cells beyond the margin, all DIM.
         assert_eq!(text_of(&lines[1]), "      status: done");
         assert_eq!(lines[1].spans[0].style.fg, None);
         assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::DIM));
@@ -6211,8 +5588,6 @@ mod tests {
         cache.driver_follow = false;
         cache.driver_scroll_offset = 7;
 
-        // The user moves onto another run: its cursor starts at 0, and when the
-        // read lands the pane is reset to the tail with follow on.
         cache.launcher_runs.push(entry("20261019-other", running()));
         cache.launcher_selected_id = Some("20261019-other".to_owned());
         let (cursor, ident) = log_cursor_for(&cache, "20261019-other");
@@ -6222,7 +5597,6 @@ mod tests {
         assert_eq!(cache.launcher_log.run_id, "20261019-other");
         assert!(cache.driver_follow);
         assert_eq!(cache.driver_scroll_offset, 0);
-        // Until then the pane never draws the previous run's lines under it.
         let mut waiting = log_cache();
         waiting.launcher_log = LauncherLogTail {
             run_id: "20261019-previous".into(),
@@ -6235,16 +5609,12 @@ mod tests {
         );
     }
 
-    // ── Dashboard markers (30-03, D-12) ────────────────────────────────────
-
-    /// A run whose written status is `written` and whose derived status is `derived`.
     fn marker_run(id: &str, written: RunStatus, derived: DerivedStatus) -> DriverRunEntry {
         let mut run = entry(id, derived);
         run.1.as_mut().expect("readable").frontmatter.status = written;
         run
     }
 
-    /// The same run with a heartbeat older than the file's threshold.
     fn aged(mut run: DriverRunEntry) -> DriverRunEntry {
         let fm = &mut run.1.as_mut().expect("readable").frontmatter;
         let ago = fm.heartbeat_stale_after_s + 600;
@@ -6254,7 +5624,6 @@ mod tests {
         run
     }
 
-    /// One non-terminal run (written `running`) of each marker class.
     fn run_of(class: MarkerClass, id: &str) -> DriverRunEntry {
         let live = || marker_run(id, RunStatus::Running, running());
         match class {
@@ -6321,7 +5690,6 @@ mod tests {
                 "{class:?}"
             );
         }
-        // The launcher's own `crashed` / `parked` words are classes too.
         let written_crashed = marker_run(
             "20261020-a",
             RunStatus::Crashed,
@@ -6342,16 +5710,12 @@ mod tests {
         );
     }
 
-    /// Every pair of classes across two runs yields the higher one, and the order of
-    /// the runs does not matter.
     #[test]
     fn launcher_marker_precedence_truth_table() {
         let now = SystemTime::now();
         for a in ALL_CLASSES {
             for b in ALL_CLASSES {
                 let runs = [run_of(a, "20261020-b"), run_of(b, "20261020-a")];
-                // Crashed > parked > driven > stale > unknown: the earlier in
-                // `ALL_CLASSES` wins.
                 let expected = ALL_CLASSES
                     .iter()
                     .find(|class| **class == a || **class == b)
@@ -6370,7 +5734,6 @@ mod tests {
         assert_eq!(marker.class, Some(MarkerClass::Stale));
         assert!(marker.any_live, "stale is still a live lock");
         assert!(marker.needs_attention());
-        // Never crashed: staleness is not a crash.
         assert_ne!(marker.class, Some(MarkerClass::Crashed));
     }
 
@@ -6411,7 +5774,6 @@ mod tests {
         );
         assert_eq!(run_marker_class(&fresh, now), None);
         assert_eq!(run_marker_class(&paused, now), None);
-        // Both are considered (not terminal) and neither flags anything.
         assert_eq!(
             launcher_marker(&[fresh, paused], now),
             LauncherMarker::default()
@@ -6463,19 +5825,16 @@ mod tests {
                 DerivedStatus::AsWritten(RunStatus::Done),
             )
         };
-        // Behind a newer finished run, a long-finished crash is history.
         assert_eq!(
             launcher_marker(&[done(), written_crashed()], now),
             LauncherMarker::default()
         );
-        // As the most recent run, the launcher's own `crashed` is a class.
         assert_eq!(
             launcher_marker(&[written_crashed()], now).class,
             Some(MarkerClass::Crashed)
         );
     }
 
-    /// A finished or parked run whose last write was `ago_secs` ago.
     fn ended(id: &str, status: RunStatus, ago_secs: u64) -> DriverRunEntry {
         let mut run = marker_run(id, status.clone(), DerivedStatus::AsWritten(status));
         run.1.as_mut().expect("readable").frontmatter.updated_at = stamp_ago(ago_secs);
@@ -6507,7 +5866,6 @@ mod tests {
         assert_eq!(marker.class, Some(MarkerClass::Parked));
         assert!(marker.needs_attention());
 
-        // A stamp that does not parse is never the newest.
         let mut torn = ended("20261019-torn", RunStatus::Parked, 0);
         torn.1.as_mut().expect("readable").frontmatter.updated_at = "tomorrow".to_owned();
         let done = ended("20261021-zebra", RunStatus::Done, 7200);
@@ -6549,8 +5907,6 @@ mod tests {
         );
     }
 
-    // ── Task 3: height tiers, status tokens, SUMMARY rows (30-03, D-10, D-29) ──
-
     #[test]
     fn the_height_tier_follows_the_ui_spec_boundaries() {
         for (h, tier) in [
@@ -6564,8 +5920,6 @@ mod tests {
         ] {
             assert_eq!(height_tier(h), tier, "H = {h}");
         }
-        // The constants are the detail INNER heights: the tab area is one row taller
-        // (the pane title).
         assert_eq!(DRIVER_FULL_MIN_ROWS, 20);
         assert_eq!(DRIVER_MEDIUM_MIN_ROWS, 11);
         assert_eq!(height_tier(DRIVER_FULL_MIN_ROWS + 1), HeightTier::Full);
@@ -6576,7 +5930,6 @@ mod tests {
 
     #[test]
     fn allocation_gives_every_section_its_floor_at_the_tier_minimum() {
-        // FULL at 20 inner rows: header 6 + items 3 + caps 5 + connected 2 + log 4.
         let full = allocate_rows(HeightTier::Full, 20, 11, 5);
         assert_eq!(
             full,
@@ -6587,7 +5940,6 @@ mod tests {
             }
         );
         assert_eq!(6 + full.items + 5 + full.connected + full.log, 20);
-        // MEDIUM at 11: header 2 + caps 3 + items 2 + log 4.
         let medium = allocate_rows(HeightTier::Medium, 11, 11, 0);
         assert_eq!(
             medium,
@@ -6602,18 +5954,13 @@ mod tests {
 
     #[test]
     fn allocation_spare_rows_go_to_items_then_connections_then_the_log() {
-        // Five spare rows: all to the items (which can take eight more).
         let a = allocate_rows(HeightTier::Full, 25, 11, 5);
         assert_eq!((a.items, a.connected, a.log), (8, 2, 4));
-        // Items satisfied at 4 rows, then the connections up to their demand, then
-        // every remaining row to the LOG.
         let b = allocate_rows(HeightTier::Full, 30, 4, 5);
         assert_eq!((b.items, b.connected, b.log), (4, 5, 10));
-        // A section with nothing to show holds no rows back.
         let c = allocate_rows(HeightTier::Full, 20, 2, 2);
         assert_eq!((c.items, c.connected), (2, 2));
         assert_eq!(6 + c.items + 5 + c.connected + c.log, 20);
-        // MEDIUM: items first, the rest to the LOG.
         let d = allocate_rows(HeightTier::Medium, 19, 9, 0);
         assert_eq!((d.items, d.log), (9, 5));
     }
@@ -6639,9 +5986,6 @@ mod tests {
         }
     }
 
-    /// A readable running run with every status token present: a stale heartbeat, a
-    /// pending `pause`, an audit mismatch, a degraded sandbox, a cap at its limit and
-    /// a custom prompt.
     fn token_entry(id: &str, mismatch: bool) -> DriverRunEntry {
         entry_edit(id, running(), |fm| {
             fm.control = Some("run".to_owned());
@@ -6699,7 +6043,6 @@ mod tests {
         assert!(style_of("(pending)").add_modifier.contains(Modifier::DIM));
         assert_eq!(style_of("prompt custom").fg, Some(Color::Yellow));
 
-        // A matching audit is the benign DIM form, after `cap!`.
         let ok = token_entry("20261020-b", false);
         let spans = status_tokens(&ok, None, SystemTime::now(), usize::MAX);
         let text = spans_text(&spans);
@@ -6717,7 +6060,7 @@ mod tests {
     fn the_status_tokens_are_dropped_whole_benign_first_and_never_split() {
         let entry = token_entry("20261020-a", true);
         let detail = token_detail("20261020-a");
-        // One clock for all renders, or an age may tick on in between.
+        // One clock for all renders, or an age may tick in between.
         let now = SystemTime::now();
         let full = spans_text(&status_tokens(&entry, Some(&detail), now, usize::MAX));
         let whole: Vec<String> = full.split("  ").map(str::to_owned).collect();
@@ -6736,7 +6079,6 @@ mod tests {
             } else {
                 text.split("  ").map(str::to_owned).collect()
             };
-            // Never split: every kept piece is a whole token, and the order holds.
             let positions: Vec<usize> = kept
                 .iter()
                 .map(|piece| {
@@ -6750,11 +6092,9 @@ mod tests {
                 positions.windows(2).all(|w| w[0] < w[1]),
                 "{cells}: {kept:?}"
             );
-            // Shrinking only ever removes tokens.
             if let Some(previous) = &previous {
                 assert!(kept.iter().all(|k| previous.contains(k)), "{cells}");
             }
-            // A flag outlives a benign token: if a flag is gone, every benign one is.
             let flags = ["hb ", "audit 7/6/0 MISMATCH", "UNSANDBOXED", "cap!"];
             let is_flag = |token: &str| flags.iter().any(|f| token.starts_with(f));
             let dropped_flag = whole.iter().any(|t| is_flag(t) && !kept.contains(t));
@@ -6766,8 +6106,6 @@ mod tests {
             }
             previous = Some(kept);
         }
-        // Specifically: at 40 cells MISMATCH and UNSANDBOXED outlive `prompt custom`
-        // and the benign audit.
         let at_40 = spans_text(&status_tokens(&entry, Some(&detail), now, 40));
         assert!(at_40.contains("MISMATCH"), "{at_40:?}");
         assert!(!at_40.contains("prompt custom"), "{at_40:?}");
@@ -6789,11 +6127,9 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("UNSANDBOXED") && !text.contains("cap!"));
-        // No control anywhere and no detail: no `ctl` claim at all.
         let none = entry_edit("20261020-a", running(), |fm| fm.control = None);
         let text = spans_text(&status_tokens(&none, None, SystemTime::now(), usize::MAX));
         assert!(!text.contains("ctl"), "{text}");
-        // An unreadable run has no tokens.
         let bad: DriverRunEntry = (
             "20261020-a".to_owned(),
             Err(FrontmatterError::Io { detail: "x".into() }),
@@ -6831,7 +6167,6 @@ mod tests {
             "{plain:?}"
         );
 
-        // Never wider than the row, at any width; the id yields before a flag does.
         let flagged = token_entry("20261020-driver-tab", true);
         for width in 12..=120 {
             let text = text_of(&summary_row(&flagged, None, false, now, width));
@@ -6874,11 +6209,6 @@ mod tests {
         );
     }
 
-    // ── The tiered composition, rendered ───────────────────────────────────
-
-    /// The shared fixture of the sweeps: a launcher run with ten items, four
-    /// connections, a stale heartbeat, an audit mismatch, a degraded sandbox, a cap at
-    /// its limit and fifty LOG lines, beside two other runs.
     const SWEEP_RUN: &str = "20261020-driver-tab";
 
     fn sweep_cache(dir: &Path) -> ProjectViewCache {
@@ -6958,7 +6288,6 @@ mod tests {
         crate::driver_templates::LOG_TEMPLATE.replace(crate::driver_templates::RUN_ID_TOKEN, run_id)
     }
 
-    /// The detail pane's text per tab row: every cell right of the list pane.
     fn detail_rows(buffer: &Buffer, width: u16, height: u16) -> Vec<String> {
         let (_, detail) = driver_panes(Rect::new(0, 0, width, height));
         (0..height)
@@ -6970,9 +6299,6 @@ mod tests {
             .collect()
     }
 
-    /// D-29: no row that is a section rule or the pane's title header is the last row
-    /// of the area, or is followed by a rule or an empty row; a LOG rule has its
-    /// minimum body under it.
     fn assert_no_orphans(rows: &[String], height: u16, label: &str) {
         let tier = height_tier(height);
         let titled = matches!(tier, HeightTier::Medium | HeightTier::Full);
@@ -7012,9 +6338,8 @@ mod tests {
         detail_rows(&buffer, width, height)
     }
 
-    /// The backstop for the launcher layout: at no height from 1 to 40 and no width
-    /// of 40, 60, 80 or 120 does a section rule or header render without content
-    /// directly under it, and the bottom row is never a rule.
+    /// No section rule or header without content under it at any size, and never a rule on the
+    /// bottom row.
     #[test]
     fn launcher_orphan_sweep_no_rule_or_header_without_content_at_any_height() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7029,7 +6354,6 @@ mod tests {
                     .count();
             }
         }
-        // The sweep is not vacuous: the taller heights did draw rules.
         assert!(rules_seen > 100, "{rules_seen}");
     }
 
@@ -7044,15 +6368,12 @@ mod tests {
     #[test]
     fn the_tiers_draw_the_sections_the_ui_spec_names() {
         let dir = tempfile::tempdir().expect("temp dir");
-        // FULL (H >= 21): items, caps, connected, log.
         let rows = sweep_render(sweep_cache(dir.path()), 100, 21);
         assert_eq!(
             rule_names(&rows),
             ["items", "caps", "connected", "log"],
             "{rows:#?}"
         );
-        // MEDIUM (12..=20): no caps or connected rule; the caps are self-labelled rows
-        // between the tokens and the items, and the cursor-item row is gone.
         let rows = sweep_render(sweep_cache(dir.path()), 200, 20);
         assert_eq!(rule_names(&rows), ["items", "log"], "{rows:#?}");
         let at = |needle: &str| {
@@ -7070,7 +6391,6 @@ mod tests {
             !rows.iter().any(|r| r.contains("audit  ")),
             "no audit row in MEDIUM"
         );
-        // SUMMARY (H <= 11): one row per run across the whole width, no sections.
         let (rows, _) = render(sweep_cache(dir.path()), 100, 11);
         assert!(
             rows[0].starts_with("> \u{29EB}") || rows[0].starts_with("> \u{2B16}"),
@@ -7082,7 +6402,6 @@ mod tests {
         assert!(!rows
             .iter()
             .any(|r| r.contains("\u{2500}\u{2500}") || r.contains("Runs")));
-        // H == 0 draws nothing at all.
         let regions = {
             let dir2 = tempfile::tempdir().expect("temp dir");
             let (mut ctx, _rx) = super::super::driver_confirm::tests::ctx_with_project(dir2.path());
@@ -7114,7 +6433,6 @@ mod tests {
     fn the_medium_header_row_two_is_the_status_tokens() {
         let dir = tempfile::tempdir().expect("temp dir");
         let rows = sweep_render(sweep_cache(dir.path()), 200, 20);
-        // Row 0 is the pane title, row 1 the run header, row 2 the tokens.
         assert!(rows[1].contains(SWEEP_RUN), "{rows:#?}");
         assert!(rows[2].starts_with("  ctl pause (pending)"), "{rows:#?}");
         assert!(
@@ -7123,8 +6441,7 @@ mod tests {
         );
     }
 
-    /// W = 60 is the 39-cell detail floor: every cap row keeps its whole 10-cell bar
-    /// and the `MISMATCH` and `UNSANDBOXED` words are not clipped.
+    /// 60 columns is the 39-cell detail floor.
     #[test]
     fn cap_bars_and_flag_tokens_are_whole_at_the_detail_floor() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7150,7 +6467,6 @@ mod tests {
                 "H={height}: {rows:#?}"
             );
         }
-        // And at MEDIUM the token row keeps its flags whole at the same width.
         let rows = sweep_render(sweep_cache(dir.path()), 60, 20);
         let tokens = &rows[2];
         for flag in ["MISMATCH", "UNSANDBOXED"] {
@@ -7168,7 +6484,6 @@ mod tests {
             .map(|n| body_item(&format!("I-{n:02}"), "title", None, None))
             .collect();
         let detail = detail_of("20261020-a", items, vec![], None);
-        // rule + 3 rows (2 items and `more`), no cursor-item row.
         let lines = text_lines(&items_section_fit(
             Some(&detail),
             Some("I-07"),
@@ -7183,7 +6498,6 @@ mod tests {
             "{lines:#?}"
         );
         assert!(lines[3].contains("8 more items"), "{lines:#?}");
-        // One line under the rule: the cursor's own row, nothing else.
         let lines = text_lines(&items_section_fit(
             Some(&detail),
             Some("I-07"),
@@ -7194,7 +6508,6 @@ mod tests {
         ));
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("I-07"), "{lines:#?}");
-        // With the cursor-item row, one item row remains at the FULL floor of 3.
         let lines = text_lines(&items_section_fit(
             Some(&detail),
             Some("I-01"),

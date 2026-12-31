@@ -1,73 +1,8 @@
-//! The sandboxed driver launcher (Phase 28; LNCH-01..08, D-01..D-34).
-//!
-//! `gsd-meta-manager driver launch` runs one headless `claude -p` driver inside
-//! `bwrap` under `systemd-run --user --scope`, from a process that owns
-//! everything the model must not be trusted with. The facts every later plan in
-//! the phase builds against, each with the decision that settled it:
-//!
-//! 1. **The launcher is the host-side owner of the run (D-06).** It holds the run
-//!    lock (`<run-dir>/launcher.lock`), embeds the Phase 27
-//!    [`RunStore`](crate::driverctl::store::RunStore) and serves its socket from a
-//!    thread, seeds the per-run `CLAUDE_CONFIG_DIR`, resolves the OAuth token and
-//!    builds the sandbox. The driver inside the sandbox reaches the store only
-//!    through the `driverctl` shim and the socket.
-//! 2. **It is synchronous: std threads only, never called from an `async fn`.**
-//!    The store takes `flock` and does file I/O (driverctl fact 5), and
-//!    `tests/async_blocking_guard.rs` walks `src/` for the shape a violation
-//!    would take. `main` dispatches `driver` before the tokio runtime exists.
-//! 3. **Every process the launcher starts goes through [`process`] (RESEARCH §6).**
-//!    That is the one launcher entry in the spawn allowlist
-//!    (`tests/spawn_seam_guard.rs`); the agent is reached only through `bwrap`.
-//! 4. **No pid file is ever written (D-07, LNCH-02).** The lock is the identity of
-//!    a live launcher and `flock` is the enforcement; the pid recorded in the lock
-//!    holder is advisory.
-//! 5. **Lock first, lock last (D-05, R4).** The lock is taken before the launcher
-//!    writes anything and is released last: the store drops after the socket is
-//!    removed and after the terminal status is recorded, so the reader never sees
-//!    a finished run with a free lock and a `running` status.
-//! 6. **The argv builders are pure ([`sandbox`], D-20).** They take every host fact
-//!    as a parameter, so the bwrap, systemd-run and claude command lines are
-//!    golden-testable on any runner, one without bwrap or a user systemd
-//!    included. `sandbox` is therefore not gated to Linux and macOS, and neither
-//!    are `home` and `prompt`.
-//! 7. **The token never leaves the child's environment (D-19, D-22).** It is not
-//!    in any argv, in `state.json`, in `LOG.md`, in the launch log or in any file
-//!    the launcher writes; [`auth::LaunchToken`]'s `Debug` redacts it.
-//! 8. **Headless, no TTY (LNCH-08).** The driver's stdin is `/dev/null` and its
-//!    stdout is a file; there is no `tmux` argv and no terminal on the launch or
-//!    control path.
-//!
-//! 9. **The run lifecycle is the launcher's (28-02).** `run` holds the lock across
-//!    `fresh-exit` relaunches, stops the scope on a `SIGTERM` (`stop` is the
-//!    sender), and detaches into its own session unless `--foreground`.
-//!
-//! 10. **No sandbox, no run, unless the launch says so (28-04, D-28..D-30).**
-//!     [`host`] probes the host before the lock; a host that cannot sandbox is
-//!     refused with a typed error naming what is missing and `--unsandboxed`. Only
-//!     that flag, per launch, runs the driver as a supervised process group, and the
-//!     run records `sandbox: degraded` so it is never shown as sandboxed.
-//!
-//! 11. **The hard caps are enforced from outside the sandbox (28-05, D-12..D-16).**
-//!     [`gate`] is the pure dispatch/gap-round decision installed on the embedded
-//!     store; the monitor in [`run`] trips and kills (wall clock, gap rounds) and
-//!     persists the active seconds.
-//!
-//! 12. **A run's commits leave the machine only through [`push`] (28-08, D-24..D-26).**
-//!     The step runs on the host from a launcher-owned bare mirror whose push URL was
-//!     pinned before any sandbox existed, sends one refspec into
-//!     `refs/heads/gsd-auto/<alias>/<run-id>` after the SAFE-03 scans of the tip's
-//!     tree and of every commit the push adds, and opens a pull request only when the
-//!     user enabled `driver.open_pr`. It reads the checkout only when no process of a
-//!     driver run may still write there ([`scope`]) and its git data is its own.
-//!
-//! 13. **The only network path out of the sandbox is a policy the driver cannot
-//!     touch (28.1-01, D-04..D-06).** [`egress`] serves one unix socket per run
-//!     from a launcher thread: an inference reverse proxy that holds the run
-//!     token and injects it per request (path allowlist, body check for
-//!     server-side fetch reach, bounded and re-framed), and a deny-by-default
-//!     `CONNECT` proxy with a host allowlist and a resolved-address guard. Every
-//!     decision is a pure function in `egress::policy`; the upstream is a
-//!     parameter so the whole path runs in CI against a plain-TCP stub.
+//! The sandboxed driver launcher: one headless `claude -p` in `bwrap` under `systemd-run --user
+//! --scope`, owned by a host process that keeps what the model must not have.
+//! Synchronous (never call it from an `async fn`). Every process starts through [`process`]. No pid
+//! file: the run lock is the launcher's identity, taken first and released last. No sandbox, no run
+//! without `--unsandboxed`.
 
 pub mod home;
 pub mod host_dirs;
@@ -99,9 +34,7 @@ pub mod scope;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod stop;
 
-/// The protection words `host::protections_absent` reports (D-27, corrected by RESEARCH
-/// Q2). Each names an EFFECT the sandbox profile provides, not a host tool piece:
-/// `sandbox_missing` keeps naming the pieces (`bwrap`, `systemd-run`, ...).
+/// Each names an effect of the sandbox profile, not a host tool (`sandbox_missing` names those).
 pub const ABSENT_NET_ISOLATION: &str = "net-isolation";
 pub const ABSENT_EGRESS_PROXY: &str = "egress-proxy";
 pub const ABSENT_TOKEN_INJECTION: &str = "token-injection";
@@ -111,8 +44,7 @@ pub const ABSENT_PLANTED_FILE_RO: &str = "planted-file-ro";
 pub const ABSENT_MANAGED_SETTINGS: &str = "managed-settings";
 pub const ABSENT_REGISTRY_OVERLAY: &str = "registry-overlay";
 
-/// Every protection, in the fixed vocabulary order `host::protections_absent` returns
-/// its words in.
+/// In the order `host::protections_absent` returns them.
 pub const PROTECTIONS: [&str; 8] = [
     ABSENT_NET_ISOLATION,
     ABSENT_EGRESS_PROXY,
@@ -143,54 +75,63 @@ impl SpentCap {
     }
 }
 
-/// Why a launch did not run (or could not continue).
-///
-/// Every variant but [`UnsupportedPlatform`](Self::UnsupportedPlatform) carries
-/// the detail text; [`exit_code`](Self::exit_code) is the process exit code of
-/// `driver launch`.
+/// Why a launch did not run or could not continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LauncherError {
-    /// The run id or the run directory is not acceptable (T-28-04), or the project's
-    /// git directory lies outside the project, where a sandboxed driver cannot use it.
-    InvalidRun { detail: String },
-    /// Another live launcher or `driverctl serve` holds the run lock (D-07).
-    Locked { detail: String },
-    /// No usable OAuth token (D-22).
-    Auth { detail: String },
-    /// A process the launcher needs could not be started.
-    Spawn { detail: String },
-    /// A file-system, thread or socket fault.
-    Io { detail: String },
-    /// The run store could not open or write.
-    Store { detail: String },
+    /// Bad run id or directory, or the project's git directory lies outside it, unusable to a
+    /// sandboxed driver.
+    InvalidRun {
+        detail: String,
+    },
+    /// Another live launcher or `driverctl serve` holds the run lock.
+    Locked {
+        detail: String,
+    },
+    /// No usable OAuth token.
+    Auth {
+        detail: String,
+    },
+    Spawn {
+        detail: String,
+    },
+    Io {
+        detail: String,
+    },
+    Store {
+        detail: String,
+    },
     /// The launcher needs Linux or macOS (`flock`, `renameat2`, `bwrap`, `systemd-run`).
     UnsupportedPlatform,
-    /// The detached launcher exited before it held the run lock (D-04). `code` is
-    /// its own exit code (`3` for a run that is already launched); `detail` is
-    /// what it wrote to `launcher.log`.
-    DaemonExited { code: i32, detail: String },
-    /// The host cannot sandbox the driver and the launch did not carry
-    /// `--unsandboxed` (D-28). `missing` names each piece: `bwrap`, `systemd-run`,
-    /// `user-systemd`.
-    SandboxUnavailable { missing: Vec<String> },
-    /// `claude` is absent or older than the hook `onFailure` minimum (D-28); refused
-    /// in both modes.
-    ClaudeVersion { detail: String },
-    /// The run has already used up one of its caps, so a driver could do nothing:
-    /// nothing was written and no driver was started. `cap` says which one to raise;
-    /// how to raise it depends on where the launch was asked for, so `detail` leaves it
-    /// out and the text for the command line adds the flag.
-    CapExhausted { cap: SpentCap, detail: String },
-    /// DIRECTION.md failed the launch preflight (D-11, DRIVE-03): it is not a plan
-    /// the driver can follow, or the human has paused or stopped it. Nothing was
-    /// written. Each entry is one rendered `DIRECTION.md:<line>: <message>` line.
-    DirectionInvalid { problems: Vec<String> },
+    /// The detached launcher exited before holding the run lock. `code` is its exit code (`3`:
+    /// already launched), `detail` its `launcher.log` text.
+    DaemonExited {
+        code: i32,
+        detail: String,
+    },
+    /// Cannot sandbox and no `--unsandboxed`. `missing`: `bwrap`, `systemd-run`, `user-systemd`.
+    SandboxUnavailable {
+        missing: Vec<String>,
+    },
+    /// `claude` absent or older than the hook `onFailure` minimum; refused in both modes.
+    ClaudeVersion {
+        detail: String,
+    },
+    /// Nothing was written or started. `detail` leaves out how to raise the cap, since that depends
+    /// on the caller; the command-line text adds the flag.
+    CapExhausted {
+        cap: SpentCap,
+        detail: String,
+    },
+    /// Launch preflight failed (unfollowable plan, or paused or stopped by the human); nothing
+    /// written. Entries are `DIRECTION.md:<line>: <message>`.
+    DirectionInvalid {
+        problems: Vec<String>,
+    },
 }
 
 impl LauncherError {
-    /// The process exit code: `3` for a held lock (the spike launcher's refusal
-    /// code), the detached launcher's own code for [`DaemonExited`](Self::DaemonExited),
-    /// `1` for everything else.
+    /// `3` for a held lock, the daemon's own code for [`DaemonExited`](Self::DaemonExited), else
+    /// `1`.
     pub fn exit_code(&self) -> i32 {
         match self {
             LauncherError::Locked { .. } => 3,
@@ -224,8 +165,7 @@ impl std::fmt::Display for LauncherError {
                 "cap exhausted: {detail}; raise {} to continue it",
                 cap.flag()
             ),
-            // One problem per line, in the `file:line: message` shape editors and
-            // terminals can jump to; no prefix, so every line is the same shape.
+            // One `file:line: message` per line with no prefix, so editors can jump to it.
             LauncherError::DirectionInvalid { problems } => f.write_str(&problems.join("\n")),
             LauncherError::DaemonExited { code, detail } => {
                 write!(

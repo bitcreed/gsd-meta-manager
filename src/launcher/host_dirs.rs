@@ -1,38 +1,8 @@
-//! The host directories the launcher reads, binds and masks (quick 261113-dck).
-//!
-//! `CLAUDE_CONFIG_DIR` and the XDG base-directory variables relocate the Claude
-//! root and the credential stores of gh, gcloud, glab and the keyrings. The
-//! launcher used to hard-code `~/.claude`, `~/.config` and `~/.local/share`, so on
-//! a host with a relocated root it read the wrong account's token and left the
-//! relocated credential stores readable inside the sandbox. [`HostDirs`] is the one
-//! place those locations are decided; every launcher consumer takes it by
-//! reference.
-//!
-//! **Blank or relative counts as unset `[inferred — audit]` (I-1).**
-//! `CLAUDE_CONFIG_DIR` goes through the existing
-//! [`resolve_config_root`](crate::agents::adapters::claude::resolve_config_root),
-//! which Claude Code's own rule mirrors: a non-empty absolute value wins, anything
-//! else is ignored (a literal `~/x` is relative, so ignored too). The `XDG_*`
-//! variables use one private helper with the same semantics. The `dirs` crate is
-//! not reused for them because it cannot be injected in a test and ignores XDG on
-//! macOS while gh and gcloud honour it; `InstallRoots::config_home` is not reused
-//! because it accepts relative values and expands `~`, which is unsafe for a mount
-//! path. The stored run token keeps [`auth::token_path`](super::auth::token_path),
-//! the resolver its writer uses.
-//!
-//! **`GSD_HOME` follows gsd-core, not I-1 `[inferred — audit]`.** The GSD home is
-//! decided by [`resolve_gsd_home_from`], the one resolver behind the Config tab's
-//! `$GSD_HOME/.gsd/defaults.json` (quick 261113-epo, I-1): empty or unset means
-//! `$HOME`, any other value is used as given, even a relative one.
-//! [`gsd_homes`](HostDirs::gsd_homes) keeps only an absolute value, because only
-//! that names a fixed host path to bind; `$HOME` stays in the list (I-3).
-//!
-//! **Defaults are never dropped (I-4).** Every list here starts with the
-//! `$HOME`-relative default and adds the relocated path, so a mask or bind that
-//! existed before still exists.
-//!
-//! [`resolve`](HostDirs::resolve) is pure: it takes the home and an environment
-//! lookup. [`from_host`](HostDirs::from_host) is the one impure entry.
+//! The one place that decides the host directories the launcher reads, binds and masks:
+//! `CLAUDE_CONFIG_DIR` and XDG variables relocate credential stores, and defaults are never
+//! dropped.
+//! Blank or relative counts as unset (not the `dirs` crate: not injectable, ignores XDG on macOS).
+//! `GSD_HOME` follows gsd-core instead: any non-empty value is used.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -41,27 +11,20 @@ use super::sandbox::{NULL_MASK_FILES, TMPFS_MASK_DIRS};
 use crate::agents::adapters::claude::resolve_config_root;
 use crate::state_reader::config_json::{resolve_gsd_home_from, GSD_HOME_ENV};
 
-/// Credential directories under `$XDG_CONFIG_HOME`; the `$HOME`-relative twins are
-/// `.config/gh`, `.config/gcloud` and `.config/glab-cli` in
-/// [`TMPFS_MASK_DIRS`].
+/// The `$HOME`-relative twins are in [`TMPFS_MASK_DIRS`].
 pub const XDG_CONFIG_CREDENTIAL_DIRS: &[&str] = &["gh", "gcloud", "glab-cli"];
 
-/// Credential directories under `$XDG_DATA_HOME`; the `$HOME`-relative twin is
-/// `.local/share/keyrings` in [`TMPFS_MASK_DIRS`].
+/// The `$HOME`-relative twin is in [`TMPFS_MASK_DIRS`].
 pub const XDG_DATA_CREDENTIAL_DIRS: &[&str] = &["keyrings"];
 
-/// Credential files under `$XDG_CONFIG_HOME`; the `$HOME`-relative twin is
-/// `.config/git/credentials` in [`NULL_MASK_FILES`].
+/// The `$HOME`-relative twin is in [`NULL_MASK_FILES`].
 pub const XDG_CONFIG_CREDENTIAL_FILES: &[&str] = &["git/credentials"];
 
-/// The host's relocatable directories, resolved once per launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDirs {
-    /// The host `$HOME`.
     pub home: PathBuf,
-    /// The GSD home as gsd-core resolves it (`config_json::resolve_gsd_home_from`:
-    /// non-empty `$GSD_HOME` used as given, else `home`); may be relative,
-    /// `gsd_homes()` keeps it only when absolute.
+    /// `$GSD_HOME` as given, else `home`; may be relative, so `gsd_homes()` keeps only an absolute
+    /// one.
     pub gsd_home: PathBuf,
     /// The Claude root: `$CLAUDE_CONFIG_DIR` when non-empty and absolute, else
     /// `<home>/.claude`.
@@ -91,7 +54,6 @@ fn xdg_dir(
         .unwrap_or_else(|| home.join(default))
 }
 
-/// The stored token's path where the platform has one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn host_run_token() -> Option<PathBuf> {
     super::auth::token_path()
@@ -114,8 +76,7 @@ fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 impl HostDirs {
-    /// Resolve the directories from `home` and an environment lookup. Pure;
-    /// `run_token` stays `None`.
+    /// Pure; `run_token` stays `None`.
     pub fn resolve(home: &Path, env: impl Fn(&str) -> Option<OsString>) -> HostDirs {
         let claude_root = resolve_config_root(env("CLAUDE_CONFIG_DIR"), Some(home.to_path_buf()))
             .unwrap_or_else(|| home.join(".claude"));
@@ -136,8 +97,7 @@ impl HostDirs {
         }
     }
 
-    /// [`resolve`](Self::resolve) against the process environment, with the stored
-    /// token's path. **The impure entry.**
+    /// Impure: reads the process environment and the token path.
     pub fn from_host(home: &Path) -> HostDirs {
         let mut dirs = HostDirs::resolve(home, |name| std::env::var_os(name));
         dirs.run_token = host_run_token();
@@ -180,8 +140,7 @@ impl HostDirs {
         dedup(out)
     }
 
-    /// The credential files inside the Claude root. Claude Code keeps
-    /// `.claude.json` inside `$CLAUDE_CONFIG_DIR` when that is set.
+    /// Claude Code keeps `.claude.json` inside `$CLAUDE_CONFIG_DIR` when that is set.
     pub fn claude_credential_files(&self) -> Vec<PathBuf> {
         vec![
             self.claude_root.join(".credentials.json"),
@@ -204,8 +163,6 @@ impl HostDirs {
     }
 }
 
-/// Where a path sits relative to `$HOME`, `/tmp` and the paths a mask must never
-/// cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     /// At or under `$HOME`.

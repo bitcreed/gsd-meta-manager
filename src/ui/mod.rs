@@ -8,10 +8,8 @@ use crate::app::App;
 use ratatui::style::Color;
 use ratatui::Frame;
 
-/// The lane hue, by column, for every git-log style lane column — the Git
-/// tab's commit graph and the Roadmap's lanes (quick 261006-ujx). No Red:
-/// Red marks Blocked and Stalled elsewhere. The hue for lane index `l` is
-/// `LANE_PALETTE[l % LANE_PALETTE.len()]`.
+/// Lane hues by column for the Git graph and the Roadmap lanes (`LANE_PALETTE[l % len]`). No Red:
+/// it marks Blocked and Stalled.
 pub(crate) const LANE_PALETTE: [Color; 5] = [
     Color::Magenta,
     Color::Yellow,
@@ -27,67 +25,33 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The census that makes `crate::text::render_for_terminal`'s ONE-composition
-/// claim checkable over `src/ui/`, plus the two-direction pin that proves the
-/// conversion is neither a no-op nor a behaviour change (WR-05, T-21-29-02).
+/// Census for the one-composition rule of `crate::text::render_for_terminal` under `src/ui/`.
 #[cfg(test)]
 mod tests {
     use crate::test_support::LOOK_ALIKE_PAIRS;
-    // **Imported under an alias on purpose.** The census below matches the
-    // literal un-composed call construction in every `.rs` file under `src/ui/`,
-    // and `src/ui/mod.rs` is one of those files — a direct call here would make
-    // the census report itself. The alias is also this census's first named
-    // residual; see
-    // `no_display_identity_call_under_ui_stands_outside_a_composition`.
+    // Aliased: the census would count a direct call in this file.
     use crate::text::display_identity as invisible_class_half;
     use crate::text::{render_for_terminal, strip_terminal_controls};
 
-    // -----------------------------------------------------------------------
-    // The needle, assembled at runtime from halves that are meaningless apart
-    // -----------------------------------------------------------------------
-
-    /// The head of the un-composed call construction the census looks for.
-    ///
-    /// Spelled as two halves for exactly the reason `text.rs`'s
-    /// `ALPHABET_CLAUSE_HEAD`/`ALPHABET_CLAUSE_TAIL` are, and
-    /// `render_escape_guard`'s `IMPL_HEAD`/`IMPL_TAIL` are: the census walks
-    /// `src/ui/`, and this module is under `src/ui/`. Written as one literal,
-    /// this const's own line would be a hit and the census would count itself.
-    /// [`the_census_cannot_report_itself`] asserts that property rather than
-    /// trusting this paragraph.
+    /// Split in two so the census, which walks this file, does not count its own line.
     const CALL_HEAD: &str = "display_";
-    /// The tail of [`CALL_HEAD`].
     const CALL_TAIL: &str = "identity(";
 
-    /// The head of the marker that makes a call a COMPOSITION rather than a
-    /// violation. Split for the same anti-self-match reason as [`CALL_HEAD`].
+    /// The marker that makes a call a composition; split like [`CALL_HEAD`].
     const COMPOSED_HEAD: &str = "sanitize_";
-    /// The tail of [`COMPOSED_HEAD`].
     const COMPOSED_TAIL: &str = "render_line";
 
-    /// How many physical lines a wrapped call may span before the join gives up.
     const CALL_JOIN_LINES: usize = 4;
 
-    /// A path the census does not report, and the reason it does not.
-    ///
-    /// `inside_walk` is what makes the list self-cleaning: an exemption that is
-    /// under `src/ui/` and no longer contains a matching un-composed call is
-    /// STALE and is reported by [`stale_exemptions`], so the list cannot quietly
-    /// grow into a place where a real violation hides. An exemption that is
-    /// outside the walk is not subject to that check — being outside the walk is
-    /// its whole reason — and is listed only so a reader does not have to
-    /// rediscover why it is absent.
+    /// A path the census does not report. One inside `src/ui/` that shields nothing is reported by
+    /// [`stale_exemptions`].
     struct Exemption {
         path: &'static str,
         reason: &'static str,
         inside_walk: bool,
     }
 
-    /// **Exactly two exemptions, each named with its reason (D-21-44).**
-    ///
-    /// The list is deliberately short and deliberately not a list of files that
-    /// happen to be inconvenient. Widening it at execution time to make a
-    /// violation pass is the failure this whole census exists to prevent.
+    /// Never widen this list to make a violation pass.
     const EXEMPTIONS: [Exemption; 2] = [
         Exemption {
             path: "src/ui/screens/render_escape_guard.rs",
@@ -110,42 +74,10 @@ mod tests {
         },
     ];
 
-    /// A violation this wave's OTHER plans own, recorded rather than absorbed.
-    ///
-    /// **Why this is not an exemption.** `21-29` may not edit
-    /// `src/ui/screens/driver_confirm.rs` — it is fenced to `21-28`, which runs
-    /// in a PARALLEL worktree in this same wave and carries the matching
-    /// acceptance criterion for that exact site. Subtracting it here is what
-    /// makes the equality below merge-safe in both directions: it is zero in
-    /// this worktree, where the site is still un-composed, and it is still zero
-    /// after `21-28` merges, where the site is gone.
-    ///
-    /// **Its failure direction, stated rather than relied on.** An entry is
-    /// pinned to one exact `path:line` pair, so it hides at most that one line
-    /// and cannot absorb a new violation elsewhere in the file. When the owning
-    /// plan merges, the entry becomes STALE — [`satisfied_pending`] REPORTS it
-    /// (printed by the census, quoted in the phase's post-merge findings) rather
-    /// than failing, because a red here would break the merged tree for a
-    /// bookkeeping reason. **Direction: under-detection, one line wide,
-    /// reported-not-red.** Removing a satisfied entry is a post-merge step.
-    ///
-    /// **Currently empty, and that is the post-merge steady state.** The one
-    /// entry this list ever held — `src/ui/screens/driver_confirm.rs:275`,
-    /// owned by `21-28` — was reported `SATISFIED WAVE-PENDING` by the census
-    /// once `21-28` merged, and removed here by the wave-1 post-merge step. The
-    /// census now hides no line at all: nothing is subtracted from the equality
-    /// below, so every un-composed site under `src/ui/` is counted.
+    /// `path:line` pairs another change still owns, subtracted from the census. A satisfied entry
+    /// is reported, not failed.
     const WAVE_PENDING: [(&str, &str); 0] = [];
 
-    // -----------------------------------------------------------------------
-    // The walk
-    // -----------------------------------------------------------------------
-
-    /// Every `.rs` file under `dir`, recursively, as `(relative path, lines)`.
-    ///
-    /// The recursive `read_dir` shape follows `text::tests::collect_rs` and
-    /// `screens::render_escape_guard::collect`: an unreadable entry is skipped
-    /// rather than panicked on, and paths are relative to `CARGO_MANIFEST_DIR`.
     fn collect_rs(
         dir: &std::path::Path,
         base: &std::path::Path,
@@ -188,28 +120,14 @@ mod tests {
         files
     }
 
-    /// Whether `logical` is syntactically unfinished, so the next physical line
-    /// belongs to the same call.
-    ///
-    /// A call is joined forward only while its parentheses are unbalanced, which
-    /// is what makes a wrapped COMPOSITION —
-    /// `..(\n    &..(value),\n)` — read as one unit and not be
-    /// mis-reported. It is also why this module's own `CALL_TAIL` line, whose
-    /// string literal carries a lone `(`, never starts a join: the join is only
-    /// ever attempted from a line that already carries the WHOLE call needle,
-    /// and that const's line carries half of it.
+    /// Join while parentheses are unbalanced, so a wrapped composition reads as one unit. The join
+    /// starts only on a line with the whole needle, never on half of it.
     fn continues_onto_the_next_line(logical: &str) -> bool {
         logical.matches('(').count() > logical.matches(')').count()
     }
 
-    /// The un-composed call sites under `src/ui/`, as `path:line`, paired with
-    /// the logical line that produced each.
-    ///
-    /// A line is a violation when it carries the call needle and the logical
-    /// unit starting at it does NOT also name the composition marker. Comment
-    /// lines are dropped before anything else, so the doc mentions in
-    /// `screens/mod.rs` and `screens/detail.rs` are not hits — the rule is about
-    /// what EXECUTES.
+    /// A violation carries the needle without the composition marker in its logical unit. Comment
+    /// lines are dropped.
     fn census(files: &[(String, Vec<(usize, String)>)]) -> Vec<(String, String)> {
         let call = format!("{CALL_HEAD}{CALL_TAIL}");
         let composed = format!("{COMPOSED_HEAD}{COMPOSED_TAIL}");
@@ -247,11 +165,7 @@ mod tests {
         sites
     }
 
-    /// Exemptions that are inside the walk and no longer shield anything.
-    ///
-    /// Extracted so the live assertion and its control drive the SAME function:
-    /// a report that is only ever exercised by the tree it certifies is a report
-    /// nobody has seen work.
+    /// Shared by the live assert and its control.
     fn stale_exemptions(
         files: &[(String, Vec<(usize, String)>)],
         exemptions: &[Exemption],
@@ -274,7 +188,6 @@ mod tests {
             .collect()
     }
 
-    /// Wave-pending entries whose site is no longer a violation.
     fn satisfied_pending(raw: &[(String, String)]) -> Vec<String> {
         WAVE_PENDING
             .iter()
@@ -288,23 +201,8 @@ mod tests {
             .collect()
     }
 
-    // -----------------------------------------------------------------------
-    // The census's REACH, measured and pinned (D-21-57)
-    // -----------------------------------------------------------------------
-
-    /// Executable occurrences of the call needle per file under `src/ui/`, as
-    /// `(path, count)` sorted by path, for every file carrying at least one.
-    ///
-    /// **This measures the census's REACH, not its verdict.** [`census`] reports
-    /// the occurrences that stand OUTSIDE a composition; this reports how many
-    /// occurrences exist at all, composed or not. The difference is the whole
-    /// point of pinning it: the census can only ever speak about lines carrying
-    /// this needle, so this is the size of the set it can speak about — and a
-    /// file that carries no needle is a file the census is silent on rather
-    /// than a file it has cleared.
-    ///
-    /// Comment lines are dropped by the same rule [`census`] uses, so the
-    /// number is about what EXECUTES.
+    /// Needle occurrences per file, composed or not: the census's reach. A file without one is
+    /// unseen, not cleared.
     fn needle_distribution(files: &[(String, Vec<(usize, String)>)]) -> Vec<(String, usize)> {
         let call = format!("{CALL_HEAD}{CALL_TAIL}");
         let mut distribution: Vec<(String, usize)> = files
@@ -322,226 +220,20 @@ mod tests {
         distribution
     }
 
-    /// **The census's measured reach, as a checked number rather than a
-    /// sentence (D-21-57).**
-    ///
-    /// Re-measured by `21-33`'s executor over all sixteen `.rs` files under
-    /// `src/ui/`: **eight** executable occurrences of the needle, in **three**
-    /// files, **two** of them inside the `render_escape_guard.rs` exemption —
-    /// so **six non-exempt occurrences, in two of sixteen files**, drive the
-    /// census's assertion. The other thirteen files, including
-    /// `screens/detail.rs` (7 463 lines) and `screens/normal.rs` (2 167
-    /// lines), contribute nothing at all.
-    ///
-    /// **This constant went RED once during `21-33` itself, and the record is
-    /// kept because it is the pin's whole justification.** The executor first
-    /// measured seven occurrences (`render_escape_guard.rs` 1) and wrote that
-    /// into this constant and into the doc table below. `21-33`'s Task 3 then
-    /// added the S1 spot-check to `render_escape_guard.rs`, whose oracle line
-    /// `let expected = display_identity(hostile);` is an eighth occurrence —
-    /// and the pin failed on its own author, inside the same plan, forcing the
-    /// number and the disclosed table to be re-measured together exactly as
-    /// its failure message prescribes. A prose-only disclosure would have
-    /// shipped stale within one plan of being written.
-    ///
-    /// Both `render_escape_guard.rs` occurrences (`:2615` and `:3272`) are
-    /// ORACLES computing the expected escaped form of a hostile fixture, which
-    /// is precisely the reason that file is exempt; neither is a render site.
-    /// The load-bearing figure — six NON-EXEMPT occurrences in two of sixteen
-    /// files — is unchanged by the addition.
-    ///
-    /// The pin is a `Vec` equality, so it fails in BOTH directions: a file
-    /// leaving the distribution is as much a red as a file entering it. That
-    /// is deliberate — the shrink is the property the census's doc discloses,
-    /// and a disclosed property that cannot go red when it happens is prose.
+    /// The reach as a checked number: equality fails both ways, so a file entering or leaving it is
+    /// noticed. The calls in `render_escape_guard.rs` are oracles, not render sites.
     const MEASURED_REACH: [(&str, usize); 2] = [
         ("src/ui/screens/driver.rs", 1),
         ("src/ui/screens/render_escape_guard.rs", 3),
     ];
 
-    /// How many `.rs` files the walk must find under `src/ui/` for the reach
-    /// pin to mean anything.
-    ///
-    /// Without this, a walk that read nothing would produce an empty
-    /// distribution, and the pin would be comparing two things neither of
-    /// which came from the tree.
+    /// Without this, a walk that read nothing would satisfy the reach pin.
     const UI_SOURCE_FLOOR: usize = 16;
 
-    // -----------------------------------------------------------------------
-    // The claim, as a control
-    // -----------------------------------------------------------------------
-
-    /// **What this checks, stated as narrowly as it is true (D-21-56).**
-    ///
-    /// Every executable occurrence of the escape call under `src/ui/` is
-    /// composed with the control-class call on the same logical unit, within
-    /// [`CALL_JOIN_LINES`] physical lines. That is a statement about CALLS to
-    /// the escape. It is **not** a statement about render SITES, and this test
-    /// was renamed by `21-33` because its previous name asserted that **every
-    /// render site under `src/ui/` composes both classes** — the second thing
-    /// — while checking only the first. Pass 11 of this phase scored that name
-    /// FAILED as a completeness claim (gaps[3]). What follows is the narrowed
-    /// claim plus the residual that was missing, not a softer wording of the
-    /// same implication. (The old identifier is quoted in full in
-    /// `21-33-SUMMARY.md`; it is spelled out there rather than here so that a
-    /// grep for it over `src/` stays at zero and the rename cannot half-land.)
-    ///
-    /// # The MEASURED reach — what actually drives this assertion
-    ///
-    /// Over all **twenty-two** `.rs` files under `src/ui/` (30-01 added `driver_run.rs`
-    /// and removed one composed call from `driver.rs`: its `no_runs_lines`; 31-02
-    /// deleted `driver_inject.rs` and `driver_start.rs`, two screens with no needle,
-    /// and removed two composed calls from `driver_confirm.rs` with the start prompt's
-    /// command and the goal row, taking it from 4 to 2; 31-03 re-measured after trimming
-    /// the legacy run renderer out of `driver.rs` and found the table UNCHANGED: the one
-    /// call left there is `shown_capped`'s own, and no file was added or removed; 31-08
-    /// deleted the opt-in disclosure renderer, whose two composed calls were the last in
-    /// `driver_confirm.rs`, so that file left the distribution and the total fell from
-    /// 6 to 4 — one non-exempt, in **one of twenty-two files**):
-    ///
-    /// | File | Executable needle occurrences |
-    /// |---|---|
-    /// | `src/ui/screens/driver.rs` | 1 |
-    /// | `src/ui/screens/render_escape_guard.rs` | 3 (the exempt probe module — all three are oracles, not render sites; 30-03 added the third, the escaped form its SUMMARY-row and MEDIUM-token-row test expects) |
-    /// | the other **20** files, incl. `detail.rs`, `normal.rs`, `driver_run.rs` and `driver_confirm.rs` | 0 |
-    /// | **total** | **4** — one non-exempt, in **one of twenty-two files** |
-    ///
-    /// **These numbers are PINNED, not asserted here.** [`MEASURED_REACH`] and
-    /// [`UI_SOURCE_FLOOR`] are checked by this test below, as a `Vec` equality
-    /// that fails in both directions. If the table above and the tree ever
-    /// disagree, the pin goes red and forces both to be re-measured in the same
-    /// commit. A disclosure that is only prose is precisely what this phase has
-    /// spent eleven passes learning not to trust.
-    ///
-    /// # The shrinking-coverage property — the residual that was missing
-    ///
-    /// A render site that applies NEITHER class carries no needle, so it is
-    /// **invisible to this census** — silence, not clearance. And every render
-    /// site successfully converted to the single composed call REMOVES a
-    /// needle, so **this census's reach shrinks monotonically as the very work
-    /// it certifies succeeds**. **Direction: under-detection, silent, and
-    /// growing over time.** This is the property that made the old name false,
-    /// and no previous version of this doc stated it.
-    ///
-    /// # This census carries NO completeness claim. Here is what does.
-    ///
-    /// The completeness claim is not dropped, it is HANDED to the two
-    /// mechanisms that actually carry it, by name, so a reader who loses this
-    /// census's reach knows where the guarantee lives:
-    ///
-    /// 1. **The sealed `RenderAdjudicated` supertrait on
-    ///    [`super::screens::Screen`]** (21-26). `impl Screen for X` on an
-    ///    unadjudicated `X` is a COMPILE ERROR. A trait bound has no spelling
-    ///    to be short of, so it cannot be evaded by a rename or missed by a
-    ///    needle — which is exactly the shape a textual census cannot have.
-    /// 2. **The per-screen behavioural probes in
-    ///    [`super::screens::render_escape_guard`]**, which render each screen
-    ///    through its real `Screen::render` into a `ratatui::buffer::Buffer`
-    ///    over hostile and clean twins and assert arrival before property.
-    ///
-    /// Neither is duplicated here; both are pointed at, so there is one place
-    /// to keep current. **A fourth census would move this over-claim rather
-    /// than end it**, which is why `21-33` narrowed the claim instead of
-    /// widening the mechanism (D-21-56).
-    ///
-    /// # Pass 11's hand-trace: a false claim, NOT a live leak
-    ///
-    /// Recorded with attribution rather than quietly relied on. Phase 21's
-    /// verification pass 11 sampled **63** `Span::raw`/`Span::styled` sites
-    /// under `src/ui/` whose argument is neither a literal nor an obvious
-    /// escape — outside this census's needle entirely — and hand-traced the
-    /// risky ones: `normal.rs:734`, `:800`, `:808`, `driver.rs:841`, `:883`,
-    /// `detail.rs:2887`, `:3064`, `:2957`, `:4297`, `:4346-4347`,
-    /// `driver_confirm.rs:441`. **Every one was either an authored
-    /// `&'static str`/const or escaped one to three lines upstream.**
-    ///
-    /// So gaps[3] is **a false completeness claim with an undisclosed
-    /// residual, not a live leak**, and this doc says so in those words.
-    /// Inflating it into a vulnerability would be the same overclaim pointing
-    /// the other way.
-    ///
-    /// # Why an EQUALITY on a count and not an `is_empty()`
-    ///
-    /// The same reason `text::tests::exactly_one_executable_spelling_..` gives:
-    /// an equality's failure message can name the offending sites and the count,
-    /// and a count that drifts by one is as much a finding as a count that
-    /// drifts by nine. The claim was measured FALSE of this tree before this
-    /// plan: nine files under `src/ui/` drew `.planning/`-derived and
-    /// registry-derived values through the invisible-formatting half alone.
-    ///
-    /// # Committed RED, verbatim
-    ///
-    /// **One elision, declared.** These reds were captured while this test
-    /// still carried its old name. The `thread '<path>'` token that named it
-    /// is elided below as `<renamed by 21-33>` so the rename leaves no stale
-    /// reference to grep up; that token is the ONLY alteration, and every site
-    /// list, count and `left`/`right` value is byte-verbatim. Deleting the
-    /// reds instead would be deleting evidence, which is not narrowing.
-    ///
-    /// Against the tree at `80bc4c1`, before any conversion,
-    /// `cargo test --lib -- ui::tests::no_display_identity_call --nocapture`
-    /// (the filter, updated to the current name):
-    ///
-    /// ```text
-    /// thread 'ui::tests::<renamed by 21-33>' (1996514) panicked at src/ui/mod.rs:374:9:
-    /// assertion `left == right` failed: 23 executable call sites under src/ui/ apply the invisible-formatting half alone, and `crate::text::render_for_terminal`'s doc claims to be THE one composition of the two classes. Sites: ["src/ui/roadmap_widget.rs:131", "src/ui/roadmap_widget.rs:136", "src/ui/screens/add_project.rs:243", "src/ui/screens/add_project.rs:256", "src/ui/screens/create_project.rs:88", "src/ui/screens/create_project.rs:89", "src/ui/screens/create_project.rs:265", "src/ui/screens/create_project.rs:274", "src/ui/screens/delete_confirm.rs:90", "src/ui/screens/delete_confirm.rs:129", "src/ui/screens/delete_confirm.rs:183", "src/ui/screens/driver_inject.rs:197", "src/ui/screens/driver_start.rs:340", "src/ui/screens/driver_start.rs:352", "src/ui/screens/driver_start.rs:356", "src/ui/screens/enqueue.rs:124", "src/ui/screens/normal.rs:697", "src/ui/screens/normal.rs:709", "src/ui/screens/normal.rs:749", "src/ui/screens/normal.rs:763", "src/ui/screens/normal.rs:779", "src/ui/screens/normal.rs:1003", "src/ui/screens/queue_delete_confirm.rs:104"]. ...
-    ///   left: 23
-    ///  right: 0
-    /// ```
-    ///
-    /// Twenty-three sites, in exactly the nine files this plan converted — the
-    /// claim measured false of the tree rather than argued to be.
-    ///
-    /// And again, AFTER the conversions, by PLANTING one bare call in
-    /// `src/ui/screens/help.rs` — a file this plan does not otherwise touch:
-    ///
-    /// ```text
-    /// CENSUS raw un-composed sites under src/ui/ (3): ["src/ui/screens/driver_confirm.rs:275", "src/ui/screens/help.rs:182", "src/ui/screens/render_escape_guard.rs:2019"]
-    ///
-    /// thread 'ui::tests::<renamed by 21-33>' (2088034) panicked at src/ui/mod.rs:377:9:
-    /// assertion `left == right` failed: 1 executable call sites under src/ui/ apply the invisible-formatting half alone ... Sites: ["src/ui/screens/help.rs:182"]
-    ///   left: 1
-    ///  right: 0
-    /// ```
-    ///
-    /// The plant was then REWRITTEN as a WRAPPED composition at the same site —
-    /// the call on one physical line and `sanitize_render_line` on the next —
-    /// and the census reported it no longer, which is the join and the non-ban
-    /// direction measured at the same time. Both plants were removed and
-    /// `git status --porcelain` showed a clean tree. All three reds are quoted
-    /// in full in `21-29-SUMMARY.md`.
-    ///
-    /// # What this census does NOT claim (T-21-29-01, prohibition 2)
-    ///
-    /// **An un-composed site here was a false CLAIM, not a live leak, and the
-    /// reason is DEPENDENCY BEHAVIOUR that this tree asserts nowhere.** ratatui
-    /// 0.30 filters `char::is_control` graphemes in both
-    /// `Span::styled_graphemes` and `Buffer::set_stringn`, so the control class
-    /// cannot reach a terminal cell today through any widget family. That is why
-    /// the round-10 review rated the nine half-escaped files a WARNING rather
-    /// than a BLOCKER, and inflating it into a live leak would be the same
-    /// overclaim this phase exists to end.
-    ///
-    /// **It does not travel, and that is the residual.** `ctx.error_message` and
-    /// `ctx.status_message` are also produced by non-TUI paths, where no ratatui
-    /// filter exists. **Direction: under-detection if the dependency changes,
-    /// silent** — nothing in this tree goes red if a future ratatui stops
-    /// filtering, because nothing in this tree asserts that it does. The
-    /// standing obligation to track ratatui's grapheme filtering is already
-    /// recorded in this phase's `deferred-items.md`; it is pointed at here
-    /// rather than duplicated, so there is one entry to keep current.
-    ///
-    /// # The census's own residuals, with their directions
-    ///
-    /// 1. **A call made through a local alias or a re-export is invisible.**
-    ///    This module's own test imports the invisible-formatting half under an
-    ///    alias, which is a live demonstration of the gap rather than a
-    ///    hypothetical. **Under-detection, silent.** What bounds it is the same
-    ///    thing that bounds `text.rs`'s census: one composition every render
-    ///    site calls, not a textual scan.
-    /// 2. **A composition assembled across more than [`CALL_JOIN_LINES`]
-    ///    physical lines** reads as un-composed. **Over-detection, loud** — it
-    ///    fails the build and names the site, which is the safe direction.
+    /// Checks escape calls, not render sites: a site applying neither class, or calling through an
+    /// alias, is unseen.
+    /// Render coverage rests on the `RenderAdjudicated` bound on [`super::screens::Screen`] and the
+    /// probes in [`super::screens::render_escape_guard`].
     #[test]
     fn no_display_identity_call_under_ui_stands_outside_a_composition() {
         let files = ui_sources();
@@ -551,9 +243,6 @@ mod tests {
              clean result here would be a walk that never looked"
         );
 
-        // ------------------------------------------------------------------
-        // The reach pin (D-21-57): the disclosed reach, as a checked number.
-        // ------------------------------------------------------------------
         assert!(
             files.len() >= UI_SOURCE_FLOOR,
             "the walk collected {} .rs files under src/ui/, below the measured \
@@ -570,9 +259,6 @@ mod tests {
             .map(|(path, count)| ((*path).to_string(), *count))
             .collect();
 
-        // Printed as well as asserted: the reach is the number this test's doc
-        // discloses in words, and a number nobody can reproduce is the shape
-        // this phase exists to end.
         println!(
             "CENSUS reach — executable needle occurrences per file ({} files, \
              {} occurrences): {reach:?}",
@@ -600,9 +286,6 @@ mod tests {
 
         let raw = census(&files);
 
-        // Printed, not just asserted: the RAW list is what a reader needs to see
-        // what the census says about the files OTHER plans in this wave own, and
-        // a number nobody can reproduce is the shape this phase exists to end.
         println!(
             "CENSUS raw un-composed sites under src/ui/ ({}): {:?}",
             raw.len(),
@@ -610,8 +293,7 @@ mod tests {
         );
 
         for report in satisfied_pending(&raw) {
-            // Reported, never red: see WAVE_PENDING's doc for why, and for the
-            // direction this costs.
+            // Reported, never failed: see `WAVE_PENDING`.
             println!("{report}");
         }
 
@@ -642,14 +324,8 @@ mod tests {
         );
     }
 
-    /// **The non-ban arm (prohibition 1, D-21-44).**
-    ///
-    /// The rule is about the un-composed CONSTRUCTION, not about an identifier.
-    /// A census that forbade the identifier would be satisfied by the next
-    /// author with a rename, which is strictly worse than the defect it
-    /// replaced. So a real in-tree COMPOSITION must not be reported — and the
-    /// fixture is read off disk rather than spelled here, so it is the tree's
-    /// composition and not a copy of one that could drift from it.
+    /// The rule is about the construction, not the identifier: a real composition, read from disk,
+    /// must not be reported.
     #[test]
     fn the_census_does_not_report_a_composed_call() {
         let files = ui_sources();
@@ -689,13 +365,7 @@ mod tests {
         }
     }
 
-    /// The anti-self-match property, ASSERTED rather than argued.
-    ///
-    /// The needle halves above are meaningless apart, which is what stops this
-    /// module — walked like every other file under `src/ui/` — from becoming a
-    /// hit and certifying itself. `text.rs`'s census learned by measurement that
-    /// this property can be broken by JOINING two adjacent halves, so the join
-    /// is only ever attempted from a line already carrying the WHOLE needle.
+    /// This module is walked too and must not become a hit.
     #[test]
     fn the_census_cannot_report_itself() {
         let files = ui_sources();
@@ -710,14 +380,8 @@ mod tests {
         );
     }
 
-    /// **The exemption list is self-cleaning, and the report is exercised.**
-    ///
-    /// An exemption that stops shielding anything is a hole with a reason
-    /// attached to it — the shape a violation hides in three rounds later. This
-    /// drives the same [`stale_exemptions`] the live census consumes: once with
-    /// a SYNTHETIC exemption on a file under the walk that contains no matching
-    /// call, which must be reported, and once with the real list, which must be
-    /// clean.
+    /// An exemption that shields nothing is a hole: a synthetic one must be reported, the real list
+    /// must be clean.
     #[test]
     fn a_stale_exemption_is_reported() {
         let files = ui_sources();
@@ -747,23 +411,12 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // The two-direction conversion pin
-    // -----------------------------------------------------------------------
-
     /// A control-class fixture: `ESC`, `TAB`, `DEL` and a C1 byte, none of which
     /// the invisible-formatting half answers for.
     const CONTROL_FIXTURES: [&str; 4] = ["demo\u{1b}[31mred", "a\tb", "x\u{7f}y", "gsd\u{9b}run"];
 
-    /// **Both directions, because one of them alone proves nothing.**
-    ///
-    /// The conversion this plan performed replaced
-    /// `<invisible-formatting half>(v)` with `render_for_terminal(v)`, which is
-    /// that half composed over `strip_terminal_controls`. Without the FIRST
-    /// direction the conversion could have changed what clean values render as,
-    /// silently; without the SECOND it could have been a no-op at all nine files
-    /// and nothing in the tree would have said so — which is exactly how a
-    /// half-applied promote survives.
+    /// Both directions: clean values render unchanged, and control fixtures do not, so the
+    /// composition is no no-op.
     #[test]
     fn the_conversion_is_a_no_op_on_clean_values_and_is_not_on_control_values() {
         let mut clean: Vec<&str> = Vec::new();
@@ -809,26 +462,13 @@ mod tests {
         }
     }
 
-    /// Pins the ratatui behaviour that the census doc's "What this census does
-    /// NOT claim" section rests on: control graphemes are dropped before a cell
-    /// exists. Moved out of the since-deleted Roadmap boxes widget spot-check.
-    ///
-    /// **The dependency behaviour, MEASURED here rather than quoted from a
-    /// changelog.** ratatui filters `char::is_control` graphemes before a cell
-    /// exists, so an un-composed site DROPS a raw `ESC`/`DEL`/C1 and renders as
-    /// though it were not there — which is precisely why the un-composed sites
-    /// were a false claim rather than a live leak.
+    /// ratatui drops `char::is_control` graphemes before a cell exists; the census doc relies on
+    /// it.
     #[test]
     fn ratatui_drops_a_c1_grapheme_before_a_cell_exists() {
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
 
-        // **The dependency behaviour, MEASURED here rather than quoted from a
-        // changelog.** ratatui drops `char::is_control` graphemes before a cell
-        // exists, so BEFORE the conversion a phase number carrying `U+009B` was
-        // indistinguishable in the cells from one that did not. That is what
-        // made an un-composed render site a false CLAIM rather than a live leak
-        // — and it is a property of the dependency, not of this tree.
         let mut with_c1 = Buffer::empty(Rect::new(0, 0, 20, 1));
         with_c1.set_string(0, 0, "2\u{9b}1", ratatui::style::Style::default());
         let mut without_c1 = Buffer::empty(Rect::new(0, 0, 20, 1));
@@ -843,22 +483,13 @@ mod tests {
         );
     }
 
-    /// The same two directions at `queue_delete_confirm.rs`'s prompt — one
-    /// of the eight files converted, and a `.planning/queue.md`-derived
-    /// value rather than a `ROADMAP.md`-derived one.
-    ///
-    /// This drives [`super::screens::queue_delete_confirm::prompt_text`], the
-    /// function that produces the exact string the confirm footer draws, so the
-    /// escape, the `char`-wise truncation and the cap are all exercised together
-    /// rather than around.
+    /// The same two directions for a `.planning/queue.md` value, through the function that draws
+    /// the confirm footer.
     #[test]
     fn the_queue_delete_prompt_is_unchanged_for_a_clean_command_and_changed_for_a_control_one() {
         use super::screens::queue_delete_confirm::prompt_text;
 
-        /// The prompt exactly as it was built BEFORE this plan converted the
-        /// site — the invisible-formatting half alone, same cap, same
-        /// `char`-wise truncation. It is the oracle both directions compare
-        /// against; without it the test would compare the new code to itself.
+        /// Oracle: the invisible half alone, same cap and truncation.
         fn prompt_text_before_the_conversion(command_text: &str) -> String {
             const CAP: usize = 50;
             const KEEP: usize = 47;
@@ -879,9 +510,7 @@ mod tests {
              and after the added control-stripping half"
         );
 
-        // `\u{9b}` is the C1 CSI — a one-codepoint equivalent of an `ESC`-led
-        // introducer, which `strip_terminal_controls` replaces with the visible
-        // `CONTROL_REPLACEMENT` and the old half passed through untouched.
+        // `\u{9b}` is the C1 CSI, which only the control half replaces.
         let hostile = "/gsd:execute-phase\u{9b}2K 21";
         assert_ne!(
             prompt_text(hostile),
@@ -901,11 +530,7 @@ mod tests {
         );
     }
 
-    /// The same two directions at `roadmap_view.rs` (phase 24), the Roadmap
-    /// tab's master/detail widget: a clean current-phase name reaches the
-    /// CELLS of the detail pane's name line verbatim, and one carrying ESC /
-    /// U+202E reaches them as its `render_for_terminal` form, which differs
-    /// from the raw.
+    /// The same two directions for the current-phase name in the Roadmap detail pane's cells.
     #[test]
     fn the_roadmap_view_renders_a_clean_phase_name_unchanged_and_a_control_one_differently() {
         use super::roadmap_graph::{layout_list, CursorTarget, ListInput, ListNode};
@@ -962,7 +587,6 @@ mod tests {
             (name_line.trim_end().to_string(), all)
         }
 
-        // Direction 1 — a clean name reaches the cells exactly as written.
         let clean = "Injection Hardening";
         assert_eq!(String::from(render_for_terminal(clean)), clean);
         let (clean_line, clean_text) = rendered(clean);
@@ -971,7 +595,6 @@ mod tests {
             "a clean phase name must reach the cells verbatim"
         );
 
-        // Direction 2 — a hostile name reaches them escaped, not raw.
         let hostile = "Injection\u{1b}[31m \u{202E}Hardening";
         let shown = String::from(render_for_terminal(hostile));
         assert_ne!(shown, hostile, "the fixture must need escaping");

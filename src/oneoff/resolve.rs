@@ -1,31 +1,8 @@
-//! The non-fast-forward landing: a merge in a private clone, a sandboxed resolver session
-//! for conflicts, the host's own checks, and the final fast-forward (quick 261103-hx7,
-//! D-04, D-05, D-07, D-08, C-09..C-25, I-10..I-20).
-//!
-//! One attempt, from a fresh `--no-hardlinks` clone of the project at the target tip in
-//! `<run-dir>/land/<n>/work`:
-//!
-//! 1. fetch the run's branch from the run's own clone (hardened, verified to be the
-//!    recorded head) and `git merge --no-ff` it, hooks off and the host's global git
-//!    config off, with the project's identity passed on the command line (I-10);
-//! 2. a clean merge is committed by git with the host's subject (C-12). A conflicted one
-//!    goes to ONE sandboxed resolver session that shares the run's session runner
-//!    ([`super::launch::run_sandboxed_session`]), with the run's remaining budget and a
-//!    15 minute wall clock (C-22, C-24);
-//! 3. the host never trusts the resolver's report alone (C-15): a valid `done` report with a
-//!    `--verified` item, HEAD's parents exactly `[target tip, run head]` in the text of the
-//!    commit, a clean tree and no conflict marker left in the conflicted files. What the
-//!    session left for git to act on is a note in the message and the record; no git that runs
-//!    here starts it, and none writes into the clone any more;
-//! 4. the merge commit is fetched into the project by its id, and its parents are read there
-//!    once more. Then, while the checkout is still clean, on the same branch and at the target
-//!    tip, the user's own `git merge --ff-only` lands it (C-17). A moved target redoes the
-//!    whole merge in a new attempt dir, at most [`MAX_LAND_ATTEMPTS`] in total (C-18).
-//!
-//! The user's tree changes only at that last step. Every failure leaves the tracked branch
-//! as it was, keeps every attempt dir and records `land_failure` in `run.json`. The checkout
-//! is as it was too, unless the last step was cut short ([`Forwarded::HalfDone`]), or the
-//! target branch has or may get the work and could not be read ([`Forwarded::Unrecorded`]).
+//! The non-fast-forward landing: merge in a private clone, a sandboxed resolver session for
+//! conflicts, the host's own checks, then the final fast-forward, the only step that changes the
+//! user's tree.
+//! The host never trusts the resolver's report alone, and after the session no git here writes into
+//! the clone or starts what it left there.
 //! Agent facts come only from [`AgentRuntime`]; this file names none.
 
 use std::fs;
@@ -69,13 +46,11 @@ use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_
 /// The clone of a large repository may take a while, and so may writing all of its files.
 pub(super) const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// The merge in the land clone.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
 const MAX_RESOLVABLE_FILES: usize = 1000;
 
-/// A merge that landed.
 struct Merged {
     merge_sha: String,
     how: MergeHow,
@@ -90,13 +65,11 @@ struct Merged {
     findings: Vec<String>,
 }
 
-/// What one attempt came to.
 enum Step {
     /// The target branch now points at the merge commit.
     Landed(Merged),
-    /// The run's head is already an ancestor of the target's tip (the target moved onto
-    /// it while the landing ran): record it as landed instead of merging (quick
-    /// 261103-pd7, D-02).
+    /// The target moved onto the run's head while the landing ran: record it as landed instead of
+    /// merging.
     AlreadyLanded { tip: String },
     /// The target moved while the merge was made: redo it on the new tip.
     Moved,
@@ -107,14 +80,13 @@ enum Step {
     /// The target has or may have the merge commit ([`Forwarded::Unrecorded`]); the text says
     /// which.
     Unrecorded(String),
-    /// The user stopped, killed or paused the landing (klf, C-13, C-14, I-15): nothing
-    /// landed and no further attempt starts.
+    /// The user stopped, killed or paused the landing: nothing landed and no further attempt
+    /// starts.
     Stopped(StopKind),
 }
 
-/// The stop the user asked of this landing, if any (klf, I-15): the request file in
-/// `<run-dir>/land/`, or a hard stop when the caller's own stop flag is set (Ctrl-C or
-/// TERM of `task land merge`, the TUI's per-run flag).
+/// From the request file in `<run-dir>/land/`, or a hard stop when the caller's own stop flag is
+/// set (Ctrl-C or TERM of `task land merge`, the TUI's per-run flag).
 pub(crate) fn stop_wanted(run_dir: &Path, user_stop: &AtomicBool) -> Option<StopKind> {
     let from_file = read_request(&run_dir.join(LAND_DIR))
         .ok()
@@ -127,7 +99,7 @@ pub(crate) fn stop_wanted(run_dir: &Path, user_stop: &AtomicBool) -> Option<Stop
     }
 }
 
-/// The `land_failure` reason of a landing the user ended (klf, C-13, C-14).
+/// The `land_failure` reason of a landing the user ended.
 pub(crate) fn stop_reason(kind: StopKind) -> &'static str {
     match kind {
         StopKind::Hard => "stopped by user",
@@ -158,9 +130,8 @@ fn rev_of(run: &push::GitRun) -> Option<String> {
     (run.success && push::is_hex_sha(&run.stdout)).then(|| run.stdout.clone())
 }
 
-/// The commit `name` in the repository in which `git` runs, when it is a merge with exactly the
-/// parents `[first, second]` by its own text ([`merge_parents_ok`]); `None` when it is not. A
-/// git that fails is an error with its words, never a no.
+/// `None` when it is not a merge with exactly the parents `[first, second]` by its own text
+/// ([`merge_parents_ok`]). A failing git is an error, never a no.
 fn merge_of(
     git: RunsGit<'_>,
     name: &str,
@@ -191,7 +162,7 @@ fn merge_of(
     Ok(merge_parents_ok(&text.stdout, first, second).then_some(id))
 }
 
-/// Append one line to `<dir>/launch.log`, the host's step log of an attempt (I-18).
+/// Append one line to `<dir>/launch.log`, the host's step log of an attempt.
 fn log_line(dir: &Path, text: &str) {
     let opened = fs::OpenOptions::new()
         .create(true)
@@ -203,8 +174,7 @@ fn log_line(dir: &Path, text: &str) {
     }
 }
 
-/// Claim `<run-dir>/land/<n>` with an atomic, non-recursive `mkdir`: the next free
-/// number, never one a kept attempt already has (I-15).
+/// Atomic, non-recursive `mkdir` of the next free number, never one a kept attempt already has.
 pub(crate) fn claim_attempt(run_dir: &Path) -> Result<(u32, PathBuf), String> {
     let land = run_dir.join(LAND_DIR);
     match fs::DirBuilder::new().mode(0o700).create(&land) {
@@ -223,7 +193,7 @@ pub(crate) fn claim_attempt(run_dir: &Path) -> Result<(u32, PathBuf), String> {
     Err("too many landing attempts of this run".to_owned())
 }
 
-/// The project's merge identity, from its effective git config (I-10).
+/// From the project's effective git config.
 pub(crate) fn merge_identity(project: &Path) -> Result<(String, String), String> {
     let read = |key: &str| {
         let got = pgit(project, &["config", key]);
@@ -239,8 +209,8 @@ pub(crate) fn merge_identity(project: &Path) -> Result<(String, String), String>
     }
 }
 
-/// `workflow.test_command` of the LAND clone's `.planning/config.json` (the target
-/// side), when usable (I-20).
+/// `workflow.test_command` of the LAND clone's `.planning/config.json` (the target side), when
+/// usable.
 fn test_command_of(work: &Path) -> Option<String> {
     let bytes = read_run_file_capped(&work.join(".planning/config.json")).ok()?;
     test_command_from(&String::from_utf8_lossy(&bytes))
@@ -255,9 +225,8 @@ fn undecodable(names: &[String]) -> Option<String> {
         .then(|| "file name is not UTF-8; resolve this merge by hand".to_owned())
 }
 
-/// Why `names` still conflict: the first conflicted file that is not a regular file, is
-/// too large to check or still holds a marker (I-16), or a clone that cannot be read. A
-/// deleted file passes.
+/// The first conflicted file that is not a regular file, is too large to check or still holds a
+/// marker, or a clone that cannot be read. A deleted file passes.
 fn first_unresolved(work: &Path, names: &[String]) -> Option<String> {
     if let Some(why) = undecodable(names) {
         return Some(why);
@@ -314,7 +283,6 @@ fn persist(run_dir: &Path, record: &RunRecord) -> Option<String> {
     write_or_say(run_dir, record, "could not update run.json")
 }
 
-/// Which way a conflicted merge runs (klf, C-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     /// A landing: the run's head is merged into the target branch's tip (parents
@@ -335,7 +303,6 @@ pub(crate) struct ResolveJob<'a> {
     pub target_branch: &'a str,
     /// The checkout branch's tip.
     pub tip: &'a str,
-    /// The run's head.
     pub head: &'a str,
     pub direction: Direction,
     pub egress_allow: &'a [String],
@@ -344,16 +311,15 @@ pub(crate) struct ResolveJob<'a> {
     pub control: &'a Path,
 }
 
-/// Everything one attempt shares.
 struct Land<'a> {
     project: &'a Path,
     run_dir: &'a Path,
     run_id: &'a str,
     head: &'a str,
     target_branch: &'a str,
-    /// The target branch is the project checkout's current branch (quick 261103-o2r,
-    /// D-C): the final step is the user's `git merge --ff-only`. Otherwise it is an
-    /// `update-ref` with the expected old value and the working tree is never touched.
+    /// The target is the checkout's current branch: the last step is the user's `git merge
+    /// --ff-only`. Otherwise an `update-ref` with the expected old value, never touching the
+    /// working tree.
     checked_out: bool,
     /// Where the run's work is fetched from: the run's clone, or the project itself when
     /// the clone was removed and `gsd-oneoff/<id>` holds the work.
@@ -370,11 +336,8 @@ impl Land<'_> {
     }
 }
 
-/// Land the run's `head` into `target_branch` of `project` with a merge commit, a
-/// resolver session resolving conflicts when there are any. `view` is the finished,
-/// landable run; the caller holds the run's land lock and has made every precondition
-/// check (the checkout is clean and on `target_branch` when `target.checked_out`). `clones`
-/// are those that can have the LFS objects of the run's commits.
+/// The caller holds the run's land lock and has checked every precondition (the checkout is clean
+/// and on `target_branch` when `target.checked_out`).
 pub(crate) fn land_by_merge(
     project: &Path,
     view: &OneoffView,
@@ -472,7 +435,6 @@ pub(crate) fn land_by_merge(
     })
 }
 
-/// Record the landing and render the success lines.
 fn landed(
     land: &Land<'_>,
     record: &mut RunRecord,
@@ -490,8 +452,8 @@ fn landed(
     } = merged;
     let hooks = super::hooks::message(&hooks_not_run);
     let mut extra_line = None;
-    // klf I-06: the delete runs BEFORE the one write, so the record never says the
-    // branch is still there once it is not.
+    // The delete runs BEFORE the one write, so the record never says the branch is still there once
+    // it is not.
     record.landed.push(Landing {
         kind: LandingKind::Merged,
         target_tip: None,
@@ -508,9 +470,8 @@ fn landed(
         range: Some(format!("{tip}..{merge_sha}")),
         hooks_not_run,
     });
-    // A later success clears the latest failure (I-19).
     record.land_failure = None;
-    // C-07: the merge made the run's head reachable from the target.
+    // The merge made the run's head reachable from the target.
     if let Some(line) = clear_tracking_after_landing(
         land.project,
         land.run_id,
@@ -544,12 +505,10 @@ fn landed(
     lines.join("\n")
 }
 
-/// The line a landing into a branch that is not checked out ends with (o2r, D-C).
 pub(crate) fn not_checked_out_line(branch: &str) -> String {
     format!("{branch} is not checked out: it was advanced by update-ref; the working tree was not touched")
 }
 
-/// One attempt, start to finish (steps 1-4 of the module header).
 fn attempt(
     land: &Land<'_>,
     record: &mut RunRecord,
@@ -559,13 +518,13 @@ fn attempt(
     let project = land.project;
     let fail = |why: String| Step::Failed(why);
 
-    // klf I-15: a stop between attempts ends the landing here.
+    // A stop between attempts ends the landing here.
     if let Some(kind) = land.stop_wanted() {
         return Step::Stopped(kind);
     }
 
-    // The target branch and its tip, read again for every attempt. A checked-out target
-    // is the checkout's current branch; any other is read from its ref (o2r, D-C).
+    // Read again for every attempt. A checked-out target is the checkout's current branch; any
+    // other is read from its ref.
     let tip = if land.checked_out {
         match checked_out_branch(project) {
             Ok(Some(branch)) if branch == land.target_branch => {}
@@ -594,7 +553,7 @@ fn attempt(
             Err(why) => return fail(why),
         }
     };
-    // pd7 D-02: the target moved onto the head while the landing ran.
+    // The target moved onto the head while the landing ran.
     match is_in(project, land.head, &tip) {
         Ok(true) => return Step::AlreadyLanded { tip },
         Ok(false) => {}
@@ -617,8 +576,8 @@ fn attempt(
         &format!("attempt {n}: target {} at {tip}", land.target_branch),
     );
 
-    // C-11: a fresh clone of the target tip. The checkout writes the files as the commit has
-    // them, a file in LFS as its pointer.
+    // A fresh clone of the target tip. The checkout writes the files as the commit has them, a file
+    // in LFS as its pointer.
     let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
     let cloned =
         root.and_then(|root| clone_project_without_files(&root, project, &work, CLONE_BUDGET));
@@ -667,7 +626,7 @@ fn attempt(
         return fail("the fetched tip is not the recorded head; nothing was merged".to_owned());
     }
 
-    // C-11, C-12: the merge. Git commits a clean one with the host's subject.
+    // Git commits a clean merge with the host's subject.
     let headline = record
         .report
         .as_ref()
@@ -750,9 +709,8 @@ fn attempt(
         names = found;
     }
 
-    // C-15 for both kinds: HEAD is a merge of exactly [target tip, run head], so the
-    // final fast-forward brings in no other history. It says nothing about the merge's
-    // content: a resolver may have edited any file, which `landed` reports.
+    // HEAD merges exactly [target tip, run head], so the fast-forward brings in no other history.
+    // It says nothing about content: a resolver may have edited any file, which `landed` reports.
     let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
     let merge_sha = match merge_of(&git, "HEAD", &tip, land.head) {
         Ok(Some(merge_sha)) => merge_sha,
@@ -772,8 +730,7 @@ fn attempt(
     }
     log_line(&dir, &format!("merge commit {merge_sha}"));
 
-    // klf I-15: nothing lands once a stop was asked, even a merge that resolved or was
-    // clean; the attempt dir is kept.
+    // Nothing lands once a stop was asked, even a resolved or clean merge; the attempt dir is kept.
     if let Some(kind) = land.stop_wanted() {
         return Step::Stopped(kind);
     }
@@ -804,7 +761,7 @@ fn attempt(
     }
 }
 
-/// What a `--from master` resume needs (quick 261103-klf, C-11, I-20).
+/// What a `--from master` resume needs.
 pub(crate) struct ResumeMergeJob<'a> {
     pub project: &'a Path,
     /// The NEW run's dir (its `land/<n>` holds the one resolver attempt).
@@ -821,12 +778,9 @@ pub(crate) struct ResumeMergeJob<'a> {
     pub user_stop: &'a AtomicBool,
 }
 
-/// Merge the checkout's tip into the old head inside the new run's clone, with parents
-/// `[old head, tip]` (quick 261103-klf, C-11, I-20). `Ok(None)`: the tip is already in
-/// the old head, nothing to merge. `Ok(Some(..))`: a host-made merge commit, or ONE
-/// resolver attempt whose result the host re-checked (valid `done` report with `--verified`,
-/// exact parents, clean tree, no markers). `Err(..)`: the failure is set and the caller ends
-/// the run before the agent session.
+/// Parents `[old head, tip]`. `Ok(None)`: the tip is already in the old head. `Ok(Some(..))`: a
+/// host-made commit, or ONE resolver attempt the host re-checked. `Err(..)`: the failure is set and
+/// the caller ends the run before the agent session.
 #[allow(clippy::result_large_err)]
 pub(crate) fn merge_master_into_run(
     job: &ResumeMergeJob<'_>,
@@ -960,8 +914,8 @@ pub(crate) fn merge_master_into_run(
     }))
 }
 
-/// The resolver session of one attempt and the host's checks on what it left. Returns what
-/// the planted-file check finds of it, which is also noted in `record` and stops nothing.
+/// Returns what the planted-file check finds of the session's work, which is also noted in `record`
+/// and stops nothing.
 fn resolve_conflicts(
     job: &ResolveJob<'_>,
     record: &mut RunRecord,
@@ -975,15 +929,14 @@ fn resolve_conflicts(
     if let Some(why) = undecodable(names) {
         return Err(why);
     }
-    // C-22: the run's remaining budget, folded from a legacy stream when unrecorded.
+    // The run's remaining budget, folded from a legacy stream when unrecorded.
     let spent = record
         .spend_usd
         .unwrap_or_else(|| spend_of_file(&job.run_dir.join(STREAM_FILE)));
     let budget = resolver_budget(record.max_budget_usd, spent)?;
 
-    // The clone as it is before the session, with what the merge brought in. The clone of a
-    // resumed run is that run's own, so this is its baseline: what the resolver writes there
-    // is a finding of the run.
+    // Baseline before the session, merge included. A resumed run's clone is the run's own: what the
+    // resolver writes there is a finding of the run.
     let (place, holder) = match job.direction {
         Direction::IntoTarget => (format!("{LAND_DIR}/{n}"), dir),
         Direction::IntoRun => (RUN_CLONE.to_owned(), job.run_dir),
@@ -994,7 +947,7 @@ fn resolve_conflicts(
         record.warnings.push(said);
     }
 
-    // I-11: the resolver never runs unsandboxed.
+    // The resolver never runs unsandboxed.
     let runtime = AgentRuntime::default();
     let credential = runtime
         .credential(Utc::now())
@@ -1055,8 +1008,8 @@ fn resolve_conflicts(
         project: job.project,
         user_stop: job.user_stop,
         inbox: false,
-        // klf C-14: the resolver is not asked to pause; its attempt may finish within
-        // the pause grace and is then not landed.
+        // The resolver is not asked to pause; its attempt may finish within the pause grace and is
+        // then not landed.
         control: Some(job.control),
         pause_message: None,
     };
@@ -1066,8 +1019,7 @@ fn resolve_conflicts(
         _ => {}
     });
 
-    // C-23, D-08: the resolver's spend counts against the run, kept even when the
-    // session failed to run.
+    // The resolver's spend counts against the run, kept even when the session failed to run.
     let session_spend = match &session {
         Ok(run) => run.spend_usd,
         Err(_) => spend_of_file(&dir.join(STREAM_FILE)),
@@ -1104,7 +1056,6 @@ fn resolve_conflicts(
     }
 
     session.gone?;
-    // C-15, in this order.
     let report_file = report_dir.join(REPORT_FILE);
     let report = match read_validated(&report_file) {
         Ok(report) => report,
@@ -1156,15 +1107,9 @@ fn resolve_conflicts(
     Ok(findings)
 }
 
-/// The final step (C-17, C-19, I-14): fetch the merge commit into the project by its id, ask
-/// the project's own object for its parents, re-check the checkout, and fast-forward it
-/// ([`fast_forward_checkout`]). Nothing is written into the land clone.
-///
-/// Before the branch moves the project gets the LFS objects of the landed commits, those of the
-/// resolver included. What there is to say about them is returned beside the outcome, and is
-/// in the text of one that failed.
-///
-/// `Err` means nothing landed and no retry helps.
+/// Fetches by id, checks the parents in the project and the checkout again, then
+/// [`fast_forward_checkout`]; nothing is written into the land clone. The project gets the landed
+/// LFS objects first; notes on them come with the outcome. `Err`: nothing landed, no retry helps.
 fn fast_forward(
     land: &Land<'_>,
     work: &Path,
@@ -1227,9 +1172,8 @@ fn fast_forward(
             &stop,
         )
     } else {
-        // o2r D-C, I-05: the branch is moved by `update-ref` with the expected old value.
-        // A tip that changed, or a worktree that took the branch, refuses with nothing
-        // changed; there is no retry.
+        // `update-ref` with the expected old value: a changed tip, or a worktree that took the
+        // branch, refuses with nothing changed, without retry.
         update_target(project, land.target_branch, merge_sha, tip, land.run_id)
     };
     match forwarded {

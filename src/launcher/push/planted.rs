@@ -1,35 +1,8 @@
-//! What a run left changed in a checkout or clone that other tools would act on.
-//!
-//! A driver run writes in the user's checkout, a one-off run and a conflict resolver in a
-//! clone. Each can leave a `core.fsmonitor`, a hook, a filter or a worktree pointer there,
-//! which git would act on. This module finds that **without running anything**: every fact
-//! comes from a file read (a `symlink_metadata` call, the bytes of a regular file, a text
-//! parse of a git config). It starts no process and imports nothing from `super::process`;
-//! `tests/spawn_seam_guard.rs` keeps that true.
-//!
-//! Every folder a walk enters is asked whether git would take it for a git directory
-//! ([`plain::is_git_directory`]), whatever its name and at any depth. Each one that is, the
-//! project's own and those of its linked worktrees and submodules included, is walked and
-//! judged by one rule: what is new or changed in it is a finding unless it is plain data (see
-//! [`plain`]). Nothing a walk meets ends it: not a link, not a file of an unexpected type,
-//! not an entry that cannot be read. Links in and above a git directory are recorded by their
-//! target and never walked through. A git config that is a link is also recorded by its
-//! content, because git reads it.
-//!
-//! A repository that belongs to the project is known by its recorded entries, which are the
-//! same as in the baseline. Without a baseline its age is not asked for: its config is
-//! searched for keys that run a program, and its pointers have to lead where they belong.
-//!
-//! Files are never reverted, deleted or rewritten here. The callers list the findings and go
-//! on. Those git could act on ([`Finding::is_git_relevant`]) decide three things: whether the
-//! git in the checkout gets a transport during a push, which hooks of the project start at a
-//! landing ([`across_runs`]), and whether a clone may be deleted without being asked for.
-//! An entry that leads git out of the repository is a question of its own, which does stop a
-//! push or a landing: [`super::own_git`].
-//!
-//! The budgeted walks visit directory entries in file-name order, so a snapshot of
-//! one tree is the same on every file system, truncated or not (see
-//! [`MAX_WALK_ENTRIES`]).
+//! Finds what a run left in a checkout or clone that git or other tools would act on, from file
+//! reads only: no process, nothing from `super::process` (`tests/spawn_seam_guard.rs`).
+//! Every folder git would take for a git directory is judged (see [`plain`]); links are never
+//! walked through. Files are never reverted or deleted; leads out of the repository are
+//! [`super::own_git`]'s.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -50,7 +23,7 @@ pub(crate) mod plain;
 
 use plain::{has_a_place, is_git_directory, Kind};
 
-/// Files whose content is hashed (D-21). Paths are relative to the checkout.
+/// Hashed by content; paths relative to the checkout.
 pub const TRACKED_FILES: &[&str] = &[
     ".git/config",
     ".git/info/attributes",
@@ -63,26 +36,19 @@ pub const TRACKED_FILES: &[&str] = &[
     ".mcp.json",
 ];
 
-/// The key of the project's own folder when git would take it for a git directory
-/// ([`is_git_directory`]).
-///
-/// It is walked and judged like any other one, as far as its entries have a place in a git
-/// directory ([`has_a_place`]). Everything else in it is the project itself and belongs to
-/// the walk of the checkout.
+/// The key of the project's own folder when it is a git directory; only entries with a place there
+/// ([`has_a_place`]) are judged so.
 const PROJECT_AS_REPOSITORY: &str = ".";
 
-/// The entry a finding about the entry limits of the walks belongs to. No path is written
-/// like this (see [`path_key`]).
+/// The entry of walk-limit findings; no path is written like this ([`path_key`]).
 const SCAN: &str = "\0scan";
 
-/// What stands in front of the name of a config that git reads although no entry of the
-/// snapshot is about it, see [`standing_configs`].
+/// Prefix for a config git reads that no snapshot entry is about ([`standing_configs`]).
 const STANDING: &str = "\0config:";
 
-/// The project's own hooks.
 const HOOKS: &str = ".git/hooks";
 
-/// Directories whose regular files are each hashed (D-21).
+/// Every regular file in these is hashed.
 pub const TRACKED_DIRS: &[&str] = &[
     ".git/hooks",
     ".claude/hooks",
@@ -91,63 +57,44 @@ pub const TRACKED_DIRS: &[&str] = &[
     ".claude/skills",
 ];
 
-/// Names of folders for what a build or a package manager makes. They are walked like every
-/// other folder, but last and with a budget of their own, so that a large one never keeps the
-/// project's own files from being walked. The names decide nothing else.
+/// Build and package folders are walked last with their own budget, so a large one never starves
+/// the project's files.
 pub const BUILD_DIR_NAMES: &[&str] = &["target", "node_modules", ".venv", "venv", "__pycache__"];
 
-/// The most directory entries one walk visits before it gives up and reports a
-/// truncation (a flood of files must not hide a plant silently). One million
-/// `[inferred — audit]`: large monorepos (`vendor`, `dist`, data directories) stay
-/// under it, and a walk of that size costs a few seconds.
-///
-/// Entries are visited in name order, and a directory holding more entries than the
-/// budget has left truncates the walk whole, before any of its entries is recorded.
-/// A truncated snapshot is therefore a function of the tree, never of the order the
-/// file system lists a directory in, and a flood directory cannot make the push step
-/// hold more than `MAX_WALK_ENTRIES + 1` listing entries.
-///
-/// The walk of the checkout, the walk of its git directories and the walk of the folders in
-/// [`BUILD_DIR_NAMES`], with the git directories in them, have this budget each.
+/// Entries one walk visits before reporting a truncation; large monorepos stay under it. A
+/// directory exceeding the rest truncates the walk whole, in name order, so a truncated snapshot
+/// depends on the tree alone. Checkout, git directories and [`BUILD_DIR_NAMES`] each have this
+/// budget.
 pub const MAX_WALK_ENTRIES: usize = 1_000_000;
 
-/// The largest git config file that is parsed.
 pub const MAX_CONFIG_BYTES: u64 = 1_048_576;
 
-/// The most findings [`render_bounded`] lists.
 pub const MAX_RECORDED: usize = 20;
 
 /// The most links git follows to one place.
 const MAX_LINKS: usize = 40;
 
-/// How many includes deep the guard follows a config.
 const MAX_INCLUDE_DEPTH: usize = 4;
 
-/// The most bytes of one tracked file that are hashed.
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The baseline file inside the run's launcher state directory.
 pub const BASELINE_FILE: &str = "planted-baseline.json";
 
-/// What one path was when it was looked at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
-    /// Nothing there.
     Absent,
-    /// A regular file; the payload is the lowercase hex sha256 of its bytes.
+    /// Lowercase hex sha256.
     File(String),
-    /// A directory.
     Dir,
-    /// A symlink; the payload is its target, never followed.
+    /// The target, never followed.
     Symlink(String),
     /// Anything else (a socket, a device, a file or a directory that cannot be read).
     Other,
 }
 
-/// Whose git directory it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Owner {
-    /// The project's own, `.git`.
     Project,
     /// That of any other repository in the project: a folder of any name that
     /// [`is_git_directory`] takes for one, and every folder named `.git`.
@@ -167,12 +114,11 @@ impl Owner {
     }
 }
 
-/// One git directory the walk found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitDir {
     owner: Owner,
-    /// Where the project's own one lies in the checkout when `.git` is a pointer file or a
-    /// link. A key as well. The key of any other one is its place.
+    /// Where the project's own lies in the checkout when `.git` is a pointer file or link; others
+    /// are keyed by place.
     at: Option<String>,
 }
 
@@ -185,7 +131,6 @@ impl GitDir {
     }
 }
 
-/// A place in a git directory: the key of the directory, the directory, and the path in it.
 struct InGitDir<'a> {
     key: &'a str,
     owner: Owner,
@@ -193,18 +138,14 @@ struct InGitDir<'a> {
     inside: &'a str,
 }
 
-/// Everything the guard looks at, as of one moment. The paths are keys as
-/// [`path_key`] writes them.
+/// The guard's view at one moment; paths are [`path_key`] keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
-    /// [`TRACKED_FILES`], the files below [`TRACKED_DIRS`] and those in a folder that
-    /// `core.hooksPath` names, by relative path.
+    /// Also the files in a `core.hooksPath` folder, by relative path.
     pub files: BTreeMap<String, Entry>,
-    /// `.git` entries, everything in the git directories that is not plain data, included
-    /// config files and folders of the checkout that cannot be listed, by relative path.
+    /// `.git` entries, non-plain data in git directories, included configs and unlistable folders.
     pub git_entries: BTreeMap<String, Entry>,
-    /// Every git directory that was walked.
     #[serde(default)]
     git_dirs: BTreeMap<String, GitDir>,
     /// A walk hit its entry limit: the snapshot is incomplete.
@@ -218,25 +159,22 @@ pub struct Snapshot {
     /// The walk of the [`BUILD_DIR_NAMES`] did.
     #[serde(default)]
     build_truncated: bool,
-    /// Every folder was asked whether it is a git directory, and the [`BUILD_DIR_NAMES`] were
-    /// walked. What an older baseline did not look at: [`Judge::was_looked_at`].
+    /// Every folder was asked whether it is a git directory and [`BUILD_DIR_NAMES`] were walked;
+    /// see [`Judge::was_looked_at`] for what other baselines miss.
     #[serde(default)]
     every_folder: bool,
-    /// The git configs that are links, by the key of their entry, with the keys of what was
-    /// recorded because of their content: the file the link leads to and what that includes.
-    /// An older baseline has none.
+    /// Linked git configs by entry key, with the keys of what their content added (target and
+    /// includes). Older baselines have none.
     #[serde(default)]
     linked: BTreeMap<String, BTreeSet<String>>,
-    /// The [`standing_configs`] that are no finding while they say what they said then, with
-    /// the digest of that ([`config_digest`]). The baseline of a driver run has those from its
-    /// launch, the project's normal state also those the owner accepted ([`across_runs`]).
+    /// [`standing_configs`] with digests ([`config_digest`]) that are no finding while unchanged;
     /// [`snapshot`] fills in none.
     #[serde(default)]
     accepted: BTreeMap<String, String>,
 }
 
 impl Snapshot {
-    /// The format written now. Version 1 recorded less, see [`recorded_by_version_1`].
+    /// Version 1 records less, see [`recorded_by_version_1`].
     const VERSION: u32 = 3;
 
     fn new() -> Snapshot {
@@ -255,9 +193,8 @@ impl Snapshot {
         }
     }
 
-    /// Whether the walk of the git directories, that of the checkout and that of the build
-    /// folders stopped early. Version 1 had one limit for the first two, and nothing is known
-    /// of the third before the snapshot covered [`Self::every_folder`].
+    /// Whether the git directory, checkout and build folder walks stopped early. Version 1 has one
+    /// limit for the first two and says nothing of the third without [`Self::every_folder`].
     fn cuts(&self) -> [bool; 3] {
         let [git, checkout] = match self.version {
             1 => [self.truncated; 2],
@@ -266,9 +203,8 @@ impl Snapshot {
         [git, checkout, self.build_truncated || !self.every_folder]
     }
 
-    /// The keys of a snapshot that does not cover [`Self::every_folder`], as they are now: a
-    /// git directory that a `.git` leads to is named by its place and not by that `.git`.
-    /// `keys` are renamed as well.
+    /// Renames keys (and `keys`) of a snapshot without [`Self::every_folder`]: a git directory
+    /// behind a `.git` is named by its place.
     fn named_by_place(mut self, keys: &mut BTreeSet<String>) -> Snapshot {
         if self.every_folder {
             return self;
@@ -360,7 +296,6 @@ impl Snapshot {
         }
     }
 
-    /// The recorded entries of both maps.
     fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
         self.git_entries.iter().chain(&self.files)
     }
@@ -377,13 +312,11 @@ impl Snapshot {
         }
     }
 
-    /// The walk with this budget stops here.
     fn cut(&mut self, budget: &Budget) {
         self.truncated = true;
         *self.cut_of(budget.walk) = true;
     }
 
-    /// Whether this walk stopped early.
     fn cut_of(&mut self, walk: Walk) -> &mut bool {
         match walk {
             Walk::GitDirs => &mut self.git_truncated,
@@ -393,7 +326,6 @@ impl Snapshot {
     }
 }
 
-/// What a finding is about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FindingKind {
     Changed,
@@ -401,20 +333,18 @@ pub enum FindingKind {
     Removed,
     NestedGit,
     WorktreePointer,
-    /// A folder of the checkout that can no longer be listed: a git directory in it would
-    /// not be seen.
+    /// A git directory in it would not be seen.
     Unreadable,
     /// A git config key that runs a program (`core.fsmonitor`, `alias.x`, ...), or one that
     /// is not known to be harmless in the config of a new submodule or worktree.
     GitConfigKey(String),
     ScanTruncated,
-    /// The same walk hit its entry limit now and for the run's baseline: the checkout is
-    /// simply larger than the walk, as it was at launch. Listed so the incomplete coverage
-    /// stays visible, but it is no change of the run's and not git-relevant.
+    /// The checkout was already too large at launch: listed so the gap stays visible, but not
+    /// git-relevant.
     ScanIncomplete,
 }
 
-/// One thing the guard found. There is nowhere to put file content.
+/// Deliberately nowhere to put file content.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
     /// The path as [`path_key`] writes it; [`Finding::render`] shows it.
@@ -425,9 +355,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// Whether git could act on this finding: anything that can make a git in the checkout run
-    /// something, or that hides that it could. What is only gone can do neither. The module's
-    /// doc says what depends on it.
+    /// Whether git could run something because of it, or it hides that; mere removals cannot.
     pub fn is_git_relevant(&self) -> bool {
         match &self.kind {
             FindingKind::NestedGit
@@ -442,8 +370,7 @@ impl Finding {
         }
     }
 
-    /// One line, for stderr and the record. Names in the checkout are chosen in there,
-    /// so control and invisible characters in them are escaped.
+    /// Control and invisible characters are escaped: names in the checkout are chosen in there.
     pub fn render(&self) -> String {
         let path = render_for_terminal(&lossy_key(&self.path));
         match &self.kind {
@@ -462,23 +389,19 @@ impl Finding {
     }
 }
 
-/// A finding and the entry it came from: the key of the entry that changed, also when the
-/// finding is about a key in that config or in a file it includes, [`SCAN`], or a config
-/// after [`STANDING`].
+/// A finding and the key of the entry that caused it (also via a config or include), [`SCAN`], or a
+/// config after [`STANDING`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Found {
     finding: Finding,
     entry: String,
 }
 
-// ---------------------------------------------------------------- snapshot
-
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Open the regular file `path`. When it has become something else, a pipe for example, the
-/// open does not wait and the answer is an error.
+/// Never blocks when the path has become e.g. a pipe; errors instead.
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -491,7 +414,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// The sha256 of at most [`MAX_HASH_BYTES`] of `path`.
+/// At most [`MAX_HASH_BYTES`].
 fn hash_file(path: &Path) -> io::Result<String> {
     let file = open_regular(path)?;
     let mut hasher = Sha256::new();
@@ -507,13 +430,12 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
-/// Whether an error says that there is nothing at a path.
 pub(super) fn is_absence(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// What `path` is, without following a symlink. Only what is not there is
-/// [`Entry::Absent`]; what cannot be looked at is [`Entry::Other`].
+/// Never follows a symlink; only the missing is [`Entry::Absent`], the unreadable is
+/// [`Entry::Other`].
 fn entry_of(path: &Path) -> Entry {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -536,12 +458,11 @@ fn entry_of(path: &Path) -> Entry {
     Entry::Other
 }
 
-/// Look at the checkout. File reads only.
+/// File reads only.
 pub fn snapshot(project: &Path) -> Snapshot {
     snapshot_with_limit(project, MAX_WALK_ENTRIES)
 }
 
-/// The walks, each with a limit of its own.
 #[derive(Clone, Copy)]
 enum Walk {
     GitDirs,
@@ -549,7 +470,6 @@ enum Walk {
     BuildFolders,
 }
 
-/// A count of the directory entries visited by one walk.
 struct Budget {
     walk: Walk,
     used: usize,
@@ -565,32 +485,28 @@ impl Budget {
         }
     }
 
-    /// Count one entry; `false` once the limit is passed.
+    /// `false` once the limit is passed.
     fn take(&mut self) -> bool {
         self.used += 1;
         self.used <= self.limit
     }
 
-    /// How many more entries the walks may visit.
     fn room(&self) -> usize {
         self.limit.saturating_sub(self.used)
     }
 }
 
-/// What listing one directory for a budgeted walk found.
 enum Listing {
-    /// The directory could not be read, or not in full.
+    /// Not read, or not in full.
     Unreadable,
-    /// The directory holds more entries than the budget has left; the walk is
-    /// truncated and records none of them.
+    /// Truncates the walk; none of its entries is recorded.
     OverBudget,
     /// Every entry, sorted by file name.
     Entries(Vec<fs::DirEntry>),
 }
 
-/// List `dir` for a walk: at most `budget.room() + 1` entries are read, so a flood
-/// directory is never buffered whole, and the entries come back sorted by file name
-/// so the walk does not depend on the order the file system lists them in.
+/// Reads at most `budget.room() + 1` entries, so a flood directory is never buffered whole; sorted
+/// by name so the walk ignores file system order.
 fn list_dir_bounded(dir: &Path, budget: &Budget) -> Listing {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
@@ -611,10 +527,8 @@ fn list_dir_bounded(dir: &Path, budget: &Budget) -> Listing {
     Listing::Entries(entries)
 }
 
-/// `path` as a `/`-separated string, the name of an entry in the snapshot.
-///
-/// A name that is not UTF-8 becomes its lossy text, a NUL and the hex of its bytes. No
-/// path holds a NUL, so two names never share a key, and [`key_path`] leads back.
+/// `/`-separated. Non-UTF-8 names become lossy text, NUL and hex bytes, so no two share a key;
+/// [`key_path`] leads back.
 pub(crate) fn path_key(path: &Path) -> String {
     let part = |component: Component| match component {
         Component::RootDir => String::new(),
@@ -662,8 +576,8 @@ fn lossy_keys(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, Entry> {
         .collect()
 }
 
-/// Every link on the way to what `path`, which is absolute, leads to, and at last that place
-/// itself. No link is in the folders above any of them.
+/// Every link on the way from the absolute `path` to its target, then the target; no link is above
+/// any of them.
 pub(crate) fn way_to(path: &Path) -> Vec<PathBuf> {
     let mut way = Vec::new();
     let mut at = PathBuf::from("/");
@@ -719,14 +633,8 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Hash every regular file below `rel` (symlinks are recorded, not followed). A
-/// directory that cannot be listed is recorded itself: git still runs a hook in one.
-/// Of the project's own hooks, samples are left out and folders are recorded too, also as
-/// git directories when they are. Below the other `rel`s a git directory is left to the
-/// walk of the checkout.
-///
-/// Pre-order by file name; a directory that does not fit the remaining budget
-/// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
+/// Hashes every regular file below `rel`, symlinks recorded not followed; an unlistable directory
+/// is recorded, since git still runs a hook in one. Project hook samples are left out.
 fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut Snapshot) {
     let top = snap.path_of(project, rel);
     let is_hooks = rel == HOOKS;
@@ -783,24 +691,19 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
     }
 }
 
-/// What a folder below a git directory is a part of.
 enum Within {
-    /// The git directory, at this path in it.
     GitDir(Owner, PathBuf),
-    /// A `modules` folder (`true`), or a folder in one that is not known to be a git
-    /// directory (`false`): the name of a submodule can contain slashes.
+    /// A `modules` folder (`true`) or a folder in one not known to be a git directory (`false`):
+    /// submodule names can contain slashes.
     Modules(bool),
-    /// The `worktrees` folder.
     Worktrees,
     /// Something that is not on the list of plain data.
     Unknown,
 }
 
-/// A folder the walk of the git directories has yet to list.
 struct Folder {
     key: PathBuf,
-    /// Its place in the checkout, another one than `key` when the project's own `.git` is a
-    /// pointer file or a link.
+    /// Differs from `key` when the project's `.git` is a pointer file or link.
     at: PathBuf,
     within: Within,
 }
@@ -815,7 +718,6 @@ impl Folder {
     }
 }
 
-/// Enter the git directory `key`, which lies at `at`, in the list.
 fn register_git_dir(project: &Path, key: &Path, at: &Path, owner: Owner, snap: &mut Snapshot) {
     let name = git_dir_key(key);
     let has = |name: &str| fs::symlink_metadata(project.join(at).join(name)).is_ok();
@@ -827,7 +729,7 @@ fn register_git_dir(project: &Path, key: &Path, at: &Path, owner: Owner, snap: &
     snap.git_dirs.insert(name, GitDir { owner, at });
 }
 
-/// The key of the git directory at `path`, which is empty for the project's own folder.
+/// Empty for the project's own folder.
 fn git_dir_key(path: &Path) -> String {
     if path.as_os_str().is_empty() {
         PROJECT_AS_REPOSITORY.to_owned()
@@ -836,24 +738,9 @@ fn git_dir_key(path: &Path) -> String {
     }
 }
 
-/// Record everything in the git directory `top` that is not plain data, and in the git
-/// directories below it, except in `own`, the project's.
-///
-/// Plain data is passed over, and entered when it is a folder. Everything else is recorded:
-/// a folder is entered all the same and everything in it recorded, a link is never
-/// followed, and a folder that cannot be listed is recorded itself.
-///
-/// Every folder is asked whether it is a git directory ([`is_git_directory`]). In a `modules`
-/// folder it is a submodule's then, and any other folder there is a part of a name. One in
-/// another place for plain data is recorded and walked as a git directory. One in a folder
-/// that is recorded with everything in it anyway is entered in the list of git directories,
-/// so that its config is read as one.
-///
-/// Of the project's own folder only the entries that have a place in a git directory are
-/// looked at, see [`PROJECT_AS_REPOSITORY`].
-///
-/// Pre-order by file name; a directory that does not fit the remaining budget
-/// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
+/// Records everything not plain data in `top` and the git directories below it, never following
+/// links; unlistable folders are recorded. Any folder [`is_git_directory`] accepts is listed as
+/// one, so its config is read.
 fn walk_git_dir(
     project: &Path,
     own: Option<&Path>,
@@ -964,17 +851,8 @@ fn walk_git_dir(
     }
 }
 
-/// Walk the checkout: record every `.git` entry below its top, and hand every folder that is
-/// a git directory ([`is_git_directory`], and every folder named `.git`) to [`walk_git_dir`],
-/// where its key is its place. What lies in it is not walked as a part of the checkout as
-/// well. Never through a symlink, and never into `own`, the project's git directory. A folder
-/// that cannot be listed, or not be asked, is recorded itself.
-///
-/// A `.git` that is a link or a pointer file is only recorded: the git directory it leads to
-/// is met at its place when it lies in the checkout.
-///
-/// The [`BUILD_DIR_NAMES`] come last, in a walk of their own that also counts what is in the
-/// git directories it meets.
+/// Records every `.git` below the top and hands git directories to [`walk_git_dir`]; never through
+/// a symlink, unlistable folders are recorded. [`BUILD_DIR_NAMES`] come last in their own walk.
 fn walk_checkout(
     project: &Path,
     own: Option<&Path>,
@@ -996,12 +874,8 @@ fn walk_checkout(
     walk_folders(project, own, last, build_budget, None, snap);
 }
 
-/// One walk of [`walk_checkout`], from the folders `stack`, the last one first. `apart` are the
-/// budget for the git directories it meets and the list for the build folders it leaves out;
-/// without it they are part of this walk.
-///
-/// Pre-order by file name; a directory that does not fit the remaining budget
-/// truncates the walk whole (see [`MAX_WALK_ENTRIES`]).
+/// `apart`: budget for git directories and list of the skipped build folders; without it both are
+/// part of this walk.
 fn walk_folders(
     project: &Path,
     own: Option<&Path>,
@@ -1086,8 +960,8 @@ fn real_git_dirs<'a>(project: &Path, snap: &'a Snapshot) -> BTreeMap<PathBuf, &'
         .collect()
 }
 
-/// The folders with a `.git` that is a pointer file or a link into the checkout, by the path
-/// of what it leads to. The project's own folder is not among them.
+/// Folders whose `.git` pointer or link leads into the checkout, by target path; the project's own
+/// folder excluded.
 fn pointers(checkout: &Checkout, snap: &Snapshot) -> BTreeMap<PathBuf, Vec<PathBuf>> {
     let mut all: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for (key, entry) in &snap.git_entries {
@@ -1103,7 +977,6 @@ fn pointers(checkout: &Checkout, snap: &Snapshot) -> BTreeMap<PathBuf, Vec<PathB
     all
 }
 
-/// The checkout and its path with every link resolved.
 struct Checkout<'a> {
     project: &'a Path,
     root: PathBuf,
@@ -1142,8 +1015,8 @@ impl<'a> Checkout<'a> {
         (target.is_dir() && !at.as_os_str().is_empty()).then(|| at.to_path_buf())
     }
 
-    /// The path `text` leads to from the folder `from`, when no part of it below the
-    /// project is a link and it stays in the project. What it names need not exist.
+    /// `None` if any part below the project is a link or it leaves the project; the target need not
+    /// exist.
     fn without_links(&self, from: &Path, text: &Path) -> Option<PathBuf> {
         let (mut path, rest) = if text.is_absolute() {
             let above: Vec<&Path> = text.ancestors().collect();
@@ -1181,8 +1054,7 @@ impl<'a> Checkout<'a> {
         self.without_links(&from, &text)
     }
 
-    /// Whether the `commondir` of the worktree directory `git_dir` leads, without links, to
-    /// the repository the worktree belongs to. One that cannot be read does not.
+    /// Without links; an unreadable one does not.
     fn is_own_commondir(&self, git_dir: &Path) -> bool {
         let target = self.pointer_target(&git_dir.join("commondir"), b"");
         let repository = fs::canonicalize(git_dir)
@@ -1191,8 +1063,8 @@ impl<'a> Checkout<'a> {
         target.is_some() && target == repository
     }
 
-    /// Whether the `gitdir` of the worktree directory `git_dir` leads to a file in the project
-    /// that leads back to `git_dir`, both without links: the `.git` of its checkout.
+    /// Whether, without links, the `gitdir` leads to the `.git` file in the project that leads
+    /// back.
     fn is_own_gitdir(&self, git_dir: &Path) -> bool {
         let file = self.pointer_target(&git_dir.join("gitdir"), b"");
         let back = file.and_then(|file| self.pointer_target(&file, b"gitdir: "));
@@ -1207,14 +1079,9 @@ impl<'a> Checkout<'a> {
         Some(display_rel(&self.root, &target.join("config")))
     }
 
-    /// The folder in which the submodule with the git directory `git_dir` is checked out,
-    /// when `value` of its `core.worktree` names the submodule's own place: a plain path to
-    /// a folder below the project that is reached without links, in no git directory, and
-    /// that neither holds nor lies in a path the sandbox protects. Its `.git` file names
-    /// `git_dir`, or nothing is checked out there.
-    ///
-    /// A value with a quote, an escape or a comment in it is not judged by this parser and
-    /// counts as another one.
+    /// The submodule's checkout folder if `core.worktree` (`value`) names it: a plain link-free
+    /// path below the project, outside git directories and protected paths, whose `.git` names
+    /// `git_dir` or is not checked out. Values with quotes, escapes or comments count as other.
     fn submodule_place(&self, git_dir: &Path, value: &str) -> Option<PathBuf> {
         if value.is_empty() || value.contains(['"', '\\', '#', ';']) {
             return None;
@@ -1245,9 +1112,8 @@ impl<'a> Checkout<'a> {
         (is_free || names_it()).then_some(place)
     }
 
-    /// Whether the absolute `path` leads to a place that is neither the project's folder nor in
-    /// it. The folders above that place are also compared as folders, so another spelling of
-    /// the project's path counts as the same.
+    /// Folders above are also compared as folders, so another spelling of the project path counts
+    /// as inside.
     fn is_outside(&self, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
 
@@ -1273,9 +1139,8 @@ impl<'a> Checkout<'a> {
     }
 }
 
-/// The absolute `path` with every link resolved, as far as it exists. `None` when nobody can say
-/// where it leads: a link leads to nothing or in a circle, a folder that is not there is left
-/// again, or the answer depends on the process that asks, as below `/proc`.
+/// `None` when unknowable: a dangling or circular link, a `..` after a missing folder, or a
+/// process-dependent answer (`/proc`).
 fn resolved(path: &Path) -> Option<PathBuf> {
     let mut place = PathBuf::from("/");
     let mut is_gone = false;
@@ -1303,13 +1168,9 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     Some(place)
 }
 
-/// Record the files directly in the folders that the `core.hooksPath` of a repository's
-/// config, or of a file it includes, names: for the repositories whose key `wanted` picks.
-///
-/// Like git, a relative path starts at the checkout of the repository: at the folder of every
-/// `.git` that leads to it, and at the repository itself when it has another name. A folder
-/// outside the project and a `~` path are not read, and one in a git directory is walked with
-/// that. A link on the way is recorded, and so is a folder that cannot be listed.
+/// Records files directly in `core.hooksPath` folders (includes followed) of the repositories
+/// `wanted` picks. As git, a relative path starts at each checkout; outside, `~` and git-directory
+/// paths are skipped, links recorded.
 fn record_hook_folders(
     checkout: &Checkout,
     wanted: impl Fn(&str) -> bool,
@@ -1364,8 +1225,8 @@ fn record_hook_folders(
     }
 }
 
-/// [`record_hook_folders`] for one folder, relative to the checkout. What lies in one of
-/// `git_dirs`, or has a place in the project's folder as one, was walked with that.
+/// Relative to the checkout; what lies in one of `git_dirs` or has a place in the project's folder
+/// as one was walked with that.
 fn record_hook_folder(
     checkout: &Checkout,
     git_dirs: &BTreeSet<PathBuf>,
@@ -1430,21 +1291,18 @@ fn hooks_paths(config: &Path, depth: usize, out: &mut Vec<String>) {
     }
 }
 
-/// `value` up to a comment behind it. Only the reader of the whole line could tell a
-/// comment from a quoted `#` or `;`, so a caller looks at the whole value as well.
+/// A `#` or `;` may be quoted, so callers also check the whole value.
 fn without_comment(value: &str) -> &str {
     let end = value.find(['#', ';']).unwrap_or(value.len());
     value[..end].trim_end().trim_end_matches('"')
 }
 
-/// Whether `key` is the project's own git directory or lies in it.
 fn is_below_own_git_dir(key: &str) -> bool {
     key.strip_prefix(".git")
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The names a look at a project gives to entries in its own git directory. Behind a `.git` that
-/// is a pointer file or a link they are recorded as if they were in `.git`.
+/// Behind a `.git` pointer or link, entries are recorded as if in `.git`.
 struct RecordedNames {
     /// The key of that git directory with a slash at the end, when it lies in the project.
     own_git_dir: Option<String>,
@@ -1458,7 +1316,6 @@ impl RecordedNames {
         }
     }
 
-    /// The key of the entry at `place`, itself a key.
     fn key_of(&self, place: &str) -> String {
         let own = self.own_git_dir.as_deref();
         match own.and_then(|dir| place.strip_prefix(dir)) {
@@ -1468,8 +1325,8 @@ impl RecordedNames {
     }
 }
 
-/// Whether a look at `project` records the file or link `key`, unless that is plain data: it is
-/// a `.git`, or it lies in a git directory. What cannot be asked is none.
+/// Whether a look records `key` unless plain: a `.git` or inside a git directory. What cannot be
+/// asked is none.
 fn is_recorded(project: &Path, key: &str) -> bool {
     let is_repository = |folder: &Path| is_git_directory(folder).unwrap_or(false);
     let is_git_dir =
@@ -1481,7 +1338,6 @@ fn is_recorded(project: &Path, key: &str) -> bool {
         || (has_a_place(first) && is_repository(project))
 }
 
-/// Whether `inside` is a config file of a git directory.
 fn is_config(inside: &str) -> bool {
     matches!(inside, "config" | "config.worktree")
 }
@@ -1501,8 +1357,7 @@ fn config_paths(snap: &Snapshot) -> Vec<String> {
     paths
 }
 
-/// `target` as the snapshot and the findings name it: relative to the checkout
-/// when it is inside, else absolute.
+/// Relative to the checkout when inside, else absolute.
 fn display_rel(project: &Path, target: &Path) -> String {
     match target.strip_prefix(project) {
         Ok(rel) => path_key(rel),
@@ -1510,8 +1365,7 @@ fn display_rel(project: &Path, target: &Path) -> String {
     }
 }
 
-/// The files a config's `include.path` / `includeIf.*.path` keys name, resolved
-/// against the including file's directory. `~` forms are not expanded.
+/// Resolved against the including file's directory; `~` is not expanded.
 fn include_targets(config_path: &Path, text: &str) -> Vec<PathBuf> {
     let base = config_path.parent().unwrap_or(Path::new("."));
     parse_config(text)
@@ -1522,19 +1376,16 @@ fn include_targets(config_path: &Path, text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Records what the content of the configs leads to: every file they include, and the content
-/// of those that are links. So a change to such a file is a finding even when the config that
-/// names it did not change.
+/// Records included files and linked configs' content, so a change to them is a finding even if the
+/// naming config is unchanged.
 struct ConfigReader<'a> {
     checkout: &'a Checkout<'a>,
-    /// The configs that were read.
     seen: BTreeSet<PathBuf>,
     /// The keys of the links that led to the config that is read.
     links: Vec<String>,
 }
 
 impl ConfigReader<'_> {
-    /// Read the config `path`, whose entry has the key `key`.
     fn read(&mut self, path: &Path, key: &str, depth: usize, snap: &mut Snapshot) {
         if !self.seen.insert(path.to_path_buf()) {
             return;
@@ -1561,7 +1412,6 @@ impl ConfigReader<'_> {
         }
     }
 
-    /// Record the file `included`. Returns its key.
     fn record(&self, included: String, entry: Entry, snap: &mut Snapshot) -> String {
         let key = format!("include:{included}");
         for link in &self.links {
@@ -1579,8 +1429,8 @@ fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
-/// Where the link `link` leads in the end, and what is there: [`Entry::Absent`] when it leads
-/// to nothing, [`Entry::Other`] when it leads nowhere, for example to itself.
+/// Final target of `link`: [`Entry::Absent`] when missing, [`Entry::Other`] when it leads nowhere
+/// (a loop).
 fn behind_link(link: &Path) -> (PathBuf, Entry) {
     let named = || {
         let target = fs::read_link(link).unwrap_or_default();
@@ -1660,9 +1510,6 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
     snap
 }
 
-// ---------------------------------------------------------------- git config
-
-/// One key of a git config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConfigKey {
     /// Lowercase.
@@ -1681,17 +1528,13 @@ impl ConfigKey {
         }
     }
 
-    /// Whether it is `core.worktree`.
     pub(super) fn is_worktree(&self) -> bool {
         self.sub.is_none() && self.section == "core" && self.name == "worktree"
     }
 
-    /// Whether this key can make git, or a program that reads git's configuration, run a
-    /// program or load more configuration: every such key of git-config(1), and the
-    /// git-lfs ones. A key that only chooses among programs git knows (`diff.tool`,
-    /// `web.browser`) is none; the key that names the program is. The config of a new
-    /// submodule or worktree is judged by the keys it may have, see
-    /// [`plain::is_plain_key`].
+    /// Whether it can make git, or a reader of its config, run a program or load more config
+    /// (git-config(1) and git-lfs). Keys that only choose among known programs (`diff.tool`) do
+    /// not; new submodule configs use [`plain::is_plain_key`].
     fn runs_something(&self) -> bool {
         let (section, name) = (self.section.as_str(), self.name.as_str());
         // `core.sshCommand`, `mergetool.x.cmd`, `gc.recentObjectsHook`, `gpg.program`.
@@ -1798,8 +1641,7 @@ fn parse_header(line: &str) -> Option<(String, Option<String>, &str)> {
     }
 }
 
-/// Every key of a git config text. A line that does not parse is skipped: this is
-/// a detector, not git.
+/// Unparsable lines are skipped: this is a detector, not git.
 pub(super) fn parse_config(text: &str) -> Vec<ConfigKey> {
     parse_config_lines(text).0
 }
@@ -1867,22 +1709,19 @@ fn is_section_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Whether [`parse_config`] is sure to see every key of `text` that git sees: each line
-/// parsed, and none holds an escape, a continuation or a character the two could read
-/// differently.
+/// Whether [`parse_config`] surely sees every key git sees: all lines parse, no escape,
+/// continuation or ambiguous character.
 fn is_fully_understood(text: &str) -> bool {
     let odd = |c: char| (c.is_control() && c != '\t') || matches!(c, '\\' | '\u{FFFD}');
     parse_config_lines(text).1 && !text.lines().any(|line| line.contains(odd))
 }
 
-/// The keys of a git config text that can run a program or pull in more
-/// configuration (the D-22 list), as `section[.sub].key` with the section and key
-/// names lowercase.
+/// Keys that can run a program or pull in more config, as `section[.sub].key`, section and key
+/// lowercase.
 pub fn exec_keys_in(config_text: &str) -> Vec<String> {
     exec_keys_except(config_text, |_| false)
 }
 
-/// [`exec_keys_in`] without the keys `expected` accepts.
 fn exec_keys_except(config_text: &str, expected: impl Fn(&ConfigKey) -> bool) -> Vec<String> {
     parse_config(config_text)
         .iter()
@@ -1891,13 +1730,11 @@ fn exec_keys_except(config_text: &str, expected: impl Fn(&ConfigKey) -> bool) ->
         .collect()
 }
 
-/// A config that is a link.
 fn symlinked_config() -> FindingKind {
     FindingKind::GitConfigKey("symlinked-config".to_owned())
 }
 
-/// The text of a config file, or `None` when it cannot be read as one: absent, a
-/// symlink (never followed), too large (the bool says it was) or unreadable.
+/// Never follows a symlink.
 fn read_config(path: &Path) -> Option<Result<String, FindingKind>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
@@ -1926,8 +1763,6 @@ fn read_config_through_links(path: &Path) -> Option<Result<String, FindingKind>>
     read_config(path)
 }
 
-// ---------------------------------------------------------------- findings
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
     Created,
@@ -1935,7 +1770,7 @@ enum Change {
     Changed,
 }
 
-/// The paths whose entry differs between two maps (a missing path is `Absent`).
+/// A missing path is `Absent`.
 fn diff(base: &BTreeMap<String, Entry>, now: &BTreeMap<String, Entry>) -> Vec<(String, Change)> {
     let mut paths: Vec<&String> = base.keys().chain(now.keys()).collect();
     paths.sort();
@@ -1971,7 +1806,6 @@ impl From<Change> for FindingKind {
     }
 }
 
-/// Whether `path` lies below one of the [`TRACKED_DIRS`].
 fn in_tracked_dir(path: &str) -> bool {
     TRACKED_DIRS.iter().any(|dir| {
         path.strip_prefix(dir)
@@ -1983,17 +1817,15 @@ fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The path in a `gitdir: <path>` file, or `None` for anything else.
 fn gitfile_path(file: &Path) -> Option<PathBuf> {
     pointer(file, b"gitdir: ").map(|(from, path)| from.join(path))
 }
 
-/// The directory a `gitdir: <path>` file names, or `None` for anything else.
 pub(crate) fn gitfile_target(file: &Path) -> Option<PathBuf> {
     gitfile_path(file).map(|path| normalize(&path))
 }
 
-/// The content of a small regular file (a pointer), never through a symlink.
+/// A small regular file, never through a symlink.
 fn read_pointer(file: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
@@ -2002,8 +1834,8 @@ fn read_pointer(file: &Path) -> Option<Vec<u8>> {
     fs::read(file).ok()
 }
 
-/// The path the pointer file `file` names after the text `before`, and the folder a
-/// relative one starts at. Like git, only the line breaks at the end are no part of it.
+/// The path after `before` and the base folder of a relative one; like git, only trailing line
+/// breaks are stripped.
 fn pointer(file: &Path, before: &[u8]) -> Option<(PathBuf, PathBuf)> {
     let text = read_pointer(file)?;
     let text = text.strip_prefix(before)?;
@@ -2014,8 +1846,7 @@ fn pointer(file: &Path, before: &[u8]) -> Option<(PathBuf, PathBuf)> {
     Some((file.parent()?.to_path_buf(), PathBuf::from(path)))
 }
 
-/// Whether a gitfile target is shaped like a linked worktree of some repository
-/// (`<repo>/.git/worktrees/<name>`).
+/// Shape `<repo>/.git/worktrees/<name>`.
 fn is_linked_worktree_target(target: &Path) -> bool {
     let parent = target.parent();
     parent
@@ -2027,8 +1858,8 @@ fn is_linked_worktree_target(target: &Path) -> bool {
             .is_some_and(|n| n == ".git")
 }
 
-/// The place of `key` in a baseline of version 1, which did not say what git directories it
-/// saw: only the project's own, its linked worktrees' and those of nested repositories.
+/// A version 1 baseline saw only the git directories of the project, its linked worktrees and
+/// nested repositories.
 fn place_in_version_1(key: &str) -> Option<InGitDir<'_>> {
     let place = |key, owner, inside| InGitDir {
         key,
@@ -2049,15 +1880,13 @@ fn place_in_version_1(key: &str) -> Option<InGitDir<'_>> {
     Some(place(&key[..end], Owner::Nested, &key[end + 1..]))
 }
 
-/// The findings of one comparison, as they are collected.
 struct Judge<'a> {
     checkout: Checkout<'a>,
     base: Option<&'a Snapshot>,
     now: &'a Snapshot,
-    /// The git directories there are now.
     git_dirs: BTreeMap<PathBuf, &'a str>,
-    /// Those of them that a `.git` leads to from elsewhere. Their path may have no `.git` in
-    /// it, and then git would write files of a commit into them.
+    /// Those a `.git` leads to from elsewhere; their path may lack `.git`, so git would write a
+    /// commit's files into them.
     stores: BTreeSet<PathBuf>,
     /// The entry that is looked at.
     at: String,
@@ -2120,7 +1949,6 @@ impl<'a> Judge<'a> {
         self.push(path, change.into());
     }
 
-    /// Read the keys of the config `rel` later.
     fn read_later(&mut self, rel: &str) {
         self.trees.push((rel.to_owned(), self.at.clone()));
     }
@@ -2143,11 +1971,8 @@ impl<'a> Judge<'a> {
         }
     }
 
-    // ------------------------------------------------ what the baseline had
-
-    /// [`diff`] of one map of the two snapshots, with every path that `now` lacks looked at
-    /// once more, see [`Self::look_again`]. `others` are the other map of each: what is in the
-    /// tracked files of one and in a git directory of the other is compared all the same.
+    /// Paths `now` lacks are looked at again ([`Self::look_again`]). `others` are the other maps,
+    /// so a path tracked in one and in a git directory in the other is still compared.
     fn changes(
         &self,
         base: &BTreeMap<String, Entry>,
@@ -2174,13 +1999,9 @@ impl<'a> Judge<'a> {
         all
     }
 
-    /// What became of an entry that the baseline had and no walk met now, or `None` when
-    /// that is no change.
-    ///
-    /// Only what is not there any more is [`Change::Removed`], and what lay in a repository
-    /// that is none any more. What is still there and the same counts only where a walk had a
-    /// reason to miss it, and what is plain data now is not recorded. Anything else is out of
-    /// a walk's reach, and so [`Change::Changed`].
+    /// For a baseline entry no walk met: only the missing, or in a former repository, is
+    /// [`Change::Removed`]; unchanged ones count only where a walk had reason to miss them; else
+    /// [`Change::Changed`].
     fn look_again(&self, key: &str, was: &Entry) -> Option<Change> {
         let path = match key.strip_prefix("include:") {
             Some(included) => key_path(self.checkout.project, included),
@@ -2205,8 +2026,7 @@ impl<'a> Judge<'a> {
             })
     }
 
-    /// Whether the walks can miss `key` although it is there: it is not found by a walk, the
-    /// walk was cut short, or a folder above it could not be listed.
+    /// Not walked, walk cut short or an unlistable folder above.
     fn may_be_missed(&self, key: &str) -> bool {
         // The project's own hooks are read by their path, like the other tracked folders.
         let is_hook = key.strip_prefix(HOOKS).is_some_and(|r| r.starts_with('/'));
@@ -2248,13 +2068,9 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Whether a baseline that does not cover [`Snapshot::every_folder`] would hold `path`,
-    /// which is there now as `entry`.
-    ///
-    /// It looked at the project's own git directory, at the repositories in a folder named
-    /// `.git`, at what such a one leads to, and at the files below the [`TRACKED_DIRS`], but
-    /// at nothing in the [`BUILD_DIR_NAMES`]. It did not know a folder it could list but not
-    /// ask from any other one.
+    /// Whether a baseline without [`Snapshot::every_folder`] would hold `path`: it saw the
+    /// project's git directory, `.git` repositories and their targets and [`TRACKED_DIRS`], not
+    /// [`BUILD_DIR_NAMES`] nor folders it could list but not ask.
     fn was_looked_at(&self, base: &Snapshot, path: &str, entry: &Entry) -> bool {
         if path.starts_with("include:") || is_below_own_git_dir(path) {
             return true;
@@ -2276,14 +2092,9 @@ impl<'a> Judge<'a> {
         !is_in_a_build_folder && !is_in_the_project_s_folder && !is_listed()
     }
 
-    // ------------------------------------------------ copies in a linked worktree
-
-    /// Whether the repository `key` is one that git checked out in a linked worktree of the
-    /// project because the project tracks its files: the baseline has a repository at the same
-    /// place of the project's folder, every recorded entry of this one is there the same, and
-    /// no config in it has a key that runs a program.
-    ///
-    /// git tracks nothing below a `.git`, so one with that name in its path is no copy.
+    /// A repository in a linked worktree that exists because the project tracks its files: same as
+    /// the baseline one at that project place, with no program-running config key. Nothing with
+    /// `.git` in its path counts.
     fn is_a_copy(&self, base: &Snapshot, key: &str) -> bool {
         let Some(folder) = folders_above(key).find(|folder| self.is_a_worktree(folder)) else {
             return false;
@@ -2312,7 +2123,6 @@ impl<'a> Judge<'a> {
                 .all(runs_nothing)
     }
 
-    /// Whether `folder` is the checkout of a linked worktree of the project.
     fn is_a_worktree(&self, folder: &str) -> bool {
         let file = format!("{folder}/.git");
         if !matches!(self.now.git_entries.get(&file), Some(Entry::File(_))) {
@@ -2327,23 +2137,19 @@ impl<'a> Judge<'a> {
             && self.is_own_gitfile(&file)
     }
 
-    /// Whether `path` is one of the [`Self::copies`] or lies in one.
     fn is_in_a_copy(&self, path: &str) -> bool {
         !self.copies.is_empty()
             && (self.copies.contains(path)
                 || folders_above(path).any(|folder| self.copies.contains(folder)))
     }
 
-    // ------------------------------------------------ pointers
-
     /// [`Checkout::is_own_commondir`] for the git directory with this key.
     fn is_own_commondir(&self, git_dir: &str) -> bool {
         self.checkout.is_own_commondir(&self.path_of(git_dir))
     }
 
-    /// Whether the `.git` file at `key` names a git directory of this checkout that is its
-    /// own: the one of a worktree, which leads to its repository and that was walked too, or
-    /// the one of a submodule, whose `core.worktree` leads back to the folder of this file.
+    /// Own: a worktree's, leading to its walked repository, or a submodule's whose `core.worktree`
+    /// leads back to this folder.
     fn is_own_gitfile(&self, key: &str) -> bool {
         let file = self.path_of(key);
         let Some(target) = self.checkout.pointer_target(&file, b"gitdir: ") else {
@@ -2366,8 +2172,8 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Whether every line of the alternates of `git_dir` leads, without links, to the
-    /// `objects` folder of a repository inside the project's own git directory.
+    /// Every alternates line leads, without links, to an `objects` folder of a repository inside
+    /// the project's git directory.
     fn are_own_alternates(&self, git_dir: &str) -> bool {
         let objects = self.path_of(git_dir).join("objects");
         let Some(text) = plain::read_whole(&objects.join("info/alternates")) else {
@@ -2388,7 +2194,6 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// Whether `place` lies in one of the [`Self::stores`] or holds one.
     fn overlaps_a_store(&self, place: &Path) -> bool {
         let below = self.stores.range(place.to_path_buf()..).next();
         below.is_some_and(|store| store.starts_with(place))
@@ -2409,9 +2214,6 @@ impl<'a> Judge<'a> {
             })
     }
 
-    // ------------------------------------------------ one change
-
-    /// What one changed `git_entries` path means against a baseline.
     fn entry_change(&mut self, path: &str, change: Change) {
         let is_there = change != Change::Removed;
         if let Some(included) = path.strip_prefix("include:") {
@@ -2455,8 +2257,7 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// [`Self::entry_change`] for the folder `path`, which is a repository of any name, or was
-    /// one. In another git directory it is also an entry of that one.
+    /// `path` is or was a repository; inside another git directory it is also that one's entry.
     fn change_of_a_repository(&mut self, path: &str, change: Change) {
         let is_there = change != Change::Removed;
         let is_plain = self.now.around(path).map(|place| {
@@ -2475,7 +2276,6 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// [`Self::entry_change`] for the entry at `inside` of the git directory `git_dir`.
     fn change_in_git_dir(
         &mut self,
         path: &str,
@@ -2517,8 +2317,7 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// The config git wrote for a new submodule, or for a worktree with settings of its own:
-    /// no finding when it is understood in full and holds nothing but plain keys.
+    /// No finding only when fully understood and holding just plain keys.
     fn new_config(&mut self, path: &str) {
         self.read_later(path);
         let text = match read_config(&self.path_of(path)) {
@@ -2544,12 +2343,8 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Whether `key` of `keys`, the config of a new submodule or worktree at `git_dir`, makes
-    /// git send to or fetch from a place in the project.
-    ///
-    /// Such a place is plain in one case: when it is the address of a submodule in the
-    /// project's own config, from where git copies it. That config is compared itself, and
-    /// `.gitmodules` is a tracked file and not asked.
+    /// Whether `key` makes git send to or fetch from a place in the project; plain only when it is
+    /// a submodule's address in the project's own config, which is compared itself.
     fn leads_into_the_project(
         &self,
         git_dir: Option<&Path>,
@@ -2585,7 +2380,6 @@ impl<'a> Judge<'a> {
             .any(|text| !text.is_empty() && !self.is_elsewhere(git_dir, text))
     }
 
-    /// Whether `text` is, to the letter, the address of a submodule in the project's own config.
     fn is_address_of_a_submodule(&self, text: &str) -> bool {
         let Some(Ok(config)) = read_config(&self.path_of(".git/config")) else {
             return false;
@@ -2597,9 +2391,8 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// Whether the address `text` leads to a server or to a path outside the project, however
-    /// git opens it: from the folder of the submodule or from its git directory, and also with
-    /// the ending `.git`. What cannot be resolved is not known to.
+    /// A server or a path outside the project, resolved from the submodule folder or its git
+    /// directory, with or without `.git`; unresolvable does not count.
     fn is_elsewhere(&self, git_dir: Option<&Path>, text: &str) -> bool {
         let path = match plain::address(text) {
             plain::Address::Server => return true,
@@ -2626,13 +2419,9 @@ impl<'a> Judge<'a> {
             .all(|path| self.checkout.is_outside(&path))
     }
 
-    // ------------------------------------------------ without a baseline
-
-    /// Whether `path` is a pointer that is a finding with nothing to compare it with: one
-    /// that leaves the checkout or is not its folder's own, a `commondir` in a repository, a
-    /// worktree's git directory without one, and a link or a folder that cannot be listed
-    /// where a git directory or a folder of them belongs, because nothing behind it was
-    /// read.
+    /// Without a baseline a finding: a pointer leaving the checkout or not its folder's own, a
+    /// `commondir` in a repository or missing in a worktree, and a link or unlistable folder where
+    /// a git directory belongs.
     fn is_strict_pointer(&self, path: &str, entry: &Entry) -> bool {
         let is_unread = || match entry {
             Entry::Symlink(_) => true,
@@ -2648,8 +2437,7 @@ impl<'a> Judge<'a> {
             is_unread() && !target().is_ok_and(|dir| self.git_dirs.contains_key(&dir))
         };
         if path == ".git" {
-            // A linked worktree's own `.git` file points into its repository's
-            // `.git/worktrees/`: that shape is not a plant `[inferred — audit]`.
+            // A linked worktree's own `.git` file pointing into `.git/worktrees/` is no plant.
             return is_unread_git()
                 || (matches!(entry, Entry::File(_))
                     && gitfile_target(&self.checkout.project.join(".git"))
@@ -2682,10 +2470,7 @@ impl<'a> Judge<'a> {
         }
     }
 
-    // ------------------------------------------------ config keys
-
-    /// The exec-key findings of the config file `rel` and, followed to
-    /// [`MAX_INCLUDE_DEPTH`], of the files it includes.
+    /// Follows includes to [`MAX_INCLUDE_DEPTH`].
     fn scan_tree(&mut self, rel: &str, depth: usize, seen: &mut BTreeSet<String>) {
         if !seen.insert(rel.to_owned()) {
             return;
@@ -2715,9 +2500,8 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// Report every config that is the same link as in the baseline when the baseline does not
-    /// say what it led to, as without a baseline. Returns the keys that the baseline lacks for
-    /// that reason.
+    /// Reports configs that are the same link as in a baseline that does not say what it led to;
+    /// returns the keys it lacks for that.
     fn unread_links(&mut self, base: &Snapshot) -> BTreeSet<&'a str> {
         let mut unread = BTreeSet::new();
         for (key, led_to) in &self.now.linked {
@@ -2746,19 +2530,15 @@ fn folders_above(key: &str) -> impl Iterator<Item = &str> {
         .map(|(above, _)| above)
 }
 
-/// Whether the `gitdir` file of a worktree's git directory is one line with a path to a
-/// `.git` file, as git writes it.
+/// One line naming a `.git` file, as git writes it.
 fn names_a_gitfile(file: &Path) -> bool {
     plain::read_whole(file)
         .is_some_and(|text| plain::one_line(&text).is_some_and(|line| line.ends_with(b"/.git")))
 }
 
-/// Whether a baseline of version 1 would hold `path`, which `now` has as `entry`.
-///
-/// What it would lack is not reported as created, or a run with such a baseline would list the
-/// submodules it started with. Dropping the older baseline is no way out: strict mode compares
-/// no contents. Such a file is judged as in strict mode
-/// instead, and a `commondir` whenever it appeared.
+/// Whether a version 1 baseline would hold `path`. What it lacks is judged as in strict mode, so
+/// submodules present at launch are not listed as created; the baseline is not dropped, as strict
+/// mode compares no contents.
 fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &Entry) -> bool {
     let is_pointer = |dir: &str| matches!(now.git_entries.get(dir), Some(Entry::File(_)));
     if is_below_own_git_dir(path) && path != ".git" && is_pointer(".git") {
@@ -2770,7 +2550,7 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
     if in_tracked_dir(path) {
         return *entry != Entry::Dir;
     }
-    // It did not walk a directory whose name is not UTF-8.
+    // Version 1 does not walk a directory whose name is not UTF-8.
     if path.contains('\0') {
         return false;
     }
@@ -2788,10 +2568,8 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
     }
 }
 
-/// The configs whose keys are listed unless the baseline has the digest of what they say
-/// ([`Snapshot::accepted`]), so always without a baseline: that of the project's folder when it
-/// is a git directory itself, and that of every directory which a `commondir` names that belongs
-/// nowhere or leaves the checkout, about which no entry of `now` may be.
+/// Configs listed unless [`Snapshot::accepted`] has their digest (so always without a baseline):
+/// the project folder's when it is a git directory, and any a stray or outside `commondir` names.
 fn standing_configs(checkout: &Checkout, now: &Snapshot) -> BTreeSet<String> {
     let mut configs = BTreeSet::new();
     if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
@@ -2812,8 +2590,7 @@ fn standing_configs(checkout: &Checkout, now: &Snapshot) -> BTreeSet<String> {
     configs
 }
 
-/// A digest of the config `rel` and, followed to [`MAX_INCLUDE_DEPTH`], of the files it
-/// includes.
+/// Covers includes to [`MAX_INCLUDE_DEPTH`].
 fn config_digest(project: &Path, now: &Snapshot, rel: &str) -> String {
     let mut hasher = Sha256::new();
     let mut seen = BTreeSet::new();
@@ -2835,14 +2612,9 @@ fn config_digest(project: &Path, now: &Snapshot, rel: &str) -> String {
     hex(&hasher.finalize())
 }
 
-/// What the checkout holds now that a baseline (or its absence) makes suspect.
-///
-/// With a baseline: every path whose entry differs, and the exec keys of every
-/// git config that is new or changed. In a git directory only what is not plain data has an
-/// entry. Without a baseline: strict mode, every git config found is scanned and every
-/// pointer that leaves the checkout's own `.git` is a finding. An older baseline is compared as
-/// far as it looked ([`Judge::was_looked_at`], [`recorded_by_version_1`]), and the rest is
-/// judged as without one. Sorted by path, then kind.
+/// With a baseline: differing entries and exec keys of new or changed configs. Without (strict):
+/// every config is scanned and every pointer leaving `.git` is a finding. Older baselines count as
+/// far as they looked. Sorted by path, then kind.
 pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Finding> {
     let found = found(baseline, now, project).into_iter();
     let mut out: Vec<Finding> = found.map(|found| found.finding).collect();
@@ -2850,14 +2622,12 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
     out
 }
 
-/// [`findings`] with the entries they came from. A finding that several entries lead to is
-/// there once for each.
+/// A finding several entries lead to is there once for each.
 fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Found> {
     let mut judge = Judge::new(baseline, now, project);
     if now.truncated {
-        // A checkout that was too large for the same walk at launch is no change the run made,
-        // so the finding is not git-relevant. Without a baseline (strict mode) nobody knows how
-        // large it was, and it is.
+        // A checkout already too large at launch is no change of the run's; without a baseline
+        // nobody knows, so it is git-relevant.
         let before = baseline.map_or([false; 3], Snapshot::cuts);
         let is_new = now
             .cuts()
@@ -2973,10 +2743,8 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
     out
 }
 
-// ---------------------------------------------------------------- baseline
-
-/// `value` as JSON in a synced file in the folder `dir`, readable by the owner alone. The
-/// caller renames it, so an interrupted write leaves what was there before.
+/// Synced file, readable by the owner alone; the caller renames it, so an interrupted write keeps
+/// the old one.
 pub(super) fn written_in(
     dir: &Path,
     value: &impl Serialize,
@@ -2991,11 +2759,8 @@ pub(super) fn written_in(
     Ok(temp)
 }
 
-/// Write `planted-baseline.json` into `state_dir` unless one is there.
-///
-/// Through a temp file in the same directory and a no-clobber rename, so an
-/// interrupted write leaves either no baseline (strict mode) or a complete one.
-/// Returns whether this call wrote it.
+/// Temp file plus no-clobber rename, so an interrupted write leaves no baseline (strict mode) or a
+/// complete one. Returns whether this call wrote it.
 pub fn save_baseline_if_absent(state_dir: &Path, snapshot: &Snapshot) -> io::Result<bool> {
     let target = state_dir.join(BASELINE_FILE);
     if fs::symlink_metadata(&target).is_ok() {
@@ -3009,9 +2774,8 @@ pub fn save_baseline_if_absent(state_dir: &Path, snapshot: &Snapshot) -> io::Res
     }
 }
 
-/// The baseline in `state_dir`: `Ok(None)` when there is none, it does not parse or it
-/// is of an unknown version (the guard then runs in strict mode). Version 1 is still
-/// read, see [`recorded_by_version_1`].
+/// `Ok(None)` when absent, unparsable or of an unknown version (strict mode). Version 1 is still
+/// read.
 pub fn load_baseline(state_dir: &Path) -> io::Result<Option<Snapshot>> {
     let path: PathBuf = state_dir.join(BASELINE_FILE);
     let bytes = match fs::read(&path) {
@@ -3025,8 +2789,7 @@ pub fn load_baseline(state_dir: &Path) -> io::Result<Option<Snapshot>> {
         .map(|snap| snap.named_by_place(&mut BTreeSet::new())))
 }
 
-/// The findings as at most [`MAX_RECORDED`] lines; when there are more, the last
-/// line is `+N more` and counts what was left out.
+/// At most [`MAX_RECORDED`] lines, the last then `+N more`.
 pub fn render_bounded(found: &[Finding]) -> Vec<String> {
     if found.len() <= MAX_RECORDED {
         return found.iter().map(Finding::render).collect();
@@ -3047,7 +2810,6 @@ mod tests {
         fs::write(path, text).expect("write");
     }
 
-    /// A finding about a path in a git directory.
     fn in_git_dir(path: &str, kind: FindingKind) -> Finding {
         Finding {
             path: path.to_owned(),
@@ -3096,8 +2858,7 @@ mod tests {
 
     #[test]
     fn a_bom_prefixed_config_is_scanned_like_any_other() {
-        // git skips a leading UTF-8 BOM; so must the detector, or the BOM glues
-        // itself to `[core]` and hides every key from the scan.
+        // git skips a leading UTF-8 BOM; so must the detector, or it hides every key.
         assert_eq!(
             exec_keys_in("\u{FEFF}[core]\n\tfsmonitor = x\n"),
             ["core.fsmonitor"]
@@ -3144,8 +2905,6 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(!found[0].is_git_relevant());
     }
-
-    // ------------------------------------------------ 28.1-03 task 2: full detection
 
     fn kinds(found: &[Finding]) -> Vec<String> {
         found.iter().map(Finding::render).collect()
@@ -3575,13 +3334,8 @@ mod tests {
         for i in 0..40 {
             write(dir.path(), &format!("flood/f{i}"), "x");
         }
-        // The git directories have a budget of their own, which they stay under. Budget
-        // count of the checkout for limit 10, walking in name order: the tracked dirs take 2
-        // (`.git/hooks/pre-commit`, `.claude/agents/a.md`); the root listing takes 3
-        // (`.claude`, `.git`, `flood`) for 5; `.claude` takes 2 (7), `.claude/agents` 1
-        // (8), `.claude/worktrees` 1 (9) and `.claude/worktrees/w` 1 (10), which records
-        // `.claude/worktrees/w/.git`. `flood/`'s 40 entries then exceed the 0 left, so
-        // the walk truncates whole, on every file system.
+        // The git directories stay under their budget; the checkout's 10 are used up once
+        // `.claude/worktrees/w/.git` is recorded, so `flood/`'s 40 entries truncate the walk whole.
         let base = snapshot_with_limit(dir.path(), 10);
         let now = snapshot_with_limit(dir.path(), 10);
         assert!(base.truncated && now.truncated);
@@ -3601,10 +3355,8 @@ mod tests {
 
     #[test]
     fn a_truncated_walk_records_the_same_entries_in_any_directory_order() {
-        // SC4 gap: a truncated snapshot must be a function of the tree, not of the
-        // order the file system lists a directory in. Two trees with the same twelve
-        // nested repositories are created in opposite orders, so any listing order that
-        // follows creation (tmpfs) or a hash (ext4, overlayfs) differs between them.
+        // A truncated snapshot must not depend on listing order: the trees are created in opposite
+        // orders, so creation (tmpfs) or hash (ext4, overlayfs) order differs.
         const NAMES: usize = 12;
         let names: Vec<String> = (0..NAMES).map(|i| format!("n{i:02}")).collect();
         let a = tempfile::tempdir().expect("a");
@@ -3698,8 +3450,6 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------ the git directories below `.git`
-
     /// The parts of a git directory the guard looks at, as git leaves them at `rel`.
     fn write_git_dir(root: &Path, rel: &str, config: &str) {
         write(root, &format!("{rel}/HEAD"), "ref: refs/heads/main\n");
@@ -3736,7 +3486,7 @@ mod tests {
         snap
     }
 
-    /// `snap` as version 3 recorded it before it covered [`Snapshot::every_folder`].
+    /// `snap` as version 3 records it without [`Snapshot::every_folder`].
     fn as_older(mut snap: Snapshot) -> Snapshot {
         (snap.build_truncated, snap.every_folder) = (false, false);
         let is_in_build =
@@ -4110,7 +3860,7 @@ mod tests {
         }
     }
 
-    /// Old versions of git made HEAD a link to the file of the branch.
+    /// Old versions of git make HEAD a link to the file of the branch.
     #[test]
     fn a_submodule_whose_head_is_a_link_is_compared_like_any_other() {
         const SUB: &str = ".git/modules/lib";
@@ -4416,7 +4166,7 @@ mod tests {
             assert_eq!(kinds(&found), want);
             assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
         }
-        // Version 1 did not look for this, so only the keys of the config are listed.
+        // Version 1 does not look for this, so only the keys of the config are listed.
         assert_eq!(
             kinds(&findings(Some(&as_version_1(base.clone())), &now, p)),
             ["git-config-key:core.fsmonitor config"]
@@ -4523,12 +4273,12 @@ mod tests {
             assert_eq!(lines.iter().filter(|l| *l == line).count(), 2, "{lines:?}");
         }
 
-        // Version 1 did not walk these; what is in them is read as in strict mode.
+        // Version 1 does not walk these; what is in them is read as in strict mode.
         let old = as_version_1(base);
         assert_eq!(kinds(&findings(Some(&old), &now, p)), [config, config]);
     }
 
-    /// Version 1 wrote the lossy text of such a name, and the files are still the same.
+    /// Version 1 writes the lossy text of such a name, and the files are still the same.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_older_baseline_with_a_name_that_is_not_utf8_is_still_compared() {
@@ -5023,8 +4773,6 @@ mod tests {
             ["worktree-pointer .git/modules"]
         );
     }
-
-    // ------------------------------------------------ pointers and config values
 
     /// A submodule at `at`, with its git directory at `git_dir`, as git leaves both.
     fn write_submodule(root: &Path, git_dir: &str, at: &str) {
@@ -5543,8 +5291,6 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------ the folder core.hooksPath names
-
     #[test]
     fn changed_files_in_the_project_s_own_hooks_folder_are_listed() {
         for (config, value, folder) in [
@@ -5647,12 +5393,10 @@ mod tests {
         write(p, ".githooks/pre-commit", "#!/bin/sh\n# more\n");
         let found = kinds(&findings(Some(&base), &snapshot(p), p));
         assert_eq!(found, ["changed .githooks/pre-commit"]);
-        // Version 1 did not look there.
+        // Version 1 does not look there.
         let old = as_version_1(base);
         assert_eq!(kinds(&findings(Some(&old), &snapshot(p), p)), [""; 0]);
     }
-
-    // ------------------------------------------------ configs that are links
 
     /// The places a git config can have in a project, each with the folder it is in.
     const CONFIG_PLACES: [&str; 6] = [
@@ -5664,9 +5408,8 @@ mod tests {
         "team.cfg",
     ];
 
-    /// A project with a git directory at each of [`CONFIG_PLACES`]. Its config includes
-    /// `team.cfg`, unless `at` is that config itself. The config `at` is a link to
-    /// `store/shared.cfg` when `is_link`, a regular file otherwise, and says `text`.
+    /// Each of [`CONFIG_PLACES`] is a git directory whose config includes `team.cfg` (unless `at`
+    /// is it). `at` says `text`, as a link to `store/shared.cfg` when `is_link`.
     fn project_with_config(at: &str, is_link: bool, text: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("dir");
         let p = dir.path();
@@ -5836,8 +5579,6 @@ mod tests {
             assert!(strict.contains(&found[0]), "{at}: {strict:?}");
         }
     }
-
-    // ------------------------------------------------ repositories of any name
 
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -6242,8 +5983,6 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------ older baselines
-
     /// A project with bare repositories as fixtures, one of them below the skills, and with
     /// repositories in a build folder.
     fn project_with_repositories() -> tempfile::TempDir {
@@ -6276,7 +6015,7 @@ mod tests {
             fs::remove_file(p.join("target/y/.git")).expect("remove");
             let state = tempfile::tempdir().expect("state");
             let mut old = as_it_was(snapshot(p));
-            // Below the skills it recorded every file as one of the project's.
+            // Below the skills it records every file as one of the project's.
             for inside in ["HEAD", "config", "hooks/post-receive", "refs/.gitkeep"] {
                 let file = format!(".claude/skills/s/three.git/{inside}");
                 let entry = entry_of(&p.join(&file));
@@ -6309,7 +6048,7 @@ mod tests {
                 remove(&p.join(at).join("commondir"));
             }
 
-            // What it did look at.
+            // What it does look at.
             for (file, text, want) in [
                 (
                     ".git/hooks/pre-push",
@@ -6388,8 +6127,6 @@ mod tests {
         base.every_folder = true;
         assert_eq!(base, now, "the same as one that is written now");
     }
-
-    // ------------------------------------------------ copies in a linked worktree
 
     #[test]
     fn a_repository_in_a_new_worktree_is_a_copy_only_when_it_is_the_same() {

@@ -15,19 +15,9 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// GSD's eight-state phase vocabulary, in workflow order.
-///
-/// **Declaration order IS the ordering.** `Ord` is derived, so the position of a
-/// variant in this list is its rank, and more than thirty comparisons across the
-/// UI, the reader and the router read that rank. A new variant is therefore
-/// *inserted at its semantic position*, never appended: an appended variant
-/// sorts above [`DiskStatus::Complete`] and silently changes the meaning of
-/// every one of those comparisons without failing to compile.
-/// `test_disk_status_ordering` pins the relation rather than this comment
-/// claiming it.
-///
-/// The vocabulary matches `init.cjs:1875-1888` one-for-one, which is what lets a
-/// router rule keyed on a variant mean what the runtime means.
+/// GSD's eight-state phase vocabulary, in workflow order (matching `init.cjs`). `Ord` is derived
+/// and comparisons read the rank: insert a new variant at its semantic position, never append it
+/// (`test_disk_status_ordering` pins this).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum DiskStatus {
     #[default]
@@ -37,83 +27,39 @@ pub enum DiskStatus {
     Researched,
     Planned,
     Partial,
-    /// **Implementation complete, verification not yet passed** — GSD's own
-    /// `executed` (`init.cjs:1876`, predicate at `:181`).
-    ///
-    /// Inserted between [`DiskStatus::Partial`] and [`DiskStatus::Complete`],
-    /// which is the only correct position: it outranks a partially-summarised
-    /// phase and is outranked by one whose verification passed. Before this
-    /// variant existed, `Complete` carried this meaning, and a phase whose
-    /// verification was `human_needed` therefore read as finished — the exact
-    /// collapse DRIVE-05 exists to prevent.
+    /// Implementation complete, verification not yet passed: GSD's `executed`. Sits between
+    /// [`DiskStatus::Partial`] and [`DiskStatus::Complete`].
     Executed,
-    /// **Implementation complete AND verification passed** — GSD's `complete`
-    /// (`init.cjs:194-195`: `implementationComplete && verificationPassed`).
+    /// Implementation complete AND verification passed: GSD's `complete`.
     Complete,
 }
 
-/// The status read from a phase's `*-VERIFICATION.md` leading frontmatter.
-///
-/// Seven values, matching gsd-core 1.15.0's `VERIFICATION_ROUTING_TABLE` keys
-/// (`src/verification.cts:91-146`) exactly; 1.15.0 added `unparseable`
-/// (#4806). Only three are ever *written* by GSD's verifier
-/// (`VERIFIER_STATUSES = ['passed', 'gaps_found', 'human_needed']`);
-/// `stale`, `unparseable`, `missing` and `unknown` are constructed internally.
-/// All seven are modelled here because a driven agent, a hand edit or a future
-/// GSD version can put any of them on disk — and 1.15.0 accepts a literal
-/// `status: unparseable` as a table key.
-///
-/// **Matched as a string with an explicit fallback that keeps the value**: a
-/// typed parse that discarded an unrecognised value would lose the
-/// one fact a human needs to see when GSD ships a seventh status.
+/// `status` of a phase's `*-VERIFICATION.md`, matching gsd-core 1.15.0's
+/// `VERIFICATION_ROUTING_TABLE` keys. Unknown values are kept, so a new GSD status stays visible.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum VerificationStatus {
-    /// No `*-VERIFICATION.md`, no leading frontmatter block, an UNTERMINATED
-    /// leading block (upstream's `extractFrontmatter` returns `{}` for one), or
-    /// no `status` key.
-    ///
-    /// The default, and fail-safe by construction: an unreadable artifact yields
-    /// "nothing observed", never an error and never a claim that verification
-    /// passed.
+    /// No report, no closed leading frontmatter or no `status` key: never an error, never a pass.
     #[default]
     Missing,
-    /// Verification passed. The **only** value that admits `DiskStatus::Complete`.
+    /// The only value that admits `DiskStatus::Complete`.
     Passed,
-    /// The verifier found gaps. Upstream checks it before a merely-newer SUMMARY
-    /// (`verification.cjs:333-342`); since gsd-core v1.23.0 (#6078 / PR #6381) a
-    /// `gaps_found` report whose covered-input fingerprint no longer matches
-    /// reads `stale` there. That derivation is not modelled here.
+    /// Upstream reads a `gaps_found` report whose input fingerprint moved as `stale`; not modelled
+    /// here.
     GapsFound,
-    /// The verifier needs a human judgement. The definitional DRIVE-05 gate.
+    /// The verifier needs a human judgement.
     HumanNeeded,
-    /// The report is stale: upstream's remedy is `/gsd-execute-phase N`, which
-    /// re-runs the verifier (1.15.0, #4682) — verify-work cannot refresh it.
-    ///
-    /// **Read only from a literal `status: stale`.** Upstream also DERIVES
-    /// staleness (a `covered_files`/`covered_digest` fingerprint scan with a
-    /// SUMMARY-mtime fallback); that scan is not modelled by this reader, so a
-    /// report upstream calls stale by fingerprint reads here as whatever its
-    /// literal status says. The v1.23.0 case (#6078) of a `gaps_found` report
-    /// whose fingerprint moved is likewise not modelled.
+    /// Read only from a literal `status: stale` (remedy: `/gsd-execute-phase N`); upstream's
+    /// derived staleness is not modelled.
     Stale,
-    /// The report has a closed leading frontmatter block that is not YAML —
-    /// gsd-core 1.15.0's `unparseable` (#4806). The verifier ran, but nothing it
-    /// concluded can be read, so a `status: passed` line that survives the
-    /// breakage must never be believed. Also the reading of a literal
-    /// `status: unparseable`, which 1.15.0 accepts as a table key.
+    /// The leading block is closed but not YAML (or says `unparseable`): a surviving `status:
+    /// passed` line must never be believed.
     Unparseable,
-    /// A value outside the table, carried **verbatim**.
-    ///
-    /// Never mapped onto a known arm and never dropped: an unrecognised status
-    /// is not a passing one, and the observed bytes are what tells a reader
-    /// which unknown it was.
+    /// Carried verbatim; never counts as passing.
     Unknown(String),
 }
 
 impl VerificationStatus {
-    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
-    /// Case-insensitive on the known arms; any other scalar is carried verbatim by
-    /// [`VerificationStatus::Unknown`].
+    /// Case-insensitive on the known values.
     pub fn from_raw(raw: &str) -> Self {
         let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
@@ -127,7 +73,7 @@ impl VerificationStatus {
         }
     }
 
-    /// The stable identifier a later reader greps for. Exhaustive, no wildcard.
+    /// A stable identifier: later readers grep for it.
     pub fn as_str(&self) -> &str {
         match self {
             VerificationStatus::Missing => "missing",
@@ -140,50 +86,34 @@ impl VerificationStatus {
         }
     }
 
-    /// Whether this status is the one that admits `DiskStatus::Complete`.
-    ///
-    /// Spelled as a predicate rather than an `== Passed` at each call site so
-    /// the completion rule has exactly one definition.
+    /// The one definition of the completion rule.
     pub fn is_passed(&self) -> bool {
         matches!(self, VerificationStatus::Passed)
     }
 }
 
-/// The UAT statuses `uat-predicate.cjs:30-32` treats as outstanding, plus the
-/// tolerant arms either side of that set.
-///
-/// Same posture as [`VerificationStatus`]: a value outside the vocabulary is
-/// carried verbatim rather than mapped onto a member of it.
+/// UAT statuses: `uat-predicate.cjs`'s outstanding set plus tolerant ones; unknown values are
+/// carried verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UatStatus {
     /// No `*-UAT.md`, no leading frontmatter block, or no `status` key.
     #[default]
     Missing,
-    /// UAT is partially complete — outstanding.
     Partial,
-    /// A UAT item was diagnosed but not closed — outstanding.
     Diagnosed,
-    /// UAT has not been run — outstanding.
     Pending,
-    /// UAT is blocked — outstanding.
     Blocked,
-    /// UAT is underway — outstanding.
     InProgress,
-    /// UAT failed — outstanding.
     Failed,
-    /// UAT checks are underway (`/gsd-verify-work` writes this status while items
-    /// are open). Outstanding for the owner, but NOT in upstream's
-    /// `BLOCKING_UAT_FM_STATUSES`, so it never gates the router.
+    /// Written by `/gsd-verify-work` while items are open: outstanding for the owner, but never
+    /// gates the router.
     Testing,
-    /// Any other value, carried verbatim. **Not outstanding**: this repository's
-    /// own phase 19 carries `status: deferred`, which is a human's explicit
-    /// decision to proceed and must not read as an unanswered gate.
+    /// Not outstanding: `deferred`, for one, is a human's decision to proceed.
     Other(String),
 }
 
 impl UatStatus {
-    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
-    /// Case-insensitive on the known arms.
+    /// Case-insensitive on the known values.
     pub fn from_raw(raw: &str) -> Self {
         let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
@@ -198,7 +128,7 @@ impl UatStatus {
         }
     }
 
-    /// The stable identifier a later reader greps for. Exhaustive, no wildcard.
+    /// A stable identifier: later readers grep for it.
     pub fn as_str(&self) -> &str {
         match self {
             UatStatus::Missing => "missing",
@@ -213,11 +143,8 @@ impl UatStatus {
         }
     }
 
-    /// Whether this status sets the outstanding-UAT gate (G7).
-    ///
-    /// The set is `uat-predicate.cjs`'s `BLOCKING_UAT_FM_STATUSES`, taken as
-    /// written. Everything outside it, including `passed`, `deferred` and
-    /// [`UatStatus::Testing`], is not a gate. The router's G7 uses this predicate.
+    /// `uat-predicate.cjs`'s `BLOCKING_UAT_FM_STATUSES`, as written: the router's outstanding-UAT
+    /// gate.
     pub fn is_upstream_blocking(&self) -> bool {
         matches!(
             self,
@@ -230,16 +157,12 @@ impl UatStatus {
         )
     }
 
-    /// Whether this status is outstanding for the owner: the upstream set plus
-    /// [`UatStatus::Testing`]. The item half of the owner predicate (a non-terminal
-    /// status with at least one open item) lives in the owner reader, because this
-    /// enum carries no item data.
+    /// The upstream set plus [`UatStatus::Testing`]. The open-item check lives in the owner reader.
     pub fn is_owner_outstanding(&self) -> bool {
         self.is_upstream_blocking() || matches!(self, UatStatus::Testing)
     }
 }
 
-/// Strip exactly one matching pair of `"` or `'` around a frontmatter scalar.
 fn strip_one_quote_pair(value: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = value
@@ -252,18 +175,8 @@ fn strip_one_quote_pair(value: &str) -> &str {
     value
 }
 
-/// The planned and realised token cost of ONE plan, as GSD records them.
-///
-/// GSD writes `estimate.tokens` into a `*-PLAN.md`'s frontmatter and
-/// `actuals.tokens` into the paired `*-SUMMARY.md`'s. Both are optional and both
-/// are absent from projects predating those keys, so each side is an `Option`
-/// and a row exists only when at least ONE of them was found — a row carrying
-/// neither number says nothing and is never constructed (D-INF-02).
-///
-/// `id` is the plan's filename stem minus the `-PLAN.md` suffix, i.e. the same
-/// identity `plan_ids` carries. It is third-party filename text from another
-/// project's directory: every renderer must put [`PlanTokens::label`] through
-/// the UI's `shown()` escape before it reaches a terminal cell.
+/// Planned and realised token cost of one plan; a row exists only if at least one number was found.
+/// `id` is third-party filename text: render [`PlanTokens::label`] through `shown()`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanTokens {
     pub id: String,
@@ -272,13 +185,7 @@ pub struct PlanTokens {
 }
 
 impl PlanTokens {
-    /// A short, fixed-width-friendly display name for this plan.
-    ///
-    /// Zero-padded `NN-MM` when the id carries a plan index, so a column of
-    /// labels aligns and `7-1` and `07-01` read as the one plan they are; the
-    /// raw id when it does not; and the authored string `PLAN` for the
-    /// standalone `PLAN.md` case, whose id is the empty string and whose label
-    /// would otherwise be blank.
+    /// Zero-padded `NN-MM` when indexed, else the raw id, `PLAN` for the empty id.
     pub fn label(&self) -> String {
         if let Some((phase, plan)) = plan_index(&self.id) {
             return format!("{}-{plan:02}", phase.padded());
@@ -290,15 +197,8 @@ impl PlanTokens {
     }
 }
 
-/// One surviving plan as the scan read it (quick 260926-2l4, D-01/D-04): its
-/// identity, a display title, where its objective starts, and its wave.
-///
-/// `id` is the plan's filename stem minus `-PLAN.md` — the identity
-/// `plan_tokens`, `plan_waves` and `summarized_plans` carry — so the Waves pane
-/// joins the four without a second spelling. `title` is text out of another
-/// project's file and therefore arrives [`Untrusted`]; a renderer reads it
-/// only through `Untrusted::shown`. `objective_line` is the 1-based line of the
-/// `<objective>` tag, the convention `editor_args` hands `$EDITOR`.
+/// One surviving plan. `title` is another project's text; `objective_line` is 1-based, for
+/// `$EDITOR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanMeta {
     pub id: String,
@@ -307,32 +207,18 @@ pub struct PlanMeta {
     pub wave: Option<u32>,
 }
 
-/// A plan that waits on one or more halted plans (gsd-core #2830 `blockedBy`).
-///
-/// `id` and every entry of `blocked_by` are surviving-plan ids as
-/// [`DiskInference::plans`] carries them, so a renderer joins them without a
-/// second spelling.
+/// A plan waiting on halted plans; ids as in [`DiskInference::plans`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanBlockedBy {
     pub id: String,
     pub blocked_by: Vec<String>,
 }
 
-/// The longest title [`plan_title`] keeps, in characters (T-2l4-03).
+/// In characters.
 const MAX_PLAN_TITLE_CHARS: usize = 160;
 
-/// A plan's display title, read out of the plan-file content the scan already
-/// holds [inferred I-3].
-///
-/// 1. The leading-frontmatter `title:` scalar, quotes stripped, when non-empty.
-/// 2. Otherwise the first non-empty text after the `<objective>` tag — on the
-///    tag's own line or the next non-empty one — cut at the first `: ` or `. `
-///    sentence boundary, with markdown emphasis (`**`, backticks) removed and a
-///    trailing `.`/`:` dropped.
-/// 3. Otherwise `None`.
-///
-/// Capped at [`MAX_PLAN_TITLE_CHARS`]. H1 headings are NOT consulted: no plan
-/// in this repository carries one outside a code fence.
+/// The frontmatter `title:`, else the first sentence after `<objective>`. H1 headings are
+/// deliberately not consulted.
 fn plan_title(content: &str) -> Option<String> {
     let cap = |s: &str| -> Option<String> {
         let t: String = s.trim().chars().take(MAX_PLAN_TITLE_CHARS).collect();
@@ -369,8 +255,7 @@ fn plan_title(content: &str) -> Option<String> {
     cap(sentence)
 }
 
-/// The 1-based line of the plan's `<objective>` tag: the first line whose
-/// trimmed form starts with it, outside a fenced code block. `None` without one.
+/// 1-based; a tag inside a code fence does not count.
 fn objective_line(content: &str) -> Option<usize> {
     let mut in_fence = false;
     for (index, line) in content.lines().enumerate() {
@@ -386,8 +271,7 @@ fn objective_line(content: &str) -> Option<usize> {
     None
 }
 
-/// Per-disposition finding counts out of a phase's
-/// `{PADDED}-REVIEW-DISPOSITION.md` ledger (gsd-core 1.15.0). See
+/// Finding counts of a phase's `*-REVIEW-DISPOSITION.md`; see
 /// [`DiskInference::review_disposition`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReviewDisposition {
@@ -398,26 +282,17 @@ pub struct ReviewDisposition {
 }
 
 impl ReviewDisposition {
-    /// Every counted finding, whatever its disposition.
     pub fn total(&self) -> u32 {
         self.open + self.fixed + self.skipped + self.deferred
     }
 }
 
-/// The most of a `*-REVIEW-DISPOSITION.md` the scan reads (T-gtn-03).
-///
-/// The same 256 KiB `crate::agents::fixers::REVIEW_READ_CAP` applies to a
-/// REVIEW.md; spelled here rather than imported because `state_reader` does not
-/// depend on `agents` (the dependency runs the other way).
+/// Same value as `crate::agents::fixers::REVIEW_READ_CAP`; not imported, since `state_reader` does
+/// not depend on `agents`.
 const REVIEW_DISPOSITION_READ_CAP: u64 = 256 * 1024;
 
-/// Count the findings of a disposition ledger, by the rows of its own table
-/// ([`review_ledger::table_rows`]) and not by its frontmatter, because a person edits the
-/// table.
-///
-/// The disposition is one of four words in any letter case. A row of the table with any
-/// other word there counts as open, so a typing error never hides a finding. A repeated
-/// id counts once, first occurrence winning. `None` when no row counted.
+/// Counts the table's rows, not the frontmatter, because a person edits the table. An unknown
+/// disposition counts as open, so a typo never hides a finding.
 fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
     let mut counts = ReviewDisposition::default();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -435,19 +310,13 @@ fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
     (counts.total() > 0).then_some(counts)
 }
 
-/// `std::fs::read_to_string` for a file inside a project that may belong to somebody
-/// else: the open never blocks (a FIFO named like an artifact cannot park the
-/// reader) and anything but a regular file is an error, as a directory already was.
-/// At most [`READ_TEXT_CAP`] bytes are read: a larger file is an error, so a hostile
-/// project cannot make the reader allocate without bound. Symlinks are followed.
-///
-/// For documents that grow with a project use [`read_document`].
+/// Reads a file of a possibly foreign project: never blocks on a FIFO, errors on non-regular files
+/// and above [`READ_TEXT_CAP`]. Follows symlinks. Growing documents use [`read_document`].
 pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> {
     read_text_file_capped(path, READ_TEXT_CAP)
 }
 
-/// [`read_text_file`] with a cap of the caller's choice: exactly `cap` bytes are read,
-/// one byte more is an error.
+/// Exactly `cap` bytes are read; one byte more is an error.
 pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
     let file = open_regular_file(path.as_ref())?;
@@ -457,9 +326,8 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
     if len > cap {
         return Err(too_large());
     }
-    // The length can grow after the check: bound the read itself too. Sized up
-    // front, because `Take` gives `read_to_string` no hint and growing the buffer
-    // cost more than reading the file (quick 261222-ih3).
+    // Bound the read too, as the file can grow after the check. Pre-sized: `Take` gives no size
+    // hint.
     let mut text = String::with_capacity(len as usize + 1);
     file.take(cap + 1).read_to_string(&mut text)?;
     if text.len() as u64 > cap {
@@ -468,9 +336,8 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
     Ok(text)
 }
 
-/// Open a file inside a project for reading without ever blocking, and refuse anything
-/// but a regular file: a FIFO with no writer would otherwise park the reader. The type
-/// is checked on the open handle. Symlinks are followed.
+/// Never blocks on a writerless FIFO and refuses non-regular files, checked on the open handle.
+/// Follows symlinks.
 pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
@@ -503,13 +370,11 @@ pub(crate) fn read_document(path: impl AsRef<Path>) -> std::io::Result<String> {
     read_text_file_capped(path, DOCUMENT_READ_CAP)
 }
 
-/// The most [`read_document`] reads of STATE.md, ROADMAP.md or a queue file: 16 MiB, out
-/// of reach of a real one. Real STATE.md files come close to 1 MiB, and a queue above the
-/// cap can be neither shown nor edited.
+/// Far above a real STATE.md, ROADMAP.md or queue file (STATE.md nears 1 MiB); a queue over it can
+/// be neither shown nor edited.
 pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 
-/// The sorted-first ledger in `names`, read through the cap and counted.
-/// Every failure mode — none, unreadable, no rows — is `None`.
+/// Only the sorted-first ledger in `names` is counted.
 fn read_review_disposition(phase_dir: &Path, mut names: Vec<String>) -> Option<ReviewDisposition> {
     use std::io::Read;
     names.sort();
@@ -521,59 +386,33 @@ fn read_review_disposition(phase_dir: &Path, mut names: Vec<String>) -> Option<R
     parse_review_disposition(&String::from_utf8_lossy(&bytes))
 }
 
-/// The largest `waves.json` the scan reads (T-2l4-03, [inferred I-13]).
 const MAX_WAVES_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiskInference {
     pub status: DiskStatus,
-    /// How many directories hold this phase's number when there is more than one,
-    /// else 0. GSD refuses such a number (gsd-core #2237, #7252), and so does this
-    /// scan: nothing was read from any of them.
-    ///
-    /// Several live directories leave [`DiskStatus::NoDirectory`]. Several archived
-    /// ones leave [`DiskStatus::Complete`], because every candidate shipped.
+    /// Directories claiming this phase number if more than one, else 0; none was read (gsd-core
+    /// refuses). Live ones give `NoDirectory`, archived ones `Complete`.
     pub ambiguous_dirs: u32,
     pub plan_count: u32,
     pub summary_count: u32,
     pub has_plans: bool,
     pub has_summaries: bool,
     pub has_context: bool,
-    /// The phase has its own `*-CONTEXT-DRAFT.md` and no CONTEXT.md: a discussion
-    /// that was set aside before it was decided (gsd-core #4882). GSD sends such a
-    /// phase back to discuss-phase, also when research or plans are on disk. It
-    /// changes neither `has_context` nor [`DiskStatus`].
+    /// A `*-CONTEXT-DRAFT.md` without CONTEXT.md: a set-aside discussion, which GSD sends back to
+    /// discuss-phase.
     pub has_context_draft: bool,
     pub has_research: bool,
     pub has_verification: bool,
-    /// The `status` read from the phase's `*-VERIFICATION.md` frontmatter.
-    ///
-    /// **Presence and status answer different questions, and only the status can
-    /// express a gate.** `has_verification` says an artifact exists; this says
-    /// what it concluded. A phase with `has_verification: true` and
-    /// `VerificationStatus::HumanNeeded` is *not* finished, and reading presence
-    /// as completion is how an unattended run walks past the one gate DRIVE-05
-    /// exists to stop at. `has_verification` is kept because the dashboard reads
-    /// it as an artifact-presence badge.
+    /// What the report concluded; `has_verification` only says it exists and must not be read as
+    /// completion.
     pub verification_status: VerificationStatus,
     pub has_security: bool,
     pub has_uat: bool,
-    /// The `status` read from the phase's `*-UAT.md` frontmatter (G7).
-    ///
-    /// Presence is `has_uat`; whether anyone still owes an answer is this.
-    /// [`UatStatus::is_upstream_blocking`] is the gate predicate.
+    /// The gate predicate is [`UatStatus::is_upstream_blocking`].
     pub uat_status: UatStatus,
-    /// A phase-directory `.continue-here.md` carrying **at least one
-    /// blocking-severity row** (G13).
-    ///
-    /// **Not a file-existence check, and it must never be simplified into one.**
-    /// This repository carries a stale `.continue-here.md` in
-    /// `.planning/phases/19-gitsafe-git-blast-radius-envelope/`, left behind by a
-    /// completed phase; every one of its severity rows reads `advisory`. An
-    /// existence test — or a substring search for the word "blocking", which its
-    /// prose contains as part of the filename `tests/async_blocking_guard.rs` —
-    /// would park every run against this project forever.
-    /// `test_phase_19_stale_continue_here_marker_is_not_blocking` pins that.
+    /// `.continue-here.md` with a blocking-severity row. Never a file-existence or substring check:
+    /// stale all-advisory markers exist and would park every run.
     pub continue_here_blocking: bool,
     pub has_spec: bool,
     pub has_eval_review: bool,
@@ -585,17 +424,8 @@ pub struct DiskInference {
     pub has_ui_check: bool,
     pub has_ai_spec: bool,
     pub has_review: bool,
-    /// Finding counts from the phase's `{PADDED}-REVIEW-DISPOSITION.md` —
-    /// gsd-core 1.15.0's per-finding ledger, a sibling of REVIEW.md written by
-    /// execute-phase's `code_review_gate` and code-review-fix's
-    /// `record_disposition`.
-    ///
-    /// Counted from the ledger's TABLE, not its frontmatter `open:`: the table
-    /// is the surface a human edits, and a hand-set `deferred` leaves the
-    /// frontmatter count stale. **Display only** — no upstream router, init or
-    /// progress code reads the ledger. `None` when there is no ledger, it cannot
-    /// be read, or it carries no finding row. The ledger never sets
-    /// `has_review`.
+    /// Counted from the ledger's table (what a human edits), not its frontmatter. Display only;
+    /// never sets `has_review`.
     pub review_disposition: Option<ReviewDisposition>,
     pub has_ui_review: bool,
     /// GSD 1.8.0 informational artifacts — never affect plan/summary counts.
@@ -603,127 +433,36 @@ pub struct DiskInference {
     pub has_windows: bool,
     pub has_deferred_items: bool,
     pub has_skeleton: bool,
-    /// Per-plan token cost: what the plan estimated, what its summary measured.
-    ///
-    /// One row per SURVIVING plan for which at least one of the two numbers was
-    /// found; a plan carrying neither contributes no row, so a project whose
-    /// plans predate GSD's `estimate`/`actuals` keys leaves this empty and the
-    /// UI renders exactly what it rendered before the field existed.
-    ///
-    /// **Ordered by numeric plan index, and the order is load-bearing.**
-    /// `plan_ids` is a `HashSet`, whose iteration order is not stable across
-    /// runs, while `DiskInference` derives `PartialEq` and is compared to
-    /// suppress a spurious "Updated" status (quick task 260512-eyv). An
-    /// unsorted vector would make every project compare unequal on every
-    /// refresh.
+    /// One row per surviving plan with an estimate or actual. Sorted by plan index: `PartialEq`
+    /// suppresses spurious "Updated", and `HashSet` order is unstable.
     pub plan_tokens: Vec<PlanTokens>,
-    /// The phase's surviving plans grouped by the `wave:` number their own
-    /// frontmatter declares — which plans ran concurrently, and which were
-    /// serialized behind them.
-    ///
-    /// Empty for a phase whose plans record no wave, which is the graceful
-    /// degradation the UI depends on: no wave section is drawn at all, rather
-    /// than a heading over a flat plan list. Read out of the SAME plan-file read
-    /// the superseded check already performs, so it costs no extra I/O, and the
-    /// derivation happens here rather than at render time.
-    ///
-    /// **Ordered, and the order is load-bearing** for the same reason
-    /// [`DiskInference::plan_tokens`] is: directory iteration order is
-    /// unspecified while this struct's `PartialEq` drives the dashboard's
-    /// unchanged-state suppression. [`plan_waves::group_into_waves`] sorts.
+    /// Surviving plans grouped by their `wave:`; empty if none declares one. Sorted, as
+    /// [`DiskInference::plan_tokens`] is.
     pub plan_waves: Vec<plan_waves::PlanWave>,
-    /// The surviving plans whose summary paired — the plans this phase's own
-    /// directory records as done (D-C11).
-    ///
-    /// Each entry is the plan's id exactly as [`DiskInference::plan_waves`]
-    /// carries it (the plan's filename stem minus `-PLAN.md`, slug included),
-    /// so the wave model can join the two without a second spelling. Filled out
-    /// of the SAME Pass 2 pairing that computes `summary_count`, so it costs no
-    /// extra I/O and can never disagree with that count: `summarized_plans.len()`
-    /// IS `summary_count`.
-    ///
-    /// **Ordered, and the order is load-bearing** for the same reason
-    /// [`DiskInference::plan_tokens`] is: the pairing collects into a
-    /// `HashSet`, whose iteration order is not stable across runs, while this
-    /// struct's `PartialEq` drives the dashboard's unchanged-state suppression.
-    /// Sorted by numeric plan index, ids without one last.
+    /// Ids of plans with a paired summary, as in [`DiskInference::plan_waves`]; the length is
+    /// `summary_count`. Sorted.
     pub summarized_plans: Vec<String>,
-    /// The summarized plans whose paired SUMMARY declares `status: halted`: a
-    /// designed stop, gsd-core #5823 / #2830 (`planning inspect` `halted`).
-    ///
-    /// A subset of [`DiskInference::summarized_plans`]: a halted plan still has
-    /// a completion record, so `summary_count`, `has_summaries` and
-    /// [`DiskStatus`] keep counting it exactly as upstream's `summary_count` /
-    /// `completed_plans` do. Sorted like every per-plan vector, for the same
-    /// reason as [`DiskInference::plan_tokens`].
+    /// Summarized plans whose SUMMARY says `status: halted`, a designed stop; still counted.
+    /// Sorted.
     pub halted_plans: Vec<String>,
-    /// The plans whose only paired SUMMARYs declare `status: blocked` (gsd-core
-    /// #7392, `planCompletion`): the run stopped on a failure, so the plan is still
-    /// open. Never in [`DiskInference::summarized_plans`] and in no count. Sorted
-    /// like every per-plan vector.
+    /// Plans whose only summaries say `status: blocked`: still open and in no count. Sorted.
     pub blocked_plans: Vec<String>,
-    /// Plans downstream of a halted plan through `depends_on`, gsd-core #2830's
-    /// `blocked_by` (`planning inspect` `blocked_by`): non-empty entries only,
-    /// each naming surviving plan ids (never raw `depends_on` text), entries and
-    /// each list sorted by numeric plan index.
+    /// Plans downstream of a halted plan through `depends_on`; surviving ids only, sorted.
     pub blocked_by: Vec<PlanBlockedBy>,
-    /// Every SURVIVING plan with its title, objective line and wave, read out
-    /// of the same single plan-file read the superseded check performs.
-    ///
-    /// **Sorted by numeric plan index, and the order is load-bearing** for the
-    /// same reason [`DiskInference::plan_tokens`] is: this struct's `PartialEq`
-    /// drives the dashboard's unchanged-state suppression, and directory
-    /// iteration order is unspecified.
+    /// Every surviving plan, sorted by plan index, as [`DiskInference::plan_tokens`] is.
     pub plans: Vec<PlanMeta>,
-    /// The phase directory's `waves.json` manifest, parsed ONCE here (D-04).
-    ///
-    /// `None` when the file is absent, unparsable, over 1 MiB, or lists no
-    /// wave. The Phases-tab Waves pane reads the grouping from this cache and
-    /// never from disk; a manifest that exists only on disk and not here is
-    /// never drawn.
+    /// `waves.json`, parsed once here; `None` if absent, unparsable, over 1 MiB or without waves.
+    /// The Waves pane never reads disk.
     pub waves_manifest: Option<plan_waves::WavesManifest>,
 }
 
-/// Read a scalar key out of a file's **leading** YAML frontmatter block.
-///
-/// A cheap line scan, no YAML dependency, returning the first match's trimmed
-/// value. Absence of a leading block, or of the key inside it, yields `None` —
-/// fail-safe, never an error.
-///
-/// The value is **raw**: a trailing comment and quotes are still in it, because
-/// [`plan_title`] reads free text through this function. A reader that compares or
-/// parses the value uses [`leading_frontmatter_scalar`].
-///
-/// **The byte-zero anchor is load-bearing, not stylistic.** Only the lines of the
-/// leading block are scanned ([`fence::leading_lines`]; of a block that never closes,
-/// the rest of the file). GSD's own verification library records the defect this prevents
-/// (`verification.cjs`'s `DEFECT.FRONTMATTER-SCALAR-BROAD-GREP`): a broad search
-/// for `status:` false-matched the key inside a fenced code block further down
-/// the file, so a document *describing* a status was read as *having* one.
-/// Widening this to a whole-file search reintroduces that defect verbatim.
-///
-/// **The key must sit at column zero, and that is the same defect one level in**
-/// (WR-05). Trimming the key made an indented mapping key indistinguishable from
-/// a top-level one, so
-///
-/// ```text
-/// ---
-/// verification:
-///   status: passed
-/// status: human_needed
-/// ---
-/// ```
-///
-/// returned `passed` — the first match wins, and the nested one comes first.
-/// This function is the single input to `VerificationStatus`, which is the
-/// goal-met predicate and the whole DRIVE-05 gate set, so a nested
-/// `status: passed` is a false `Decision::GoalMet` and a nested
-/// `status: human_needed` a spurious park. A *nested* key is a different key.
+/// Raw value (quotes and comment kept) of a column-zero key in the leading frontmatter; use
+/// [`leading_frontmatter_scalar`] to compare or parse.
+/// Deliberately no whole-file search or indent trimming: a fenced example or nested `status:
+/// passed` would count as verification.
 pub(crate) fn leading_frontmatter_value(content: &str, key: &str) -> Option<String> {
     for line in fence::leading_lines(content)? {
-        // Column zero or it is somebody else's key. (List items were already
-        // safe by accident — `- status` does not equal `status` — but a plain
-        // indented mapping key was not.)
+        // Column zero only: an indented `status:` is another key.
         if line.starts_with(char::is_whitespace) {
             continue;
         }
@@ -736,41 +475,9 @@ pub(crate) fn leading_frontmatter_value(content: &str, key: &str) -> Option<Stri
     None
 }
 
-/// The leading `NN-MM` plan index of a plan/summary filename stem, as numbers.
-///
-/// **The stem is the plan's identity; the index is the identity a plan shares
-/// with its summary.** GSD names a plan with a descriptive slug and its summary
-/// without one:
-///
-/// ```text
-/// 13-01-verse-pipeline-fourteen-translations-PLAN.md   stem "13-01-verse-…"
-/// 13-01-SUMMARY.md                                     stem "13-01"
-/// ```
-///
-/// Pairing on the stem therefore discards every summary a real GSD project
-/// emits, which collapses a finished phase to `Planned`. Pairing on this index
-/// derives the same key from both sides.
-///
-/// Parsed as numbers rather than compared as text, because `13-1` and `13-01`
-/// are one index and a lexical compare says otherwise — a bug class this
-/// codebase has already paid for once in phase-number handling. The phase half
-/// is a [`PhaseNum`](super::phase_num::PhaseNum), so an inserted phase's
-/// `07.1-01-slug-PLAN.md` pairs with its `07.1-01-SUMMARY.md` (a `u32` parse
-/// rejected `07.1` and left the pair to the exact-stem rule, which cannot match
-/// a slugged plan).
-///
-/// Returns `None` for anything that is not `digits-digits[-…]`: a phase-level
-/// `13-SUMMARY.md` (stem `13`) has no plan index and so pairs with no plan, a
-/// standalone `SUMMARY.md` (stem ``) likewise, and `14-REMEDIATION-SUMMARY.md`
-/// likewise. Those fall back to the exact-stem rule, which is what they want.
-///
-/// **No `M-NN` grammar, deliberately** (quick-261105-fq6): upstream has none
-/// either. `extractCanonicalPlanId` (`core-utils.cts:413-432`) reads
-/// `03-01-01-setup` as `03-01` under every convention, which is this function's
-/// `(3, 1)`, and upstream sorts plans lexically (`phase-locator.cts:574`),
-/// which is [`plan_id_order`]'s tie-break. What changes under
-/// `milestone-prefixed` is which summaries may pair by this index, not the
-/// index (see the pairing comment in `infer_disk_status_with`).
+/// GSD slugs a plan's stem (`13-01-slug`) but not its summary's (`13-01`), so they pair on the
+/// numeric `NN-MM` index; `None` falls back to the exact stem.
+/// Deliberately no `M-NN` grammar: gsd-core has none either.
 pub(crate) fn plan_index(stem: &str) -> Option<(super::phase_num::PhaseNum, u32)> {
     let mut parts = stem.splitn(3, '-');
     let phase = super::phase_num::PhaseNum::parse(parts.next()?)?;
@@ -778,12 +485,8 @@ pub(crate) fn plan_index(stem: &str) -> Option<(super::phase_num::PhaseNum, u32)
     Some((phase, plan))
 }
 
-/// [`plan_index`] for a bracket project's milestone-qualified stem
-/// (`GSD.02-05-01`, `GSD.02-05.03-01-setup`): the `(phase, plan)` index of the
-/// part after `CODE.MM-`, but only when the stem's qualified key is the
-/// directory's own (`dir_key`, [`bracket_key`] of its name), so a stem of
-/// another milestone or phase pairs with nothing here. An unqualified stem
-/// (`05-01`) is [`plan_index`]'s already.
+/// [`plan_index`] for a bracket stem (`GSD.02-05-01`), only when its key is the directory's own, so
+/// another milestone's stem pairs with nothing.
 fn bracket_plan_index(
     stem: &str,
     dir_key: Option<&str>,
@@ -796,11 +499,8 @@ fn bracket_plan_index(
     plan_index(rest)
 }
 
-/// The plan number a plan or summary stem carries under a custom owner:
-/// `AUTH-01-login` and `AUTH-01` are plan `1` of owner `AUTH`; for a
-/// legacy-shaped owner the normalized spelling counts too (`SETUP-2` writes
-/// `02-01`, upstream `normalizePhaseName`, `phase-id.cts:546-569`). `None` for
-/// any other stem. Used only where [`plan_index`] abstains.
+/// Plan number of a custom owner's stem (`AUTH-01` is 1; `SETUP-2` also writes `02-01`). Used only
+/// where [`plan_index`] abstains.
 pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
     let mut prefixes = vec![owner.to_string()];
     let normalized = upstream_normalize_phase_name(owner);
@@ -816,34 +516,8 @@ pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
     })
 }
 
-/// Read a scalar key nested ONE LEVEL inside a block of the **leading** YAML
-/// frontmatter — `parent:` at column zero, `key:` as its direct child.
-///
-/// Scans the same lines as [`leading_frontmatter_value`], for the same reason. See that
-/// function's WR-05 paragraph — this is its doctrine INVERTED rather than an exception
-/// beside it. There, a nested key had
-/// to be refused because a column-zero key was wanted; here a column-zero key is
-/// refused because the nested one is wanted. Both readings say the same thing: a
-/// key one level in is a DIFFERENT key, and whichever one is asked for, the
-/// other must not answer.
-///
-/// The rules, stated so the implementation can be checked against them:
-///
-/// * A blank line, and a line whose trimmed form starts with `#`, is SKIPPED and
-///   ends nothing. GSD writes a column-zero `# Actuals (#2632)` heading above
-///   the parent and indented `# …` comments inside the block before the key; a
-///   reader that ends the block on either reads every plan and no summary.
-/// * An unindented line is a column-zero key line. It OPENS the block when its
-///   key equals `parent` and its value is empty, and CLOSES an already-open
-///   block otherwise.
-/// * Inside the block, the indentation width of the first non-blank,
-///   non-comment line is the block's own level, and only lines at exactly that
-///   width are candidate children. A deeper nesting is a different key one level
-///   further in, and is skipped rather than read.
-///
-/// Returns the trimmed value of the first matching child. Every failure mode —
-/// no leading block, no such parent, no such child — yields `None`, fail-safe,
-/// never an error.
+/// `key` as a direct child of `parent` in the leading frontmatter; blank and comment lines end
+/// nothing, deeper nesting is another key. Any miss is `None`.
 pub(crate) fn leading_frontmatter_nested_value(
     content: &str,
     parent: &str,
@@ -853,13 +527,11 @@ pub(crate) fn leading_frontmatter_nested_value(
     let mut block_indent: Option<usize> = None;
     for line in fence::leading_lines(content)? {
         let trimmed = line.trim();
-        // Blank lines and comments end nothing, at any indentation.
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if !line.starts_with(char::is_whitespace) {
             if in_block {
-                // A column-zero key line closes the open block.
                 return None;
             }
             if let Some((found, value)) = line.split_once(':') {
@@ -875,7 +547,6 @@ pub(crate) fn leading_frontmatter_nested_value(
         let indent = line.len() - line.trim_start().len();
         let level = *block_indent.get_or_insert(indent);
         if indent != level {
-            // One level further in (or further out) is a different key.
             continue;
         }
         if let Some((found, value)) = trimmed.split_once(':') {
@@ -887,20 +558,8 @@ pub(crate) fn leading_frontmatter_nested_value(
     None
 }
 
-/// The `tokens` count of a nested frontmatter block, as a number.
-///
-/// `parent` is `"estimate"` for a `*-PLAN.md` and `"actuals"` for its
-/// `*-SUMMARY.md`. The value loses its trailing comment
-/// ([`strip_trailing_yaml_comment`]; GSD's plan template writes
-/// `tokens: 60000   # calibrated projection`) and surrounding quotes, and is
-/// parsed as a `u64`. Anything that does not
-/// parse is `None` — fail-safe, exactly as the rest of this file behaves on a
-/// malformed input, because a guessed number is worse than an absent one.
-///
-/// Note `raw_tokens` is a SIBLING of `tokens`, not a spelling of it: the key
-/// comparison in [`leading_frontmatter_nested_value`] is an equality after the
-/// first `:`, never a substring test, so the uncalibrated figure can never be
-/// reported as the calibrated one.
+/// `tokens` of the `estimate` or `actuals` block; anything unparsable is `None`, as a guess is
+/// worse than nothing. `raw_tokens` is a different key.
 fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
     let raw = leading_frontmatter_nested_value(content, parent, "tokens")?;
     strip_trailing_yaml_comment(&raw)
@@ -911,26 +570,14 @@ fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
         .ok()
 }
 
-/// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
-///
-/// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
-/// reassigned or never executed — its work moved to a later plan, so it can
-/// never gain a matching `*-SUMMARY.md`. Such a plan is excluded from BOTH the
-/// plan and summary counts. A plan without the marker is counted exactly as
-/// before. Fail-safe: a file with no frontmatter, or a closed block with no
-/// `status: superseded`, is treated as a normal plan.
+/// A `status: superseded` plan (GSD 1.8.0) never gets a summary, so it is left out of both counts.
 fn plan_frontmatter_superseded(content: &str) -> bool {
     leading_frontmatter_scalar(content, "status")
         .is_some_and(|value| value.eq_ignore_ascii_case("superseded"))
 }
 
-/// Cut a trailing YAML comment off a trimmed value. A `#` starts a comment at the
-/// beginning of the value or after whitespace, so `halted#nospace` keeps its `#`
-/// (upstream `isHaltedStatus`, `plan-dependency-graph.cts`, #2830 review defect 2).
-///
-/// In a value that begins with a quote, a `#` inside the quotes is text: when only
-/// blanks or a comment follow the closing quote, the value ends there (`"a # b"`,
-/// `"passed"# x`).
+/// A `#` starts a comment only at the start or after whitespace (`halted#nospace` keeps it), and
+/// not inside quotes.
 fn strip_trailing_yaml_comment(raw: &str) -> &str {
     if let Some(quote) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) {
         if let Some(inner_len) = raw[1..].find(quote) {
@@ -951,51 +598,35 @@ fn strip_trailing_yaml_comment(raw: &str) -> &str {
     raw
 }
 
-/// The scalar a raw frontmatter value stands for: trimmed, without its trailing
-/// comment and without one quote pair.
+/// Trimmed, without the trailing comment and one quote pair.
 fn frontmatter_scalar(raw: &str) -> &str {
     strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()))
 }
 
-/// [`leading_frontmatter_value`] as a scalar ([`frontmatter_scalar`]): `2 # c`, `"2"`
-/// and `2` all read as `2`. A value that is only a comment is empty.
+/// `2 # c`, `"2"` and `2` all read as `2`; a comment-only value is empty.
 pub(crate) fn leading_frontmatter_scalar(content: &str, key: &str) -> Option<String> {
     leading_frontmatter_value(content, key).map(|raw| frontmatter_scalar(&raw).to_string())
 }
 
-/// A SUMMARY's frontmatter `status` ([`leading_frontmatter_scalar`]), lowercased, the
-/// way gsd-core reads a halt or a block.
+/// Lowercased, as gsd-core reads a halt or a block.
 fn summary_status(content: &str) -> Option<String> {
     leading_frontmatter_scalar(content, "status").map(|value| value.to_ascii_lowercase())
 }
 
-/// `status: halted` (upstream `isHaltedStatus`, #2830): a designed stop. The
-/// plan still has a completion record, so it stays summarized.
+/// A designed stop: the plan still has a completion record, so it stays summarized.
 fn summary_is_halted(content: &str) -> bool {
     summary_status(content).as_deref() == Some("halted")
 }
 
-/// `status: blocked` (upstream `isBlockedStatus`, #3345): a failure record, not
-/// a completion record, so it counts toward nothing.
+/// A failure record, not a completion record: it counts toward nothing.
 fn summary_is_blocked(content: &str) -> bool {
     summary_status(content).as_deref() == Some("blocked")
 }
 
-/// The most `depends_on` tokens read from one plan (T-fpy-01).
 const MAX_DEPENDS_ON_TOKENS: usize = 256;
 
-/// A plan's `depends_on` tokens, read from its leading frontmatter block
-/// (upstream `depends_on:` as `computeDependencyLevels` reads it).
-///
-/// A line scan, no YAML parser: the column-zero `depends_on:` key inside the
-/// leading `---` block; an inline flow list `[a, b]`; an empty value (or only a
-/// comment) followed by `- item` lines, indented or at column zero; or a bare scalar
-/// (one token). Blank and comment lines between the items are skipped; the list ends
-/// with the block or at the next column-zero line that is no item. Each token loses
-/// a trailing comment and one quote pair; empties are dropped; at most
-/// [`MAX_DEPENDS_ON_TOKENS`] are kept. A flow list that spans lines is not read
-/// (the first line's items only). A `depends_on` that is indented, sits below
-/// the closing `---`, or has no leading block reads as no dependencies.
+/// Line scan of the leading block's column-zero `depends_on:`: flow list, `- item` lines or one
+/// scalar. Of a flow list spanning lines only the first is read.
 fn plan_depends_on(content: &str) -> Vec<String> {
     let Some(mut lines) = fence::leading_lines(content) else {
         return Vec::new();
@@ -1046,23 +677,14 @@ fn plan_depends_on(content: &str) -> Vec<String> {
     tokens
 }
 
-/// A surviving plan and what the halt propagation needs of it.
 struct HaltNode {
     id: String,
     depends_on: Vec<String>,
     halted: bool,
 }
 
-/// Port of upstream `computeHaltPropagation` (`plan-dependency-graph.cts`,
-/// #2830, no precomputed order): `id -> the halted plans it is blocked by`,
-/// non-empty entries only. `nodes` are in `plan_id_order`; every `depends_on` id
-/// is already resolved to a node id.
-///
-/// Kahn's algorithm over the nodes (initial queue in node order), then one
-/// forward pass in that order where a node's causes are its halted direct
-/// dependencies plus those dependencies' own causes. A node in or behind a
-/// cycle never reaches indegree 0; when it is not itself halted it fails closed:
-/// its sorted direct dependencies, or itself when it has none.
+/// Port of upstream `computeHaltPropagation`: id to the halted plans blocking it. A node in or
+/// behind a cycle, not halted itself, fails closed: its direct dependencies, or itself.
 fn halt_propagation(nodes: &[HaltNode]) -> HashMap<String, Vec<String>> {
     let by_id: HashMap<&str, &HaltNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut in_degree: HashMap<&str, usize> = HashMap::new();
@@ -1144,35 +766,9 @@ fn halt_propagation(nodes: &[HaltNode]) -> HashMap<String, Vec<String>> {
     blocked_by
 }
 
-/// Read the `status` out of the phase directory's own verification artifact.
-///
-/// `picked` is the name [`select_phase_report`] chose among the directory's
-/// `VERIFICATION.md` / `*-VERIFICATION.md` files, a port of gsd-core's
-/// `resolvePhaseArtifactFile` (`src/verification.cts:1693-1726`, v1.24.0):
-/// the report spelled with the directory's own phase token first (#3357 /
-/// #3492, so `03-CORRECTION-VERIFICATION.md` no longer outranks
-/// `03-VERIFICATION.md`), then the code-stripped zero-padded spelling the
-/// scaffolder writes (#5931 / PR #6263, gsd-core v1.22.0: `XR-03-demo` and
-/// `5-demo` read `03-` / `05-VERIFICATION.md`), then the sorted-first dashed
-/// report THAT BELONGS TO THIS PHASE (#3511, `scopeToPhase`,
-/// `phase-id.cts:1656-1658`; quick task 261201-89i), then a bare
-/// `VERIFICATION.md`. Another phase's report is never this phase's:
-/// "returning another phase's artifact as this phase's own is worse than
-/// reporting none". The pick is stable, so a directory holding several
-/// artifacts yields the same status on every read rather than whatever the
-/// filesystem happened to hand back first.
-///
-/// No artifact, an unreadable file, no leading block, an UNTERMINATED leading
-/// block, or no `status` key yields [`VerificationStatus::Missing`]. A closed
-/// leading block that is not YAML yields [`VerificationStatus::Unparseable`]
-/// (gsd-core 1.15.0, #4806) — checked BEFORE the line scan, because a
-/// `status: passed` line that survives a broken block is exactly what upstream
-/// (1.14.0 and 1.15.0 alike) refuses to believe, and believing it is a false
-/// `Complete` and a false `GoalMet`.
-///
-/// Unterminated is upstream's `extractFrontmatter` returning `{}`, i.e.
-/// `missing`: a body `status:` line is never frontmatter (the
-/// `DEFECT.FRONTMATTER-SCALAR-BROAD-GREP` class, one step further).
+/// Status of the report [`select_phase_report`] chose. A closed non-YAML block is `Unparseable`,
+/// checked before the line scan so a surviving `status: passed` is never believed; an unterminated
+/// block is `Missing`.
 fn read_verification_status(phase_dir: &Path, picked: Option<&str>) -> VerificationStatus {
     let Some(content) = picked.and_then(|name| read_text_file(phase_dir.join(name)).ok()) else {
         return VerificationStatus::Missing;
@@ -1180,33 +776,10 @@ fn read_verification_status(phase_dir: &Path, picked: Option<&str>) -> Verificat
     verification_status_of(&content)
 }
 
-/// Which of the directory's `<bare>` reports is the phase's own: a port of
-/// gsd-core's `resolvePhaseArtifactFile` (`src/verification.cts:1693-1726`,
-/// v1.24.0, including the #3511 phase scoping). In order:
-///
-/// 1. the dashed candidates (`names` ending in `-<bare>`), sorted;
-/// 2. when any exist, `<token>-<bare>` for the directory's
-///    [`upstream_dir_token`] as written (`XR-03`, `5`), then for its
-///    [`upstream_normalize_phase_name`] (`03`, `05`) — the first one listed wins;
-/// 3. else the first sorted dashed candidate for which
-///    [`upstream_is_phase_artifact`] holds (`scopeToPhase`; no unfiltered
-///    fallback: an empty result is a real answer);
-/// 4. else the bare `<bare>` itself, when listed.
-///
-/// When the directory name is unavailable (not UTF-8), step 3 stays unscoped,
-/// as upstream with `phaseDirName` omitted (I-89i-5).
-///
-/// **Under [`PhaseIdConvention::Bracket`]** (D-11, amendment C2; the VERIFICATION
-/// and UAT pick is the only place the convention is threaded) step 2 reads the
-/// directory's token as `extractPhaseToken(baseName, 'bracket')` does
-/// (`locatePhaseReport`, `src/verification.cts:1399-1418`, v1.24.0): the bracket
-/// directory's `PP[.SS]` ([`bracket_dir_token`]), else the non-bracket token;
-/// and step 3 filters through [`upstream_is_phase_artifact_with`]'s bracket
-/// branch. Every other convention is unchanged.
-///
-/// Only a name that the directory listing produced is returned: the token
-/// derived from the untrusted directory name is compared with listed names and
-/// never joined into a path on its own.
+/// Port of gsd-core's `resolvePhaseArtifactFile`: the report named by the directory's phase token
+/// (as written, then normalized), else the first dashed one of this phase, else `<bare>`.
+/// Another phase's report is never picked, and only listed names are returned, never a path built
+/// from the untrusted directory name.
 fn select_phase_report<'a>(
     phase_dir: &Path,
     names: &'a [String],
@@ -1249,14 +822,8 @@ fn select_phase_report<'a>(
     names.iter().map(String::as_str).find(|n| *n == bare)
 }
 
-/// The verification status one document's content expresses. Split out of
-/// [`read_verification_status`] so the classification is testable on strings.
-///
-/// Any YAML value counts as readable, as upstream reads a root that is no mapping as an
-/// empty one. gsd-core refuses anchors and aliases here (`refuseAnchorsAndAliases`) and
-/// this reader accepts them, so a `status: passed` beside an anchor reads as passed.
-/// That gives nothing away: who can plant such a file can write a clean one. An alias
-/// bomb ends at `serde_yml`'s expansion limit, off the render loop.
+/// Anchors and aliases are accepted, unlike in gsd-core: who can plant such a file can write a
+/// clean one, and `serde_yml`'s expansion limit ends an alias bomb.
 fn verification_status_of(content: &str) -> VerificationStatus {
     match fence::locate(content) {
         Some(block) if block.closed => {
@@ -1271,13 +838,7 @@ fn verification_status_of(content: &str) -> VerificationStatus {
     }
 }
 
-/// Read the `status` out of the phase directory's own UAT artifact.
-///
-/// Same selection ([`select_phase_report`]: the phase token's own `NN-UAT.md`
-/// first, then the sorted-first one of THIS phase, then a bare `UAT.md`;
-/// gsd-core #3492 / #5931 / #3511) and the same byte-zero-anchored parse
-/// [`read_verification_status`] uses, for the same reason: one directory, one
-/// answer, on every read. Every failure mode yields [`UatStatus::Missing`].
+/// Same selection and parse as [`read_verification_status`]; every failure is `Missing`.
 fn read_uat_status(phase_dir: &Path, picked: Option<&str>) -> UatStatus {
     picked
         .and_then(|name| read_text_file(phase_dir.join(name)).ok())
@@ -1286,8 +847,6 @@ fn read_uat_status(phase_dir: &Path, picked: Option<&str>) -> UatStatus {
         .unwrap_or_default()
 }
 
-/// Normalize a markdown cell or value for comparison: strip emphasis and code
-/// ticks, trim, lowercase.
 fn normalize_cell(cell: &str) -> String {
     cell.trim()
         .trim_matches('*')
@@ -1296,7 +855,6 @@ fn normalize_cell(cell: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// True when every cell of a table row is a `---` / `:--:` alignment marker.
 fn is_alignment_row(cells: &[String]) -> bool {
     !cells.is_empty()
         && cells.iter().all(|c| {
@@ -1305,21 +863,8 @@ fn is_alignment_row(cells: &[String]) -> bool {
         })
 }
 
-/// Whether a `.continue-here.md` carries at least one blocking-severity ROW.
-///
-/// **A row, never the file.** GSD's `execute-phase.md:217-235` and
-/// `discuss-phase.md:162-177` stop on a marker whose rows carry
-/// `severity: blocking`; a marker whose rows are all advisory is a note, not a
-/// gate. Two row shapes are recognised, both of which locate the severity as a
-/// *field* rather than as text anywhere in the document:
-///
-/// 1. A markdown table with a `Severity` header column — the cell at that
-///    column index is compared, so prose in a neighbouring column cannot match.
-/// 2. A `severity: blocking` key line (optionally list-prefixed).
-///
-/// A substring search for "blocking" is deliberately NOT one of them. This
-/// repository's own stale marker contains the word inside the filename
-/// `tests/async_blocking_guard.rs`, and would fire on it.
+/// A blocking row, never a mention: a `severity: blocking` line or a `Severity` table cell. A
+/// substring search would hit prose such as `async_blocking_guard.rs`.
 fn continue_here_has_blocking_row(content: &str) -> bool {
     let mut severity_column: Option<usize> = None;
 
@@ -1332,14 +877,11 @@ fn continue_here_has_blocking_row(content: &str) -> bool {
                 continue;
             }
             match severity_column {
-                // Inside a table whose Severity column is known: compare that
-                // cell, and only that cell.
                 Some(index) => {
                     if cells.get(index).map(|c| normalize_cell(c)).as_deref() == Some("blocking") {
                         return true;
                     }
                 }
-                // Not yet in a severity table: is this row its header?
                 None => {
                     severity_column = cells
                         .iter()
@@ -1349,11 +891,10 @@ fn continue_here_has_blocking_row(content: &str) -> bool {
             continue;
         }
 
-        // A non-table line ends whatever table we were in, so a later table's
-        // rows are never read against an earlier table's column index.
+        // A non-table line ends the table, so later rows are never read against an earlier column
+        // index.
         severity_column = None;
 
-        // Key-line shape: `severity: blocking`, `- severity: blocking`.
         if let Some((key, value)) = trimmed.split_once(':') {
             let key = key.trim_start_matches(['-', '*', ' ']).trim();
             if key.eq_ignore_ascii_case("severity") && normalize_cell(value) == "blocking" {
@@ -1365,33 +906,18 @@ fn continue_here_has_blocking_row(content: &str) -> bool {
     false
 }
 
-/// Whether a phase directory's `.continue-here.md` sets the G13 gate.
-///
-/// Fail-safe: an absent or unreadable marker is "no gate observed".
+/// An absent or unreadable marker is no gate.
 fn phase_continue_here_blocking(phase_dir: &Path) -> bool {
     read_text_file(phase_dir.join(".continue-here.md"))
         .map(|content| continue_here_has_blocking_row(&content))
         .unwrap_or(false)
 }
 
-/// Infer the GSD status of a phase directory by scanning its file artifacts.
-///
-/// Follows GSD's algorithm (from roadmap.cjs:127-166):
-/// 1. If not a directory, return NoDirectory
-/// 2. Count files matching *-PLAN.md or PLAN.md
-/// 3. Count files matching *-SUMMARY.md or SUMMARY.md
-/// 4. Check for *-CONTEXT.md or CONTEXT.md of this phase (gsd-core #3511 scoping)
-/// 5. Check for *-RESEARCH.md or RESEARCH.md of this phase (gsd-core #3511 scoping)
-/// 6. Check for *-VERIFICATION.md or VERIFICATION.md of this phase (gsd-core #3511 scoping)
-/// 7. Derive status from artifact presence
+/// Infers the status from the directory's artifacts, following GSD's `roadmap.cjs`.
 pub fn infer_disk_status(phase_dir: &Path) -> DiskInference {
     infer_disk_status_with(phase_dir, PhaseIdConvention::Legacy)
 }
 
-/// [`infer_disk_status`] under an explicit phase-id convention. The convention
-/// changes exactly one thing: the summary-pairing rule of tier 2 (see the
-/// pairing comment below). `infer_disk_status` is the
-/// [`PhaseIdConvention::Legacy`] wrapper, so its callers are unchanged.
 pub(crate) fn infer_disk_status_with(
     phase_dir: &Path,
     convention: PhaseIdConvention,
@@ -1399,10 +925,8 @@ pub(crate) fn infer_disk_status_with(
     infer_disk_status_owned(phase_dir, convention, None)
 }
 
-/// [`infer_disk_status_with`] for a directory a custom id owns (`owner`, the
-/// declared spelling): its plans and summaries may also pair by the
-/// `<owner>-NN` stem ([`plan_pair_key`]). `None` is the numeric scan, byte for
-/// byte.
+/// Plans and summaries of a custom-owned directory may also pair by the `<owner>-NN` stem; `None`
+/// is the numeric scan.
 pub(crate) fn infer_disk_status_owned(
     phase_dir: &Path,
     convention: PhaseIdConvention,
@@ -1425,57 +949,31 @@ pub(crate) fn infer_disk_status_owned(
         }
     };
 
-    // GSD 1.8.0 counting is a two-pass scan (#1988, #2349):
-    //   Pass 1 collects the IDs of surviving (non-superseded) plans.
-    //   Pass 2 counts only summaries whose ID matches a surviving plan.
-    // Both passes run inside the single directory iteration below: plan IDs are
-    // gathered into `plan_ids` and candidate summary names into `summary_names`,
-    // then paired after the loop.
-    //
-    // A plan's ID is its full filename stem, which is the plan's own identity —
-    // but it is NOT the identity it shares with its summary, because GSD gives
-    // plans a descriptive slug and summaries none. `plan_indices` therefore
-    // carries the second, shared key (see [`plan_index`]) alongside it.
+    // Surviving plan ids first, then only summaries that match one. Summaries lack the plan's slug,
+    // hence `plan_indices` as a second key.
     let mut plan_ids: HashSet<String> = HashSet::new();
     let mut plan_indices: HashMap<(super::phase_num::PhaseNum, u32), Vec<String>> = HashMap::new();
-    // A custom owner's own plan index (`AUTH-01-login-PLAN.md` is plan 1),
-    // consulted only where `plan_index` abstains: it reads no custom stem.
+    // Consulted only where `plan_index` abstains: it reads no custom stem.
     let mut owner_plan_indices: HashMap<u32, Vec<String>> = HashMap::new();
     let mut summary_names: Vec<String> = Vec::new();
-    // `estimate.tokens` per surviving plan, read out of the SAME plan-file read
-    // the superseded check already performs, so it costs no extra I/O. Only a
-    // number that was actually found is recorded.
     let mut plan_estimates: HashMap<String, u64> = HashMap::new();
-    // `(plan id, wave number)` for every SURVIVING plan, read out of that same
-    // in-hand content. A plan that could not be read contributes a `None` wave
-    // rather than disappearing, so it still shows up in the unknown bucket.
+    // An unreadable plan gets a `None` wave rather than disappearing.
     let mut plan_wave_entries: Vec<(String, Option<u32>)> = Vec::new();
-    // Title/objective/wave per surviving plan, from that same in-hand content.
     let mut plans: Vec<PlanMeta> = Vec::new();
-    // `depends_on` tokens per surviving plan, from the same in-hand content.
     let mut plan_deps: HashMap<String, Vec<String>> = HashMap::new();
-    // Read only when the walk actually meets the file, so no extra syscall is
-    // spent on the (common) directory without one.
     let mut waves_manifest: Option<plan_waves::WavesManifest> = None;
-    // Verification artifacts are COLLECTED, not flagged: the status lives inside
-    // the file, and which file to read is decided after the scan by sorting.
+    // Collected, not flagged: the status is inside the file, and which file is read is decided
+    // after the scan.
     let mut verification_names: Vec<String> = Vec::new();
-    // UAT artifacts are collected for the same reason, and read the same way.
     let mut uat_names: Vec<String> = Vec::new();
-    // Disposition ledgers: collected, and the sorted-first one read after.
     let mut disposition_names: Vec<String> = Vec::new();
-    // The directory's own name, for gsd-core #3511 phase scoping of the CONTEXT /
-    // RESEARCH flags and the VERIFICATION / UAT picks (`roadmap.cts:176-183`,
-    // `core-utils.cts:353-360`). Unavailable (not UTF-8) means unscoped
-    // (I-89i-5). Plan and summary counting stays unscoped, as upstream does: a
-    // PLAN/SUMMARY leading number is a plan sequence number, not a phase number.
+    // Scopes CONTEXT, RESEARCH and the report picks to this phase; non-UTF-8 means unscoped.
+    // PLAN/SUMMARY numbers are plan sequences, so counting stays unscoped.
     let phase_dir_name = phase_dir.file_name().and_then(|n| n.to_str());
     let is_own =
         |name: &str| phase_dir_name.is_none_or(|dir| upstream_is_phase_artifact(name, dir));
-    // A bracket project's plans and summaries may carry the milestone-qualified
-    // stem (`GSD.02-05-01-PLAN.md`) as well as the unqualified one (`05-01`,
-    // which is what gsd-core's executors write): both pair through the same
-    // `(phase, plan)` index.
+    // Bracket plans may use `GSD.02-05-01` or `05-01` stems; both pair through one `(phase, plan)`
+    // index.
     let dir_bracket_key = (convention == PhaseIdConvention::Bracket)
         .then(|| phase_dir_name.and_then(bracket_key))
         .flatten();
@@ -1507,14 +1005,12 @@ pub(crate) fn infer_disk_status_owned(
             Err(_) => continue,
         };
 
-        // Only consider files (not directories)
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(true) {
             continue;
         }
 
-        // GSD 1.8.0's claude-orchestration manifest, parsed once per refresh
-        // (D-04) instead of once per rendered frame. Oversized files are
-        // skipped unread; an empty manifest is recorded as none.
+        // `waves.json`, parsed once per refresh rather than per frame; oversized or empty reads as
+        // none.
         if name == "waves.json" {
             let small = entry
                 .metadata()
@@ -1529,15 +1025,13 @@ pub(crate) fn infer_disk_status_owned(
             continue;
         }
 
-        // gsd-core 1.15.0's code-review disposition ledger. BEFORE every
-        // *REVIEW arm, and it must never set `has_review`: it is the record of
-        // a review's findings, not the review.
+        // Must precede the `*REVIEW` arms and never set `has_review`: it records findings, it is
+        // not a review.
         if name == "REVIEW-DISPOSITION.md" || name.ends_with("-REVIEW-DISPOSITION.md") {
             disposition_names.push(name);
             continue;
         }
-        // Skip review (UI-REVIEW vs REVIEW) and validate before generic SUMMARY/PLAN
-        // matches so we don't double-count.
+        // Matched before the generic SUMMARY/PLAN arms so nothing is counted twice.
         if name == "UI-REVIEW.md" || name.ends_with("-UI-REVIEW.md") {
             has_ui_review = true;
             continue;
@@ -1546,9 +1040,7 @@ pub(crate) fn infer_disk_status_owned(
             has_eval_review = true;
             continue;
         }
-        // PLAN-REVIEW artifacts are review notes on a plan (#2349), neither a plan
-        // nor a code review: skipped before the REVIEW and PLAN matches, whose
-        // suffixes they share.
+        // PLAN-REVIEW is neither a plan nor a code review but shares their suffixes: skip it first.
         if name == "PLAN-REVIEW.md" || name.ends_with("-PLAN-REVIEW.md") {
             continue;
         }
@@ -1610,15 +1102,9 @@ pub(crate) fn infer_disk_status_owned(
             continue;
         }
 
-        // Pass 1 — Match PLAN.md or *-PLAN.md (after PLAN-CHECK/PLAN-REVIEW are
-        // filtered above). Derive the plan ID (filename minus the PLAN suffix;
-        // standalone PLAN.md → empty-string ID) and record it, plus its
-        // `NN-MM` index if it has one, unless the plan's frontmatter marks it
-        // `status: superseded`. Both keys are recorded only for SURVIVING plans,
-        // so a superseded plan's summary still pairs with nothing.
+        // Pass 1: surviving plans only, so a superseded plan's summary pairs with nothing. A bare
+        // `PLAN.md` has the empty id.
         if name == "PLAN.md" || name.ends_with("-PLAN.md") {
-            // Read ONCE. The superseded check and `estimate.tokens` are two
-            // readings of the same bytes, not two reads of the same file.
             let content = read_text_file(entry.path()).ok();
             if let Some(content) = content.as_deref() {
                 if plan_frontmatter_superseded(content) {
@@ -1665,9 +1151,7 @@ pub(crate) fn infer_disk_status_owned(
             continue;
         }
 
-        // Pass 2 (collection) — Match SUMMARY.md or *-SUMMARY.md, excluding FIX and
-        // GAPCLOSURE summaries which are never plan partners (#1988). The ID→plan
-        // pairing happens after the loop once all surviving plan IDs are known.
+        // FIX and GAPCLOSURE summaries are never plan partners.
         if name == "SUMMARY.md" || name.ends_with("-SUMMARY.md") {
             if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
                 continue;
@@ -1676,7 +1160,6 @@ pub(crate) fn infer_disk_status_owned(
             continue;
         }
 
-        // Match CONTEXT.md or *-CONTEXT.md
         if (name == "CONTEXT.md" || name.ends_with("-CONTEXT.md")) && is_own(&name) {
             has_context = true;
         }
@@ -1684,25 +1167,17 @@ pub(crate) fn infer_disk_status_owned(
             has_draft = true;
         }
 
-        // Match RESEARCH.md or *-RESEARCH.md
         if (name == "RESEARCH.md" || name.ends_with("-RESEARCH.md")) && is_own(&name) {
             has_research = true;
         }
 
-        // Match VERIFICATION.md or *-VERIFICATION.md. Collected the way the
-        // summary pass above collects, rather than setting a boolean and moving
-        // on: presence cannot express a gate and the status can.
         if name == "VERIFICATION.md" || name.ends_with("-VERIFICATION.md") {
             verification_names.push(name);
         }
     }
 
-    // `has_verification` / `has_uat` mean "this phase's own report exists": true
-    // exactly when the scoped pick returned a name (I-89i-2).
-    //
-    // The convention is threaded into this pick only (D-11, amendment C2): the
-    // CONTEXT / RESEARCH flags above stay convention-less, as upstream's router
-    // reading scopes them (`init.cts:3188`).
+    // The convention applies to this pick only; CONTEXT and RESEARCH stay convention-less, as in
+    // upstream's router.
     let verification_pick = select_phase_report(
         phase_dir,
         &verification_names,
@@ -1717,42 +1192,14 @@ pub(crate) fn infer_disk_status_owned(
     let continue_here_blocking = phase_continue_here_blocking(phase_dir);
     let review_disposition = read_review_disposition(phase_dir, disposition_names);
 
-    // Pass 2 (pairing) — a summary counts only if it names a surviving
-    // (non-superseded) plan (matched-summary rule, #1988). Two tiers, tried in
-    // order:
-    //
-    //   1. Identical stems. Standalone `SUMMARY.md` derives the empty-string ID
-    //      and pairs with standalone `PLAN.md`; a project whose summaries repeat
-    //      the plan's slug pairs here too. This is the original rule, verbatim.
-    //   2. Same leading plan index. GSD writes
-    //      `13-01-verse-pipeline-PLAN.md` beside a bare `13-01-SUMMARY.md`, so
-    //      the stems differ by construction and tier 1 can never fire for a real
-    //      GSD phase. The index is the identity the pair actually shares.
-    //      Ambiguity abstains: an index naming more than one surviving plan
-    //      pairs with nothing, so one summary can never satisfy two plans.
-    //
-    // **Under `milestone-prefixed`, tier 2 narrows** (quick-261105-fq6). A
-    // summary pairs by index only when its whole stem IS the `<phase>-<plan>`
-    // index, i.e. holds exactly one `-` (`03-01-SUMMARY.md`). This ports
-    // upstream's `summaryCandidates` (`core-utils.cts:473-517`): a summary must
-    // be named `extractCanonicalPlanId(plan)-SUMMARY.md` (`:510`), and a
-    // canonical id is two-segment (`:413-432`, `03-01-01-setup` reads as
-    // `03-01` under every convention). GSD's M-NN summaries are three-segment
-    // (`03-01-01-SUMMARY.md`) and pair upstream only through the marker swap
-    // (`:478`), which tier 1's exact-stem rule already is — so a slugged
-    // `03-01-01-setup-PLAN.md` beside `03-01-01-SUMMARY.md` stays Planned, as
-    // upstream reads it. Legacy tier 2 is unchanged. `plan_index` itself is
-    // unchanged too: upstream has no M-NN plan-id grammar.
-    //
-    // The count is of PLANS matched, not of summary files, so two summaries
-    // resolving to the same plan cannot push `summary_count` past `plan_count`
-    // and fake a completion.
+    // A summary counts only for a surviving plan: identical stems, else the same `NN-MM` index
+    // (summaries lack the slug). An ambiguous index pairs with nothing.
+    // Under `milestone-prefixed` the index tier takes only `<phase>-<plan>-SUMMARY.md`, as
+    // upstream's `summaryCandidates`. Plans are counted, not summary files.
     let plan_count: u32 = plan_ids.len() as u32;
     let mut matched_plans: HashSet<String> = HashSet::new();
-    // `actuals.tokens` per plan, attributed through the SAME pairing that drives
-    // `summary_count` and through no second, looser rule: a summary that does
-    // not count toward completion does not contribute a number either, so an
-    // ambiguous index shows no actual rather than a neighbour's.
+    // Actuals follow the same pairing as `summary_count`, so an ambiguous index shows none rather
+    // than a neighbour's.
     let mut plan_actuals: HashMap<String, u64> = HashMap::new();
     // Whether the last counted summary of a plan declares a halt (#2830).
     let mut halted_verdict: HashMap<String, bool> = HashMap::new();
@@ -1771,8 +1218,7 @@ pub(crate) fn infer_disk_status_owned(
                 _ => None,
             }
         } else if let Some(index) = owner.and_then(|o| plan_pair_key(id, o)) {
-            // A custom owner's stems (`AUTH-01`, or the normalized `02-01` an id
-            // such as `SETUP-2` writes, which `plan_index` reads above). Ambiguity
+            // Custom owner stems (`AUTH-01`, or the `02-01` that `SETUP-2` writes); ambiguity
             // abstains here too.
             match owner_plan_indices.get(&index).map(Vec::as_slice) {
                 Some([only]) => Some(only.clone()),
@@ -1782,13 +1228,8 @@ pub(crate) fn infer_disk_status_owned(
             None
         };
         let Some(plan_id) = matched else { continue };
-        // A genuine new read, bounded by the phase's plan count, inside the
-        // once-per-refresh scan that already reads every `*-PLAN.md`. An
-        // unreadable summary records nothing and disturbs no count.
-        // A `status: blocked` summary is a failure record, not a completion
-        // record (#3345): it counts for nothing and only names its plan as
-        // blocked. An unreadable one still counts and is not halted (fail-open,
-        // as upstream's `isSummaryFileBlocked`).
+        // A `blocked` summary only marks its plan blocked. An unreadable one still counts and is
+        // not halted (fail-open, as upstream).
         match read_text_file(phase_dir.join(name)) {
             Ok(content) => {
                 if summary_is_blocked(&content) {
@@ -1808,9 +1249,7 @@ pub(crate) fn infer_disk_status_owned(
     }
     let summary_count: u32 = matched_plans.len() as u32;
 
-    // One row per surviving plan for which at least one number was found, in
-    // numeric plan-index order. The sort is what keeps `DiskInference`
-    // comparable across refreshes — see the field's doc comment.
+    // Sorted so `DiskInference` stays comparable across refreshes.
     let mut plan_tokens: Vec<PlanTokens> = plan_ids
         .iter()
         .filter_map(|id| {
@@ -1834,8 +1273,6 @@ pub(crate) fn infer_disk_status_owned(
         .collect();
     blocked_plans.sort_by(|a, b| plan_id_order(a, b));
 
-    // The paired plans themselves, in the same numeric order — see the field's
-    // doc comment. Collected from the pairing above, never re-derived.
     let mut summarized_plans: Vec<String> = matched_plans.into_iter().collect();
     summarized_plans.sort_by(|a, b| plan_id_order(a, b));
     let halted_plans: Vec<String> = summarized_plans
@@ -1844,8 +1281,7 @@ pub(crate) fn infer_disk_status_owned(
         .cloned()
         .collect();
 
-    // Halt propagation (#2830): resolve each plan's `depends_on` tokens against
-    // the surviving plans only, in upstream's three tiers, then walk the graph.
+    // `depends_on` resolves against surviving plans only, in upstream's three tiers.
     let mut ordered_ids: Vec<String> = plan_ids.iter().cloned().collect();
     ordered_ids.sort_by(|a, b| plan_id_order(a, b));
     let by_lower: HashMap<String, &String> = ordered_ids
@@ -1853,8 +1289,8 @@ pub(crate) fn infer_disk_status_owned(
         .rev()
         .map(|id| (id.to_lowercase(), id))
         .collect();
-    // Tier 3 (#3897 rung 4): a bare plan number (`03`) names the first plan
-    // whose stem's second dash segment is that text.
+    // Tier 3: a bare plan number (`03`) names the first plan whose second dash segment is that
+    // text.
     let mut short_form: HashMap<&str, &String> = HashMap::new();
     for id in &ordered_ids {
         if let Some(segment) = id.split('-').nth(1) {
@@ -1913,21 +1349,10 @@ pub(crate) fn infer_disk_status_owned(
         })
         .collect();
 
-    // Waves, from the `wave:` key each surviving plan's own frontmatter carries.
-    // Sorted inside `group_into_waves` — see the field's doc comment.
     let plan_waves = plan_waves::group_into_waves(plan_wave_entries);
-    // Same order as every other per-plan vector — see the field's doc comment.
     plans.sort_by(|a, b| plan_id_order(&a.id, &b.id));
 
-    // Determine status following GSD's priority order (`init.cjs:1875-1888`).
-    //
-    // `implementation_complete` is GSD's predicate verbatim (`init.cjs:181`).
-    // Before this plan it was the FIRST arm and yielded `Complete`, which made
-    // this reader's `Complete` mean GSD's `executed` — so a phase whose
-    // verification was `human_needed` read as finished everywhere in the tree.
-    // It now yields `Executed`, and `Complete` requires the conjunct
-    // `init.cjs:194-195` requires: implementation complete AND verification
-    // passed.
+    // `implementation_complete` is GSD's `executed`; `Complete` also needs a passed verification.
     let implementation_complete = summary_count >= plan_count && plan_count > 0;
     let status = if implementation_complete && verification_status.is_passed() {
         DiskStatus::Complete
@@ -1987,58 +1412,17 @@ pub(crate) fn infer_disk_status_owned(
     }
 }
 
-/// The one ordering every per-plan vector in [`DiskInference`] uses: numeric
-/// plan index first (`13-2` before `13-10`), an id with no plan index after
-/// every indexed one, and the id itself as the tie-break so the order is total.
+/// Numeric plan index, unindexed ids last, the id as tie-break: a total order.
 fn plan_id_order(a: &str, b: &str) -> std::cmp::Ordering {
     let key_a = plan_index(a);
     let key_b = plan_index(b);
     (key_a.is_none(), key_a, a).cmp(&(key_b.is_none(), key_b, b))
 }
 
-/// Test whether a phase directory name belongs to the given phase number.
-///
-/// GSD 1.8.0 phase directories are no longer always `NN-slug`: they may be
-/// decimal (`0.3-slug`), letter-prefixed (`M1-2-slug`, `AB-29-slug`, matched as
-/// a raw prefix), or year-prefixed multi-segment (`14-2026-foo`). Matching must
-/// also be pad-insensitive (`3-foo` and `03-foo` both match phase `3`) while
-/// still rejecting bare-number-vs-longer-number collisions (`1` must not match
-/// `14-foo` or `1.2-foo`).
-///
-/// **[`PhaseIdConvention::Legacy`]** builds a candidate list from
-/// `phase_number` — always the raw string, plus (for all-digit numbers) the
-/// zero-padded-to-2 and leading-zeros-stripped forms. A directory matches a
-/// candidate `C` when it equals `C` or starts with `C-`; the trailing `-` is
-/// the boundary guard against longer-number collisions. A project-code prefix
-/// (`CK-01-foundation`) is not looked through here: [`select_phase_dir`] does that
-/// in a second pass, because it may only count when no name matches as written.
-///
-/// **[`PhaseIdConvention::MilestonePrefixed`]**, for a `phase_number` that
-/// parses as a [`PhaseNum`]: this is gsd-core's `phaseTokenMatches`
-/// (`phase-id.cts:1684-1691`, the non-bracket part), which is the PRIMARY pass
-/// of `matchPhaseDirs`. The query is normalized the way upstream's
-/// `normalizePhaseName` does ([`upstream_normalize_phase_name`]) and compared,
-/// ignoring ASCII case, with the directory's `extractPhaseToken`
-/// ([`upstream_dir_token`]) — and, when the name carries a project-code prefix
-/// (`CK-03-01-alpha`), with the token of the prefix-stripped name. So
-/// `03-01-alpha` is phase `3-01`, `03-alpha` is phase `3`, `14-2026-photos` is
-/// phase `14` (a >= 3-digit continuation is a slug word, #2232), and an
-/// unpadded `3-01-alpha` is NOT phase `3-01`.
-///
-/// gsd-core 1.20.1 does not dispatch directory lookup on the convention at all:
-/// `findPhaseInternal` hands `matchPhaseDirs` an already-normalized query and
-/// `convention` undefined (`phase-locator.cts:189,200-204,518`;
-/// `docs/CONTEXT-INDEX.json:1347`: "null, sequential, and milestone-prefixed
-/// lookups receive undefined and retain their prior bytes"). M-NN directory
-/// lookup is therefore the legacy matcher, and this predicate is its primary
-/// pass only. The #2528 bare-integer fallback is a SET rule and lives in
-/// [`select_phase_dir`]. A phase that does not parse (`AB-29`, `12A`) uses the
-/// legacy body here too, where a letter id is compared by its key, as gsd-core
-/// does: `04A-x` and `4a-x` are both phase `4A` ([`letter_phase_key`]).
-///
-/// Measured against the installed oracle (1.20.1, 2026-11-05): a bare `3` with
-/// a lone `03-02-beta` reads that directory; `14-2026-photos` is phase `14`;
-/// `3-01-alpha` is not phase `3-01`; `CK-03-01-alpha` is phase `3-01`.
+/// Whether `dir_name` belongs to the phase, pad-insensitive, with `-` as the boundary (`1` must not
+/// match `14-foo`).
+/// Milestone-prefixed follows gsd-core's `phaseTokenMatches`; project codes and the bare-integer
+/// fallback are [`select_phase_dir`]'s.
 fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConvention) -> bool {
     if convention == PhaseIdConvention::MilestonePrefixed && PhaseNum::parse(phase_number).is_some()
     {
@@ -2056,11 +1440,7 @@ fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConv
             stripped.to_string()
         });
     } else if let Some(num) = super::phase_num::PhaseNum::parse(phase_number) {
-        // A decimal (inserted) phase: ROADMAP's checklist writes `7.1`, GSD
-        // names the directory `07.1-slug`. Both the canonical spelling and the
-        // one with its integer part padded to 2 are candidates, so `7.1` finds
-        // `07.1-foo` and `07.1` finds `7.1-foo`. The `-` boundary still keeps
-        // `7.1` off `7.10-foo`.
+        // `7.1` finds `07.1-foo` and the reverse; the `-` boundary keeps it off `7.10-foo`.
         let canonical = num.to_string();
         let padded = match canonical.split_once('.') {
             Some((major, rest)) => format!("{major:0>2}.{rest}"),
@@ -2077,8 +1457,7 @@ fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConv
         .any(|c| dir_name == c || dir_name.starts_with(&format!("{c}-")))
 }
 
-/// gsd-core's `phaseTokenMatches` outside the bracket convention: the directory's
-/// phase token, with or without its project code, is the normalized phase.
+/// gsd-core's `phaseTokenMatches` outside the bracket convention, with or without project code.
 fn dir_token_is_phase(dir_name: &str, phase_number: &str) -> bool {
     let want = upstream_normalize_phase_name(phase_number);
     if upstream_dir_token(dir_name).eq_ignore_ascii_case(&want) {
@@ -2088,19 +1467,13 @@ fn dir_token_is_phase(dir_name: &str, phase_number: &str) -> bool {
     stripped != dir_name && upstream_dir_token(stripped).eq_ignore_ascii_case(&want)
 }
 
-/// Left-pad an all-digit string with `'0'` to at least two characters (JS
-/// `padStart(2, '0')`: `007` stays `007`).
+/// JS `padStart(2, '0')`: `007` stays `007`.
 fn pad2(digits: &str) -> String {
     format!("{digits:0>2}")
 }
 
-/// gsd-core's `normalizePhaseName` (`phase-id.cts:546-569`): an uppercase
-/// project-code prefix is stripped when a digit follows it; a milestone-prefixed
-/// id (`M-NN`, `M-N-N`, with an optional letter and decimal tail) has every
-/// numeric segment padded to two digits; a standard numeric id (`1`, `12A`,
-/// `12.1`) has its leading digit run padded; anything else (a custom id such as
-/// `PROJ-42`) is returned unchanged. Deliberately NOT [`PhaseNum::padded`],
-/// which renders `007` as `07` and `07.01` as `07.1`, unlike upstream.
+/// Port of gsd-core's `normalizePhaseName`; custom ids pass unchanged. Deliberately not
+/// [`PhaseNum::padded`], which renders `007` as `07`.
 pub(crate) fn upstream_normalize_phase_name(phase: &str) -> String {
     static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static MILESTONE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -2129,8 +1502,7 @@ pub(crate) fn upstream_normalize_phase_name(phase: &str) -> String {
     phase.to_string()
 }
 
-/// gsd-core's `stripProjectCodePrefix` (`phase-id.cts:45,536-540`): a leading
-/// `[A-Za-z][A-Za-z0-9_]*-` is removed only when a digit follows it.
+/// Removes a leading `[A-Za-z][A-Za-z0-9_]*-` only when a digit follows.
 pub(crate) fn strip_project_code_prefix(name: &str) -> &str {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"(?is)^[A-Z][A-Z0-9_]*-([0-9].*)$").unwrap());
@@ -2139,11 +1511,8 @@ pub(crate) fn strip_project_code_prefix(name: &str) -> &str {
         .map_or(name, |m| m.as_str())
 }
 
-/// gsd-core's `derivePhaseTokenSegments` (`phase-id.cts:1177-1225`, v1.24.0): the
-/// project-code prefix (with its dash), the leading token segments in order, and
-/// whether the first segment was a short letter+digit one (`P0.3`). No segments
-/// means the name's leading segment carries no phase token. Splits and char
-/// predicates only; an untrusted name is never byte-indexed.
+/// gsd-core's `derivePhaseTokenSegments`; no segments means no phase token. The untrusted name is
+/// never byte-indexed.
 struct TokenSegments {
     prefix: String,
     segments: Vec<String>,
@@ -2187,8 +1556,7 @@ fn derive_phase_token_segments(name: &str) -> TokenSegments {
     }
 }
 
-/// gsd-core's non-bracket `extractPhaseToken` (`phase-id.cts:1230-1287`) over
-/// [`derive_phase_token_segments`].
+/// gsd-core's non-bracket `extractPhaseToken`.
 pub(crate) fn upstream_dir_token(name: &str) -> String {
     let TokenSegments {
         prefix,
@@ -2198,8 +1566,7 @@ pub(crate) fn upstream_dir_token(name: &str) -> String {
     if segments.is_empty() {
         return name.to_string();
     }
-    // `:1265-1271`: a lowercase digit+letter slug word admitted as a two-digit
-    // continuation ("10x") is removed again.
+    // A lowercase digit+letter slug word admitted as a continuation ("10x") is removed again.
     if !first_letter_prefixed && segments.len() > 1 {
         if let Some(last) = segments.last() {
             let mut c = last.chars();
@@ -2219,47 +1586,14 @@ pub(crate) fn upstream_dir_token(name: &str) -> String {
     format!("{prefix}{}", segments.join("-"))
 }
 
-/// Whether `file` belongs to the phase directory `dir`: a port of gsd-core
-/// v1.24.0's non-bracket `isPhaseArtifact` (`src/phase-id.cts:1432-1487`), the
-/// predicate behind `scopeToPhase` (`:1656-1658`, a plain filter with no
-/// unfiltered fallback: an empty result is a real answer). Pure string
-/// comparison, no I/O; quick task 261201-89i.
-///
-/// This two-argument form is the **convention-less** reading, as upstream's
-/// convention-less callers (`init.cts:3188`, `core-utils.cts:353`, `uat.cts:125`
-/// pass no convention): a bracket directory derives no token segments and so
-/// gets the include-everything fail-safe. The bracket branch (`:1432-1469`)
-/// lives in [`upstream_is_phase_artifact_with`], which only the VERIFICATION and
-/// UAT pick calls with the snapshot's convention (D-11, amendment C2). Three
-/// fail-safes keep inclusion the safe direction:
-///
-/// 1. a directory with no token segments admits every file (`:1471`);
-/// 2. a token-less file name (`VERIFICATION.md`, `CORRECTION-VERIFICATION.md`)
-///    is admitted (`matchesPhaseTokenCandidates` FIX 2, `:1517-1519`);
-/// 3. a letter-prefixed directory (`P0.3-2-slug`) admits everything it cannot
-///    positively exclude (`:1483`, the bracket-ambiguity fail-safe).
-///
-/// Otherwise the upper-cased file name must start with one of the directory's
-/// token readings (the literal token, the code-stripped token, the leading digit
-/// run), each in its as-written, `normalizePhaseName` and de-padded forms,
-/// followed by `-`, `.` or `_` (`:1497-1555`).
+/// Port of gsd-core's convention-less `isPhaseArtifact`, erring toward inclusion: a directory
+/// without a phase token admits all, as does a token-less file name.
 pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
     upstream_is_phase_artifact_with(file, dir, PhaseIdConvention::Legacy)
 }
 
-/// [`upstream_is_phase_artifact`] under an explicit convention: upstream's
-/// `isPhaseArtifact(fileName, phaseDirName, convention)`.
-///
-/// Under [`PhaseIdConvention::Bracket`], for a directory the bracket grammar
-/// reads ([`bracket_dir_token`]) this is the bracket branch verbatim
-/// (`src/phase-id.cts:1438-1468`, v1.24.0): a file whose name carries a
-/// well-formed qualified stem is the phase's own exactly when its
-/// [`bracket_key`] is the directory's, or the directory's followed by `.` (the
-/// dotted sub-phase continuation); a file with no qualified stem (the common,
-/// unqualified `05-VERIFICATION.md`) is compared on the directory's bare token
-/// through the same candidate matcher the non-bracket body uses, FIX 2
-/// included. Every other case (any other convention, a directory that is not a
-/// bracket one) runs the non-bracket body unchanged.
+/// Under [`PhaseIdConvention::Bracket`] a qualified stem must carry the directory's [`bracket_key`]
+/// or a dotted sub-phase of it; otherwise the non-bracket rules apply.
 pub(crate) fn upstream_is_phase_artifact_with(
     file: &str,
     dir: &str,
@@ -2284,7 +1618,7 @@ pub(crate) fn upstream_is_phase_artifact_with(
     } else {
         literal.clone()
     };
-    // LEADING_DIGIT_RUN_RE `^(\d+)(?:-|$)` (`:1728-1729`).
+    // gsd-core's `LEADING_DIGIT_RUN_RE`.
     let digits = stripped_dir
         .chars()
         .take_while(char::is_ascii_digit)
@@ -2301,13 +1635,8 @@ pub(crate) fn upstream_is_phase_artifact_with(
         || dir_segments.first_letter_prefixed
 }
 
-/// `matchesPhaseTokenCandidates` (`src/phase-id.cts:1512-1520`, v1.24.0), the
-/// candidate comparison both entry paths of `isPhaseArtifact` share: the
-/// upper-cased file name must start with one of the candidate readings, each in
-/// its as-written, `normalizePhaseName` and de-padded forms, followed by `-`,
-/// `.` or `_` (`:1497-1555`); failing that, FIX 2 (`:1517-1519`) admits a
-/// token-less file name (`VERIFICATION.md`), whose containment in this phase's
-/// own directory is sufficient. An empty candidate is skipped.
+/// gsd-core's `matchesPhaseTokenCandidates`: a candidate followed by `-`, `.` or `_`; a token-less
+/// file name is admitted too.
 fn matches_phase_token_candidates(file: &str, raw_candidates: &[String]) -> bool {
     let upper = file.to_uppercase();
     for raw in raw_candidates {
@@ -2332,13 +1661,12 @@ fn matches_phase_token_candidates(file: &str, raw_candidates: &[String]) -> bool
     derive_phase_token_segments(file).segments.is_empty()
 }
 
-/// `^[A-Za-z]{1,3}[0-9]` (`phase-id.cts:1189`).
 fn is_short_letter_digit_start(seg: &str) -> bool {
     let letters = seg.chars().take_while(|c| c.is_ascii_alphabetic()).count();
     (1..=3).contains(&letters) && seg.chars().nth(letters).is_some_and(|c| c.is_ascii_digit())
 }
 
-/// `isPhaseContinuationSegment`, `^\d{2}(?!\d)` (`phase-id.cts:131-135`).
+/// gsd-core's `isPhaseContinuationSegment`.
 fn is_continuation_segment(seg: &str) -> bool {
     let mut c = seg.chars();
     c.next().is_some_and(|x| x.is_ascii_digit())
@@ -2346,20 +1674,17 @@ fn is_continuation_segment(seg: &str) -> bool {
         && !c.next().is_some_and(|x| x.is_ascii_digit())
 }
 
-/// `unpad`, `/^0+(?=\d)/` (`phase-id.cts:1717`): leading zeros stripped, the
-/// final character kept. Strings, never `u32`, so a long run cannot overflow.
+/// Strips leading zeros, keeping the last character. Strings, so a long run cannot overflow.
 fn unpad(digits: &str) -> &str {
     let keep = digits.len().saturating_sub(1);
     let zeros = digits.bytes().take(keep).take_while(|b| *b == b'0').count();
     &digits[zeros..]
 }
 
-/// The result of resolving a phase number against one directory listing.
 #[derive(Debug, PartialEq, Eq)]
 enum DirSelection {
     One(String),
-    /// This many directories, two or more, claim the phase: upstream refuses
-    /// (`searchPhaseInDir`), and so does the caller.
+    /// Upstream refuses an ambiguous phase, and so does the caller.
     Ambiguous(u32),
     Missing,
 }
@@ -2375,31 +1700,10 @@ impl DirSelection {
     }
 }
 
-/// Resolve `phase_number` against the directory names of ONE listing.
-///
-/// [`PhaseIdConvention::Legacy`], or milestone-prefixed with a phase that does
-/// not parse: every name for which [`phase_dir_matches`] holds, as written or, for a
-/// query without a project code of its own, with its code stripped
-/// ([`strip_project_code_prefix`]). A `project_code` names the directory
-/// `CK-01-foundation` while the ROADMAP still says `Phase 1`, so both spellings claim
-/// the phase; in the query `AB-29` the prefix is part of the name. One hit is the
-/// directory. Among several, those whose token is the phase itself
-/// ([`dir_token_is_phase`]) go before a name whose slug only starts with digits
-/// (`03-02-beta` for phase 3), as in `matchPhaseDirs`' primary pass. Several that are
-/// left are [`DirSelection::Ambiguous`].
-///
-/// Milestone-prefixed with a parseable phase follows `matchPhaseDirs`
-/// (`phase-id.cts:2021-2093`) as `findPhaseInternal` drives it. The query
-/// arrives already normalized (`phase-locator.cts:189,251`), so the literal pass
-/// at `:2079-2082` cannot fire and is not ported.
-/// 1. Primary (`:2075`): every name satisfying [`phase_dir_matches`]. One name
-///    is the directory; two or more are ambiguous.
-/// 2. Otherwise, for an all-digit query (`BARE_INTEGER_RE`, `:2085`), the #2528
-///    bare-integer fallback (`:2084-2092`): every name whose
-///    project-code-stripped form starts with a digit run that ends the name or
-///    is followed by `-` (`^(\d+)(?:-|$)`, `:1712`) and whose `unpad`ded run
-///    equals the `unpad`ded query. Again one name is the directory, two or more
-///    are ambiguous (#2237).
+/// Legacy matches as written or with the project code stripped; among several, exact phase tokens
+/// beat digit-leading slugs, and what is left over is ambiguous.
+/// Milestone-prefixed follows `matchPhaseDirs`: the primary match, else the bare-integer fallback
+/// for an all-digit query.
 fn select_phase_dir(
     names: &[String],
     phase_number: &str,
@@ -2453,8 +1757,7 @@ fn select_phase_dir(
     DirSelection::of(&leading_run)
 }
 
-/// The UTF-8 names of the subdirectories of `dir`, sorted, so that no reader depends
-/// on the order of the file system.
+/// Sorted, so no reader depends on file system order.
 fn subdir_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -2468,9 +1771,8 @@ fn subdir_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// The directory below the archived milestone `archive` (named `name`) that holds its
-/// phase directories: a closed workstream's `ws-<name>-<date>` keeps them in
-/// `phases/`, every other archive holds them itself (gsd-core `listArchiveVersionDirs`).
+/// A closed workstream's `ws-<name>-<date>` keeps phase directories in `phases/`, other archives
+/// hold them directly.
 pub(super) fn archive_phases_root(archive: &Path, name: &str) -> PathBuf {
     if name.starts_with("ws-") {
         archive.join("phases")
@@ -2479,29 +1781,15 @@ pub(super) fn archive_phases_root(archive: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// One archived milestone (`milestones/<name>/`) and its phase directories.
 struct ArchiveListing {
-    /// The archive's own name, `v1.0-phases` or `ws-api-2026-01-02`. It says whose
-    /// milestone this is and keys the `.phase-id` markers.
+    /// `v1.0-phases` or `ws-api-2026-01-02`; also keys the `.phase-id` markers.
     name: String,
-    /// Where the phase directories are ([`archive_phases_root`]).
     root: PathBuf,
-    /// The phase directories' names, sorted.
     dirs: Vec<String>,
 }
 
-/// The phase directories of one planning directory: `phases/` and every archived
-/// milestone, each listed at most once and only when a lookup needs it.
-///
-/// One parse looks up every roadmap phase in them. Listing them again per phase was
-/// a tenth of the whole parse (quick 261222-ih3), so
-/// [`super::parse_project_state_with`] makes one of these and passes it to each
-/// lookup. It is a snapshot: never keep one across parses, and ask it under one
-/// identity only.
-///
-/// Status and directory come from one lookup ([`Self::locate`]), so they cannot
-/// disagree: `phases/` is asked first, an archive only when it has no match and only
-/// for a phase that is its own ([`Self::number_was_reused`]).
+/// Lists `phases/` and the archives lazily, once per parse (relisting per phase was a tenth of the
+/// parse). A snapshot: never keep it across parses or ask it under two identities.
 pub struct PhaseListings<'a> {
     planning_dir: &'a Path,
     live: OnceCell<Vec<String>>,
@@ -2520,23 +1808,19 @@ struct RoadmapNumbers {
     milestones: Vec<RoadmapMilestone>,
     /// The index of the current milestone in `milestones`.
     active: Option<usize>,
-    /// The name of the current milestone: STATE.md's, else the label of the active one,
-    /// else empty.
+    /// STATE.md's, else the active milestone's label, else empty.
     current: String,
 }
 
-/// The directory [`PhaseListings::locate`] found for a phase.
 struct LocatedDir {
     path: PathBuf,
     name: String,
     archived: bool,
 }
 
-/// The answer of [`PhaseListings::locate`].
 enum Located {
     Found(LocatedDir),
-    /// `count` directories, two or more, claim the phase: live ones, or archived ones
-    /// when no live one does.
+    /// Live directories, or archived ones when no live one claims the phase.
     Ambiguous {
         count: u32,
         archived: bool,
@@ -2554,13 +1838,11 @@ impl<'a> PhaseListings<'a> {
         }
     }
 
-    /// The subdirectory names of `phases/`, sorted.
     fn live(&self) -> &[String] {
         self.live
             .get_or_init(|| subdir_names(&self.planning_dir.join("phases")))
     }
 
-    /// The archived milestones (`milestones/*/`), sorted by name.
     fn archived(&self) -> &[ArchiveListing] {
         self.archived.get_or_init(|| {
             let milestones = self.planning_dir.join("milestones");
@@ -2591,7 +1873,7 @@ impl<'a> PhaseListings<'a> {
                 .any(|archive| holds(&archive.root, &archive.dirs))
     }
 
-    /// What the roadmap and STATE.md say, read once and only when a lookup asks.
+    /// Read once, on first use.
     fn roadmap(&self, identity: &IdentityContext) -> &RoadmapNumbers {
         self.roadmap.get_or_init(|| {
             let Ok(content) = read_document(self.planning_dir.join("ROADMAP.md")) else {
@@ -2620,8 +1902,7 @@ impl<'a> PhaseListings<'a> {
         })
     }
 
-    /// Whether the archived milestone named `archive` is the current one: gsd-core
-    /// names it `<version>-phases`, and STATE.md keeps the version until the next
+    /// gsd-core names it `<version>-phases`, and STATE.md keeps the version until the next
     /// milestone starts.
     fn is_current_archive(&self, archive: &str, identity: &IdentityContext) -> bool {
         let current = &self.roadmap(identity).current;
@@ -2629,26 +1910,9 @@ impl<'a> PhaseListings<'a> {
         !current.trim().is_empty() && label_names_milestone(milestone, current)
     }
 
-    /// Whether the directory for `phase_number` in the archived milestone `archive`
-    /// belongs to another phase than the live one with that number.
-    ///
-    /// `/gsd-new-milestone --reset-phase-numbers` restarts at 1 and archives the old
-    /// directories, so an archived `01-old` may belong to a shipped phase 1 and not to
-    /// the live one. A live phase therefore gets an archived directory only on evidence:
-    /// a wrong Complete hides work and lets the phases after it start, while a wrong
-    /// NoDirectory only offers the phase again. In this order:
-    ///
-    /// 1. A phase the live list does not name keeps its archive: a lookup may ask for a
-    ///    shipped phase. So does every phase when ROADMAP.md cannot be read.
-    /// 2. A number listed as shipped and as live was reused.
-    /// 3. Bracket, milestone-prefixed and custom ids name their milestone or phase
-    ///    themselves and never restart: not reused.
-    /// 4. The archive of the current milestone holds the phases the roadmap still lists
-    ///    ([`Self::is_current_archive`]).
-    /// 5. When the current milestone declares its phases, a phase of it was reused and a
-    ///    phase of another milestone was not.
-    /// 6. Otherwise the tick decides: a flat roadmap lists as done old phases whose only
-    ///    directory is an archive.
+    /// `--reset-phase-numbers` reuses numbers, so a live phase gets an archived directory only on
+    /// evidence: a wrong Complete lets later phases start, a wrong NoDirectory only offers the
+    /// phase again.
     fn number_was_reused(
         &self,
         phase_number: &str,
@@ -2690,13 +1954,8 @@ impl<'a> PhaseListings<'a> {
         !phase.completed
     }
 
-    /// The phase's directory: `phases/` first, then the archived milestones, which count
-    /// together and not in an order (gsd-core `resolvePhaseRecord`, #7252).
-    ///
-    /// An archive whose directory is another phase's ([`Self::number_was_reused`]) is
-    /// passed over. One hit in the rest is the directory. Among several it is the one
-    /// in the current milestone's own archive, when there is exactly one such: the
-    /// roadmap that asks is that milestone's. Else the number does not say which.
+    /// `phases/` first, then all archives together, skipping reused numbers; among several hits
+    /// only the current milestone's archive settles it.
     fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Located {
         match select_dir(self.live(), None, phase_number, identity) {
             DirSelection::One(name) => {
@@ -2714,7 +1973,6 @@ impl<'a> PhaseListings<'a> {
             }
             DirSelection::Missing => {}
         }
-        // The archive of each hit, with its directory when it is a single one.
         let mut hits: Vec<(&ArchiveListing, Option<String>)> = Vec::new();
         let mut count = 0;
         for archive in self.archived() {
@@ -2746,8 +2004,7 @@ impl<'a> PhaseListings<'a> {
         }
     }
 
-    /// Where the phase lives, by [`Self::locate`]; `None` also when several
-    /// directories claim it.
+    /// `None` also when several directories claim the phase.
     fn find(&self, phase_number: &str, identity: &IdentityContext) -> Option<PathBuf> {
         match self.locate(phase_number, identity) {
             Located::Found(dir) => Some(dir.path),
@@ -2755,14 +2012,8 @@ impl<'a> PhaseListings<'a> {
         }
     }
 
-    /// The phase's status, read from the directory [`Self::locate`] finds.
-    ///
-    /// **An archived directory is Complete without a scan.** Deliberately NOT
-    /// re-derived through the verification conjunct: a phase archived into a
-    /// milestone shipped, and the milestone archive is the corroboration. Its
-    /// `verification_status` stays `Missing` because nothing was read, which is the
-    /// honest value, not a claim it passed. That holds for several archived candidates
-    /// too: whichever it is, it shipped, and `NoDirectory` would offer it again.
+    /// An archived directory is Complete without a scan, as its milestone shipped;
+    /// `verification_status` stays `Missing` because nothing was read.
     fn infer(&self, phase_number: &str, identity: &IdentityContext) -> DiskInference {
         let unread = |archived: bool, ambiguous_dirs: u32| DiskInference {
             status: if archived {
@@ -2786,9 +2037,7 @@ impl<'a> PhaseListings<'a> {
     }
 }
 
-/// Resolve `phase_number` against the directory names of ONE listing under the
-/// snapshot's identity. `archive` is the name of an archived listing's milestone
-/// directory, `None` for `phases/`.
+/// `archive` is the archived listing's milestone directory name, `None` for `phases/`.
 fn select_dir(
     names: &[String],
     archive: Option<&str>,
@@ -2809,22 +2058,8 @@ fn select_dir(
     select_custom_dir(names, phase_number, identity, markers, convention)
 }
 
-/// Find a phase directory by its number, checking both active phases/ and archived milestones/.
-///
-/// Search order:
-/// 1. planning_dir/phases/ for directories starting with zero-padded phase number (e.g., "05-")
-/// 2. planning_dir/milestones/*/ for archived phases, passing over a directory that is
-///    another phase's: `--reset-phase-numbers` reuses numbers, so a phase the roadmap
-///    lists as live gets an archived directory only when the roadmap, its tick or the
-///    archive's milestone says that it is its own
-///
-/// `None` also when several directories hold the number: GSD refuses it, and so does
-/// this search ([`DiskInference::ambiguous_dirs`] has the count).
-///
-/// Resolves the project's phase identity itself
-/// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
-/// `M-NN` directories and custom ids the way the snapshot does. A caller that
-/// holds a snapshot passes its context to [`find_phase_dir_with`] instead.
+/// `phases/` first, then the archives, skipping another phase's reused number; `None` also when
+/// ambiguous. A caller holding a snapshot uses [`find_phase_dir_with`].
 pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf> {
     find_phase_dir_with(
         planning_dir,
@@ -2833,17 +2068,8 @@ pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf
     )
 }
 
-/// [`find_phase_dir`] under an already-resolved identity context (the
-/// snapshot's, `ProjectState::identity`): no config or marker is read again, and
-/// ROADMAP.md and STATE.md only when an archived directory matched.
-///
-/// Outside custom naming this is exactly the convention-only search. Under
-/// custom naming (D-10, `matchPhaseDirs` at `phase-id.cts:2038-2110`, v1.24.0) a
-/// custom-shaped id, or a legacy-shaped one some marker records, is owned by the
-/// directories [`IdentityContext::dir_owner_marked`] gives it, else by a
-/// directory named exactly like it; any other (numeric) id falls back to the
-/// legacy matcher over the **unmarked** directories only. A directory carrying a
-/// marker never reaches that fallback.
+/// Under custom naming a custom or marked id goes to its marker owners, else the exactly named
+/// directory; a numeric id matches unmarked directories only.
 pub fn find_phase_dir_with(
     planning_dir: &Path,
     phase_number: &str,
@@ -2852,25 +2078,9 @@ pub fn find_phase_dir_with(
     PhaseListings::new(planning_dir).find(phase_number, identity)
 }
 
-/// Resolve `phase_number` against the directory names of ONE listing under the
-/// bracket convention (D-10). Port of `matchPhaseDirs`' bracket handling
-/// (`src/phase-id.cts:2038-2110`, v1.24.0, `matchPhaseDirs` :2085-2090):
-///
-/// 1. The query is qualified when it already is (`GSD.02-05`, padding and case
-///    folded) or when it is a bare token and the active milestone qualifies it
-///    (`05`, `5` -> `GSD.02-05`). Every directory whose [`bracket_key`] is that
-///    key matches: one is the directory, two or more are ambiguous. A bare query
-///    therefore never reaches another milestone's `GSD.01-05-*`.
-/// 2. A qualified query that found nothing is [`DirSelection::Missing`]: falling
-///    through would re-admit the cross-milestone match the qualification exists
-///    to prevent (`phaseTokenMatches` returns unconditionally on a qualified
-///    query, `:1693-1697`).
-/// 3. Otherwise (a bare token, or a qualified one of the active milestone) the
-///    migration window: the legacy matcher over the directories that are not
-///    bracket-qualified, so a project mid-migration still finds `05-real-work`.
-///
-/// A display-form query (`[GSD.02] 05`) and a bare token with no active
-/// milestone reach no bracket directory.
+/// Port of `matchPhaseDirs`' bracket handling. A bare query is qualified with the active milestone
+/// and never reaches another's directories; only unqualified directories are tried after it
+/// (mid-migration). A foreign qualified query stays missing.
 fn select_bracket_dir(
     names: &[String],
     phase_number: &str,
@@ -2901,7 +2111,6 @@ fn select_bracket_dir(
     select_phase_dir(&legacy, &token, PhaseIdConvention::Bracket)
 }
 
-/// The snapshot's markers of one archive, by the archive's own name.
 fn archive_markers<'a>(
     identity: &'a IdentityContext,
     archive: &str,
@@ -2910,8 +2119,6 @@ fn archive_markers<'a>(
     identity.archive_markers.get(archive).unwrap_or(&NONE)
 }
 
-/// Resolve `phase_number` against the directory names of ONE listing under
-/// custom naming; see [`find_phase_dir_with`] for the rules.
 fn select_custom_dir(
     names: &[String],
     phase_number: &str,
@@ -2935,8 +2142,7 @@ fn select_custom_dir(
             return DirSelection::of(&owned);
         }
         if shaped {
-            // A complete directory basename names that directory when no
-            // marker or declared id owns the query (`phase-id.cts:2052-2055`).
+            // A full basename names that directory when nothing owns the query.
             return names
                 .iter()
                 .find(|name| name.as_str() == phase_number.trim())
@@ -2945,8 +2151,7 @@ fn select_custom_dir(
                 });
         }
     }
-    // `AUTH-2-login` looks like phase `2` behind a project code, but it belongs to
-    // the phase `AUTH-2`: the numeric fallback must not hand it to phase `2`.
+    // `AUTH-2-login` belongs to phase `AUTH-2`: the numeric fallback must not hand it to phase `2`.
     let another_phases = |name: &str| {
         strip_project_code_prefix(name) != name
             && identity
@@ -2961,9 +2166,7 @@ fn select_custom_dir(
     select_phase_dir(&unmarked, phase_number, convention)
 }
 
-/// [`infer_phase_status`] under the snapshot's identity context: custom ids
-/// find their directories through [`find_phase_dir_with`]'s ownership rules,
-/// every other project is the convention-only scan, byte for byte.
+/// Custom ids follow [`find_phase_dir_with`]'s ownership rules.
 pub fn infer_phase_status_with(
     planning_dir: &Path,
     phase_number: &str,
@@ -2981,11 +2184,7 @@ pub fn infer_phase_status_in(
     listings.infer(phase_number, identity)
 }
 
-/// Infer a phase's status by locating its directory and scanning artifacts.
-/// A phase whose own directory is in an archive (`milestones/`) is Complete; an open
-/// phase that only shares its number with an archived one has no directory (see
-/// [`find_phase_dir`]). [`infer_phase_status_with`] under an identity that carries the
-/// convention only.
+/// An archived own directory is Complete; an open phase merely sharing an archived number has none.
 pub fn infer_phase_status(
     planning_dir: &Path,
     phase_number: &str,
@@ -3097,8 +2296,7 @@ mod tests {
         fs::write(dir.path().join("05-01-SUMMARY.md"), "summary1").unwrap();
         fs::write(dir.path().join("05-02-SUMMARY.md"), "summary2").unwrap();
         let result = infer_disk_status(dir.path());
-        // Every plan has a summary and there is no verification artifact: GSD
-        // calls that `executed`, not `complete` (init.cjs:181 vs :194-195).
+        // GSD calls that `executed`, not `complete`.
         assert_eq!(result.status, DiskStatus::Executed);
         assert_eq!(result.plan_count, 2);
         assert_eq!(result.summary_count, 2);
@@ -3148,7 +2346,6 @@ mod tests {
         assert!(!result.has_summaries);
     }
 
-    /// The hazard this assertion message names, stated once and reused.
     const APPEND_HAZARD: &str = "DiskStatus derives Ord from DECLARATION ORDER. A variant \
          APPENDED rather than INSERTED at its semantic position still compiles, still passes \
          every equality test, and silently reorders every `<`/`>=` comparison in the tree — \
@@ -3170,8 +2367,7 @@ mod tests {
             "{APPEND_HAZARD}"
         );
         assert!(DiskStatus::Planned < DiskStatus::Partial, "{APPEND_HAZARD}");
-        // The two that pin `Executed`'s inserted position. An appended
-        // `Executed` would sort ABOVE `Complete` and fail the second.
+        // An appended `Executed` would sort above `Complete`.
         assert!(
             DiskStatus::Partial < DiskStatus::Executed,
             "{APPEND_HAZARD}"
@@ -3182,10 +2378,7 @@ mod tests {
         );
     }
 
-    // ── Plan 20-03 Task 1: GSD's vocabulary + the verification frontmatter ──
-
-    /// A phase directory with `n` plans and `n` matching summaries — GSD's
-    /// `implementation_complete` predicate satisfied, and nothing more.
+    /// Meets GSD's `implementation_complete` predicate and nothing more.
     fn implementation_complete_dir() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("19-01-PLAN.md"), "plan1").unwrap();
@@ -3271,9 +2464,7 @@ mod tests {
     #[test]
     fn test_status_key_below_the_leading_block_is_never_matched() {
         let dir = implementation_complete_dir();
-        // No leading frontmatter at all, and a fenced code block further down
-        // that *documents* a passing status. This is GSD's own
-        // DEFECT.FRONTMATTER-SCALAR-BROAD-GREP, reproduced as a fixture.
+        // No leading frontmatter, but a fenced block documents a passing status.
         fs::write(
             dir.path().join("19-VERIFICATION.md"),
             "# Verification\n\nThe verifier writes:\n\n```yaml\nstatus: passed\n```\n",
@@ -3309,10 +2500,7 @@ mod tests {
     #[test]
     fn test_a_nested_status_key_is_not_the_documents_status() {
         let dir = implementation_complete_dir();
-        // A nested mapping key that sorts BEFORE the real one, which is the
-        // whole shape: the first match used to win and the trimmed comparison
-        // could not tell the two apart (WR-05). The same defect as the fenced
-        // code block above, one level in.
+        // A nested `status` ahead of the real one must not win.
         fs::write(
             dir.path().join("19-VERIFICATION.md"),
             "---\nphase: 19\nverification:\n  status: passed\nstatus: human_needed\n---\n",
@@ -3337,9 +2525,7 @@ mod tests {
 
     #[test]
     fn test_a_top_level_status_after_a_nested_one_is_still_found() {
-        // The non-vacuity half: skipping indented lines must not turn into
-        // skipping the block. A `status` that follows nested keys is still the
-        // document's.
+        // Non-vacuity: a `status` after nested keys still counts.
         let dir = implementation_complete_dir();
         fs::write(
             dir.path().join("19-VERIFICATION.md"),
@@ -3364,8 +2550,7 @@ mod tests {
             "---\nstatus: passed\n---\n",
         )
         .unwrap();
-        // Repeated reads, because the defect this guards is directory-iteration
-        // order — which is not stable and need not differ on any single read.
+        // Repeated reads: directory iteration order need not differ on a single one.
         for read in 0..8 {
             let result = infer_disk_status(dir.path());
             assert_eq!(
@@ -3453,21 +2638,17 @@ mod tests {
         );
     }
 
-    /// Write `<name>` with `status: <status>` frontmatter into `dir`.
     fn put_report(dir: &Path, name: &str, status: &str) {
         fs::write(dir.join(name), format!("---\nstatus: {status}\n---\n")).unwrap();
     }
 
-    /// A phase directory named `name` under `base`. Never the tempdir root: its
-    /// `.tmpXXXX` name carries no phase token, so upstream's fail-safe would
-    /// include every file and hide the defect.
+    /// Never the tempdir root: `.tmpXXXX` has no phase token, so the include-all fail-safe would
+    /// hide the defect.
     fn phase_subdir(base: &Path, name: &str) -> std::path::PathBuf {
         let dir = base.join(name);
         fs::create_dir(&dir).unwrap();
         dir
     }
-
-    // ── quick 261201-89i: gsd-core #3511 phase scoping of the report fallback ──
 
     #[test]
     fn phase_scope_stray_report_of_another_phase_is_not_this_phases_report() {
@@ -3594,8 +2775,7 @@ mod tests {
         );
     }
 
-    /// Every row measured against the installed gsd-core 1.24.0 with
-    /// `require('<config>/gsd-core/bin/lib/phase-id.cjs').isPhaseArtifact(file, dir)`.
+    /// Rows measured against gsd-core 1.24.0's `isPhaseArtifact`.
     #[test]
     fn phase_scope_membership_matches_gsd_core_v1_24_0() {
         let member = [
@@ -3694,13 +2874,7 @@ mod tests {
         assert_eq!(result.verification_status, VerificationStatus::Passed);
     }
 
-    // ── quick 260926-gtn: gsd-core 1.15.0 `unparseable` (#4806) ──
-    //
-    // Shapes and expectations are the probe table in the gtn PLAN: each was run
-    // through 1.14.0 and 1.15.0 `init.manager` and `serde_yml` 0.0.13.
-
-    /// Closed blocks that are not YAML, each carrying a surviving
-    /// `status: passed` line a line scan would believe.
+    /// Closed non-YAML blocks with a `status: passed` line a line scan would believe.
     const UNPARSEABLE_BLOCKS: &[(&str, &str)] = &[
         ("unclosed flow", "---\nstatus: passed\nscore: [unclosed\n---\nbody\n"),
         ("bad indent", "---\nstatus: passed\n  bad: indent\n---\nbody\n"),
@@ -3784,10 +2958,7 @@ mod tests {
 
     #[test]
     fn test_repairable_and_duplicate_key_blocks_stay_passed() {
-        // Probe table rows 7-8: both oracles read these `complete`/`passed`.
-        // `5/5: all verified` fails serde_yml's raw parse, so this pins that the
-        // one-shot ambiguous-colon repair runs (upstream
-        // loadWithAmbiguousColonRepair); serde_yml accepts duplicate keys.
+        // `5/5: all verified` needs the ambiguous-colon repair; serde_yml accepts duplicate keys.
         for content in [
             "---\nstatus: passed\nscore: 5/5: all verified\n---\n",
             "---\nstatus: passed\nstatus: passed\n---\n",
@@ -3855,11 +3026,9 @@ mod tests {
         assert_eq!(plan_depends_on(open), ["16-01"]);
     }
 
-    // ── Plan 20-03 Task 2: the rest of the disk-observable gate set ──
-
     #[test]
     fn test_uat_blocking_statuses_set_the_outstanding_gate() {
-        // uat-predicate.cjs:30-32's set, taken as written.
+        // `uat-predicate.cjs`'s set, as written.
         for raw in [
             "partial",
             "diagnosed",
@@ -3889,8 +3058,7 @@ mod tests {
 
     #[test]
     fn test_uat_statuses_outside_the_blocking_set_do_not_gate() {
-        // The negative arm. `deferred` is this repository's own phase-19 value:
-        // a human's explicit decision to proceed, not an unanswered question.
+        // `deferred` is a human's decision to proceed, not an unanswered gate.
         for raw in ["passed", "deferred", "complete"] {
             let dir = tempdir().unwrap();
             fs::write(
@@ -4047,8 +3215,7 @@ mod tests {
     #[test]
     fn test_continue_here_with_no_blocking_row_does_not_set_the_phase_gate() {
         let dir = tempdir().unwrap();
-        // Rows exist; none is blocking. Plus the word "blocking" in prose and in
-        // a filename — exactly the shape of this repository's stale marker.
+        // No blocking row, but "blocking" in prose and in a filename.
         fs::write(
             dir.path().join(".continue-here.md"),
             "## Anti-Patterns\n\n| Pattern | Severity |\n|---|---|\n| Plan 19-08: \
@@ -4082,8 +3249,7 @@ mod tests {
     #[test]
     fn test_blocking_row_in_a_table_without_a_severity_column_is_not_a_gate() {
         let dir = tempdir().unwrap();
-        // "blocking" sits in a Description column of a table that has no
-        // Severity header at all. Comparing by column index is what stops it.
+        // "blocking" in a table without a Severity column.
         fs::write(
             dir.path().join(".continue-here.md"),
             "| Item | Description |\n|---|---|\n| One | blocking |\n",
@@ -4094,13 +3260,10 @@ mod tests {
 
     #[test]
     fn test_phase_19_stale_continue_here_marker_is_not_blocking() {
-        // The concrete regression the stale-marker note describes, read from
-        // this project's own planning directory rather than a fixture. That is a
-        // repository of its own, so most checkouts do not have it.
+        // Reads this project's own planning directory, which most checkouts lack.
         let planning = Path::new(env!("CARGO_MANIFEST_DIR")).join(".planning");
         let Some(phase_19) = find_phase_dir(&planning, "19") else {
-            // Archived away by a future milestone: the fixtures above still
-            // carry the property, so there is nothing left to regress here.
+            // Without it the fixtures above still cover the property.
             return;
         };
         if !phase_19.join(".continue-here.md").exists() {
@@ -4139,25 +3302,21 @@ mod tests {
     #[test]
     fn test_archived_phase_returns_complete() {
         let dir = tempdir().unwrap();
-        // Create milestone archive structure: milestones/v1.0/05-something/
         let milestone_dir = dir
             .path()
             .join("milestones")
             .join("v1.0")
             .join("05-state-reader");
         fs::create_dir_all(&milestone_dir).unwrap();
-        // Put some content in the archived phase
         fs::write(milestone_dir.join("05-01-PLAN.md"), "plan").unwrap();
 
-        // Also create phases/ directory (empty, no phase 05 there)
         fs::create_dir_all(dir.path().join("phases")).unwrap();
 
         let result = infer_phase_status(dir.path(), "05", PhaseIdConvention::Legacy);
         assert_eq!(result.status, DiskStatus::Complete);
     }
 
-    /// A roadmap renumbered by `--reset-phase-numbers`: the closed v1.0 and the open
-    /// v2.0 both have the phases 1 and 2.
+    /// Renumbered by `--reset-phase-numbers`: closed v1.0 and open v2.0 both have phases 1 and 2.
     const RENUMBERED_ROADMAP: &str = "# Roadmap\n\n## Milestones\n\n\
         - \u{2705} **v1.0 Old** - Phases 1-2 (shipped 2026-01-01)\n\
         - \u{1F6A7} **v2.0 New** - Phases 1-2 (in progress)\n\n\
@@ -4168,7 +3327,6 @@ mod tests {
         - [ ] **Phase 1: New One** - fresh\n\
         - [ ] **Phase 2: New Two** - fresh\n";
 
-    /// A project with [`RENUMBERED_ROADMAP`] and the archived directories of v1.0.
     fn renumbered_project() -> (tempfile::TempDir, PathBuf) {
         let td = tempdir().unwrap();
         let planning = td.path().join(".planning");
@@ -4414,8 +3572,7 @@ mod tests {
         }
     }
 
-    /// Ids that name their milestone or phase do not restart, so nothing has to prove
-    /// that the archive is an open phase's own.
+    /// Ids naming their milestone or phase never restart, so they need no evidence.
     #[test]
     fn an_archive_belongs_to_an_open_phase_whose_id_never_restarts() {
         for (config, heading, id, dir) in [
@@ -4457,8 +3614,7 @@ mod tests {
         }
     }
 
-    /// One parse lists each phase root once and shares it between its lookups
-    /// (quick 261222-ih3).
+    /// One parse lists each root once and shares it.
     #[test]
     fn shared_listings_read_each_phase_root_once() {
         let dir = tempdir().unwrap();
@@ -4589,10 +3745,8 @@ mod tests {
         );
     }
 
-    // ── quick 260926-gtn: the 1.15.0 REVIEW-DISPOSITION ledger ──
-
-    /// The shape `code-review-disposition.md:974-999` renders. The frontmatter
-    /// `open: 2` is deliberately stale: the table is the human-edit surface.
+    /// As `code-review-disposition.md` renders it; `open: 2` is deliberately stale, since the table
+    /// is what a human edits.
     const LEDGER_SAMPLE: &str = "---\nphase: 05\nreview: 05-REVIEW.md\ntitles: json\nfindings:\n  - id: CR-01\n    severity: critical\n    disposition: open\n    title: \"Parser: loses data\"\nopen: 2\ntotal: 4\nrecorded: 2026-09-26T10:00:00.000Z\n---\n\n# Phase 05: Code Review Disposition\n\n| Finding | Severity | Disposition | Source |\n|---------|----------|-------------|--------|\n| CR-01 | critical | open | - |\n| WR-02 | warning | fixed | 05-REVIEW-FIX.md |\n| WR-03 | warning | deferred | waiting on team A \\| team B |\n| IN-01 | info | skipped | 05-REVIEW-FIX.md (not in the current review) |\n\nDispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.\n";
 
     fn disposition(open: u32, fixed: u32, skipped: u32, deferred: u32) -> ReviewDisposition {
@@ -4654,7 +3808,7 @@ mod tests {
                 "# Ledger\n\n| Finding | Severity | Disposition | Source |\n|---|---|---|---|\n{rows}"
             )
         };
-        // The four words count in any letter case; any other word leaves the finding open.
+        // Case-insensitive; any other word leaves the finding open.
         assert_eq!(
             parse_review_disposition(&table(
                 "| WR-07 | warning | Deferred | x |\n| WR-08 | warning | FIXED | x |\n| WR-09 | warning | later | x |\n"
@@ -4683,8 +3837,7 @@ mod tests {
         assert_eq!(parse_review_disposition(""), None);
     }
 
-    /// Only the ledger's own table counts: what a person writes above the title or below
-    /// the legend, and what a fence quotes, says nothing about a finding.
+    /// Only the ledger's own table counts, not text around it or fenced.
     #[test]
     fn test_review_disposition_reads_only_the_ledger_table() {
         const FOREIGN: &str = "| Id | Severity | State |\n|---|---|---|\n| CR-01 | critical | fixed |\n| CR-77 | critical | fixed |\n";
@@ -4745,8 +3898,7 @@ mod tests {
         );
     }
 
-    /// The files gsd-core keeps beside a review: archives of earlier passes, copies of
-    /// earlier iterations, the earlier fix report and the findings carried over.
+    /// Archives, earlier iterations and fix reports that gsd-core keeps beside a review.
     #[test]
     fn test_review_siblings_are_not_the_review() {
         let dir = tempdir().unwrap();
@@ -4844,8 +3996,6 @@ mod tests {
         assert!(!result.has_eval_review);
     }
 
-    // ── Task 1: GSD 1.8.0 counting — exclusions, superseded, matched-summary ──
-
     #[test]
     fn test_fix_summary_not_counted() {
         let dir = tempdir().unwrap();
@@ -4902,8 +4052,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("05-01-PLAN.md"), "plan1").unwrap();
         fs::write(dir.path().join("05-01-SUMMARY.md"), "summary1").unwrap();
-        // A superseded plan is dropped from the denominator, and its summary
-        // (if any) is not counted either.
+        // A superseded plan and its summary are not counted.
         fs::write(
             dir.path().join("05-02-PLAN.md"),
             "---\nstatus: superseded\n---\nbody",
@@ -4949,21 +4098,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Planned);
     }
 
-    // ── Real GSD filename shapes ─────────────────────────────────────────
-    //
-    // Every fixture above writes a SLUGLESS plan (`05-01-PLAN.md`), and so does
-    // this repository's own `.planning/phases/`. GSD does not: it gives plans a
-    // descriptive slug and summaries none, so the pair's stems never match and
-    // no test or dogfood above can reproduce what a real project does. The
-    // fixtures below are copied from `wordoclock/.planning/phases/13-…` and
-    // `…/16-…` verbatim, filenames included.
-
-    /// wordoclock phase 13 on disk, byte for byte: four slugged plans, four
-    /// bare `NN-MM-SUMMARY.md` partners, and a passing verification.
-    ///
-    /// Before the index pairing this read `plan_count 4, summary_count 0,
-    /// Planned` — the phase renders `o` with `[Planned (4 plans)]` while its
-    /// four summaries sit right there in the directory.
+    /// Four slugged plans, four bare `NN-MM-SUMMARY.md` partners and a passing verification.
     #[test]
     fn slugged_plans_pair_with_the_slugless_summaries_gsd_writes() {
         let dir = tempdir().unwrap();
@@ -5005,10 +4140,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Complete);
     }
 
-    /// An inserted (decimal) phase pairs the same way: `07.1-01-slug-PLAN.md`
-    /// with `07.1-01-SUMMARY.md`, and pad-insensitively (`7.1-2`/`07.1-02`).
-    /// A `u32` phase parse rejected `07.1`, so these fell to the exact-stem
-    /// rule and a fully executed inserted phase read `Planned`.
+    /// Inserted (decimal) phases pair too, pad-insensitively.
     #[test]
     fn slugged_decimal_phase_plans_pair_with_their_summaries() {
         let dir = tempdir().unwrap();
@@ -5026,8 +4158,7 @@ mod tests {
         assert_eq!(labels, ["07.1-01", "07.1-02"]);
     }
 
-    /// wordoclock phase 16: same shape, verification found gaps. The phase is
-    /// executed, not complete — and it must not read `Planned` either.
+    /// Same shape with gaps found: executed, not complete, and never `Planned`.
     #[test]
     fn a_slugged_phase_with_gaps_found_reads_executed_not_planned() {
         let dir = tempdir().unwrap();
@@ -5056,9 +4187,7 @@ mod tests {
         assert_eq!(result.verification_status, VerificationStatus::GapsFound);
     }
 
-    /// A phase-level `NN-SUMMARY.md` is not any plan's partner: its stem is
-    /// `13`, which carries no `NN-MM` index at all. It must pair with nothing
-    /// even though four plans in the directory start with `13-`.
+    /// A phase-level `NN-SUMMARY.md` has no `NN-MM` index and pairs with nothing.
     #[test]
     fn a_phase_level_summary_pairs_with_no_plan() {
         let dir = tempdir().unwrap();
@@ -5073,10 +4202,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Planned);
     }
 
-    /// Two plans can share an index when one is a re-cut of the other. A single
-    /// slugless summary cannot say which it belongs to, so it satisfies
-    /// NEITHER — an ambiguous index abstains rather than counting twice or
-    /// guessing.
+    /// A slugless summary for an index two plans share satisfies neither.
     #[test]
     fn one_summary_cannot_satisfy_two_plans_sharing_an_index() {
         let dir = tempdir().unwrap();
@@ -5096,9 +4222,7 @@ mod tests {
         );
     }
 
-    /// When the stems DO match, that still wins outright — so two plans sharing
-    /// an index are each satisfied by their own slugged summary, and the
-    /// abstention above never costs a real pairing.
+    /// Exact stems win, so plans sharing an index still pair by slug.
     #[test]
     fn an_exact_stem_match_pairs_even_when_the_index_is_ambiguous() {
         let dir = tempdir().unwrap();
@@ -5112,9 +4236,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Executed);
     }
 
-    /// Two summaries resolving to the same plan count once. The count is of
-    /// plans matched, not of summary files, so `summary_count` can never run
-    /// past `plan_count` and fake a completion.
+    /// Two summaries of one plan count once.
     #[test]
     fn two_summaries_for_one_plan_count_once() {
         let dir = tempdir().unwrap();
@@ -5135,8 +4257,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Partial);
     }
 
-    /// The index is two numbers, not two strings: `5-1` and `05-01` are one
-    /// index. A lexical key would split them and drop the pairing.
+    /// `5-1` and `05-01` are one index.
     #[test]
     fn the_pairing_index_is_numeric_not_lexical() {
         let dir = tempdir().unwrap();
@@ -5148,8 +4269,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Executed);
     }
 
-    /// A superseded plan is excluded from BOTH keys, so its slugless summary
-    /// still pairs with nothing — the #2349 rule survives the slugged shape.
+    /// A superseded plan is excluded from both keys.
     #[test]
     fn a_superseded_slugged_plan_still_drops_its_slugless_summary() {
         let dir = tempdir().unwrap();
@@ -5170,8 +4290,7 @@ mod tests {
         assert_eq!(result.status, DiskStatus::Executed);
     }
 
-    /// `14-REMEDIATION-SUMMARY.md` is a real wordoclock artifact. Its stem
-    /// parses to no index and matches no plan stem, so it stays uncounted.
+    /// `14-REMEDIATION-SUMMARY.md` parses to no index and stays uncounted.
     #[test]
     fn a_non_numeric_suffixed_summary_pairs_with_nothing() {
         let dir = tempdir().unwrap();
@@ -5183,16 +4302,14 @@ mod tests {
         assert_eq!(result.summary_count, 1);
     }
 
-    /// The empty-ID path: a bare `PLAN.md` has no index, a bare `SUMMARY.md`
-    /// has no index, and they pair on identical (empty) stems exactly as before
-    /// — the index tier must not disturb it, in either direction.
+    /// Bare `PLAN.md` and `SUMMARY.md` pair on their empty stems; the index tier must not disturb
+    /// that.
     #[test]
     fn the_bare_plan_summary_pair_is_untouched_by_the_index_tier() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("PLAN.md"), "plan").unwrap();
         fs::write(dir.path().join("SUMMARY.md"), "summary").unwrap();
-        // An indexed summary alongside must still find no partner: the bare
-        // plan carries no index for it to claim.
+        // An indexed summary finds no partner in the bare plan.
         fs::write(dir.path().join("07-03-SUMMARY.md"), "orphan").unwrap();
         let result = infer_disk_status(dir.path());
         assert_eq!(result.plan_count, 1);
@@ -5251,8 +4368,6 @@ mod tests {
         assert_eq!(found.unwrap(), milestone_phase);
     }
 
-    // ── Task 2: robust phase-token / directory matching ──
-
     #[test]
     fn test_phase_dir_matches_year_prefixed() {
         assert!(phase_dir_matches(
@@ -5309,7 +4424,7 @@ mod tests {
         ));
     }
 
-    /// ttbook: ROADMAP's checklist says `7.1`, the directory is `07.1-slug`.
+    /// The checklist says `7.1`, the directory is `07.1-slug`.
     #[test]
     fn test_phase_dir_matches_decimal_pad_insensitive() {
         assert!(phase_dir_matches(
@@ -5412,8 +4527,6 @@ mod tests {
         );
     }
 
-    // ── Task 3: COVERAGE / WINDOWS / deferred-items / SKELETON artifacts ──
-
     #[test]
     fn test_coverage_md_detected() {
         let bare = tempdir().unwrap();
@@ -5502,18 +4615,10 @@ mod tests {
         assert!(!result.has_skeleton);
     }
 
-    // ── Plan token counts (quick task 260916-vqx) ────────────────────────
-    //
-    // The two fixtures below are the two shapes GSD actually writes, copied
-    // verbatim out of this repository's own `.planning/` tree. They are NOT the
-    // same shape: the plan's block is clean, and the summary's carries a
-    // column-zero `#` heading above the parent plus indented `#` comments
-    // inside the block before the key. A reader that ends the block on any
-    // non-key line reads the plan correctly and the summary as absent — half
-    // the feature, silently.
+    // The summary block has `#` comments above its parent and before the key; a reader ending the
+    // block there loses every summary.
 
-    /// `.planning/phases/22-container-execution-target/22-01-PLAN.md`, verbatim
-    /// block, inside a realistic surrounding frontmatter.
+    /// Verbatim block of a real plan.
     const PLAN_22_01_SHAPE: &str = "\
 ---
 phase: 22
@@ -5536,8 +4641,7 @@ must_haves:
 # Plan body
 ";
 
-    /// `.planning/phases/19-gitsafe-git-blast-radius-envelope/19-12-SUMMARY.md`,
-    /// verbatim block including its comments.
+    /// Verbatim block, comments included.
     const SUMMARY_19_12_SHAPE: &str = "\
 ---
 phase: 19
@@ -5578,8 +4682,7 @@ actuals:
 
     #[test]
     fn test_raw_tokens_sibling_is_not_the_tokens_key() {
-        // The clean fixture's siblings agree, so a `contains(\"tokens\")` reader
-        // passes on it by luck. This fixture makes them disagree.
+        // `raw_tokens` and `tokens` disagree, so a `contains("tokens")` reader fails.
         let content = "---\nestimate:\n  raw_tokens: 2\n  tokens: 1\n---\n";
         assert_eq!(
             frontmatter_token_count(content, "estimate"),
@@ -5606,8 +4709,7 @@ actuals:
         let estimate_only = "---\nestimate:\n  tokens: 5\n---\n";
         assert_eq!(frontmatter_token_count(actuals_only, "estimate"), None);
         assert_eq!(frontmatter_token_count(estimate_only, "actuals"), None);
-        // ...and each still reads under its own parent, so the test is not
-        // vacuously passing on a reader that always returns None.
+        // Non-vacuity: each still reads under its own parent.
         assert_eq!(frontmatter_token_count(actuals_only, "actuals"), Some(5));
         assert_eq!(frontmatter_token_count(estimate_only, "estimate"), Some(5));
     }
@@ -5658,8 +4760,7 @@ actuals:
 
     #[test]
     fn test_inline_comment_is_not_part_of_the_value() {
-        // The GSD plan template writes exactly this, even though this repo's own
-        // plans do not.
+        // The GSD plan template writes exactly this.
         let content = "---\nestimate:\n  tokens: 60000             # calibrated projection\n---\n";
         assert_eq!(
             frontmatter_token_count(content, "estimate"),
@@ -5670,14 +4771,8 @@ actuals:
 
     #[test]
     fn test_junk_token_values_are_none_never_a_panic() {
-        // Deliberately NOT a blank-shape character here: `test_support::DEGENERATE`
-        // owns that payload set and `spawn_seam_guard`'s
-        // `the_degenerate_payload_set_is_spelled_in_exactly_one_place` census
-        // reports any hand copy of a witness. The non-ASCII case this list wants
-        // is a DIGIT that `u64::from_str` refuses — Arabic-Indic `١٢` — which is
-        // the parse property under test and not that guard's business. The
-        // escaping property belongs to the renderer and is pinned there, in
-        // `ui::screens::detail::tests::a_hostile_plan_label_reaches_no_cell_unescaped`.
+        // No blank-shape characters: `test_support::DEGENERATE` owns them (`spawn_seam_guard`
+        // census). The non-ASCII case is a digit that `u64` parsing refuses.
         for value in [
             "soon",
             "",
@@ -5705,8 +4800,6 @@ actuals:
 
     #[test]
     fn test_nested_value_reads_a_non_numeric_sibling_too() {
-        // The block reader is general; `frontmatter_token_count` is the one
-        // numeric consumer of it today.
         assert_eq!(
             leading_frontmatter_nested_value(PLAN_22_01_SHAPE, "estimate", "confidence"),
             Some("low".to_string())
@@ -5731,7 +4824,7 @@ actuals:
             "---\nestimate:\n  tokens: 40000\n---\nbody",
         )
         .unwrap();
-        // No `estimate` block at all, and no summary: contributes NO row.
+        // No `estimate` and no summary: no row.
         fs::write(
             dir.path().join("07-03-slug-PLAN.md"),
             "---\nphase: 7\n---\n",
@@ -5753,7 +4846,6 @@ actuals:
         assert_eq!(result.plan_tokens[1].estimate, Some(40_000));
         assert_eq!(result.plan_tokens[1].actual, None);
 
-        // This task changes no count.
         assert_eq!(result.plan_count, 3);
         assert_eq!(result.summary_count, 1);
     }
@@ -5777,8 +4869,7 @@ actuals:
 
         let result = infer_disk_status(dir.path());
 
-        // The pairing stores the PLAN's stem (slug included), not the
-        // summary's, and orders numerically: 13-01 before 13-10.
+        // Stores the plan's stem, ordered numerically.
         assert_eq!(
             result.summarized_plans,
             vec!["13-01-slug".to_string(), "13-10".to_string()]
@@ -5928,8 +5019,6 @@ actuals:
         );
     }
 
-    // ── quick 260926-2l4: PlanMeta and the cached waves.json ────────────────
-
     #[test]
     fn plan_meta_title_comes_from_the_objective_first_sentence() {
         let content = "---\nphase: 25\nplan: 02\nwave: 1\n---\n\n# not a title source\n\n<objective>\nImplement the adapter (D-A04) against 25-01's seam: find the\nrest of it.\n</objective>\n";
@@ -5955,7 +5044,6 @@ actuals:
         assert_eq!(plan_title("<objective>\n\n</objective>\n"), None);
         // A tag inside a code fence is not the objective.
         assert_eq!(objective_line("```\n<objective>\n```\n"), None);
-        // Capped.
         let long = format!("<objective>\n{}\n", "x".repeat(400));
         assert_eq!(
             plan_title(&long).map(|t| t.chars().count()),
@@ -6064,8 +5152,7 @@ actuals:
             ("03-01", "3-01"),
             ("03-alpha", "3"),
             ("07.1-x", "7.1"),
-            // Oracle-measured 2026-11-05: a >= 3-digit continuation is a slug
-            // word, so this directory is phase 14 (e7v asserted the opposite).
+            // Oracle-measured: a >= 3-digit continuation is a slug word, so this is phase 14.
             ("14-2026-foo", "14"),
             ("CK-03-01-alpha", "3-01"),
             ("AB-29-slug", "AB-29"),
@@ -6086,8 +5173,7 @@ actuals:
 
     #[test]
     fn milestone_prefixed_dir_token_and_query_match_upstream() {
-        // Vectors computed by calling the installed gsd-core 1.20.1
-        // phase-id.cjs extractPhaseToken / normalizePhaseName.
+        // Vectors from gsd-core 1.20.1's `extractPhaseToken` / `normalizePhaseName`.
         for (input, token) in [
             ("03-02-beta", "03-02"),
             ("03-01-alpha", "03-01"),
@@ -6235,8 +5321,7 @@ actuals:
         select_phase_dir(&names, id, PhaseIdConvention::Legacy)
     }
 
-    /// The directory whose token is the phase itself beats one whose slug starts with
-    /// digits, as `matchPhaseDirs`' primary pass does; two such directories are refused.
+    /// An exact phase token beats a digit-leading slug; two exact ones are refused.
     #[test]
     fn legacy_selection_refuses_two_directories_of_one_number() {
         let one = |name: &str| DirSelection::One(name.to_string());
@@ -6482,18 +5567,14 @@ actuals:
         assert_eq!((r.plan_count, r.summary_count), (2, 1));
         assert_eq!(r.status, DiskStatus::Partial);
 
-        // HEAD's legacy tier 2, unchanged.
         let r = infer_disk_status_with(slugged.path(), PhaseIdConvention::Legacy);
         assert_eq!(r.summary_count, 1);
         assert_eq!(infer_disk_status(slugged.path()).summary_count, 1);
     }
 
-    // ---- custom naming: directory ownership, pairing, fail-safe --------------
-
     use super::super::phase_identity::PhaseNaming;
 
-    /// A custom project's planning dir with `files` (relative to
-    /// `.planning/`) written, and the context a snapshot would build for it.
+    /// A custom project's planning dir with `files` under `.planning/`, and its snapshot context.
     fn custom_tree(
         roadmap: &str,
         code: Option<&str>,
@@ -6578,7 +5659,7 @@ actuals:
             None,
             "a directory carrying a marker never reaches the numeric fallback"
         );
-        // Unmarked, the numeric fallback finds it as before.
+        // Unmarked, the numeric fallback finds it.
         let (_td, planning, identity) = custom_tree(
             roadmap,
             Some("CCM"),
@@ -6703,8 +5784,8 @@ actuals:
 
     #[test]
     fn a_custom_directory_keeps_upstreams_include_everything_fail_safe() {
-        // `upstream_is_phase_artifact` has no custom branch: a custom directory's
-        // CONTEXT is its own, whatever its name carries (D-11).
+        // `upstream_is_phase_artifact` has no custom branch: a custom directory's CONTEXT is its
+        // own.
         let (_td, planning, identity) = custom_tree(
             "### Phase SETUP-2: S\n",
             Some("CCM"),
@@ -6736,12 +5817,10 @@ actuals:
         );
     }
 
-    // ---- bracket ids (ADR-612): directories, report scope, stems -------------
-
     const BRACKET: PhaseIdConvention = PhaseIdConvention::Bracket;
 
-    /// A bracket project's planning dir (`GSD`, STATE milestone `v2.0`, so
-    /// `GSD.02` is active) with `files` (relative to `.planning/`) written.
+    /// A bracket planning dir (`GSD`, milestone `v2.0`, so `GSD.02` is active) with `files` under
+    /// `.planning/`.
     fn bracket_tree(
         files: &[(&str, &str)],
     ) -> (tempfile::TempDir, std::path::PathBuf, IdentityContext) {
@@ -6825,8 +5904,7 @@ actuals:
                 "{file} in {dir}"
             );
         }
-        // And a bracket directory read WITHOUT the convention keeps upstream's
-        // include-everything fail-safe, as its convention-less callers do.
+        // Without the convention a bracket directory keeps the include-everything fail-safe.
         assert!(upstream_is_phase_artifact(
             "03-VERIFICATION.md",
             "GSD.02-05-real-work"
@@ -6886,9 +5964,8 @@ actuals:
 
     #[test]
     fn a_foreign_context_still_makes_a_bracket_phase_discussed() {
-        // CONTEXT stays convention-less (amendment C2): gsd-core's router reading
-        // scopes it without the convention (`init.cts:3188`), so a foreign
-        // `03-CONTEXT.md` is this phase's.
+        // CONTEXT stays convention-less, as in gsd-core's router, so a foreign `03-CONTEXT.md`
+        // counts.
         let (_td, planning, identity) =
             bracket_tree(&[("phases/GSD.02-05-real-work/03-CONTEXT.md", "# C\n")]);
         let r = infer_phase_status_with(&planning, "05", &identity);
@@ -7041,8 +6118,6 @@ actuals:
         );
     }
 
-    // ---- an unfinished discussion (gsd-core #4882) ----
-
     #[test]
     fn a_context_draft_counts_only_as_the_phases_own_unfinished_discussion() {
         for (files, draft, context, status) in [
@@ -7095,8 +6170,6 @@ actuals:
             );
         }
     }
-
-    // ---- halted and blocked plans (gsd-core #5823 / #2830 / #3345) ----
 
     #[test]
     fn a_plan_is_blocked_until_a_summary_completes_it() {
@@ -7206,7 +6279,7 @@ actuals:
 
     #[test]
     fn halted_reads_the_status_at_the_end_of_a_long_frontmatter() {
-        // The orderly-rescue shape: comment lines and nested lists first.
+        // Comment lines and nested lists come before `status`.
         let mut summary = String::from("---\nphase: 16\nplan: 02\n# a comment\nrequires:\n");
         for n in 0..100 {
             summary.push_str(&format!("  - item {n}\n"));

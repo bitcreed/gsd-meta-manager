@@ -1,17 +1,7 @@
-//! The TUI's terminal input reader, and the one helper that hands the terminal
-//! to an interactive child (quick 261103-tn4).
-//!
-//! Root cause this module exists for: crossterm's `EventStream` runs a
-//! background std thread that loops a blocking poll and READS tty bytes, and it
-//! is never joined (dropping the stream only flags the thread). An editor
-//! launched from the TUI therefore raced that thread for every keystroke, and
-//! each byte the TUI won was swallowed, so the editor saw about every other key.
-//!
-//! The reader here is app-owned instead: one std thread that polls crossterm
-//! with a short timeout. The invariant is that once [`InputReader::suspend`]
-//! returns, no thread in this process is inside a tty poll or read, and none
-//! starts until [`InputReader::resume`]. Every in-TUI shell-out that gives the
-//! terminal to a child goes through [`run_with_terminal_suspended`].
+//! The TUI's own tty reader: crossterm's `EventStream` thread is never joined and steals keystrokes
+//! from a child editor.
+//! Once [`InputReader::suspend`] returns, nothing reads the tty until [`InputReader::resume`];
+//! every shell-out goes through [`run_with_terminal_suspended`].
 
 use crate::action::Action;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -19,20 +9,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// How long one `poll` may block. It bounds how long [`InputReader::suspend`]
-/// can wait for the thread to come back to its park point.
+/// Bounds how long [`InputReader::suspend`] waits for the thread to park.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// The longest [`InputReader::suspend`] waits for the reader. The reader normally
-/// answers within one [`POLL_TIMEOUT`]; one that hangs in the terminal library must
-/// not hang the app with it.
+/// A reader hung in the terminal library must not hang the app.
 const SUSPEND_LIMIT: Duration = Duration::from_secs(2);
 
 /// What the terminal side tells the app, on a channel of its own.
 #[derive(Debug, Clone)]
 pub enum InputMsg {
     Event {
-        /// When it was read from the terminal.
         read_at: Instant,
         action: Box<Action>,
     },
@@ -40,22 +26,11 @@ pub enum InputMsg {
     TerminalLost(String),
 }
 
-/// The longest a terminal event may wait for the app before it counts as stale.
 pub const STALE_AFTER: Duration = Duration::from_millis(750);
 
-/// Decides which terminal events that waited out a stall are still acted on.
-///
-/// The user typed them at a screen that did not answer, so what they would do now
-/// is not what they were meant for: a freeze of half a minute used to replay every
-/// key into whatever screen came up. The rules:
-///
-/// * Ctrl-C and a resize are never dropped.
-/// * In a text field a stale character, Backspace or paste is kept: it is what was
-///   typed.
-/// * Every other stale key and every stale mouse event is dropped, a stale Enter in a
-///   text field included.
-/// * After a dropped event every later stale one is dropped too, until a fresh one
-///   arrives: it was meant for what the dropped one would have led to.
+/// Input that waited out a stall was typed at a screen that did not answer. Stale keys and mouse
+/// events are dropped, except Ctrl-C, resize, and text (not Enter) in a text field.
+/// After a drop, later stale events are dropped until a fresh one arrives.
 #[derive(Debug, Default)]
 pub struct StaleGate {
     /// The last event was dropped.
@@ -65,8 +40,7 @@ pub struct StaleGate {
 }
 
 impl StaleGate {
-    /// Whether an event that waited `age` is acted on. `captures_text` is the top
-    /// screen's answer ([`crate::ui::screens::Screen::captures_text`]).
+    /// `captures_text` is the top screen's answer ([`crate::ui::screens::Screen::captures_text`]).
     pub fn admits(&mut self, age: Duration, action: &Action, captures_text: bool) -> bool {
         if is_always_kept(action) {
             return true;
@@ -83,8 +57,8 @@ impl StaleGate {
         false
     }
 
-    /// The number of dropped events once their burst is over, which is when a fresh
-    /// event arrived or no more input waits. Each event is reported once.
+    /// The dropped count once the burst is over (a fresh event arrived or no input waits); each is
+    /// reported once.
     pub fn take_ignored(&mut self, input_waits: bool) -> Option<usize> {
         if self.ignored == 0 || (self.dropping && input_waits) {
             return None;
@@ -93,7 +67,6 @@ impl StaleGate {
     }
 }
 
-/// What the status line says about `count` dropped events.
 pub fn ignored_input_message(count: usize) -> String {
     let what = if count == 1 { "input" } else { "inputs" };
     format!("Ignored {count} {what} made while the app was busy")
@@ -123,8 +96,7 @@ fn is_text(action: &Action) -> bool {
     }
 }
 
-/// A pasted text as the one line a text field takes: its lines joined by a space, empty
-/// ones left out, and without control characters.
+/// Non-empty lines joined by a space, control characters removed: a text field takes one line.
 pub fn pasted_line(text: &str) -> String {
     let lines: Vec<String> = text
         .split(['\r', '\n'])
@@ -134,22 +106,18 @@ pub fn pasted_line(text: &str) -> String {
     lines.join(" ")
 }
 
-/// Where the reader gets terminal events. A seam so a test can stand in for the
-/// tty and count every poll/read.
+/// A seam so a test can stand in for the tty and count every poll/read.
 pub trait InputSource: Send + 'static {
-    /// Wait up to `timeout` for an event; `true` when one is ready to `read`.
+    /// `true` when an event is ready to `read`.
     fn poll(&mut self, timeout: Duration) -> std::io::Result<bool>;
-    /// Read the ready event.
     fn read(&mut self) -> std::io::Result<Event>;
 }
 
-/// The real tty, through crossterm's global reader.
-///
-/// On Unix stdin is asked for a hang-up before every call into crossterm: on a
-/// terminal that is gone crossterm 0.29 loops inside `poll` and never returns.
+/// On Unix stdin is checked for a hang-up before every crossterm call: on a gone terminal crossterm
+/// 0.29 loops inside `poll` forever.
 pub struct CrosstermSource {
-    /// Stdin is a terminal whose hang-up can be seen. Otherwise crossterm reads
-    /// `/dev/tty` and is asked directly.
+    /// Stdin is a terminal whose hang-up can be seen. Otherwise crossterm reads `/dev/tty` and is
+    /// asked directly.
     #[cfg(unix)]
     sees_hang_up: bool,
 }
@@ -163,7 +131,6 @@ impl CrosstermSource {
     }
 }
 
-/// What a look at a terminal without reading from it says.
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Look {
@@ -172,8 +139,7 @@ enum Look {
     CannotTell,
 }
 
-/// Wait up to `wait` for input on `fd`. A hang-up is an error. A signal ends the wait
-/// early, which is how a resize arrives.
+/// A hang-up is an error; a signal ends the wait early, which is how a resize arrives.
 #[cfg(unix)]
 fn look(fd: std::os::fd::BorrowedFd<'_>, wait: Duration) -> std::io::Result<Look> {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -193,7 +159,6 @@ fn look(fd: std::os::fd::BorrowedFd<'_>, wait: Duration) -> std::io::Result<Look
     Ok(Look::Alive)
 }
 
-/// Whether the terminal on stdin is known to be gone.
 pub fn terminal_is_gone() -> bool {
     #[cfg(unix)]
     {
@@ -232,7 +197,6 @@ impl InputSource for CrosstermSource {
 fn map_event_to_action(event: Event) -> Option<Action> {
     match event {
         Event::Key(key_event) => {
-            // Only handle key press events, not release or repeat
             if key_event.kind == KeyEventKind::Press {
                 Some(Action::RawKey(key_event))
             } else {
@@ -241,9 +205,8 @@ fn map_event_to_action(event: Event) -> Option<Action> {
         }
         Event::Resize(_w, _h) => Some(Action::Resize),
         Event::Paste(text) => Some(Action::Paste(text)),
-        // Mouse capture turns on any-motion tracking, and `pump` serves input
-        // first. So only a left press and vertical wheel steps are forwarded;
-        // everything else is dropped here (quick 260926-dyf, T-dyf-01).
+        // Mouse capture turns on any-motion tracking and `pump` serves input first, so only left
+        // press and vertical wheel are forwarded.
         Event::Mouse(m) => crate::ui::mouse::routed(&m).map(|_| Action::Mouse(m)),
         _ => None,
     }
@@ -270,9 +233,8 @@ fn lock(m: &Mutex<Control>) -> MutexGuard<'_, Control> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Sets `exited` when the reader thread ends, however it ends, so `suspend`
-/// never waits on a dead thread. A reader that panicked reports the terminal as lost:
-/// an app nobody can type into must not stay open.
+/// Sets `exited` however the thread ends, so `suspend` never waits on a dead one. A panic reports
+/// the terminal as lost: an app nobody can type into must not stay open.
 struct ExitGuard(Shared, UnboundedSender<InputMsg>);
 
 impl Drop for ExitGuard {
@@ -286,7 +248,6 @@ impl Drop for ExitGuard {
     }
 }
 
-/// Read one event if one comes within [`POLL_TIMEOUT`].
 fn next_event(source: &mut impl InputSource) -> std::io::Result<Option<Event>> {
     if source.poll(POLL_TIMEOUT)? {
         source.read().map(Some)
@@ -295,13 +256,11 @@ fn next_event(source: &mut impl InputSource) -> std::io::Result<Option<Event>> {
     }
 }
 
-/// Handle to the reader thread.
 pub struct InputReader {
     shared: Shared,
 }
 
 impl InputReader {
-    /// Start the reader thread; mapped events are sent on `tx`.
     pub fn spawn<S: InputSource>(
         mut source: S,
         tx: UnboundedSender<InputMsg>,
@@ -358,10 +317,8 @@ impl InputReader {
         Ok(InputReader { shared })
     }
 
-    /// Park the reader and wait until it is outside any poll/read (or has
-    /// exited). After this returns nothing in the process reads the tty until
-    /// [`InputReader::resume`], unless the reader hangs: then this gives up after
-    /// two seconds and says so in the log.
+    /// Waits until the reader is parked or has exited; a hung reader is given up on after two
+    /// seconds, with a log line.
     pub fn suspend(&self) {
         let (mutex, cvar) = &*self.shared;
         let mut ctl = lock(mutex);
@@ -375,8 +332,7 @@ impl InputReader {
         }
     }
 
-    /// Let the reader poll again. Does not wait, and does not drain what
-    /// crossterm buffered.
+    /// Does not wait, and does not drain what crossterm buffered.
     pub fn resume(&self) {
         let (mutex, cvar) = &*self.shared;
         lock(mutex).mode = Mode::Run;
@@ -392,21 +348,14 @@ impl Drop for InputReader {
     }
 }
 
-/// Hands the real terminal to a child and takes it back.
 pub trait TerminalHandoff {
     /// Leave raw mode / the alternate screen (and mouse capture).
     fn release_terminal(&mut self);
-    /// Re-enter them.
     fn reclaim_terminal(&mut self);
 }
 
-/// Run `child` with the terminal released and the input reader parked.
-///
-/// Every in-TUI shell-out that hands the terminal to a child must use this. The
-/// reader is suspended BEFORE raw mode is left and resumed only AFTER raw mode is
-/// re-entered. It blocks the calling thread for at most one poll interval plus
-/// the child, the same way the editor's `status()` already blocks the runtime
-/// thread.
+/// Every in-TUI shell-out must use this: the reader is suspended before raw mode is left and
+/// resumed after it is re-entered. Blocks the calling thread.
 pub fn run_with_terminal_suspended<R>(
     input: &InputReader,
     terminal: &mut impl TerminalHandoff,
@@ -428,7 +377,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    /// State shared between the test and the fake tty.
     #[derive(Default)]
     struct Fake {
         calls: AtomicUsize,
@@ -805,7 +753,7 @@ mod tests {
 
     #[test]
     fn the_harness_sees_tty_reads_when_a_shell_out_skips_the_reader() {
-        // The old main.rs order: release -> child -> reclaim, reader untouched.
+        // Control: release, child, reclaim with the reader untouched.
         let fake = Fake::new();
         let (_reader, _rx) = start(&fake);
         wait_until("first poll", || fake.calls() > 0);
@@ -872,9 +820,8 @@ mod tests {
         wait_until("first poll", || fake.calls() > 0);
 
         drop(reader);
-        // The reader thread owns the only other clone, inside its `FakeSource`, and
-        // drops it when the thread returns. A count of 1 therefore means the thread
-        // has exited, which is the property, because `Drop` does not join.
+        // A count of 1 means the thread has exited (it owns the only other clone); `Drop` does not
+        // join.
         wait_until("the reader thread to exit", || {
             Arc::strong_count(&fake) == 1
         });

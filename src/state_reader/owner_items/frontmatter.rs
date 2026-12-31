@@ -1,17 +1,6 @@
-//! YAML frontmatter of an audit file, read the way gsd-core 1.21.0 reads it.
-//!
-//! The fence and the parse are the crate's shared ones ([`fence`]): the block opens only
-//! at byte 0 (a leading BOM is tolerated) and the closed block is parsed as a
-//! `serde_yml::Value` (never a typed struct, so an odd value cannot fail the read) with
-//! one ambiguous-colon repair retry. A block that never closes yields an empty mapping,
-//! so a truncated header can neither assert a status nor hide a row.
-//!
-//! A block that holds a YAML anchor or alias is refused before it is parsed
-//! ([`refuses_anchors`]): `serde_yml` would expand an alias bomb for seconds, so the
-//! block reads as an empty mapping, as upstream's `refuseAnchorsAndAliases` does.
-//! Values are read FAILSAFE, as upstream's `FAILSAFE_SCHEMA` does: every scalar is
-//! text ([`failsafe_str`]), [`fm_list`] flattens lists, and [`is_acknowledged`] ports
-//! `isAuditItemAcknowledged`.
+//! Audit frontmatter, read as gsd-core 1.21.0 does: FAILSAFE scalars, and an unclosed block is
+//! empty, so a truncated header neither asserts a status nor hides a row.
+//! Anchors and aliases are refused before parsing: an alias bomb costs `serde_yml` seconds.
 
 use chrono::{DateTime, Utc};
 use serde_yml::{Mapping, Value};
@@ -29,17 +18,14 @@ pub(super) fn extract(text: &str) -> Mapping {
     extract_checked(text).unwrap_or_default()
 }
 
-/// [`extract`], telling a block that is absent or not a mapping (`Ok`, empty) apart
-/// from a closed block whose YAML did not parse (`Err`): a reader that must not read
-/// a damaged file as clean needs the difference.
+/// Like [`extract`], but a closed block whose YAML does not parse is `Err`, so a damaged file never
+/// reads as clean.
 pub(super) fn extract_checked(text: &str) -> Result<Mapping, Unparseable> {
     extract_with(text, false)
 }
 
-/// [`extract_checked`] for a reader that must not read any damaged header as clean
-/// (a VERIFICATION, whose header may be hiding a pending check): a block that opens
-/// but never closes, or closes around YAML that is not a mapping, is `Err` too. Only
-/// a text with no fence at all is `Ok`, empty.
+/// Also `Err` for an unclosed or non-mapping block: a VERIFICATION header may hide a pending check.
+/// Only a text without a fence is `Ok`, empty.
 pub(super) fn extract_strict(text: &str) -> Result<Mapping, Unparseable> {
     extract_with(text, true)
 }
@@ -68,15 +54,8 @@ fn extract_with(text: &str, strict: bool) -> Result<Mapping, Unparseable> {
     }
 }
 
-/// Whether a YAML anchor (`&name`) or alias (`*name`) sits where a node starts.
-///
-/// A conservative token scan, not a YAML parser: a node starts at the beginning of a
-/// line, after `- `, `? `, `: `, a tag, and inside a flow collection after `[`, `{`,
-/// `,` or any `:` (`{"k":*a}` is YAML). Quoted scalars are skipped, a ` #` ends the
-/// line, and an indicator only counts when an anchor-name character follows it, so
-/// `**bold**`, `R&D` and `a * b` do not trip it. It may refuse text inside a block
-/// scalar. A refusal makes [`extract_checked`] and [`extract_strict`] report an
-/// unreadable block, so refusing too much is visible to the owner.
+/// A conservative token scan for `&name` / `*name` at a node start. It may refuse text in a block
+/// scalar; a refusal reads as unreadable, so the owner sees it.
 fn refuses_anchors(body: &str) -> bool {
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut depth = 0usize;
@@ -157,10 +136,7 @@ fn skip_quoted(chars: &[char], start: usize) -> usize {
     chars.len()
 }
 
-/// A FAILSAFE string for a scalar value: strings as they are, numbers and booleans
-/// as their YAML text (a number loses its spelling, `1.10` reads as `1.1`, which
-/// only matters for presence checks). Anything else (null, a list, a mapping) is
-/// `None`.
+/// A number loses its spelling (`1.10` reads as `1.1`), which only matters for presence checks.
 pub(super) fn failsafe_str(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
@@ -170,7 +146,6 @@ pub(super) fn failsafe_str(value: &Value) -> Option<String> {
     }
 }
 
-/// The scalar text of `key`, or `None` when absent or not a scalar.
 pub(super) fn fm_str(map: &Mapping, key: &str) -> Option<String> {
     map.get(key).and_then(failsafe_str)
 }
@@ -191,7 +166,6 @@ pub(super) fn source(map: &Mapping) -> Vec<String> {
         .collect()
 }
 
-/// The `updated` value: an RFC 3339 instant or a bare date ([`moment`]), else `None`.
 pub(super) fn updated(map: &Mapping) -> Option<DateTime<Utc>> {
     moment(&fm_str(map, "updated")?)
 }
@@ -255,9 +229,7 @@ pub(super) fn flatten_object_list_item(item: &Mapping) -> String {
         .join(", ")
 }
 
-/// The entries of the list at `key` as display strings: a scalar entry as its text,
-/// null as an empty string, a mapping or a nested list flattened. A scalar value
-/// reads as a one-entry list; an absent key, null or a mapping reads as empty.
+/// A scalar reads as a one-entry list; an absent key, null or a mapping as empty.
 pub(super) fn fm_list(map: &Mapping, key: &str) -> Vec<String> {
     match map.get(key) {
         Some(Value::Sequence(items)) => items.iter().map(flatten_for_display).collect(),
@@ -266,11 +238,8 @@ pub(super) fn fm_list(map: &Mapping, key: &str) -> Vec<String> {
     }
 }
 
-/// Port of `isAuditItemAcknowledged` for a snapshot comparison: `audit_acknowledged`
-/// is a mapping with a non-empty `milestone` and `at` (any scalar counts, as under
-/// FAILSAFE) and a `snapshot_key` entry that is a YAML string equal to `current`.
-/// Anything malformed acknowledges nothing, and the order of the mapping's keys is
-/// irrelevant.
+/// `isAuditItemAcknowledged`: needs a non-empty `milestone` and `at` and a `snapshot_key` string
+/// equal to `current`; anything malformed acknowledges nothing.
 pub(super) fn is_acknowledged(fm: &Mapping, snapshot_key: &str, current: &str) -> bool {
     let Some(Value::Mapping(marker)) = fm.get("audit_acknowledged") else {
         return false;
@@ -351,7 +320,6 @@ mod tests {
         assert!(extract_strict("no fence\n").is_ok_and(|map| map.is_empty()));
         assert!(extract_strict("---\n---\nbody").is_ok_and(|map| map.is_empty()));
         assert!(extract_strict("---\nstatus: x\n---\n").is_ok_and(|map| !map.is_empty()));
-        // The lenient reader keeps its contract.
         assert!(extract_checked("---\nstatus: x\nno closer\n").is_ok_and(|map| map.is_empty()));
         assert!(extract_checked("---\n- a\n---\n").is_ok_and(|map| map.is_empty()));
     }

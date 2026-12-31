@@ -1,50 +1,7 @@
-//! The Stop-hook keep-alive guard: `driverctl stop-guard` (Phase 28, 28-06; D-17,
-//! LNCH-03). A port of the spike-003 `stop_guard.py`.
-//!
-//! Phase 26 Run 1b: the driver dispatched one worker, the worker started its own
-//! background agent and ended its turn, and the driver ("the worker is running,
-//! I'll wait") ended ITS turn too. `claude -p` then exited 0 with the worker's
-//! dispatch still unreported. This is the second `Stop` hook entry the launcher
-//! seeds (after the driverctl heartbeat). It blocks a premature end of the
-//! top-level driver's turn only.
-//!
-//! # Numbered facts
-//!
-//! 1. **Decision order, first match wins** (D-17). Unparseable stdin or no
-//!    `--run-dir`: `allow reason=bad-input`. A non-`Stop` event, or an `agent_id`
-//!    present (a subagent): `not-top-level`. `background_tasks` non-empty:
-//!    `background`. A `RUN | end` in `<run dir>/LOG.md`: `run-end`. No outstanding
-//!    dispatch: `no-outstanding`. `CLAUDE_CONFIG_DIR` unset: `no-config-dir`.
-//!    Otherwise bump the per-dispatch counter: attempt <= [`GUARD_LIMIT`] blocks,
-//!    else `allow reason=limit`.
-//! 2. **"Outstanding" is the exit classifier's definition**, not a copy:
-//!    [`outstanding_dispatch`] is the function `classify_exit` uses, so the guard
-//!    and the verdict can never disagree about whether a worker is unreported.
-//! 3. **The budget is [`GUARD_LIMIT`] blocks per outstanding dispatch, not per
-//!    run** (spike WR-02). `stop-guard.count` holds `{"key":"<item>@<event
-//!    index>","n":<blocks so far>}`; a different outstanding dispatch resets the
-//!    count to 1 and logs `reset from=<old key or -> to=<new key>`; when nothing is
-//!    outstanding any more the counter is cleared and `reset from=<old> to=-` is
-//!    logged before the allow line. CONTEXT D-17's parenthetical "at most 3 blocks
-//!    per run" is read as describing this guard `[inferred — audit]`. Claude Code
-//!    itself overrides a block after eight consecutive hook continuations; the
-//!    limit stays well below it.
-//! 4. **The counter is model-writable and is not trusted** (IN-01, T-28-16). It
-//!    lives in `CLAUDE_CONFIG_DIR`, which the driver can write. A file that is
-//!    unreadable, not JSON, a bare integer, or has a missing or non-string `key`
-//!    or a negative, fractional, boolean or string `n` reads as `("", 0)`. A
-//!    forged counter can therefore only restart the count or shorten it, never
-//!    extend the budget; the wall-clock cap (28-05) is the backstop. A file larger
-//!    than [`MAX_COUNT_BYTES`] is not read at all.
-//! 5. **It only reads the run directory** (read-only inside the sandbox) and
-//!    writes only under `CLAUDE_CONFIG_DIR`: the counter, atomically, and the
-//!    append-only `stop-guard.log`.
-//! 6. **A broken guard must never wedge the driver.** The process exits 0 on every
-//!    path (`driverctl_cli`). A counter that cannot be written fails open as
-//!    `allow reason=counter-unwritable` (the spike silently printed nothing):
-//!    blocking without a persisted count would have no budget `[inferred — audit]`.
-//!
-//! This module is ungated: it needs no `flock` and no store.
+//! Stop hook that keeps the top-level driver from ending its turn with a dispatch unreported, at
+//! most [`GUARD_LIMIT`] times each.
+//! The counter is model-writable and untrusted: forging it cannot raise the limit. Writes only
+//! under `CLAUDE_CONFIG_DIR`, always exits 0, and allows when the counter cannot be written.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -68,10 +25,8 @@ pub const LOG_FILE: &str = "stop-guard.log";
 /// The most of `stop-guard.count` that is read (a real one is under 100 bytes).
 pub const MAX_COUNT_BYTES: u64 = 4096;
 
-/// The most of `LOG.md` that is read.
 const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What one Stop hook call decided.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GuardOutcome {
     /// What the hook prints: empty to allow, `{"decision":"block",...}` to block.
@@ -103,8 +58,8 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// `(key, n)` from the counter file: anything that is not exactly
-/// `{"key": <string>, "n": <non-negative integer>}` reads as `("", 0)` (IN-01).
+/// Anything that is not exactly `{"key": <string>, "n": <non-negative integer>}` reads as `("",
+/// 0)`.
 pub fn read_count(path: &Path) -> (String, u64) {
     let forged = (String::new(), 0);
     let Ok(file) = fs::File::open(path) else {
@@ -161,11 +116,8 @@ fn read_log(run_dir: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Decide one Stop hook call. See the module docs for the order.
-///
-/// Reads `<run_dir>/LOG.md` and, when `cfg_dir` is given, reads and writes the
-/// counter there. The caller prints [`GuardOutcome::stdout`] and appends
-/// [`GuardOutcome::lines`] to `stop-guard.log` ([`append_log`]).
+/// Reads `<run_dir>/LOG.md` and, with `cfg_dir`, the counter there. The caller prints
+/// [`GuardOutcome::stdout`] and appends [`GuardOutcome::lines`] ([`append_log`]).
 pub fn guard(
     stdin: &str,
     run_dir: Option<&Path>,
@@ -499,7 +451,7 @@ mod tests {
             assert_eq!(blocks, 3, "{label}: {results:?}");
             assert_eq!(results[0].1, "block item=I-01 attempt=1", "{label}");
         }
-        // A forged count naming the live key is honoured only as far as the clamp.
+        // A forged count naming the live key is honored only as far as the clamp.
         let fx = Fx::new(DISPATCH);
         fs::write(
             fx.cfg.join(COUNT_FILE),

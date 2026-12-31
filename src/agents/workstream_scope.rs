@@ -1,18 +1,5 @@
-//! Workstream scopes for the agents scan (quick 261023-05i).
-//!
-//! **Read-only, names only.** Like [`super::unmerged`], this module lists
-//! directory entries with `std::fs::read_dir` and nothing else: no file is
-//! written, created or opened for its contents, no process is spawned and no
-//! git is run.
-//!
-//! A *scope* is the project itself or one workstream directory under
-//! `<project>/.planning/workstreams/`. The agents scan used to key everything
-//! by bare phase number, so the project's Phase 16 and a workstream's Phase 16
-//! were indistinguishable. This module supplies the scope vocabulary the scan
-//! joins on: [`names`] (which workstreams the project has),
-//! [`worktree_only_names`] (which only its linked worktrees have),
-//! [`scope_planning`] (a scope's planning directory under any base) and, for
-//! agent rows, [`resolve`] (which scope a plan belongs to).
+//! Workstream scopes for the agents scan: bare phase numbers repeat across the project and its
+//! workstreams. Read-only, directory names only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,12 +13,8 @@ use crate::state_reader::disk_status;
 use crate::state_reader::owner_items::is_workstream_name;
 use crate::state_reader::phase_identity::IdentityContext;
 
-/// The UTF-8 sub-directory names of `planning/workstreams`, sorted. Files are
-/// skipped; an unreadable or missing directory gives an empty list.
-///
-/// Matches `load_workstreams`, which takes every sub-directory, so these names
-/// equal `WorkstreamState.name`. A name is a single path component read from
-/// `read_dir`; in a linked worktree an agent can have chosen it.
+/// Sorted sub-directory names, none if unreadable; matches `load_workstreams`. In a linked worktree
+/// an agent may have chosen a name.
 pub fn names(planning: &Path) -> Vec<String> {
     let mut out: Vec<String> = unmerged::subdirs(&planning.join("workstreams"))
         .into_iter()
@@ -41,27 +24,11 @@ pub fn names(planning: &Path) -> Vec<String> {
     out
 }
 
-/// The workstreams that only a linked worktree holds, sorted, each once: the
-/// sub-directory names of `.planning/workstreams` in each live worktree that neither
-/// `known` (the project's own list, [`names`]) nor main has, and that main has not
-/// archived ([`is_archive_of`]).
-///
-/// * Main is asked besides `known`, because a project can be registered at a linked
-///   worktree, and then `known` is not main's list.
-/// * When main's `workstreams` or `milestones` is there but cannot be listed, no name
-///   is returned: unknown is not "main does not have it".
-/// * A name must be one GSD accepts, because an agent can create any directory in its
-///   worktree. A link is skipped, as `load_workstreams` skips one of main's: it would
-///   show one workstream under two names.
-/// * Nothing is read without a live linked worktree.
-///
-/// Names alone leave three limits:
-///
-/// * a name used again after main archived it stays hidden until it is merged;
-/// * a workstream main deleted or renamed without archiving it still shows from a stale
-///   worktree, which looks the same as a new one;
-/// * a phase that only the worktree's ROADMAP.md declares (custom phase naming) is not
-///   recognized, because that file is not read.
+/// Workstreams only a live linked worktree holds: not in `known` or main (the project may be
+/// registered at a worktree), not archived, a GSD-accepted name, no link. None when main cannot be
+/// listed: unknown is not absent.
+/// Limits: a reused archived name stays hidden, one main deleted without archiving still shows, and
+/// phases only in the worktree's ROADMAP.md are not seen.
 pub fn worktree_only_names(
     core: &worktrees::CoreScan,
     project_root: &Path,
@@ -89,7 +56,6 @@ pub fn worktree_only_names(
     found.into_iter().collect()
 }
 
-/// The roots of the linked worktrees that have a directory and are not main's.
 fn live_worktrees<'a>(core: &'a worktrees::CoreScan, project_root: &Path) -> Vec<&'a Path> {
     let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
     core.worktrees
@@ -127,11 +93,8 @@ fn real_subdirs(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether `entry` of `.planning/milestones` is the archive of the workstream `name`.
-///
-/// gsd-core's `workstream complete` moves a workstream to `ws-<name>-<YYYY-MM-DD>`, with
-/// `-1`, `-2`, … behind it when that exists. It is matched from the name's side: a name
-/// can hold dashes and dates itself, so the archive's name cannot be taken apart.
+/// gsd-core's `workstream complete` moves one to `ws-<name>-<YYYY-MM-DD>[-N]`; matched from the
+/// name, which can hold dashes and dates itself.
 fn is_archive_of(entry: &str, name: &str) -> bool {
     static DATED: OnceLock<Regex> = OnceLock::new();
     let dated = DATED.get_or_init(|| {
@@ -143,13 +106,8 @@ fn is_archive_of(entry: &str, name: &str) -> bool {
         .is_some_and(|rest| dated.is_match(rest))
 }
 
-/// The keys (under the project's `identity`) of the phases in the worktree-only workstream
-/// `name` that a linked worktree only moved there: main has the same phase directory among
-/// the project's own phases, live or archived, and the worktree has not.
-///
-/// gsd-core's `workstream create` moves the phases of a project without workstreams into
-/// one, so on such a branch every phase of main would show a second time. Number and slug
-/// must both match, because workstreams number their phases on their own.
+/// Phases a worktree only moved into `name` (gsd-core's `workstream create`), which would show
+/// twice. Number and slug must match, as workstreams number on their own.
 pub fn moved_phases(
     core: &worktrees::CoreScan,
     project_root: &Path,
@@ -172,9 +130,7 @@ pub fn moved_phases(
     moved
 }
 
-/// A scope's planning directory under `base` (a `.planning` directory, main's
-/// or a worktree's): `base` for the project, `base/workstreams/<name>` for a
-/// workstream.
+/// `base/workstreams/<name>`, or `base` for the project.
 pub fn scope_planning(base: &Path, workstream: Option<&str>) -> PathBuf {
     match workstream {
         None => base.to_path_buf(),
@@ -182,9 +138,7 @@ pub fn scope_planning(base: &Path, workstream: Option<&str>) -> PathBuf {
     }
 }
 
-/// The phase identity of the project and of each workstream, read once per scan
-/// (T-40-11, D-15): a scope's phase directories are looked up under that scope's
-/// own identity, never one read per lookup.
+/// Read once per scan; each scope's phase directories are looked up under its own identity.
 #[derive(Default)]
 pub struct ScopeIdentities {
     project: IdentityContext,
@@ -192,7 +146,6 @@ pub struct ScopeIdentities {
 }
 
 impl ScopeIdentities {
-    /// Read the identity of `planning` and of each workstream in `names`.
     pub fn load(planning: &Path, names: &[String]) -> Self {
         ScopeIdentities {
             project: IdentityContext::load(planning),
@@ -208,8 +161,7 @@ impl ScopeIdentities {
         }
     }
 
-    /// The identity of `scope` (`None` is the project; an unknown workstream
-    /// reads as the project).
+    /// `None` is the project; an unknown workstream reads as the project.
     pub fn get(&self, scope: Option<&str>) -> &IdentityContext {
         scope
             .and_then(|name| self.workstreams.get(name))
@@ -217,9 +169,7 @@ impl ScopeIdentities {
     }
 }
 
-/// Whether `dir` (a phase directory in some scope) holds an entry name that is
-/// a PLAN or SUMMARY of `plan`. FIX and GAPCLOSURE entries are never plan
-/// partners, the same exclusion the SUMMARY pairing makes.
+/// FIX and GAPCLOSURE entries are never plan partners.
 fn plan_entries(dir: &Path, plan: &PlanRef, identity: &IdentityContext) -> Vec<String> {
     unmerged::names(dir)
         .into_iter()
@@ -236,16 +186,15 @@ fn plan_entries(dir: &Path, plan: &PlanRef, identity: &IdentityContext) -> Vec<S
         .collect()
 }
 
-/// Whether `text` has a token (a run of identity characters,
-/// [`crate::text::is_identity_char`]: `[A-Za-z0-9._-]`) equal to `name`, as it is or
-/// without the dots that end a sentence.
+/// A token is a run of [`crate::text::is_identity_char`] characters; trailing sentence dots are
+/// ignored.
 fn names_token(text: &str, name: &str) -> bool {
     text.split(|c: char| !crate::text::is_identity_char(c))
         .any(|token| token == name || token.trim_end_matches('.') == name)
 }
 
-/// The one candidate workstream that `texts` name; `None` when they name none or
-/// several. A name can only choose among the candidates, it never builds a path.
+/// `None` when none or several are named; a name only chooses among candidates, never builds a
+/// path.
 pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Option<&'a str> {
     let mut named = candidates
         .iter()
@@ -256,28 +205,10 @@ pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Optio
     named.next().is_none().then_some(only)
 }
 
-/// The scope an agent row's plan belongs to: `Some(workstream)` or `None` for
-/// the project (quick 261023-05i, I-2).
-///
-/// Candidates are the project plus every workstream in `names` (main's, and those
-/// only a linked worktree has: [`worktree_only_names`]) that holds a
-/// directory for the plan's phase number, in main (`main_planning`) or in the
-/// row's worktree copy (`wt_planning`). In order:
-///
-/// 1. **Naming.** `texts` (the agent's description and branch) are split into
-///    `[A-Za-z0-9._-]` tokens; when exactly one candidate workstream's name
-///    equals a token, it wins. A token naming a workstream that is not a
-///    candidate is ignored (T-05i-01).
-/// 2. **Path evidence.** The worktree's phase directory in a candidate scope
-///    holds a PLAN or SUMMARY entry for the plan that main's copy of that
-///    scope lacks, in exactly one scope.
-/// 3. **Uniqueness.** Exactly one candidate.
-/// 4. Otherwise the project, today's attribution: a workstream gains a row
-///    only on positive evidence or uniqueness.
-///
-/// Entry names only; no file is opened, and the names come from `read_dir` of
-/// main and of the linked worktrees, never from `texts`. With no workstreams
-/// nothing is read at all.
+/// Candidates are the project and each workstream with a directory for the plan's phase: one named
+/// in `texts` wins, else the only one whose worktree copy has a plan entry main lacks, else the
+/// only candidate, else the project.
+/// Names come from `read_dir`, never from `texts`.
 #[cfg(test)]
 pub fn resolve(
     plan: &PlanRef,
@@ -296,8 +227,7 @@ pub fn resolve(
     )
 }
 
-/// [`resolve`] under the scopes' phase identities (D-15): a custom or bracket
-/// plan finds its phase directory in each scope through that scope's identity.
+/// [`resolve`] under each scope's phase identity.
 pub fn resolve_with(
     plan: &PlanRef,
     texts: &[&str],
@@ -370,8 +300,7 @@ mod tests {
     const WS13: &str = "v0-13-public-beta";
     const WS14: &str = "v0-14-voice-assistant";
 
-    /// A main and a worktree `.planning` that both hold the committed
-    /// sentriq-shaped plans: project 16-01, v0.13 16-01, v0.14 26-01.
+    /// A main and a worktree `.planning`: project 16-01, v0.13 16-01, v0.14 26-01.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().expect("temp dir");
         let main = tmp.path().join("main");

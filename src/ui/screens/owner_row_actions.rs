@@ -1,30 +1,8 @@
-//! The one action model behind the Owner rows of both screens (quick 261119-f5b).
-//!
-//! The Owner inbox and the Phases tab's Owner block list the same rows and take the
-//! same keys (`v` run, `x` settle, `o` open, `A` acknowledge, `y` copy, `g` go to
-//! the project, Space expand). Which of them works on the row under the cursor, what
-//! each would run and why one cannot right now is decided HERE, once, from the row
-//! alone, so the two footers say the same thing and neither lists a key that does
-//! nothing.
-//!
-//! **Pure (36 D-02, OWN-12).** [`row_actions`] is callable from a render pass: it
-//! reads `AppContext` and the row and nothing else. No file, no `PATH`, no process
-//! (the refusals that need I/O, such as a missing launcher, a pointer file or an
-//! unreadable source at key time, stay in the key arms: their action is listed
-//! ready and the key prints the refusal, as before). Every refusal text the model
-//! shows is the text the hotkey prints: they come from the same pure helpers
-//! (`owner_actions::run_plan`, `open_files_refusal`, `merged_ack_refusal`,
-//! `owner_actions::ack_refusal` and `owner_settle::settle_refusal`, which run the
-//! very target builders the keys run, minus their one file read). A row whose
-//! settle is still pending ([`pending_settle`]) offers `x` as `stop waiting`.
-//!
-//! **Hidden or blocked.** An action that never applies to the row's kind is absent
-//! from the result; one that applies but cannot run right now is present as
-//! [`Availability::Blocked`] with the reason. The footer lists the ready ones only.
-//!
-//! **Screen differences are listed, not accidental.** [`INBOX_ONLY`] and
-//! [`OWNER_BLOCK_ONLY`] name every action only one screen offers, each with its
-//! reason; a test asserts the difference between the two screens equals them.
+//! The one action model behind the Owner rows of both screens, so their footers agree and list no
+//! dead key.
+//! [`row_actions`] is pure, callable while rendering: refusals that need I/O stay in the key arms,
+//! the others are the very texts the hotkeys print. Screen differences are only [`INBOX_ONLY`] and
+//! [`OWNER_BLOCK_ONLY`].
 
 use super::detail::{fit_cells, fit_footer, fit_spans, shown, FooterToken};
 use super::owner_actions;
@@ -40,16 +18,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-/// The screen a row is listed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Host {
-    /// The global Owner inbox.
     Inbox,
-    /// The Owner block on a project's Phases tab.
     OwnerBlock,
 }
 
-/// One action a row can offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ActionId {
     Run,
@@ -61,21 +35,14 @@ pub(crate) enum ActionId {
     Toggle,
 }
 
-/// The actions only the inbox offers, each with its reason.
-///
-/// `GoToProject`: the inbox lists every registered project, so `g` opens the row's
-/// project; in the Owner block you are already in it and `g` means "first row"
-/// (cursor navigation, not a row action).
+/// `g` opens a row's project; in the Owner block you are already in it and `g` means "first row".
 pub(crate) const INBOX_ONLY: &[ActionId] = &[ActionId::GoToProject];
 
-/// The actions only the Owner block offers, each with its reason. None: every
-/// action of the Owner block's rows is also offered by the inbox.
+/// Empty: the inbox offers every Owner block action.
 pub(crate) const OWNER_BLOCK_ONLY: &[ActionId] = &[];
 
-/// What `x` says on the fold line, in both screens (quick 261119-f5b, I-16).
 pub(crate) const SETTLE_FOLD_LINE_REFUSAL: &str = "Select a check or a group row to settle it";
 
-/// Whether an action can run on the row right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Availability {
     Ready,
@@ -83,7 +50,6 @@ pub(crate) enum Availability {
     Blocked(String),
 }
 
-/// How an action reads in the footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FooterHint {
     /// The bracketed key, `[v]`.
@@ -96,15 +62,12 @@ pub(crate) struct FooterHint {
     pub(crate) priority: u8,
 }
 
-/// One action of the row under the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowAction {
     pub(crate) id: ActionId,
-    /// The key the hotkey path takes.
     pub(crate) key: KeyCode,
     /// The key as the menu spells it: `v`, `A`, `Space`.
     pub(crate) key_label: &'static str,
-    /// The label both screens use for this action.
     pub(crate) label: &'static str,
     /// The command, the target or what the action does, or, when blocked, the reason.
     pub(crate) detail: String,
@@ -118,10 +81,8 @@ impl RowAction {
     }
 }
 
-/// The group a key acts on for the row `src` of `alias`, looked up by identity as
-/// the key is pressed: the digest's own group, else the entry a merged row stands
-/// for, else the row's own group (a BLOCKED aggregate has no single group; the run
-/// path refuses it by lane).
+/// Looked up by identity at key time: the digest's group, else a merged row's entry, else the row's
+/// own (a BLOCKED aggregate has none; the run path refuses it by lane).
 pub(crate) fn row_group(ctx: &AppContext, alias: &str, src: &RowSrc) -> OwnerGroup {
     let fold_days = ctx.config.preferences.owner_fold_days();
     ctx.owner_digest(alias)
@@ -133,10 +94,8 @@ pub(crate) fn row_group(ctx: &AppContext, alias: &str, src: &RowSrc) -> OwnerGro
         .unwrap_or_else(|| src.group.clone())
 }
 
-/// The settle still pending on the row `src` of `alias`: the covering
-/// [`PendingSettle`] that is not done, i.e. exactly while the row shows the
-/// `settling...` badge (I-14). `x` then offers `stop waiting` (quick 261125-khh,
-/// D-04) instead of the settle chooser.
+/// The covering [`PendingSettle`] that is not done, i.e. while the row shows `settling...`; `x`
+/// then offers `stop waiting`.
 pub(crate) fn pending_settle<'a>(
     ctx: &'a AppContext,
     alias: &str,
@@ -180,10 +139,7 @@ fn availability_of(refusal: Option<String>) -> Availability {
     refusal.map_or(Availability::Ready, Availability::Blocked)
 }
 
-/// The actions of the row `src` of `alias` on `host`, in the fixed order `v`, `x`,
-/// `o`, `A`, `y`, `g`, Space. `sub_stop` is the check or `file PATH` line the
-/// sub-cursor rests on (the row's own actions apply there too; `x` then settles
-/// that one check), `expanded` whether the row shows its lines.
+/// In the order `v`, `x`, `o`, `A`, `y`, `g`, Space. On a `sub_stop`, `x` settles that one check.
 pub(crate) fn row_actions(
     ctx: &AppContext,
     host: Host,
@@ -201,9 +157,8 @@ pub(crate) fn row_actions(
         .map_or("", |file| owner_actions::basename(file));
     let mut out: Vec<RowAction> = Vec::new();
 
-    // v: BLOCKED work and a row with no command (an unreadable file has none) never
-    // carry the action; a command that cannot start now (unsafe token) is blocked with
-    // the reason `run_plan` prints.
+    // BLOCKED work and rows without a command never carry `v`; an unsafe token blocks it with
+    // `run_plan`'s reason.
     if !blocked && group.run.is_some() {
         match owner_actions::run_plan(ctx, alias, &group) {
             Ok(plan) => {
@@ -235,10 +190,8 @@ pub(crate) fn row_actions(
         }
     }
 
-    // x: a pending settle turns it into `stop waiting` (D-04), whatever the settle
-    // rule says. Otherwise the lane and scope rule `settle_target_for` applies hides
-    // it; an unreadable file and every other pure refusal of the target builder
-    // (unsafe token, unlisted check, no state) block it with the text the key prints.
+    // A pending settle turns `x` into `stop waiting`; else the lane and scope rule hides it and
+    // other refusals block it.
     let fold_days = ctx.config.preferences.owner_fold_days();
     let groups = ctx
         .owner_digest(alias)
@@ -280,7 +233,7 @@ pub(crate) fn row_actions(
         ));
     }
 
-    // o: one source file opens; none or several are blocked with the count text.
+    // `o` needs exactly one source file.
     let refusal = owner_actions::open_files_refusal(&src.files);
     let detail = match &refusal {
         Some(message) => message.clone(),
@@ -295,9 +248,8 @@ pub(crate) fn row_actions(
         availability_of(refusal),
     ));
 
-    // A: a same-phase merged row is file-level and never picks one (blocked); the
-    // kinds gsd-core has no category for, BLOCKED work and an acknowledged file
-    // never carry the action.
+    // A merged row is file-level, so `A` never picks one; kinds without a gsd-core category,
+    // BLOCKED work and acknowledged files never carry it.
     if src.parts.len() > 1 {
         let message = owner_actions::merged_ack_refusal(src.parts.len());
         out.push(action(
@@ -330,7 +282,6 @@ pub(crate) fn row_actions(
         ));
     }
 
-    // y: every row copies its checklist.
     out.push(action(
         ActionId::Copy,
         "y",
@@ -340,7 +291,7 @@ pub(crate) fn row_actions(
         Availability::Ready,
     ));
 
-    // g: offered to the inbox only ([`INBOX_ONLY`] removes it from the Owner block).
+    // `g`: [`INBOX_ONLY`] removes it from the Owner block.
     out.push(action(
         ActionId::GoToProject,
         "g",
@@ -350,7 +301,6 @@ pub(crate) fn row_actions(
         Availability::Ready,
     ));
 
-    // Space: every row and sub-stop expands or collapses.
     let collapse = expanded || sub_stop.is_some();
     out.push(action(
         ActionId::Toggle,
@@ -364,8 +314,7 @@ pub(crate) fn row_actions(
     out
 }
 
-/// Whether `host` offers `id`: the one place the documented screen differences
-/// ([`INBOX_ONLY`], [`OWNER_BLOCK_ONLY`]) take effect.
+/// The one place [`INBOX_ONLY`] and [`OWNER_BLOCK_ONLY`] take effect.
 fn offered(host: Host, id: ActionId) -> bool {
     match host {
         Host::Inbox => !OWNER_BLOCK_ONLY.contains(&id),
@@ -373,10 +322,8 @@ fn offered(host: Host, id: ActionId) -> bool {
     }
 }
 
-/// The actions of the fold line when the sub-cursor rests on `fold` (`open`: the
-/// fold is open): Old debt copies its checklist, Space opens or closes every fold
-/// the line can open. Both screens offer the same: the inbox/Owner-block split of
-/// what `y` copies (the fleet's, this project's) lives in the copy path, not here.
+/// Old debt copies, Space opens or closes. What `y` copies (fleet or project) is decided in the
+/// copy path.
 pub(crate) fn fold_line_actions(fold: Option<Fold>, open: bool) -> Vec<RowAction> {
     let mut out = Vec::new();
     if fold == Some(Fold::OldDebt) {
@@ -410,9 +357,7 @@ pub(crate) enum Enter {
     Actions,
     /// A check or `file PATH` line: Enter opens the file there.
     View,
-    /// The fold line over a closed fold.
     OpenFold,
-    /// The fold line over an open fold.
     CloseFold,
     /// Enter does nothing here (the Triage fold, an empty screen).
     Nothing,
@@ -429,14 +374,8 @@ pub(crate) enum Chrome {
     TabBar,
 }
 
-/// The footer for the cursor's row: only keys that act on it, within `width`.
-///
-/// Tokens left to right, `[key]` BOLD: `[j/k]move` (priority 3), on the fold line
-/// `[←/→]fold`, the Enter token (1), every ready action of `actions` in model order
-/// (1; `[v]` carries its command until the line must shrink), Space on a group row,
-/// check or file line (2), the screen's own `[Esc]` (2) and, in the Owner block, `[q]uit`
-/// (3); `[?]help` is appended after fitting and never dropped. The fit order is
-/// [`fit_footer`]'s: priority 3, priority 2, short labels, priority 1.
+/// Only keys that act on the row. `[?]help` is appended after fitting and never dropped; the fit
+/// order is [`fit_footer`]'s.
 pub(crate) fn footer_spans(
     host: Host,
     actions: &[RowAction],
@@ -472,9 +411,7 @@ pub(crate) fn footer_spans(
         ));
     }
     for action in actions.iter().filter(|action| action.is_ready()) {
-        // Space is named on rows and sub-stops (Enter opens the menu or the file
-        // there, so Space is the one expand/collapse key); on the fold line Enter
-        // itself opens or closes, so the fold's Space entry is not repeated.
+        // On the fold line Enter itself opens or closes, so Space is not repeated there.
         if action.id == ActionId::Toggle && !matches!(enter, Enter::Actions | Enter::View) {
             continue;
         }
@@ -515,37 +452,27 @@ pub(crate) fn footer_spans(
     fit_spans(fit_footer(tokens, width), width)
 }
 
-// ---------------------------------------------------------------------------
-// The action menu (Enter on a group or debug row)
-// ---------------------------------------------------------------------------
-
-/// The open action menu of a screen: which row it belongs to and which entry is
-/// selected. Its entries are NOT kept: every frame and every key recomputes them
-/// from [`row_actions`], so the menu never shows a stale command or a reason that
-/// no longer applies, and running an entry is the host's own hotkey path.
+/// Entries are not kept: every frame and key recomputes them from [`row_actions`], so no command or
+/// reason goes stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionMenu {
-    /// The project the row belongs to.
     pub(crate) alias: String,
-    /// The row's identity (never an index: a refresh may move it).
+    /// Identity, never an index: a refresh may move it.
     pub(crate) key: GroupKey,
     selected: ActionId,
 }
 
-/// What the screen does with a key the open menu looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuKey {
     /// Swallowed: the menu stays as it is (or moved its selection).
     Stay,
-    /// The menu closes and nothing else happens.
     Close,
     /// The menu closes and the host handles this key as if it had been typed.
     Run(KeyCode),
 }
 
 impl ActionMenu {
-    /// Open the menu on the row `key` of `alias`: `v` is preselected when ready,
-    /// else the first ready entry (I-6). `None` when the row has no entry at all.
+    /// Preselects `v` when ready, else the first ready entry. `None` when the row has no entry.
     pub(crate) fn open(alias: &str, key: GroupKey, actions: &[RowAction]) -> Option<Self> {
         let selected = actions
             .iter()
@@ -560,12 +487,8 @@ impl ActionMenu {
         })
     }
 
-    /// Keep the selection on an entry the menu shows (review WR-02): the same
-    /// action while it is listed and ready, else the ready entry nearest to it in
-    /// action order (the earlier one on a tie), else, with nothing ready, the same
-    /// action while it is listed, else the nearest listed one. Called before every
-    /// key and every frame, so the marker is always drawn and Enter runs the entry
-    /// it marks, whatever a refresh did to the row since the last key.
+    /// Moves the selection to the nearest listed (preferably ready) entry. Called before every key
+    /// and frame, so Enter runs the entry the marker shows, whatever a refresh did.
     pub(crate) fn reconcile(&mut self, actions: &[RowAction]) {
         let ready = actions.iter().any(RowAction::is_ready);
         let pool = |action: &&RowAction| action.is_ready() || !ready;
@@ -586,15 +509,11 @@ impl ActionMenu {
         }
     }
 
-    /// The selected entry.
     pub(crate) fn selected(&self) -> ActionId {
         self.selected
     }
 
-    /// One key while the menu is open. `j`/`k`/Down/Up walk the ready entries
-    /// (clamped); Enter runs the selected one; a plain letter, or Space, that names
-    /// an entry runs THAT entry, ready or blocked (a blocked one's hotkey prints its
-    /// reason, I-5); Esc and `q` close; everything else is swallowed.
+    /// A letter or Space naming an entry runs it even when blocked (the hotkey prints why).
     pub(crate) fn key(
         &mut self,
         actions: &[RowAction],
@@ -626,8 +545,7 @@ impl ActionMenu {
         }
     }
 
-    /// Move the selection over the ready entries ([`reconcile`](Self::reconcile)
-    /// has already put it on one); with none ready it stays.
+    /// [`reconcile`](Self::reconcile) has already put the selection on a ready entry, if any.
     fn step(&mut self, actions: &[RowAction], forward: bool) {
         let ready: Vec<ActionId> = actions
             .iter()
@@ -647,12 +565,9 @@ impl ActionMenu {
     }
 }
 
-/// Cells the key and label columns of an entry take: the marker, the key padded
-/// to six and the label padded to sixteen.
 const MENU_LEAD: usize = 2 + 6 + 16;
 
-/// `text` broken at spaces into lines of at most `room` cells (a word wider than
-/// that is cut by the caller's `fit_cells`).
+/// A word wider than `room` is left for the caller's `fit_cells` to cut.
 fn wrap_words(text: &str, room: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
@@ -671,10 +586,8 @@ fn wrap_words(text: &str, room: usize) -> Vec<String> {
     rows
 }
 
-/// The menu's text lines inside a box `inner` cells wide: one per ready entry
-/// (the detail cut to the line), several per blocked one (its reason wrapped under
-/// the detail column, so the whole reason is always readable at 80 columns), and
-/// the line range of the selected entry.
+/// A blocked entry wraps its reason, so it is whole at 80 columns. Also returns the selected
+/// entry's line range.
 fn menu_lines(
     actions: &[RowAction],
     selected: ActionId,
@@ -729,10 +642,7 @@ fn menu_lines(
     (out, at)
 }
 
-/// The first line of the window of `rows` lines that keeps the whole `selected`
-/// range in view (review WR-03): none when everything fits, else the least
-/// scroll that shows the range's end, never past its start (an entry taller than
-/// the window shows its head).
+/// The least scroll that shows the end of `selected`, never past its start.
 fn scroll_to(selected: &std::ops::Range<usize>, total: usize, rows: usize) -> usize {
     if total <= rows {
         return 0;
@@ -744,12 +654,8 @@ fn scroll_to(selected: &std::ops::Range<usize>, total: usize, rows: usize) -> us
         .min(total - rows)
 }
 
-/// Draw the menu over `area` (the whole frame): `Clear`, a bordered box titled
-/// ` Actions ` with ` [Enter]run  [Esc]close ` under it, one entry per action.
-/// It sits below `anchor` (the cursor row), flipped above when it does not fit,
-/// clamped to the frame and centered when no anchor was recorded; when the frame is
-/// shorter than the entries they scroll so the selected one stays in view. Draw it
-/// LAST.
+/// Below `anchor`, flipped above when it does not fit, centered without one; entries scroll in a
+/// short frame. Draw it last.
 pub(crate) fn render_menu(
     frame: &mut Frame,
     area: Rect,
@@ -809,12 +715,8 @@ pub(crate) fn render_menu(
     frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), rect);
 }
 
-/// Draw the open menu of a screen from `actions`, the entries of its row now
-/// (`None`: the row vanished, the cursor left it or the block lost the keyboard).
-/// The one place a render pass touches the menu: a menu with no row is cleared
-/// from `slot` right here, so it can neither draw again when the row comes back
-/// nor swallow or misdirect the next key (review WR-04), and a live one has its
-/// selection reconciled first, so the marker is always on a shown entry (WR-02).
+/// A menu whose row is gone (`None`) is cleared from `slot` here, so it can neither come back nor
+/// swallow the next key.
 pub(crate) fn render_open_menu(
     frame: &mut Frame,
     area: Rect,
@@ -843,11 +745,9 @@ pub(crate) mod fixture {
         GroupCounts, Kind, Lane, OwnerDigest, OwnerGroup, RunCommand, RunVerb, Scope,
     };
 
-    /// The alias the module's own tests register the digest under.
     pub(crate) const ALIAS: &str = "dune-app";
 
-    /// Give `alias` a milestone version, as every real project state has one: `A`
-    /// refuses a project with none ("no known milestone version").
+    /// `A` refuses a project with no known milestone version.
     pub(crate) fn known_milestone(ctx: &mut crate::ui::screens::AppContext, alias: &str) {
         if let Some(state) = ctx.project_states.get_mut(alias) {
             state.milestone = "v1.0".to_owned();
@@ -863,10 +763,8 @@ pub(crate) mod fixture {
         })
     }
 
-    /// The synthetic Owner digest of the Phases-tab tests with its commands and
-    /// files made faithful to what the reader produces, plus a CONTEXT-questions
-    /// DECIDE row, an unreadable TEST row, a same-phase UAT + VERIFICATION pair
-    /// (one merged row in the inbox) and a BLOCKED aggregate over two files.
+    /// The Phases-tab digest made faithful to the reader, plus a CONTEXT, an unreadable, a
+    /// merged-pair and a two-file BLOCKED row.
     pub(crate) fn digest() -> OwnerDigest {
         let mut digest = sample_owner_digest();
         for group in &mut digest.groups {
@@ -886,7 +784,6 @@ pub(crate) mod fixture {
                 group.file = ".planning/debug/widget-tap-bug.md".to_owned();
             }
         }
-        // The BLOCKED aggregate spans two files.
         for group in &mut digest.groups {
             if group.lane == Lane::Blocked && group.kind == Kind::Verification {
                 group.file = format!("phases/{0}/{0}-VERIFICATION.md", group.phase);
@@ -939,7 +836,6 @@ pub(crate) mod fixture {
         digest
     }
 
-    /// Why `v` refuses the rows of a phase after [`break_token`].
     pub(crate) const UNSAFE_TOKEN_REFUSAL: &str =
         "Refused: 24; rm -rf is not a safe phase token; nothing started";
 
@@ -966,7 +862,6 @@ mod tests {
     use crate::ui::screens::tests::{ctx_with_aliases, owe};
     use ratatui::style::{Color, Modifier};
 
-    /// A context over the fixture digest with every lane listed and both folds open.
     fn ctx() -> AppContext {
         let mut ctx = ctx_with_aliases(&[ALIAS]);
         fixture::known_milestone(&mut ctx, ALIAS);
@@ -977,7 +872,6 @@ mod tests {
         ctx
     }
 
-    /// [`ctx`] with `v` blocked on phase 24.
     fn unsafe_token_ctx() -> AppContext {
         let mut ctx = ctx();
         let mut broken = digest();
@@ -986,7 +880,6 @@ mod tests {
         ctx
     }
 
-    /// The Owner block's own rows over the same digest, both folds open.
     fn owner_rows(ctx: &AppContext) -> Vec<(GroupKey, RowSrc)> {
         let digest = ctx.owner_digest(ALIAS).expect("digest");
         let mut view = OwnerBlockState::default();
@@ -1035,7 +928,6 @@ mod tests {
         actions.iter().find(|action| action.id == id)
     }
 
-    /// `Ready` with this detail, or `Blocked` with this reason.
     fn ready(actions: &[RowAction], id: ActionId, detail: &str) {
         let action = get(actions, id).unwrap_or_else(|| panic!("{id:?} is offered"));
         assert_eq!(action.availability, Availability::Ready, "{id:?}");
@@ -1056,7 +948,6 @@ mod tests {
         actions.iter().map(|action| action.id).collect()
     }
 
-    /// The model, row by row, against the action table of the plan.
     #[test]
     fn the_model_matches_the_action_table_row_by_row() {
         use ActionId::{Acknowledge, Copy, Open, Run, Settle, Toggle};
@@ -1064,7 +955,6 @@ mod tests {
         let rows = owner_rows(&ctx);
         let copy = "as gsd-meta-manager inbox prints it";
 
-        // TEST group, single file, current, readable.
         let test = find(&rows, |s| s.key.phase == "24");
         let a = of_owner(&ctx, test, None, false);
         assert_eq!(ids(&a), [Run, Settle, Open, Acknowledge, Copy, Toggle]);
@@ -1098,7 +988,6 @@ mod tests {
         );
         ready(&a, Settle, "record whole phase as skipped, asks first");
 
-        // FIX group: command, no settle.
         let fix = find(&rows, |s| {
             s.group.lane == Lane::Fix && !s.group.acknowledged && s.key.scope_label.is_none()
         });
@@ -1165,7 +1054,6 @@ mod tests {
         assert_eq!(ids(&a), [Run, Open, Copy, Toggle]);
     }
 
-    /// The entry and its footer name what to type into the session `v` focuses.
     #[test]
     fn the_run_action_spells_the_command_for_the_session_it_focuses() {
         use crate::session_detector::{ClaudeSession, SessionKind};
@@ -1192,7 +1080,6 @@ mod tests {
         );
     }
 
-    /// An unsafe phase token is a pure refusal: `v` is blocked with it, never absent.
     #[test]
     fn an_unsafe_phase_token_blocks_the_run_action() {
         let ctx = unsafe_token_ctx();
@@ -1202,8 +1089,6 @@ mod tests {
         blocked(&a, ActionId::Run, fixture::UNSAFE_TOKEN_REFUSAL);
     }
 
-    /// The inbox's merged same-phase pair: `o` and `A` are blocked with the count
-    /// texts, `v` runs the entry's group, `x` settles the phase.
     #[test]
     fn a_merged_inbox_row_blocks_open_and_acknowledge() {
         use ActionId::{Acknowledge, Open, Run, Settle};
@@ -1232,10 +1117,8 @@ mod tests {
         assert!(rows.iter().all(|(key, _)| key.kind != "entry"));
     }
 
-    /// Quick 261119-f5b: for the same item every action both screens offer has the
-    /// same key, label, detail and availability; the actions only one screen offers
-    /// are exactly the documented exceptions. Each screen resolves its rows through
-    /// its own path (the inbox's stop rows, the Owner block's skeleton).
+    /// Shared actions match in key, label, detail and availability; each screen resolves its rows
+    /// its own way.
     #[test]
     fn both_screens_offer_the_same_action_under_the_same_key_and_label() {
         let ctx = ctx();
@@ -1277,7 +1160,6 @@ mod tests {
             compared >= 10,
             "the fixture covers every row kind: {compared}"
         );
-        // The check and `file PATH` sub-stops of an expanded TEST row.
         let (key, src) = owner.iter().find(|(key, _)| key.phase == "24").expect("24");
         let inbox_src = &inbox
             .iter()
@@ -1312,8 +1194,6 @@ mod tests {
         assert!(copy_ids(None).is_empty());
     }
 
-    /// Quick 261125-khh, D-04: while a settle covering the row runs, `x` is an
-    /// ENABLED `stop waiting` entry; once it is done (or gone) it is the usual settle.
     #[test]
     fn x_offers_stop_waiting_while_the_settle_runs() {
         let mut ctx = ctx();
@@ -1335,9 +1215,7 @@ mod tests {
             x.detail,
             "settle may still run; clears the badge here, asks first"
         );
-        // The other actions stay ready.
         assert!(get(&a, ActionId::Run).is_some_and(RowAction::is_ready));
-        // A done settle is the usual settle again.
         let mut done = PendingSettle::for_alias_test(ALIAS);
         done.phase = "24".to_owned();
         done.files = row.files.clone();
@@ -1354,7 +1232,6 @@ mod tests {
             ActionId::Settle,
             "record whole phase as skipped, asks first",
         );
-        // And with no entry at all.
         ctx.settle_pending = Default::default();
         ready(
             &of_owner(&ctx, &row, None, false),
@@ -1370,8 +1247,6 @@ mod tests {
             .collect()
     }
 
-    /// The footer lists exactly the ready letter keys, in model order, and the Enter
-    /// word of the row; a blocked key never appears.
     #[test]
     fn the_footer_names_the_ready_keys_only() {
         let ctx = ctx();
@@ -1457,8 +1332,6 @@ mod tests {
         assert!(line.contains("[Enter]view"), "{line}");
         assert!(line.contains("[Space]collapse"), "{line}");
         assert!(line.contains("[Esc]tab bar"), "{line}");
-        // A row names Space beside Enter's menu; the fold line's Enter already
-        // opens and closes, so its Space entry is not repeated.
         let a = of_owner(&ctx, test, None, false);
         let line = text(&footer_spans(
             Host::OwnerBlock,
@@ -1507,10 +1380,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // The action menu (quick 261119-f5b)
-    // -----------------------------------------------------------------
-
     fn menu_on(ctx: &AppContext, pick: impl Fn(&RowSrc) -> bool) -> (ActionMenu, Vec<RowAction>) {
         let rows = owner_rows(ctx);
         let (key, src) = rows
@@ -1526,7 +1395,6 @@ mod tests {
         menu.key(actions, code, KeyModifiers::NONE)
     }
 
-    /// `v` is preselected when ready, else the first ready entry.
     #[test]
     fn the_menu_preselects_v_else_the_first_ready_entry() {
         let ctx = ctx();
@@ -1547,7 +1415,6 @@ mod tests {
         assert_eq!(menu.selected(), ActionId::Settle);
     }
 
-    /// j/k walk the ready entries only and clamp; Enter runs the selection.
     #[test]
     fn the_menu_walks_ready_entries_and_enter_runs_the_selection() {
         let ctx = ctx();
@@ -1575,8 +1442,6 @@ mod tests {
         );
     }
 
-    /// A letter or Space naming an entry runs THAT entry, ready or blocked; Esc and
-    /// q close; every other key is swallowed.
     #[test]
     fn the_menu_letters_run_and_everything_else_is_swallowed() {
         let ctx = unsafe_token_ctx();
@@ -1622,7 +1487,6 @@ mod tests {
                 "Ctrl-{code}"
             );
         }
-        // The Owner block has no `g` entry; the inbox does.
         let inbox = of_inbox(&ctx, &owner_rows(&ctx)[0].1.clone(), None, false);
         assert_eq!(
             menu.key(&inbox, KeyCode::Char('g'), KeyModifiers::NONE),
@@ -1654,8 +1518,6 @@ mod tests {
         (rows, buffer)
     }
 
-    /// At 80x24 the TEST row's seven entries fit inside the frame unclipped, the
-    /// selection carries `> `, and the box hangs below the anchor row.
     #[test]
     fn the_menu_fits_80x24_with_every_entry_and_the_selection_marker() {
         let ctx = ctx();
@@ -1686,13 +1548,9 @@ mod tests {
             lines[top + 8].contains("[Enter]run  [Esc]close"),
             "{lines:#?}"
         );
-        // Nothing above the box or beside it is touched.
         assert!(lines[..top].iter().all(|line| line.trim().is_empty()));
     }
 
-    /// A blocked entry is DIM, shows its whole reason in text (wrapped under the
-    /// detail column) and is skipped by selection; near the bottom the box flips
-    /// above the row.
     #[test]
     fn a_blocked_entry_is_dim_with_its_whole_reason_and_the_menu_flips_above() {
         let ctx = ctx();
@@ -1710,7 +1568,6 @@ mod tests {
             .position(|line| line.contains("Actions"))
             .expect("title");
         assert!(top + actions.len() + 2 <= 21 + 1, "flipped above: {top}");
-        // The full reason survives at 80 columns, across wrapped lines.
         let squashed: String = flat
             .split_whitespace()
             .filter(|word| !word.starts_with('\u{2502}') || word.len() > 3)
@@ -1719,7 +1576,6 @@ mod tests {
         for word in ["behind", "Owner", "block,", "then", "A)"] {
             assert!(squashed.contains(word), "{word} lost: {flat}");
         }
-        // Its row carries DIM.
         let row = lines
             .iter()
             .position(|line| line.contains("(2 files behind"))
@@ -1728,7 +1584,6 @@ mod tests {
         let x = u16::try_from(lines[row][..at].chars().count()).expect("x");
         let cell = &buffer[(x, u16::try_from(row).expect("row"))];
         assert!(cell.modifier.contains(Modifier::DIM), "{cell:?}");
-        // The selected entry is BOLD Cyan and not dim.
         let row = lines
             .iter()
             .position(|line| line.contains("> v"))
@@ -1740,8 +1595,6 @@ mod tests {
         assert!(cell.modifier.contains(Modifier::BOLD));
     }
 
-    /// Without an anchor the box is centered; on a frame narrower than the box it
-    /// shrinks to fit and still draws every key.
     #[test]
     fn the_menu_centers_without_an_anchor_and_shrinks_on_a_narrow_frame() {
         let ctx = ctx();
@@ -1759,7 +1612,6 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Space")));
     }
 
-    /// A context whose digest `edit` has changed, before any row is derived.
     fn ctx_edited(edit: impl FnOnce(&mut OwnerDigest, &mut AppContext)) -> AppContext {
         let mut ctx = ctx();
         let mut d = digest();
@@ -1768,17 +1620,14 @@ mod tests {
         ctx
     }
 
-    /// The row of the TEST group of phase `phase` as the Owner block lists it.
     fn row_of<'a>(rows: &'a [(GroupKey, RowSrc)], phase: &str) -> &'a RowSrc {
         find(rows, |s| s.key.phase == phase && s.group.lane == Lane::Test)
     }
 
-    /// Quick 261119-f5b review WR-01: `x` and `A` are blocked, with the text the key
-    /// prints, for every pure refusal their target builders can make, so the footer
-    /// never lists them as ready on such a row.
+    /// `x` and `A` are blocked for every pure refusal of their target builders, never listed as
+    /// ready.
     #[test]
     fn x_and_a_are_blocked_with_the_key_text_for_every_pure_refusal() {
-        // An unsafe phase token (the group's own phase).
         let ctx = ctx_edited(|d, _| {
             for group in &mut d.groups {
                 if group.phase == "24" {
@@ -1814,7 +1663,6 @@ mod tests {
             "{footer}"
         );
 
-        // An unsafe workstream name.
         let ctx = ctx_edited(|d, _| {
             for group in &mut d.groups {
                 if group.phase == "24" {
@@ -1837,7 +1685,7 @@ mod tests {
             Some(refusal.to_owned())
         );
 
-        // No known milestone version: only `A` needs it.
+        // Only `A` needs the milestone version.
         let ctx = ctx_edited(|_, ctx| {
             if let Some(state) = ctx.project_states.get_mut(ALIAS) {
                 state.milestone = String::new();
@@ -1858,7 +1706,6 @@ mod tests {
             Some(refusal.to_owned())
         );
 
-        // A check that is no longer listed refuses `x` on its own line.
         let ctx = self::ctx();
         let rows = owner_rows(&ctx);
         let row = row_of(&rows, "24");
@@ -1875,15 +1722,12 @@ mod tests {
         );
     }
 
-    /// Review WR-02: a selection that vanished is reconciled to a visible entry (the
-    /// same id when it is still there, else the nearest by action order), so Enter
-    /// runs the entry the marker shows.
     #[test]
     fn a_vanished_selection_is_reconciled_to_a_visible_entry() {
         let ctx = ctx();
         let (mut menu, _) = menu_on(&ctx, |s| s.key.phase == "24");
         assert_eq!(menu.selected(), ActionId::Run);
-        // A refresh left the row without `v` (a CONTEXT-questions row has no command).
+        // A refresh left the row without `v`.
         let (_, without_run) = menu_on(&ctx, |s| s.group.kind == Kind::ContextQuestions);
         assert!(get(&without_run, ActionId::Run).is_none());
         assert_eq!(
@@ -1893,23 +1737,19 @@ mod tests {
         );
         assert_eq!(menu.selected(), ActionId::Open);
 
-        // The same id is kept while it is listed and ready.
         let (_, with_run) = menu_on(&ctx, |s| s.key.phase == "24");
         menu.reconcile(&with_run);
         assert_eq!(menu.selected(), ActionId::Open, "still listed: kept");
 
-        // Nearest by action order, the earlier one on a tie: `g` is not offered by
-        // the Owner block, `y` and Space are equally near.
+        // `g` is not offered by the Owner block; `y` and Space are equally near, the earlier wins.
         menu.selected = ActionId::GoToProject;
         menu.reconcile(&with_run);
         assert_eq!(menu.selected(), ActionId::Copy);
 
-        // A selection that is listed but not ready moves to a ready entry.
         let (_, bad) = menu_on(&unsafe_token_ctx(), |s| s.key.phase == "24");
         menu.selected = ActionId::Run;
         menu.reconcile(&bad);
         assert_eq!(menu.selected(), ActionId::Settle, "v is blocked there");
-        // With nothing ready the listed entry stays.
         let all_blocked: Vec<RowAction> = bad
             .iter()
             .filter(|a| a.id == ActionId::Run)
@@ -1920,8 +1760,6 @@ mod tests {
         assert_eq!(menu.selected(), ActionId::Run);
     }
 
-    /// Review WR-03: on a frame shorter than the menu the entry window scrolls so the
-    /// selected entry is always drawn, and the hint under the box stays.
     #[test]
     fn a_short_frame_scrolls_the_menu_to_keep_the_selection_visible() {
         let ctx = ctx();
@@ -1946,7 +1784,6 @@ mod tests {
                 );
             }
         }
-        // A tall blocked entry (a wrapped reason) is shown whole when it is selected.
         let merged = inbox_rows(&ctx)
             .into_iter()
             .find(|row| row.src.parts.len() > 1)

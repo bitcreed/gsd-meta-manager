@@ -1,56 +1,11 @@
-//! Plan the gsd-tools calls that save one Config-tab edit.
-//!
-//! # Why this exists
-//!
-//! GSD files are read-only for this tool: every change goes through gsd-tools or
-//! a GSD command (AGENTS.md). The Config tab diffs the config before and after the
-//! edit, and gsd-core's own writers make each changed leaf:
-//!
-//! - a project's `.planning/config.json`: one `config-set <key.path> <value>` per
-//!   leaf ([`plan_config_set`]);
-//! - `$GSD_HOME/.gsd/defaults.json`: one `config-save-defaults <JSON patch>` with
-//!   every changed leaf, `null` for a cleared one ([`plan_save_defaults`]).
-//!
-//! This module is the pure half of that: no I/O and no process. The caller runs
-//! the calls.
-//!
-//! # The value parser this replicates (gsd-core 1.21.0)
-//!
-//! `config-set` does not store its argument as text. `parseConfigArgValue`
-//! (`bin/lib/config.cjs:189-209`) turns `true`/`false`/`null` into JSON
-//! literals, a decimal literal matching `DECIMAL_LITERAL` (`:180`) whose
-//! `Number()` is finite into a number, and a leading `[`/`{` that `JSON.parse`
-//! accepts into that value. A bare `null` unsets the key (`cmdConfigSet`, `:1006`)
-//! and `project_code` keeps its text verbatim otherwise (`:1032`). [`cli_parse`]
-//! is the Rust replica; `tests/config_set_roundtrip.rs` pins it against the
-//! installed gsd-tools' `--dry-run`.
-//!
-//! The consequence the planner guards against: `config-set phase_naming 12`
-//! stores the NUMBER 12, after which the whole file no longer parses here. So a
-//! value gsd-tools would store as another JSON type is refused
-//! ([`RefusalReason::Coerced`]) instead of being sent.
-//!
-//! gsd-tools also consumes its global flags anywhere in argv (`GLOBAL_FLAGS` in
-//! `bin/lib/cli-surface.cjs`: `--cwd`, `--project-dir`, `--ws`, `--pick`,
-//! `--default`, `--raw`, `--json-errors`, `--exit-contract=`, the help tokens,
-//! and the rejected `--version`/`-v`). Every one starts with `-`, so a value or a
-//! key segment starting with `-` is refused ([`RefusalReason::FlagShaped`],
-//! [`RefusalReason::KeyPath`]).
-//!
-//! None of this applies to a `config-save-defaults` patch: its values keep their
-//! JSON type, and it is one argument that starts with `{`.
-//!
-//! No refusal and no `Debug` output carries a value: a value may be an API key.
-//! A patch never holds one: gsd-core does not keep the search-provider keys as
-//! global defaults, and arguments are readable by other local processes.
-//!
-//! # Atomic keys
-//!
-//! `config-set` gets `parallelization` as one whole value (`true`/`false`, the
-//! compact JSON of the object, or `null`), never as `parallelization.<member>`
-//! calls: upstream refuses those, and its boolean write over an object drops the
-//! members (see [`ATOMIC_KEYS`]). A patch names only the changed member, because
-//! `config-save-defaults` merges it into the stored object.
+//! Plans the gsd-tools calls that save one Config-tab edit: GSD files change only through gsd-tools
+//! or GSD commands (AGENTS.md). Pure: no I/O.
+//! `config-set` parses its argument ([`cli_parse`] replicates it, pinned by
+//! `tests/config_set_roundtrip.rs`), so a value it would store as another type is refused: a number
+//! in `phase_naming` would make the file unreadable here. A key or value starting with `-` is
+//! refused, as gsd-tools takes global flags anywhere in argv.
+//! No refusal or `Debug` output carries a value, and a patch holds no API key: arguments are
+//! readable by other local processes.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -71,26 +26,31 @@ pub const SAVE_DEFAULTS: &str = "config-save-defaults";
 /// changed leaf of the global defaults.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConfigSetCall {
-    /// `config-set <key> <arg>`.
-    Set { key: String, arg: String },
+    Set {
+        key: String,
+        arg: String,
+    },
     /// `config-set <key> null`: gsd-core deletes the key.
-    Unset { key: String },
-    /// `config-set <key> null --dry-run`: whether gsd-core knows the key, for a key the
-    /// file does not hold. It checks the name first, fails with its reason for an unknown
-    /// one, and changes nothing. A gsd-core before v1.14.0 ignores the flag and writes the
-    /// file back with the values it has.
-    CheckUnset { key: String },
-    /// `config-set-model-profile <profile>`: gsd-core validates the profile
-    /// against its known list and lowercases it.
-    ModelProfile { profile: String },
-    /// `config-save-defaults <patch>`: gsd-core merges the nested object into the
-    /// global defaults; a `null` removes its key.
-    SaveDefaults { patch: Value },
+    Unset {
+        key: String,
+    },
+    /// Asks whether gsd-core knows a key the file lacks. Changes nothing, but a gsd-core before
+    /// v1.14.0 ignores `--dry-run` and rewrites the file.
+    CheckUnset {
+        key: String,
+    },
+    /// gsd-core validates the profile and lowercases it.
+    ModelProfile {
+        profile: String,
+    },
+    /// gsd-core merges the object into the global defaults; a `null` removes its key.
+    SaveDefaults {
+        patch: Value,
+    },
 }
 
 impl ConfigSetCall {
-    /// The dotted config path this call changes or asks about; the verb for a patch,
-    /// which can change several.
+    /// The verb for a patch, which can change several.
     pub fn key(&self) -> &str {
         match self {
             ConfigSetCall::Set { key, .. }
@@ -101,8 +61,7 @@ impl ConfigSetCall {
         }
     }
 
-    /// The one value this call stores, if it does. None for a patch, which holds no
-    /// secret to cut out of a message.
+    /// None for a patch, which holds no secret to cut out of a message.
     pub fn value(&self) -> Option<&str> {
         match self {
             ConfigSetCall::Set { arg, .. } => Some(arg),
@@ -113,7 +72,7 @@ impl ConfigSetCall {
         }
     }
 
-    /// The gsd-tools arguments, after the launcher prefix.
+    /// Without the launcher prefix.
     pub fn args(&self) -> Vec<String> {
         match self {
             ConfigSetCall::Set { key, arg } => {
@@ -136,7 +95,7 @@ impl ConfigSetCall {
     }
 }
 
-/// Written by hand so the value never prints (the `ApiKeySetting` precedent).
+/// Written by hand so the value never prints.
 impl std::fmt::Debug for ConfigSetCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -149,7 +108,7 @@ impl std::fmt::Debug for ConfigSetCall {
     }
 }
 
-/// Why an edit cannot be sent to gsd-tools. Carries the key, never the value.
+/// Carries the key, never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSetRefusal {
     pub key: String,
@@ -158,7 +117,6 @@ pub struct ConfigSetRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusalReason {
-    /// The config could not be serialized.
     Serialize,
     /// A key segment is empty, holds a `.` or a NUL, or starts with `-`.
     KeyPath,
@@ -167,7 +125,9 @@ pub enum RefusalReason {
     /// The value contains a NUL byte.
     Nul,
     /// gsd-tools would store the value as another JSON type.
-    Coerced { stored_as: &'static str },
+    Coerced {
+        stored_as: &'static str,
+    },
     /// The value holds an integer JavaScript cannot represent exactly.
     Inexact,
     /// The key holds an API key, which gsd-core does not keep as a global default.
@@ -199,7 +159,7 @@ impl ConfigSetRefusal {
     }
 }
 
-/// `DECIMAL_LITERAL` with ASCII digits: JS `\d` is ASCII, Rust's is Unicode.
+/// JS `\d` is ASCII, Rust's is Unicode.
 fn decimal_literal() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -208,8 +168,7 @@ fn decimal_literal() -> &'static Regex {
     })
 }
 
-/// What `gsd-tools config-set <key> <arg>` stores, as gsd-core 1.21.0 parses
-/// it. `Value::Null` means the key is unset.
+/// What `config-set <key> <arg>` stores (gsd-core 1.21.0); `Null` means unset.
 pub fn cli_parse(key: &str, arg: &str) -> Value {
     let parsed = match arg {
         "true" => Value::Bool(true),
@@ -248,8 +207,7 @@ fn number_value(f: f64) -> Value {
     serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
 }
 
-/// The planner's equality: numbers compare as JS numbers (f64), and an integer
-/// beyond 2^53 in magnitude never equals anything, because JS cannot hold it.
+/// Numbers compare as JS f64; an integer beyond 2^53 never equals anything.
 pub fn json_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (js_number(x), js_number(y)) {
@@ -282,7 +240,6 @@ fn js_number(n: &serde_json::Number) -> Option<f64> {
     n.as_f64()
 }
 
-/// The name of the JSON type gsd-tools would store, for the refusal text.
 pub(crate) fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null (unset)",
@@ -308,8 +265,7 @@ struct Whole {
     unsetting: &'static [&'static str],
 }
 
-/// The ordered `config-set` calls that turn `before` into `after`, or why the edit
-/// cannot be sent. The first refusal aborts the whole plan: never a partial one.
+/// The first refusal aborts the whole plan: never a partial one.
 pub fn plan_config_set(
     before: &GsdConfig,
     after: &GsdConfig,
@@ -324,8 +280,6 @@ pub fn plan_config_set(
         .collect()
 }
 
-/// The `config-save-defaults` call that turns the global defaults `before` into
-/// `after`: none when nothing changed, or why the edit cannot be sent.
 pub fn plan_save_defaults(
     before: &GsdConfig,
     after: &GsdConfig,
@@ -363,8 +317,7 @@ pub fn plan_save_defaults(
     Ok(vec![ConfigSetCall::SaveDefaults { patch }])
 }
 
-/// Put `value` at `path`, making the objects on the way. No leaf of a diff lies below
-/// another one, so nothing is written over.
+/// No leaf of a diff lies below another, so nothing is overwritten.
 fn insert_at(object: &mut serde_json::Map<String, Value>, path: &[String], value: Value) {
     match path {
         [] => {}
@@ -382,8 +335,7 @@ fn insert_at(object: &mut serde_json::Map<String, Value>, path: &[String], value
     }
 }
 
-/// Every leaf in which `after` differs from `before`, in the order of the keys, and then
-/// the nulls taken out of the file.
+/// In key order, then the nulls taken out of the file.
 fn changed_leaves(
     before: &GsdConfig,
     after: &GsdConfig,
@@ -413,8 +365,7 @@ fn changed_leaves(
     Ok(leaves)
 }
 
-/// Add the leaf that takes the `null` at the dotted path `null` out of the file, unless a
-/// leaf in `out` already writes there or the key has a value now.
+/// Removes a `null` from the file unless another leaf writes there or the key has a value.
 fn clear_null(null: &str, after: &Value, whole: &Whole, out: &mut Vec<Leaf>) {
     let atomic = whole
         .always
@@ -441,18 +392,12 @@ fn present(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !v.is_null())
 }
 
-/// Top-level keys saved as ONE value, never member by member (quick task
-/// 261201-89l, I-89l-3). `parallelization` is a boolean or an object, and
-/// upstream's `config-set` refuses every `parallelization.<member>` path
-/// (`Unknown config key`, `assertKnownConfigKey`, `src/config.cts:184-190`), so
-/// the whole value is the only thing it can store. It also stores a boolean
-/// written over an object as that boolean, dropping the members, which is why a
-/// shorthand toggle on the object form is planned as the whole object.
+/// Saved as one value: `config-set` refuses `parallelization.<member>`, and a boolean written over
+/// an object drops the members.
 const ATOMIC_KEYS: &[&str] = &["parallelization"];
 
-/// Keys gsd-core unsets as one key whatever JSON they hold. The depth matters: it checks a
-/// key below them too (a lane slug of the per-reviewer cap), so unsetting member by member
-/// can be refused after some members are gone.
+/// gsd-core unsets these as one key. It checks deeper keys too (lane slugs of the per-reviewer
+/// cap), so unsetting member by member can be refused halfway.
 const WHOLE_VALUE_KEYS: &[&str] = &[
     "git.protected_branches",
     "hooks.secret_read_exempt",
@@ -496,8 +441,7 @@ fn walk(
     );
     let unsetting = before.is_some() && after.is_none();
     if let Some(types) = b_obj.filter(|_| unsetting && path.len() == 1 && path[0] == SKILLS_KEY) {
-        // Every type, one a `null` stands for included. An empty map stays: gsd-core reads
-        // it like an absent key.
+        // Every type, null ones included. An empty map stays: gsd-core reads it like an absent key.
         for name in types.keys().collect::<BTreeSet<_>>() {
             let mut path = path.clone();
             path.push(name.clone());
@@ -544,14 +488,12 @@ fn walk(
     });
 }
 
-/// The one call that sets `key` (a dotted path) to `value`, or unsets it when there is
-/// none, under the guards of [`plan_config_set`].
+/// One set or unset call for `key`, under the guards of [`plan_config_set`].
 pub fn plan_value(key: &str, value: Option<&Value>) -> Result<ConfigSetCall, ConfigSetRefusal> {
     let path: Vec<String> = key.split('.').map(str::to_owned).collect();
     plan_leaf(&path, present(value))
 }
 
-/// The call that makes `path` hold `after`, or unsets it when there is none.
 fn plan_leaf(path: &[String], after: Option<&Value>) -> Result<ConfigSetCall, ConfigSetRefusal> {
     let key = checked_key(path)?;
     let Some(after) = after else {
@@ -586,8 +528,7 @@ fn plan_leaf(path: &[String], after: Option<&Value>) -> Result<ConfigSetCall, Co
     Ok(ConfigSetCall::Set { key, arg })
 }
 
-/// The dotted key for `path`, or a KeyPath refusal (named by the escaped-later
-/// joined path) when a segment cannot travel through gsd-tools' argv.
+/// Refuses segments that cannot travel through gsd-tools' argv.
 fn checked_key(path: &[String]) -> Result<String, ConfigSetRefusal> {
     let key = path.join(".");
     let bad = path.is_empty()
@@ -808,7 +749,6 @@ mod tests {
         );
     }
 
-    /// The patch of one edit of the global defaults `text`, or none.
     fn patch_of(text: &str, edit: impl FnOnce(&mut GsdConfig)) -> Option<Value> {
         let before = parse_gsd_config(text).unwrap();
         let mut after = before.clone();
@@ -1075,9 +1015,8 @@ mod tests {
         assert!(!json_equal(&json!("1"), &json!(1)));
     }
 
-    /// Quick task 261201-89l, I-89l-3: upstream refuses `parallelization.<member>`
-    /// and drops the members on a boolean write, so every change to the key is
-    /// one whole-value call.
+    /// Upstream refuses member paths and drops members on a boolean write, so every change is one
+    /// whole-value call.
     #[test]
     fn parallelization_is_saved_as_one_whole_value() {
         let block = |text: &str| parse_gsd_config(text).unwrap();
@@ -1107,7 +1046,6 @@ mod tests {
             json!({"enabled": false, "max_concurrent_agents": 3})
         );
 
-        // absent -> block, block -> absent, flag -> flag, flag -> block.
         let absent = block(r#"{"mode":"yolo"}"#);
         let calls = plan(
             &absent,
@@ -1141,11 +1079,9 @@ mod tests {
         );
         only_whole_calls(&calls);
         assert_eq!(calls.len(), 1);
-        // an unchanged object plans nothing
         assert!(plan(&before, &before.clone()).is_empty());
     }
 
-    /// The calls of an edit that unsets `edit`'s field on a project holding `text`.
     fn unset_plan(text: &str, edit: impl FnOnce(&mut GsdConfig)) -> Vec<Vec<String>> {
         let before = parse_gsd_config(text).unwrap();
         let mut after = before.clone();

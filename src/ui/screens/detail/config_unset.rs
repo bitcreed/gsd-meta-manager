@@ -1,5 +1,5 @@
-//! The Config tab's `x` key: unset the selected row, so that the key follows GSD's default
-//! (or the global file's value where GSD merges it) again.
+//! The Config tab's `x`: unsets the row so the key follows GSD's default (or the merged global
+//! value).
 
 use super::{
     entries_for_cache, is_search_row, shown, ConfigEntry, ConfigValueKind, InheritedFrom,
@@ -10,7 +10,6 @@ use crate::state_reader::config_json::{GsdConfig, ParallelizationSetting};
 use crate::state_reader::config_secrets::UNSET_LABEL;
 use crate::ui::screens::{DefaultsEditTarget, ProjectViewCache};
 
-/// Does the config behind `entry` leave the key to GSD?
 pub(super) fn is_unset(entry: &ConfigEntry) -> bool {
     matches!(
         entry.kind,
@@ -21,8 +20,8 @@ pub(super) fn is_unset(entry: &ConfigEntry) -> bool {
             "agent_skills" => entry.value == "{}",
             // GSD reads a stored `null` like an absent key.
             "capabilities.strict_known_registries" => entry.value == "null",
-            // Read-only in one of the two views, also when unset. A project's autopause
-            // command has a prefix there, so the label alone means there is none.
+            // Read-only in one view, even when unset; a project's autopause command has a prefix,
+            // so the bare label means none.
             key => {
                 (AUTOPAUSE_COMMAND_KEYS.contains(&key) || is_search_row(entry))
                     && matches!(entry.kind, ConfigValueKind::ReadOnly)
@@ -31,15 +30,14 @@ pub(super) fn is_unset(entry: &ConfigEntry) -> bool {
         }
 }
 
-/// Why `x` leaves this set row alone; `None` when it can be unset, or is. Static text, so
-/// that no value from the file can get into it.
+/// Why `x` leaves a set row alone. Static text, so no file value gets in.
 fn refusal(
     entry: &ConfigEntry,
     config: &GsdConfig,
     target: DefaultsEditTarget,
 ) -> Option<&'static str> {
     let project = target == DefaultsEditTarget::Project;
-    // Before anything that goes by the key: it can be spelled like a typed row's.
+    // Before anything keyed: it can be spelled like a typed row.
     if entry.category == PASSTHROUGH_CATEGORY {
         return Some(if project {
             "this build does not model it; unset it with gsd-tools config-set or in the file"
@@ -89,9 +87,8 @@ fn refusal(
     }
 }
 
-/// gsd-core accepts `agent_skills.<type>` for a type of `[A-Za-z0-9_-]+` only. A project
-/// save names the type in an argument, and [`crate::state_reader::config_set`] sends none
-/// that starts with `-`.
+/// gsd-core takes `agent_skills.<type>` only for `[A-Za-z0-9_-]+`, and no argument starting with
+/// `-` is sent.
 fn gsd_tools_can_address_skills(config: &GsdConfig, project: bool) -> bool {
     let Some(skills) = config.agent_skills.as_ref() else {
         return true;
@@ -107,8 +104,7 @@ fn gsd_tools_can_address_skills(config: &GsdConfig, project: bool) -> bool {
     })
 }
 
-/// gsd-core removes the instances of the global defaults only by their fields, and an
-/// instance goes with its last one: each needs a field, and only fields gsd-core knows.
+/// gsd-core removes global-default instances only by fields, so each needs a known one.
 fn defaults_can_drop_instances(config: &GsdConfig) -> bool {
     let review = config.review.as_ref();
     let Some(instances) = review.and_then(|review| review.reviewer_instances.as_ref()) else {
@@ -131,20 +127,18 @@ fn defaults_can_drop_instances(config: &GsdConfig) -> bool {
         .is_some_and(|instances| !instances.is_empty() && instances.iter().all(addressable))
 }
 
-/// The status line of an `x` that must not run, or `None` when it may.
 pub(super) fn refused(
     entry: &ConfigEntry,
     config: &GsdConfig,
     target: DefaultsEditTarget,
 ) -> Option<String> {
     let key = shown(&entry.key);
-    // There is nothing to remove, and a `null` gsd-core reads like an absent key is one it
-    // would not remove.
+    // A `null` gsd-core reads as absent is one it would not remove.
     if target == DefaultsEditTarget::Global && is_search_row(entry) && is_unset(entry) {
         return Some(format!("{key} is unset"));
     }
     let reason = refusal(entry, config, target)?;
-    // A `Not modelled` row that only the global file carries: the project sets nothing.
+    // A pass-through row only the global file has: the project sets nothing.
     let global_only = entry.category == PASSTHROUGH_CATEGORY
         && entry.inherited.is_some()
         && entry.inherited_from == InheritedFrom::GlobalFile;
@@ -155,8 +149,7 @@ pub(super) fn refused(
     })
 }
 
-/// Does the file hold a `null` for the row `key`? The shorthand and the `enabled` row of
-/// `parallelization` are one setting.
+/// The `parallelization` shorthand and `enabled` rows are one setting.
 fn is_null_of(path: &str, key: &str) -> bool {
     match key {
         "parallelization" | "parallelization.enabled" => {
@@ -166,16 +159,13 @@ fn is_null_of(path: &str, key: &str) -> bool {
     }
 }
 
-/// Take the `null` of the row `key` out of the ones the file holds; the save then removes it.
 pub(super) fn forget_null(config: &mut GsdConfig, key: &str) {
     config.explicit_nulls.retain(|path| !is_null_of(path, key));
 }
 
-/// Unset the rows `clear_config_value` has no arm of its own for. `false` for a key that
-/// has no arm here either.
 pub(super) fn unset_row(config: &mut GsdConfig, key: &str) -> bool {
     match key {
-        // Empty text is how the config holds an absent key of these three.
+        // These three use empty text for an absent key.
         "mode" => config.mode.clear(),
         "granularity" => config.granularity.clear(),
         "model_profile" => config.model_profile.clear(),
@@ -218,14 +208,13 @@ pub(super) fn unset_row(config: &mut GsdConfig, key: &str) -> bool {
                 }
             }
         }
-        // `capabilities.strict_known_registries` has no arm on purpose: see [`refusal`].
+        // `strict_known_registries` has no arm on purpose: see [`refusal`].
         _ => return false,
     }
     true
 }
 
-/// What the row draws beside `(unset)`, as the end of a sentence. Never the row's own
-/// value.
+/// Drawn beside `(unset)`, ending a sentence; never the row's own value.
 fn applies(entry: &ConfigEntry) -> String {
     let (source, value) = if let Some(value) = entry.inherited.as_deref() {
         let source = match entry.inherited_from {
@@ -241,8 +230,7 @@ fn applies(entry: &ConfigEntry) -> String {
     format!("; {source}: {}", shown(value))
 }
 
-/// The status line after `x` on `key`, read from the row as the re-read config draws it.
-/// `None` leaves the save's own status standing.
+/// `None` keeps the save's own status.
 pub(super) fn status(
     outcome: PersistOutcome,
     cache: &ProjectViewCache,
@@ -263,7 +251,6 @@ pub(super) fn status(
         config.is_some_and(|c| c.explicit_nulls.iter().any(|path| is_null_of(path, key)));
     let key = shown(key);
     Some(match outcome {
-        // The row still shows the config from before the save.
         PersistOutcome::Unverified => not_confirmed(&key),
         PersistOutcome::Applied if null_left => not_confirmed(&key),
         _ if is_unset(entry) => format!("{key} is unset{}", applies(entry)),
@@ -299,8 +286,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crossterm::event::KeyCode;
 
-    /// A temp project holding `project` and a global file holding `global`, with the
-    /// Config tab open on it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     struct Tab {
         ctx: AppContext,
@@ -333,7 +318,6 @@ mod tests {
             typed_row(self.cache(), key)
         }
 
-        /// Select `key`'s row, press `x` and return the status line.
         fn unset(&mut self, key: &str) -> String {
             let at = entries_for_cache(self.cache())
                 .iter()
@@ -364,7 +348,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no typed {key} row"))
     }
 
-    /// A gsd-tools that logs its arguments and leaves `after` in the project's config.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn gsd_tools_writing(after: &str) {
         force_fake_gsd_tools(&format!(
@@ -406,7 +389,6 @@ mod tests {
             let row = tab.row(key);
             assert_eq!(row.value, "(unset)", "{key}");
             assert_eq!(row.builtin_default, Some(default), "{key}");
-            // Enter still opens the chooser of an unset row.
             press(&mut tab.screen, &mut tab.ctx, KeyCode::Enter);
             assert!(tab.cache().defaults_editing.is_some(), "{key}");
         }
@@ -449,8 +431,7 @@ mod tests {
         assert_eq!(tab.row("mode").value, "yolo");
     }
 
-    /// The tab shows the key unset already, the file still has it, and the file cannot be
-    /// read back after gsd-tools ran: the tab's own row proves nothing.
+    /// The tab shows the key unset but the file cannot be read back, so the row proves nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_file_that_cannot_be_read_back_is_not_reported_as_unset() {
@@ -485,7 +466,6 @@ mod tests {
         assert_eq!(tab.on_disk(), "{not json");
     }
 
-    /// A hostile global value reaches the status line escaped.
     #[test]
     fn the_status_escapes_the_value_it_names() {
         let mut global = serde_json::Map::new();
@@ -516,7 +496,6 @@ mod tests {
         cache
     }
 
-    /// Every row this build models either unsets or says why not, in both scopes.
     #[test]
     fn every_typed_row_unsets_or_names_its_reason() {
         use crate::state_reader::config_secrets::SECRET_CONFIG_KEYS;
@@ -667,7 +646,6 @@ mod tests {
         }
     }
 
-    /// gsd-core reads these leftovers like an absent key.
     #[test]
     fn an_empty_skill_map_and_a_null_allowlist_count_as_unset() {
         let cache =
@@ -707,8 +685,7 @@ mod tests {
         }
     }
 
-    /// GSD reads a `null` in the project's file as a value: it keeps the global one and the
-    /// default out.
+    /// GSD reads a `null` as a value that keeps the global value and default out.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn clearing_an_explicit_null_removes_it() {
@@ -753,11 +730,10 @@ mod tests {
                 "{status}"
             );
 
-            // The same key again: there is nothing left to remove.
             tab.unset(key);
             assert_eq!(tab.calls(), Some(format!("config-set {call}\n")), "{key}");
 
-            // gsd-tools that leaves the null is not believed.
+            // A gsd-tools that leaves the null is not believed.
             let mut tab = Tab::open(before, None);
             gsd_tools_writing(before);
             let status = tab.unset(key);
@@ -791,8 +767,6 @@ mod tests {
         );
     }
 
-    /// A family only the global file sets has a read-only row here, but nothing of it is
-    /// set in the project.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_row_only_the_global_file_sets_is_not_called_set() {

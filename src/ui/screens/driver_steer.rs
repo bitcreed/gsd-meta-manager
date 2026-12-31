@@ -1,19 +1,7 @@
-//! The Driver tab's steering inputs (Phase 30, plan 30-04): the control chooser, and
-//! the copy the App shows after a steering write.
-//!
-//! **A key handler here never touches the filesystem** (D-25). Each screen collects
-//! one decision and dispatches an [`Action`] on `ctx.event_tx`; the App runs the
-//! blocking write on `spawn_blocking` ([`crate::driver::steer::steer_run`], a
-//! `write_body` closure under `DIRECTION.lock`) and answers with
-//! [`Action::DriverSteered`]. The file contains no file-write call at all, and a test
-//! pins that.
-//!
-//! **No copy here says a control or an answer took effect.** The driver has not
-//! echoed it in the frontmatter yet, so "written to DIRECTION.md" is the strongest
-//! thing true (D-28): never `paused`, `stopped` or `sent`, and no spinner.
-//!
-//! Every value drawn or interpolated that came from a file goes through
-//! [`crate::text::render_for_terminal`].
+//! The Driver tab's steering inputs: control chooser, answer input, edit screens.
+//! Key handlers never write files: they dispatch an [`Action`] and the App writes on
+//! `spawn_blocking` under `DIRECTION.lock`; a test pins it. No copy says a control or answer took
+//! effect, only that it was written. File-sourced values are escaped.
 
 use super::confirm_popup::{
     body_room, click_as_key, dim_background, fit_list, render_confirm_popup, strip_key_hint,
@@ -35,17 +23,12 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
-/// What every steering key says on a build that cannot write `DIRECTION.md` safely
-/// (D-14). The writer is the atomic rename exchange in `crate::driver::direction`:
-/// `renameat2(RENAME_EXCHANGE)` on Linux, and on macOS the `renameatx_np` swap that
-/// rustix maps `RENAME_EXCHANGE` to. Only other platforms (Windows) see this copy,
-/// which agrees with `LauncherError::UnsupportedPlatform` ("the launcher needs Linux
-/// or macOS") on the same platform.
+/// The writer is the atomic rename exchange (`renameat2(RENAME_EXCHANGE)`, `renameatx_np` on
+/// macOS), so only other platforms see this. Matches `LauncherError::UnsupportedPlatform`.
 pub const STEERING_UNSUPPORTED_PLATFORM: &str = "read-only: steering needs Linux or macOS";
 
-/// Whether this build can steer. A constant, not a probe: the write primitive exists
-/// on Linux and macOS. macOS needs APFS for the swap; HFS+ refuses it cleanly and
-/// `direction.rs` reports the error without a partial write.
+/// A constant, not a probe. macOS needs APFS for the swap; HFS+ refuses cleanly, with no partial
+/// write.
 pub const fn can_steer() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
@@ -58,19 +41,14 @@ fn muted() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
-/// The appended sentence when the write went ahead without `DIRECTION.lock` (27 D-20,
-/// orchestrator decision 3 `[inferred — audit]`).
+/// Appended when the write went ahead without `DIRECTION.lock`.
 pub const LOCK_TIMEOUT_NOTE: &str =
     " Written without DIRECTION.lock (another writer held it); the exchange check kept every save.";
 
-/// The park rule that needs a human answer; any other rule is not lifted by an
-/// answer alone (the DIRECTION template's stop-rules block, D-16).
+/// Any other park rule is not lifted by an answer alone.
 pub const NEEDS_HUMAN_RULE: &str = "needs-human";
 
-/// The second row of the answer input, and the tail of the written message, when the
-/// item is parked by a rule an answer does not lift (OQ-R1, D-16): `None` for
-/// `needs-human` and for an unknown rule, because showing it would claim a rule nobody
-/// recorded (`[inferred — audit]`).
+/// `None` for `needs-human` and unknown rules: never claim a rule nobody recorded.
 pub fn park_warning(item: &str, rule: Option<&str>) -> Option<String> {
     let rule = rule.filter(|rule| *rule != NEEDS_HUMAN_RULE)?;
     Some(format!(
@@ -80,15 +58,8 @@ pub fn park_warning(item: &str, rule: Option<&str>) -> Option<String> {
     ))
 }
 
-/// The status line (or error line) for a finished steering write, and whether it is
-/// an error.
-///
-/// `live` is whether the run's lock was held when the result arrived: a write to a run
-/// that is not running applies at its next launch, not before its next dispatch. The
-/// answer and un-hold copy for such a run is short, because the status bar has 62 cells
-/// at 80 columns and the key that launches the run stands at the end.
-/// `park_rule` is the rule the LOG recorded for the answered item, when it is known.
-/// Nothing here claims the driver has applied anything (D-28).
+/// A run that is not `live` applies the write at its next launch. Claims nothing about the driver
+/// applying it.
 pub fn steered_message(
     op: &SteerOp,
     outcome: &SteerOutcome,
@@ -123,9 +94,7 @@ pub fn steered_message(
         ),
         (SteerOp::Answer { item, .. }, SteerOutcome::Written { lock_timed_out }) => {
             let text = match park_rule.filter(|rule| *rule != NEEDS_HUMAN_RULE) {
-                // Short enough for the 62 cells the status bar has at 80 columns, so
-                // the key hints survive; the long OQ-R1 sentence is the answer input's
-                // second row (D-16 `[inferred — audit]`).
+                // Short enough for the 62-cell status bar at 80 columns.
                 Some(rule) => format!(
                     "{} answered; {} parks it: [e] budget, [R] caps.",
                     render(item),
@@ -187,18 +156,11 @@ pub fn steered_message(
     }
 }
 
-// ── The control chooser (`c`, D-15) ─────────────────────────────────────────
-
-/// `c`: the one-line chooser `control (now: {word})>  [r]un  [p]ause  [s]top
-/// [Esc] cancel`.
-///
-/// `r` and `p` write at once; choosing the word the body already has writes nothing
-/// and says so. `s` opens the polite-stop confirmation (the stop is the one choice
-/// that ends the run, so it asks). `Esc` cancels.
+/// Choosing the word the body already has writes nothing; `s` asks first, since a stop ends the
+/// run.
 pub struct ControlChooserScreen {
     alias: String,
     run_id: String,
-    /// The control word the body holds now (the cached detail's `body_control`);
     /// `None` when the body has no `- control:` line.
     current: Option<String>,
 }
@@ -212,14 +174,12 @@ impl ControlChooserScreen {
         }
     }
 
-    /// `word` is what the body already says.
     fn is_current(&self, word: &str) -> bool {
         self.current
             .as_deref()
             .is_some_and(|current| current.eq_ignore_ascii_case(word))
     }
 
-    /// Choose `word`: nothing is dispatched when the body already says it.
     fn choose(&self, word: &str, ctx: &mut AppContext) -> ScreenAction {
         if self.is_current(word) {
             let (text, _) = steered_message(
@@ -266,9 +226,7 @@ impl Screen for ControlChooserScreen {
             KeyCode::Char('r') => self.choose("run", ctx),
             KeyCode::Char('p') => self.choose("pause", ctx),
             KeyCode::Char('s') => {
-                // The stop is the one choice that ends the run, so it asks. Replacing
-                // the chooser (not pushing over it) makes `n` and `Esc` return to the
-                // tab. A body that already says `stop` has nothing to confirm.
+                // Replace, not push, so `n`/Esc return to the tab.
                 if self.is_current("stop") {
                     return self.choose("stop", ctx);
                 }
@@ -311,12 +269,8 @@ impl Screen for ControlChooserScreen {
     }
 }
 
-// ── The polite stop (`c` then `s`, D-22) ────────────────────────────────────
-
-/// `c` then `s`: the confirmation before `control: stop` is written. Polite means
-/// the driver finishes its current dispatch, records the report and ends; nothing is
-/// killed (that is `x`, with its own Red confirmation). Default focus is No, so a
-/// stray Enter is safe.
+/// Polite: the driver finishes its dispatch and records the report; nothing is killed. Default
+/// focus is No.
 pub struct PoliteStopScreen {
     alias: String,
     run_id: String,
@@ -332,7 +286,6 @@ impl PoliteStopScreen {
         }
     }
 
-    /// The prompt the popup shows, with the run id escaped.
     fn prompt(&self) -> String {
         format!(
             "Set control: stop for {}? The driver dispatches nothing new, records the in-flight report, then ends. Nothing is killed. [y/n]",
@@ -411,9 +364,6 @@ impl Screen for PoliteStopScreen {
     }
 }
 
-// ── The answer input (`a`, D-15, D-16) ──────────────────────────────────────
-
-/// What an answer refused for `rule` says, with nothing written.
 pub fn answer_rejected_copy(rule: AnswerRule) -> &'static str {
     match rule {
         AnswerRule::CommentMarker => {
@@ -425,8 +375,7 @@ pub fn answer_rejected_copy(rule: AnswerRule) -> &'static str {
     }
 }
 
-/// The last cells of `text` that fit `cols` terminal cells, led by `…` when cut, so
-/// the caret end of a long answer stays visible.
+/// Cut from the left, so the caret end of a long answer stays visible.
 pub(crate) fn tail_cells(text: &str, cols: usize) -> String {
     if Span::raw(text).width() <= cols {
         return text.to_string();
@@ -435,7 +384,7 @@ pub(crate) fn tail_cells(text: &str, cols: usize) -> String {
         return String::new();
     }
     let mut kept: Vec<char> = Vec::new();
-    let mut used = 1usize; // the leading ellipsis
+    let mut used = 1usize;
     let mut buf = [0u8; 4];
     for ch in text.chars().rev() {
         let width = Span::raw(&*ch.encode_utf8(&mut buf)).width();
@@ -449,24 +398,13 @@ pub(crate) fn tail_cells(text: &str, cols: usize) -> String {
     format!("\u{2026}{}", kept.into_iter().collect::<String>())
 }
 
-/// `a`: the one-line input `Answer {id}> {buffer}_   [Enter] write  [Esc] cancel`,
-/// and under it, for an item parked by a rule an answer does not lift, the Yellow
-/// OQ-R1 row (D-16).
-///
-/// No movable cursor and no text-area widget (18-UI-SPEC D-22): typing appends,
-/// Backspace removes, characters past [`DIRECTION_ANSWER_MAX_CHARS`] are ignored.
-/// Enter on an empty buffer does nothing; Enter on a refused one keeps the buffer and
-/// the screen and says why; otherwise the request is dispatched and the screen pops.
-///
-/// When that write fails, the App opens the input again with the text and the reason
-/// ([`AnswerScreen::with_text`]). If the user has gone elsewhere by then, the text waits
-/// in [`answer_drafts`](super::ProjectViewCache::answer_drafts) for the next `a` on the
-/// item. Esc drops the text.
+/// Append-only input, capped at [`DIRECTION_ANSWER_MAX_CHARS`]. A failed write reopens with the
+/// text ([`AnswerScreen::with_text`]) or keeps it in
+/// [`answer_drafts`](super::ProjectViewCache::answer_drafts); Esc drops it.
 pub struct AnswerScreen {
     alias: String,
     run_id: String,
     item: String,
-    /// The rule the LOG recorded for the item's last park, when known.
     park_rule: Option<String>,
     buffer: String,
     error: Option<String>,
@@ -484,8 +422,7 @@ impl AnswerScreen {
         }
     }
 
-    /// The same input with `text` typed in, and `error` under it, which the caller has
-    /// escaped.
+    /// `error` must already be escaped.
     pub fn with_text(self, text: String, error: Option<String>) -> Self {
         Self {
             buffer: text,
@@ -583,9 +520,7 @@ impl Screen for AnswerScreen {
             Span::raw("_"),
             Span::styled(hint, muted()),
         ]);
-        // Rows 2+ (the Red refusal and the Yellow OQ-R1 warning) are sentences, not a
-        // scroll pane: they wrap onto as many footer rows as they need, so they end
-        // visibly (UI D3). Both are already escaped by their builders.
+        // The refusal and warning rows wrap, so sentences end visibly; both are already escaped.
         let mut notes: Vec<Line<'static>> = Vec::new();
         if let Some(error) = &self.error {
             notes.push(Line::from(Span::styled(
@@ -626,14 +561,8 @@ impl Screen for AnswerScreen {
     }
 }
 
-// ── The edit flow's copy and screens (`e`, D-17) ────────────────────────────
-
-/// The status (or error) line for a finished apply that needs no screen, and whether
-/// it is an error. `None` for the outcomes that open one ([`EditOutcome::Conflict`],
-/// [`EditOutcome::Insane`], [`EditOutcome::LintProblems`]).
-///
-/// `live` is as for [`steered_message`]: an edit of a run that is not running applies at
-/// its next launch.
+/// `None` for outcomes that open a screen ([`EditOutcome::Conflict`], [`EditOutcome::Insane`],
+/// [`EditOutcome::LintProblems`]).
 pub fn edit_done_message(outcome: &EditOutcome, temp: &Path, live: bool) -> Option<(String, bool)> {
     match outcome {
         EditOutcome::Unchanged => Some((
@@ -664,8 +593,7 @@ pub fn edit_done_message(outcome: &EditOutcome, temp: &Path, live: bool) -> Opti
     }
 }
 
-/// What the App says when the editor did not exit cleanly: the temp is kept and
-/// nothing was written. `status` is the exit status or the spawn error.
+/// The temp is kept and nothing was written.
 pub fn editor_failed_message(status: &str, temp: &Path) -> String {
     format!(
         "The editor exited with {}. Nothing was written. Your text is kept at {}.",
@@ -674,39 +602,29 @@ pub fn editor_failed_message(status: &str, temp: &Path) -> String {
     )
 }
 
-/// The body is ready to edit, and the user is elsewhere. Fits the 62 cells of the status
-/// line with an 18-character run id, like the next one.
+/// Fits the 62-cell status line with an 18-character run id, as does the next.
 pub fn editor_not_opened_copy(run_id: &str) -> String {
     let run_id = crate::text::render_for_terminal(run_id);
     format!("{run_id}: editor not opened, you moved on: [e]")
 }
 
-/// An edit needs a decision, and the user is elsewhere.
 pub fn edit_kept_copy(run_id: &str) -> String {
     let run_id = crate::text::render_for_terminal(run_id);
     format!("{run_id}: your edit is kept, not applied: [e]")
 }
 
-/// Why the edit chooser is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChooserReason {
-    /// The live body changed while the editor was open.
     Conflict,
-    /// The edited body lost `## Direction` or `## Items`.
     Insane,
-    /// A temp from an earlier session is still there.
     Stale,
-    /// The user declined to apply an edit `driver check` reported problems in.
     NotApplied,
 }
 
-/// The kept text's name in the chooser's `[Esc]` hint.
 const KEPT_AT: &str = ".DIRECTION.md.edit";
 
-/// A not-applied edit, with the keys to re-open, discard or keep it (UI-SPEC "Edit in
-/// $EDITOR"). `r` re-opens the kept text against the live body as it is now, so saving
-/// replaces whatever changed meanwhile; `d` deletes the temp (the explicit key is the
-/// confirmation); `Esc` keeps it on disk, the safe default.
+/// `r` re-opens against the current live body, so saving replaces whatever changed meanwhile; `Esc`
+/// keeps the temp on disk.
 pub struct EditChooserScreen {
     alias: String,
     run_id: String,
@@ -724,9 +642,7 @@ impl EditChooserScreen {
         }
     }
 
-    /// The message half of the first row. A stale temp's path is cut from the left to
-    /// fit `width` cells (the tail is the part that names the run), so the keys behind
-    /// it are never pushed off the row by a long project path.
+    /// A stale temp's path is cut from the left, so the keys behind it stay on the row.
     fn message(&self, width: usize) -> String {
         match self.reason {
             ChooserReason::Conflict => {
@@ -748,7 +664,6 @@ impl EditChooserScreen {
         }
     }
 
-    /// The key half of the first row.
     fn keys(&self) -> String {
         match self.reason {
             ChooserReason::Stale => "[r]e-open it  [d]iscard it  [Esc] keep it".to_string(),
@@ -844,12 +759,8 @@ impl Screen for EditChooserScreen {
     }
 }
 
-/// How many `driver check` findings the confirmation lists before `… k more`.
 const LINT_FINDINGS_SHOWN: usize = 8;
 
-/// `Apply this edit?`: the edit has `driver check` problems. `y` applies it anyway,
-/// `n` (and `Esc`) declines and opens the chooser so the text can be re-opened or
-/// discarded. Default focus is No.
 pub struct EditLintConfirmScreen {
     alias: String,
     run_id: String,
@@ -925,9 +836,7 @@ impl Screen for EditLintConfirmScreen {
             Style::default().fg(Color::Yellow),
         ));
         let question = Line::from("Apply it anyway?");
-        // The header and the question always come first: the findings get what is left,
-        // at most `LINT_FINDINGS_SHOWN` of them plus the `… k more` row. At a zero
-        // budget the list is left out, so the question still fits and `y` stays live.
+        // At a zero budget the list is omitted so the question fits and `y` stays live.
         let (width, room) = body_room(area);
         let fixed = wrapped_rows(&[header.clone(), question.clone()], width);
         let rows = room
@@ -1110,9 +1019,6 @@ mod tests {
         assert!(!code.contains(&needle) && !code.contains(&create));
     }
 
-    // ── The polite stop and the answer input (Task 2) ───────────────────────
-
-    /// Draw `screen` into a `TestBackend` and join the cells row by row.
     fn draw(screen: &dyn Screen, ctx: &AppContext, width: u16, height: u16) -> String {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -1181,7 +1087,6 @@ mod tests {
         );
         assert!(rx.try_recv().is_err(), "choosing `s` writes nothing yet");
 
-        // The body already says stop: nothing to confirm, nothing to write.
         let (mut screen, mut ctx, mut rx) = chooser(Some("stop"));
         let action = press(&mut screen, &mut ctx, 's');
         assert!(matches!(action, ScreenAction::Pop));
@@ -1200,7 +1105,6 @@ mod tests {
             (KeyCode::Char('y'), true),
             (KeyCode::Char('n'), false),
             (KeyCode::Esc, false),
-            // Default focus is No: a stray Enter is safe.
             (KeyCode::Enter, false),
         ] {
             let (mut ctx, mut rx) = ctx_with_project(dir.path());
@@ -1235,8 +1139,6 @@ mod tests {
 
     const LONG_RUN: &str = "20261019-0042-abcd";
 
-    /// The text inside the popup whose title row holds `title`: the rows between its
-    /// top border and its button row, border glyphs stripped, as `(rows, spacer_blank)`.
     fn popup_body_rows(screen_text: &str, title: &str) -> Option<(Vec<String>, bool)> {
         let rows: Vec<Vec<char>> = screen_text.lines().map(|l| l.chars().collect()).collect();
         let needle: Vec<char> = title.chars().collect();
@@ -1315,7 +1217,6 @@ mod tests {
 
     #[test]
     fn launcher_steer_enter_on_an_empty_answer_is_a_no_op_that_keeps_the_screen_open() {
-        // Edge E8.
         let (mut screen, mut ctx, mut rx) = answer_screen(None);
         assert!(matches!(enter(&mut screen, &mut ctx), ScreenAction::None));
         type_into(&mut screen, &mut ctx, "   ");
@@ -1348,7 +1249,6 @@ mod tests {
             let text = draw(&screen, &ctx, 160, 20);
             assert!(text.contains(copy), "{typed:?}:\n{text}");
             assert!(text.contains("Answer I-03> "), "the buffer is kept:\n{text}");
-            // Editing clears the error; the screen is still usable.
             screen.handle_key(KeyCode::Backspace, KeyModifiers::NONE, &mut ctx);
             let text = draw(&screen, &ctx, 160, 20);
             assert!(!text.contains("Nothing was written"), "{text}");
@@ -1449,8 +1349,6 @@ mod tests {
         );
     }
 
-    /// The rows under the answer input row (`  Answer I-03> `), trimmed and joined, so
-    /// a sentence wrapped over several rows still reads as one.
     fn footer_below_the_input(text: &str) -> (String, String) {
         let rows: Vec<&str> = text.lines().collect();
         let input = rows
@@ -1481,7 +1379,6 @@ mod tests {
             assert!(input.contains("[Enter] write"), "{w}x{h}: {input}");
         }
 
-        // A refused answer's Red error row wraps too, above the warning.
         let (mut screen, mut ctx, _rx) = answer_screen(Some("gap-rounds"));
         type_into(&mut screen, &mut ctx, "a --> b");
         enter(&mut screen, &mut ctx);
@@ -1509,7 +1406,7 @@ mod tests {
                 text,
                 format!("I-03 answered; {rule} parks it: [e] budget, [R] caps.")
             );
-            // 62 cells is the room the detail tab bar leaves at 80 columns for `proj`.
+            // 62 cells is the tab bar's room at 80 columns for `proj`.
             assert!(Span::raw(text.as_str()).width() <= 62, "{rule}: {text}");
         }
     }
@@ -1548,8 +1445,6 @@ mod tests {
             "{text:?}"
         );
     }
-
-    // ── The edit chooser and the lint confirmation (Task 3) ─────────────────
 
     const TEMP: &str = "/proj/.planning/meta-manager/drivers/20261019-run0/.DIRECTION.md.edit";
 
@@ -1594,7 +1489,6 @@ mod tests {
             Some(Action::DriverEditDiscard { .. })
         ));
 
-        // Esc keeps the text: nothing is dispatched and the status says where it is.
         let (mut screen, mut ctx, mut rx) = edit_chooser(ChooserReason::Conflict);
         let action = screen.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::Pop));
@@ -1602,7 +1496,6 @@ mod tests {
         let (text, _) = ctx.status_message.clone().expect("a status message");
         assert_eq!(text, format!("Your text is kept at {TEMP}."));
 
-        // Anything else is inert, and `y`/`n` are not accelerators here.
         let (mut screen, mut ctx, mut rx) = edit_chooser(ChooserReason::Conflict);
         for key in ['y', 'n', 'x'] {
             assert!(matches!(
@@ -1623,7 +1516,6 @@ mod tests {
             ),
             "one row at a wide terminal:\n{wide}"
         );
-        // On an 80-column terminal the message and the keys take a row each, both whole.
         let narrow = draw(&screen, &ctx, 80, 20);
         assert!(
             narrow.contains("Not applied: DIRECTION.md changed while you were editing."),
@@ -1699,7 +1591,6 @@ mod tests {
         assert_eq!(temp, PathBuf::from(TEMP));
         assert!(accept_lint);
 
-        // `n`, Esc and a stray Enter (default focus No) all open the chooser instead.
         for key in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
             let (mut screen, mut ctx, mut rx) = lint_confirm(&["DIRECTION.md:7: x"]);
             let action = screen.handle_key(key, KeyModifiers::NONE, &mut ctx);
@@ -1718,7 +1609,6 @@ mod tests {
             .collect();
         let refs: Vec<&str> = findings.iter().map(String::as_str).collect();
 
-        // 80x12: as many findings as fit, the count of the rest, and the question.
         let (mut screen, mut ctx, mut rx) = lint_confirm(&refs);
         let text = draw(&screen, &ctx, 80, 12);
         assert!(text.contains("driver check found 10 problem(s)"), "{text}");
@@ -1744,7 +1634,6 @@ mod tests {
             })
         ));
 
-        // 40x7: the text cannot fit, so the popup is clipped and `y` applies nothing.
         let (mut screen, mut ctx, mut rx) = lint_confirm(&refs);
         let text = draw(&screen, &ctx, 40, 7);
         assert!(screen.popup.clipped(), "{text}");
@@ -1756,8 +1645,7 @@ mod tests {
         );
     }
 
-    /// IN-04: at the height where the header and the question exactly fill the room, the
-    /// findings get no rows. They are left out, so the popup is not clipped and `y` applies.
+    /// Where header and question exactly fill the room, findings are omitted so `y` applies.
     #[test]
     fn launcher_edit_the_lint_confirmation_confirms_when_its_findings_get_no_rows() {
         use crate::ui::screens::confirm_popup::CLIPPED_HINT;

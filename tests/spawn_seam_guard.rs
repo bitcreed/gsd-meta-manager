@@ -127,7 +127,7 @@ type SourceFile = (String, Vec<(usize, String)>);
 
 /// Every `*.rs` file under `src/`, recursively, sorted by path.
 ///
-/// The recursive `read_dir` shape follows `src/archive.rs:116`. An unreadable
+/// The recursive `read_dir` shape follows `src/archive.rs`. An unreadable
 /// entry is skipped rather than panicked on, exactly as that does.
 fn source_files() -> Vec<SourceFile> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -868,7 +868,7 @@ fn every_argv_alias_field_is_classified() {
 ///
 /// ---- every_census_row_names_a_variant_that_still_exists stdout ----
 ///
-/// thread 'every_census_row_names_a_variant_that_still_exists' (720027) panicked at tests/spawn_seam_guard.rs:4276:5:
+/// thread 'every_census_row_names_a_variant_that_still_exists' (720027) panicked at tests/spawn_seam_guard.rs:
 /// a census row naming a variant `src/cli.rs` does not declare must be REPORTED. Pass 7's warning was that the census bounds a COUNT and nothing else: rename `Scan` to `Sweep`, or delete one variant and add a different one, and the count stays at eight while the table describes a tree that no longer exists. The rows would go on naming judges for variants nobody can invoke. Got: None
 ///
 /// test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.03s

@@ -1,18 +1,7 @@
-//! Slimming a landed run and recycling dead ones (quick 261103-o2r, D-A, D-B).
-//!
-//! A run that landed (merge or push) no longer needs its ~100 MB `--no-hardlinks` clone,
-//! its resolver clones or the per-run config dir. [`slim_run`] removes them and keeps a
-//! small record: `run.json` (with `pruned {at, note}` and the spend folded in), the
-//! agent's report, `injections.jsonl`, a copy of the run's SUMMARY.md, and the tails of
-//! `stream.jsonl` and `launch.log`.
-//!
-//! One rule decides about every deletion of a clone, a run folder and a run's branch:
-//! [`super::removal`]. A clone that holds anything the project does not have is kept, and
-//! the user is told why. `pruned` is written to `run.json` after the clone was proved and
-//! before anything is deleted, so a record with it set lands from the tracked branch.
-//!
-//! Slimming is an allowlist (I-02): everything not named below is deleted, a symlink as a
-//! link and never followed.
+//! Slimming landed runs and recycling dead ones. Deleting a clone, run folder or branch is
+//! [`super::removal`]'s decision; `pruned` is written after the clone was proved and before
+//! anything is deleted.
+//! Slimming is an allowlist: everything else is deleted, a symlink as a link, never followed.
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -54,22 +43,20 @@ use super::{
 };
 use crate::launcher::scope::ScopeState;
 
-/// How much of `stream.jsonl` a slimmed run keeps (D-A).
+/// How much of `stream.jsonl` a slimmed run keeps.
 pub const STREAM_KEEP_BYTES: u64 = 256 * 1024;
 /// How much of `launch.log` a slimmed run keeps.
 pub const LAUNCH_KEEP_BYTES: u64 = 64 * 1024;
-/// The same two for the resolver attempts a landing names (I-02).
+/// The same two for the resolver attempts a landing names.
 pub const ATTEMPT_STREAM_KEEP_BYTES: u64 = 64 * 1024;
 pub const ATTEMPT_LAUNCH_KEEP_BYTES: u64 = 16 * 1024;
-/// The largest report or SUMMARY copy that is kept (I-13).
+/// The largest report or SUMMARY copy that is kept.
 const SMALL_FILE_MAX: u64 = 256 * 1024;
 
-/// What slimming a run came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlimOutcome {
-    /// The clone and the bulky files are gone; `kept_bytes` is what the run dir holds
-    /// now and `notes` are lines about anything deliberately left (a resolver clone the
-    /// preservation rule kept).
+    /// `kept_bytes` is what the run dir holds now, `notes` what was deliberately left (a resolver
+    /// clone the preservation rule kept).
     Slimmed { kept_bytes: u64, notes: Vec<String> },
     /// The preservation rule kept the clone, and nothing was deleted.
     Kept(String),
@@ -126,11 +113,9 @@ pub fn tree_size(path: &Path) -> u64 {
     total
 }
 
-/// Cut a regular file down to its last `keep` bytes, at a line boundary, behind one
-/// marker line `{"type":"gsdmm_truncated","dropped_bytes":N}` (I-14). The cut file is
-/// written to a temp file in the same directory and renamed over the original, 0600.
-/// Returns the number of bytes dropped, or `None` when the file is short enough or is
-/// not a regular file (a symlink is never followed).
+/// At a line boundary, behind a marker line `{"type":"gsdmm_truncated","dropped_bytes":N}`, via a
+/// 0600 temp file and rename. `None` when short enough or not a regular file (a symlink is never
+/// followed).
 pub fn tail_cut(path: &Path, keep: u64) -> io::Result<Option<u64>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
@@ -186,7 +171,6 @@ fn slim_report_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The clone in `holder` of the run with this `record`.
 fn clone_of<'a>(holder: &'a Path, record: &'a RunRecord) -> Subject<'a> {
     Subject::Clone {
         holder,
@@ -231,9 +215,8 @@ fn slim_attempt(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy the run's SUMMARY from its clone, which is at `clone` now, to
-/// `<run-dir>/summary.md` (at most 256 KiB, 0600, temp file + rename), unless a copy is
-/// already there.
+/// From `clone` to `<run-dir>/summary.md` (at most 256 KiB, 0600, temp file + rename), unless one
+/// is there.
 fn keep_summary(view: &OneoffView, clone: &Path) -> io::Result<()> {
     let target = view.run_dir.join(KEPT_SUMMARY_FILE);
     if fs::symlink_metadata(&target).is_ok() {
@@ -253,10 +236,8 @@ fn keep_summary(view: &OneoffView, clone: &Path) -> io::Result<()> {
     write_atomic(&target, &bytes, 0o600)
 }
 
-/// Slim the run `run_id` of `project` after a landing: take the run's land lock, slim and
-/// release it (the guard unlinks `land.lock` while still holding it, I-15, pd7 D-05).
-/// `note` is the reason recorded in `pruned`. Never an error: the outcome says what
-/// happened.
+/// Takes the run's land lock; `note` is the reason recorded in `pruned`. Never an error: the
+/// outcome says what happened.
 pub fn slim_run(project: &Path, run_id: &str, note: &str) -> SlimOutcome {
     let Some(project_dir) = project_dir_for(project) else {
         return SlimOutcome::Skipped("no one-off directory for this project".to_owned());
@@ -273,7 +254,7 @@ pub fn slim_run(project: &Path, run_id: &str, note: &str) -> SlimOutcome {
         Some(view) => slim_or_note(project, &view, note, true),
         None => SlimOutcome::Skipped("the run's record could not be read".to_owned()),
     };
-    // Dropping the guard unlinks the lock file, only while it is held (I-15).
+    // Dropping the guard unlinks the lock file, only while it is held.
     drop(lock);
     outcome
 }
@@ -328,8 +309,8 @@ fn note_kept(
 /// running.
 const HOOK_SCRIPTS_KEPT: Duration = Duration::from_secs(3600);
 
-/// Whether slimming leaves the top-level entry `name` of a run dir to others (I-02): the
-/// files it keeps, and a clone under any of its names, which only [`super::removal`] deletes.
+/// Kept by slimming: its own files, and a clone under any of its names, which only
+/// [`super::removal`] deletes.
 fn slim_keeps(run_dir: &Path, name: &str) -> bool {
     match name {
         WORK_DIR | ASIDE_DIR | REMOVING_DIR => true,
@@ -362,9 +343,8 @@ fn unreadable(path: &Path) -> Option<io::Error> {
     (e.kind() != io::ErrorKind::NotFound).then_some(e)
 }
 
-/// [`slim_run`]'s work. The caller holds the run's land lock. `require_landing` demands a
-/// recorded merge or push (a landed run), or a slim that already began (`pruned` is set);
-/// crash recovery passes `false`.
+/// The caller holds the land lock. `require_landing` demands a recorded merge or push, or a slim
+/// already begun (`pruned`); crash recovery passes `false`.
 pub(crate) fn slim_locked(
     project: &Path,
     view: &OneoffView,
@@ -410,7 +390,7 @@ pub(crate) fn slim_locked(
         })
     };
 
-    // Nothing is derived from the stream after the cut: fold the spend first (T-o2r-10).
+    // Nothing is derived from the stream after the cut: fold the spend first.
     let mut updated = record.clone();
     if updated.spend_usd.is_none() {
         let stream = run_dir.join(STREAM_FILE);
@@ -424,7 +404,7 @@ pub(crate) fn slim_locked(
             return give_up(cleared, format!("could not keep the SUMMARY: {e}"));
         }
     }
-    // I-03: `pruned` first, then the deletion.
+    // `pruned` first, then the deletion.
     if updated.pruned.is_none() {
         updated.pruned = Some(Pruned {
             at: rfc3339(Utc::now()),
@@ -458,9 +438,8 @@ pub(crate) fn slim_locked(
         }
     }
 
-    // Resolver attempts: every clone is judged like the run's own (I-11). Once it is gone,
-    // the attempts the latest resolved landing names keep their small files; with a merge
-    // landing the rest are superseded and go entirely.
+    // Resolver clones are judged like the run's own. Once gone, the attempts the latest resolved
+    // landing names keep their small files; with a merge landing the rest are superseded and go.
     let named: Vec<String> = record
         .landed
         .iter()
@@ -517,7 +496,7 @@ pub(crate) fn slim_locked(
         notes.extend(note_kept(run_dir, &updated.kept, kept).err());
     }
 
-    // The top level is an allowlist (I-02), an older interrupted slim's leftovers included.
+    // The top level is an allowlist, an interrupted slim's leftovers included.
     let entries = match fs::read_dir(run_dir) {
         Ok(entries) => entries,
         Err(e) => return failed("read the run dir", e),
@@ -536,7 +515,6 @@ pub(crate) fn slim_locked(
             return failed(&format!("remove {name}"), e);
         }
     }
-    // I-15: a free run lock of a finished record is unlinked.
     if probe_at(&run_dir.join(RUN_LOCK_FILE)) == LockProbe::Free {
         let _ = remove_host_file(&run_dir.join(RUN_LOCK_FILE));
     }
@@ -546,26 +524,20 @@ pub(crate) fn slim_locked(
     }
 }
 
-// ---------------------------------------------------------------- the recycle scan
-
-/// How long a finished record is kept at the latest (I-01).
+/// How long a finished record is kept at the latest.
 pub const RETENTION_DAYS: i64 = 30;
-/// How many finished records a project keeps at the most (I-01).
+/// How many finished records a project keeps at the most.
 pub const RETENTION_MAX_FINISHED: usize = 50;
-/// An orphan run dir younger than this is never touched: the daemon creates its dir
-/// before it takes its lock (T-o2r-04).
+/// A younger orphan run dir is never touched: the daemon creates its dir before it takes its lock.
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(3600);
-/// Whether a run is dead and may be recovered (pure, D-B): the record says live, its
-/// run lock is free, no landing holds its land lock and its scope, if it has one, is
-/// not active. A lock probe that could not tell is [`LiveState::Unknown`] and never
-/// qualifies.
+/// Record says live, run lock free, no landing holds the land lock, scope not active. A probe that
+/// could not tell ([`LiveState::Unknown`]) never qualifies.
 pub(crate) fn is_dead(live: LiveState, land_lock_free: bool, scope: ScopeState) -> bool {
     live == LiveState::Crashed
         && land_lock_free
         && matches!(scope, ScopeState::NoScope | ScopeState::Inactive)
 }
 
-/// A finished record as the retention policy sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Aging {
     pub run_id: String,
@@ -575,8 +547,8 @@ pub(crate) struct Aging {
     pub age_days: i64,
 }
 
-/// The ids to remove (pure, I-01): of the finished records, newest first, the clean ones
-/// older than `days` or beyond the newest `max`.
+/// Of the finished records, newest first: the clean ones older than `days` or beyond the newest
+/// `max`.
 pub(crate) fn retention_picks(newest_first: &[Aging], days: i64, max: usize) -> Vec<String> {
     newest_first
         .iter()
@@ -592,12 +564,9 @@ pub(crate) fn past_retention(age_days: i64, rank: usize) -> bool {
     age_days > RETENTION_DAYS || rank >= RETENTION_MAX_FINISHED
 }
 
-/// Why a finished run is slimmed now, if it is (pure, D-B): its slim began (`pruned` is
-/// set) and was cut short, so `leftovers` ([`has_leftovers`]) are still there, or it
-/// landed and was never slimmed. A slim that began is finished with or without a landing: a
-/// crash-recovered run has none. A run that a successor continues is not slimmed here: it
-/// waits for a landing in its chain, which closes it out through [`contained_candidate`]
-/// (quick 261103-qqm, I-03).
+/// A slim that left `leftovers` is finished with or without a landing; a landed run never slimmed
+/// is slimmed. One a successor continues waits for a landing in its chain
+/// ([`contained_candidate`]).
 pub(crate) fn leftover_slim_note(record: &RunRecord, leftovers: bool) -> Option<String> {
     if let Some(pruned) = &record.pruned {
         return leftovers.then(|| pruned.note.clone());
@@ -611,7 +580,6 @@ pub(crate) fn leftover_slim_note(record: &RunRecord, leftovers: bool) -> Option<
     })
 }
 
-/// What one scan did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecycleReport {
     /// Dead runs finished as `crashed`.
@@ -620,8 +588,7 @@ pub struct RecycleReport {
     pub slimmed: usize,
     /// Crashed runs whose clone was removed: their commits are in their tracked branch.
     pub slimmed_crashed: usize,
-    /// Finished runs found already contained in their target branch and recorded as
-    /// landed (quick 261103-pd7, D-03).
+    /// Finished runs found already contained in their target branch and recorded as landed.
     pub already_landed: usize,
     /// The run folders without a record that were looked at and kept: the id and why.
     pub kept_folders: Vec<(String, String)>,
@@ -633,7 +600,6 @@ pub struct RecycleReport {
     pub orphans_preserved: usize,
     /// Stale temp, request, inbox and lock files removed.
     pub stale_files: usize,
-    /// Finished records aged out.
     pub aged_out: usize,
     /// Lines for the user: what was kept and why, what failed.
     pub warnings: Vec<String>,
@@ -709,13 +675,8 @@ fn lock_is_free(path: &Path) -> bool {
     matches!(probe_at(path), LockProbe::Free | LockProbe::Absent)
 }
 
-/// Scan one project's one-off directory and put it in order (quick 261103-o2r, D-B):
-/// finish dead runs as `crashed` and preserve their work, slim landed runs that still
-/// carry a clone, remove stale files, orphan dirs and aged-out records. Blocking and
-/// cheap by default (a directory listing and lock probes; git only for a run that needs
-/// it). It never touches a run whose lock could not be probed, whose land lock is held
-/// or whose scope may be active, and it deletes nothing that holds work the project does
-/// not have ([`judge`]).
+/// Blocking. Never touches a run whose lock could not be probed, whose land lock is held or whose
+/// scope may be active, and deletes no work the project lacks ([`judge`]).
 pub fn recycle_project(project: &Path) -> RecycleReport {
     let mut report = RecycleReport::default();
     let Ok(project) = fs::canonicalize(project) else {
@@ -752,11 +713,9 @@ pub fn recycle_project(project: &Path) -> RecycleReport {
     report
 }
 
-/// A run with a valid record: recover it when it is dead, otherwise put a finished one
-/// in order. A run whose successor has not landed keeps its clone and branch (qqm I-03); one
-/// whose head a landing in its chain contains is closed out like a landed run. What git did
-/// not answer about a finished run is asked again first, and a crashed run's clone is judged
-/// every time, like that of a landed one.
+/// A run whose successor has not landed keeps clone and branch; one whose head a chain landing
+/// contains is closed out. What git did not answer is asked again first; a crashed run's clone is
+/// judged every time.
 fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut RecycleReport) {
     let id = view.record.run_id.clone();
     let run_dir = &view.run_dir;
@@ -774,7 +733,7 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
     if view.live != LiveState::Finished || view.landing {
         return;
     }
-    // qqm I-06: a finished run needs no run lock, whatever else happens to it below.
+    // A finished run needs no run lock, whatever else happens to it below.
     clear_stale_run_lock(run_dir, report);
     let Some(settled) = settle_again(project, project_dir, view, report) else {
         return;
@@ -916,11 +875,8 @@ fn settle_again(
     read_view(project_dir, id)
 }
 
-/// The branch a finished run's head may already be in, if the scan should look (pure,
-/// quick 261103-pd7, D-03): a finished run with commits and a recorded head, not paused,
-/// not continued by another run, with no landing that put its work on the target, and a
-/// recorded target branch that is no run's own. A detached or legacy target has no branch to
-/// look in.
+/// Finished, with commits and a head, not paused or continued, no landing that put its work on the
+/// target, and a recorded target that is no run's branch.
 pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
     if record.status != RecordStatus::Finished
         || record.head.is_none()
@@ -938,15 +894,9 @@ pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
     }
 }
 
-/// The branch a resumed run's work reached through a run that continues it, if the scan
-/// should look (pure, quick 261103-qqm, I-02): a finished run with a recorded head that a
-/// successor continues, no landing of its own that put work on the target, and a run later
-/// in its chain (`successors`, in chain order) with such a landing. Returns the branch of
-/// the first such landing's latest entry, when it is a plausible branch name. Every link is
-/// confirmed from both sides. A pause and a commit count of 0 do not disqualify the run: once
-/// the chain has landed, its clone is as dead as any landed run's. One that git has yet to
-/// tell about does not qualify. A push puts nothing on a
-/// project branch and so never qualifies, nor does a landing in a run's own branch.
+/// Through a later run of `successors` that landed; links confirmed from both sides. A pause or 0
+/// commits do not disqualify: once the chain landed, the clone is dead.
+/// A push, a landing in a run's branch, or a run git has yet to tell about never qualifies.
 pub(crate) fn successor_landing_branch(
     record: &RunRecord,
     successors: &[RunRecord],
@@ -986,10 +936,8 @@ pub(crate) fn contained_candidate(project_dir: &Path, record: &RunRecord) -> Opt
         .or_else(|| successor_landing_branch(record, &resume_successors(project_dir, record)))
 }
 
-/// After the run `run_id` landed, close out every predecessor in its resume chain whose
-/// head is in the branch a later run landed in (quick 261103-qqm, I-04): the same routine
-/// the scan uses, with each predecessor's land lock taken without waiting (a held lock
-/// leaves that predecessor to the next scan). Returns the lines to print. Never an error.
+/// Each predecessor's land lock is taken without waiting; a held one is left to the next scan.
+/// Returns the lines to print, never an error.
 pub fn close_out_predecessors(project: &Path, run_id: &str) -> Vec<String> {
     let mut report = RecycleReport::default();
     let Some(project_dir) = project_dir_for(project) else {
@@ -1013,11 +961,8 @@ pub fn close_out_predecessors(project: &Path, run_id: &str) -> Vec<String> {
     report.warnings
 }
 
-/// Record the run `id` as already landed when its head is an ancestor of `branch`'s tip,
-/// then slim it and delete its tracked branch (pd7 D-03). Takes the land lock without
-/// waiting. `branch` is the name as recorded ([`recorded_branch`]). Returns `true` when the
-/// run was dealt with this scan (recorded, or its lock is held by a landing or push),
-/// `false` when it is not contained and the normal tidy applies.
+/// Takes the land lock without waiting. `branch` is as recorded ([`recorded_branch`]). `true`:
+/// dealt with this scan (recorded, or lock held); `false`: not contained.
 fn tend_contained(
     project: &Path,
     project_dir: &Path,
@@ -1093,10 +1038,7 @@ fn tend_contained(
     true
 }
 
-/// Remove the free `run.lock` of a finished run (quick 261103-qqm, I-06): the launcher
-/// unlinks its own at the end of a run, and an older run left it behind. Only a lock that
-/// probes as free goes; a held, unprobeable or absent one is left alone. A symlink is
-/// removed as a link.
+/// Only a lock that probes as free goes; a symlink is removed as a link.
 fn clear_stale_run_lock(run_dir: &Path, report: &mut RecycleReport) {
     let path = run_dir.join(RUN_LOCK_FILE);
     if probe_at(&path) == LockProbe::Free && remove_host_file(&path).is_ok() {
@@ -1104,9 +1046,8 @@ fn clear_stale_run_lock(run_dir: &Path, report: &mut RecycleReport) {
     }
 }
 
-/// Delete the tracked branch a landing left behind: it was checked out somewhere, or an
-/// older version could not delete it. The record is read again, because the caller holds
-/// the land lock now. A run without such a branch starts no git process.
+/// A branch a landing left behind (checked out, or not deleted). The record is read again under the
+/// land lock. Without such a branch no git starts.
 fn clear_leftover_branch(project: &Path, view: &OneoffView, report: &mut RecycleReport) {
     let id = &view.record.run_id;
     let Ok(before) = read_record(&view.run_dir) else {
@@ -1145,9 +1086,8 @@ fn clear_leftover_branch(project: &Path, view: &OneoffView, report: &mut Recycle
     }
 }
 
-/// Stale small files of a finished run that keeps its clone, the resolver clones of its
-/// failed attempts that hold nothing the project lacks (I-11), and the tracked branch a
-/// landing left behind. Under the land lock.
+/// Stale files of a finished run that keeps its clone, resolver clones that hold nothing the
+/// project lacks, and a leftover tracked branch. Under the land lock.
 fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) {
     let run_dir = &view.run_dir;
     let id = &view.record.run_id;
@@ -1221,8 +1161,7 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
     report.stale_files += removed.get();
 }
 
-/// Finish a dead run as `crashed`, preserve its work and slim it (D-B). Everything runs
-/// under the run's land lock, and the death is judged again under it.
+/// Everything runs under the run's land lock, and the death is judged again under it.
 fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let run_dir = project_dir.join(id);
     let Ok(lock) = take_land_lock(&run_dir, id) else {
@@ -1317,7 +1256,6 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     drop(lock);
 }
 
-/// The newest of the modification times of `paths` that exist.
 fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
     paths
         .iter()
@@ -1325,12 +1263,9 @@ fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
         .max()
 }
 
-/// A run-id-named directory without a `run.json` (I-10): left alone while any lock in it
-/// is held or it is younger than an hour; otherwise its work is preserved as
-/// `gsd-oneoff/<dirname>` and the directory removed. A directory whose work cannot be
-/// preserved, or whose clone cannot be checked for more of it, is kept and a warning says why.
-/// A directory that has a `run.json` this build cannot read is a run, not an orphan: nothing in
-/// it is touched, and a warning names the file.
+/// Left alone while a lock in it is held or it is under an hour old; else its work is preserved as
+/// `gsd-oneoff/<dirname>` and it is removed. Kept with a warning if that or the check for more work
+/// fails; one with a `run.json` this build cannot read is a run, not touched.
 fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let dir = project_dir.join(id);
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -1353,8 +1288,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
         dir.join(LAND_LOCK_FILE),
         project_dir.join(super::LOCK_FILE),
     ];
-    // Older versions held one lock per project instead of a run lock: it judges a dir without
-    // a run lock of its own.
+    // A dir without a run lock of its own is judged by the legacy per-project lock.
     let judged = match fs::symlink_metadata(&locks[0]) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => &locks[1..],
         _ => &locks[..2],
@@ -1439,8 +1373,8 @@ fn in_a_branch(project: &Path, commit: &str) -> bool {
     outside.success && outside.stdout.is_empty()
 }
 
-/// Retention (I-01): finished records that are terminal and clean age out after
-/// [`RETENTION_DAYS`] days or beyond the newest [`RETENTION_MAX_FINISHED`].
+/// Terminal and clean records age out after [`RETENTION_DAYS`] days or beyond the newest
+/// [`RETENTION_MAX_FINISHED`].
 fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
     let now = Utc::now();
     // A branch that cannot be read may be there: the record stays.
@@ -1501,7 +1435,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    /// What the rule says about the clone `<holder>/work`.
     fn clone_preserved(
         project: &Path,
         holder: &Path,
@@ -1680,8 +1613,6 @@ mod tests {
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MiB");
     }
 
-    // ------------------------------------------------------------ the recycle scan
-
     #[test]
     fn only_a_dead_run_is_recovered() {
         let free = |live, land_free, scope| is_dead(live, land_free, scope);
@@ -1756,7 +1687,7 @@ mod tests {
             leftover_slim_note(&record, true).as_deref(),
             Some("removed after landing in main")
         );
-        // Landed before this change: no clone, never pruned -> the record is marked.
+        // Landed, no clone, never pruned: the record is marked.
         assert!(leftover_slim_note(&record, false).is_some());
         // Pruned and clean: nothing to do; pruned with leftovers: finish the slim.
         record.pruned = Some(Pruned {
@@ -1765,8 +1696,7 @@ mod tests {
         });
         assert_eq!(leftover_slim_note(&record, false), None);
         assert!(leftover_slim_note(&record, true).is_some());
-        // qqm I-03: a resumed run waits for its successor's landing, whatever its
-        // tracked branch says.
+        // A resumed run waits for its successor's landing, whatever its tracked branch says.
         let mut resumed = super::super::store::tests::record();
         resumed.resumed_by = Some("oneoff-20261103-150000".to_owned());
         assert_eq!(leftover_slim_note(&resumed, true), None);
@@ -1980,7 +1910,7 @@ mod tests {
 
     #[test]
     fn a_resolver_clone_goes_once_its_commit_is_on_a_project_branch() {
-        // pd7 D-04: the verdict is judged afresh on every scan, never stored.
+        // The verdict is judged afresh on every scan, never stored.
         let (_root, project, run_dir, _clone, base) = fixture();
         let mut view = landed_view(&run_dir, &base);
         view.record.landed.clear();
@@ -2151,7 +2081,7 @@ mod tests {
             successor_landing_branch(&pred, &[middle.clone()]).as_deref(),
             Some("main")
         );
-        // A paused predecessor with no commits still qualifies (I-02).
+        // A paused predecessor with no commits still qualifies.
         let mut paused = pred.clone();
         paused.outcome = Some(AgentOutcome::Paused);
         paused.commits = Some(0);

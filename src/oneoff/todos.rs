@@ -1,14 +1,7 @@
-//! The pending todos a one-off can pick (C-23).
-//!
-//! A todo is a regular `.md` file directly under `.planning/todos/pending/` whose name
-//! is one plain path component ([`valid_todo_file_name`], T-f5y-10). Its title is the
-//! frontmatter `title:`, else the first `# ` heading, else the file stem, cut to one
-//! line of at most [`MAX_TITLE`] characters with control characters dropped. The title
-//! is still untrusted repository text: every renderer draws it through
-//! `text::render_for_terminal`.
-//!
-//! At most [`MAX_TODOS`] are listed, the newest by file name (a todo's name starts with
-//! its date), and the listing says how many older ones it leaves out.
+//! The pending todos a one-off can pick ([`valid_todo_file_name`]), at most [`MAX_TODOS`], the
+//! newest by file name (which starts with the date).
+//! Title: frontmatter `title:`, else the first `# ` heading, else the file stem.
+//! It is untrusted repository text: every renderer draws it through `text::render_for_terminal`.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -19,13 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::text::carries_invisible_formatting;
 
-/// Where pending todos live, relative to the project root.
 pub const PENDING_REL: &str = ".planning/todos/pending";
 /// Where a done todo is moved, relative to the project root.
 pub const COMPLETED_REL: &str = ".planning/todos/completed";
 /// The longest title kept, in characters.
 pub const MAX_TITLE: usize = 200;
-/// The most todos listed.
 pub const MAX_TODOS: usize = 200;
 /// How much of each todo file is read for its title.
 pub(crate) const READ_PREFIX: u64 = 8 * 1024;
@@ -33,14 +24,12 @@ pub(crate) const READ_PREFIX: u64 = 8 * 1024;
 static TODO_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.md$").expect("static regex"));
 
-/// One pending todo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingTodo {
     pub file_name: String,
     pub title: String,
 }
 
-/// The pending todos of a project as they are listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PendingTodos {
     /// The newest [`MAX_TODOS`], in file name order.
@@ -71,7 +60,6 @@ pub fn sanitize_title(text: &str) -> String {
         .to_owned()
 }
 
-/// The frontmatter `title:` of `text`, if it has one.
 fn frontmatter_title(text: &str) -> Option<String> {
     let rest = text.strip_prefix("---")?;
     let rest = rest
@@ -94,7 +82,6 @@ fn frontmatter_title(text: &str) -> Option<String> {
     None
 }
 
-/// The title of a todo whose text is `text` (pure).
 pub fn title_from(text: &str, file_name: &str) -> String {
     let candidates = [
         frontmatter_title(text),
@@ -111,9 +98,8 @@ pub fn title_from(text: &str, file_name: &str) -> String {
     sanitize_title(stem)
 }
 
-/// The paths of all pending todos of `project`, sorted by file name: the one
-/// enumeration the listing and the owner inbox's count share. An absent directory is
-/// an empty list. Only regular files (never a symlink) with a valid name are kept.
+/// By file name, shared by the listing and the owner inbox's count. Regular files with a valid name
+/// only (never a symlink); an absent directory is empty.
 pub fn pending_paths(project: &Path) -> io::Result<Vec<PathBuf>> {
     let dir = project.join(PENDING_REL);
     let entries = match std::fs::read_dir(&dir) {
@@ -134,10 +120,8 @@ pub fn pending_paths(project: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// The newest [`MAX_TODOS`] pending todos of `project`, sorted by file name, and how many
-/// older ones there are. An absent directory is an empty list. Only regular files (never
-/// a symlink) with a valid name count; only the listed ones are opened, each for its first
-/// 8 KiB.
+/// Sorted by file name, with the count of older ones. Regular files only (never a symlink); only
+/// the listed ones are opened, each for its first 8 KiB.
 pub fn list_pending(project: &Path) -> io::Result<PendingTodos> {
     let paths = pending_paths(project)?;
     let older = paths.len().saturating_sub(MAX_TODOS);

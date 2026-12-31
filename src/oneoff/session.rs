@@ -1,25 +1,18 @@
-//! The session lifecycle of a one-off run (quick 261103-gt1, 261103-mnr).
-//!
-//! In stream-json input mode the agent stays alive until its stdin reaches EOF, so the
-//! launcher must close stdin to end the session. It must not do so while the agent
-//! still has work: a `result` ends a TURN, not the session, because the agent may have
-//! background subagents running that start a new turn on each of their notifications.
-//! [`SessionLifecycle`] is the pure decision (C-06, D-01); [`Supervisor`] is one
-//! wait-loop tick of the daemon: follow the agent's own `stream.jsonl`, take the inbox,
-//! write the messages, apply the lifecycle.
+//! In stream-json input mode the agent lives until stdin EOF, so the launcher must close stdin, but
+//! not while work remains: a `result` ends a TURN, and background subagents start new turns.
+//! [`SessionLifecycle`] is the pure decision, [`Supervisor`] one wait-loop tick of the daemon.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use super::stream::StreamEvent;
 
-/// How long a `result` may wait for the replay of a message the launcher wrote before
-/// stdin is closed anyway (C-06). A fixed fallback for an agent that never replays.
+/// How long a `result` may wait for the replay of a written message before stdin is closed anyway,
+/// for an agent that never replays.
 pub const REPLAY_SETTLE: Duration = Duration::from_secs(30);
 
-/// How long the stream may stay quiet after a turn ended with nothing outstanding and
-/// no report written before stdin is closed anyway (D-01). It leaves the operator room
-/// to inject a message and covers an agent that forgets to report.
+/// Idle time after a turn with nothing outstanding and no report before stdin is closed anyway:
+/// room for the operator to inject a message, and covers an agent that forgets to report.
 pub const IDLE_SETTLE: Duration = Duration::from_secs(120);
 
 /// The environment variable that shortens the idle settle (tests only; 1..=600
@@ -38,7 +31,7 @@ pub fn idle_settle_from(value: Option<&str>) -> Duration {
     super::cancel::grace_with_default(value, IDLE_SETTLE)
 }
 
-/// The most started-not-ended task ids the lifecycle remembers (T-mnr-01).
+/// The most started-not-ended task ids the lifecycle remembers.
 const MAX_TRACKED_TASKS: usize = 1024;
 
 /// What the lifecycle asks the daemon to do with the agent's stdin.
@@ -52,16 +45,10 @@ pub enum LifecycleStep {
     CloseStdinIdle,
 }
 
-/// Counts the messages written and replayed, tracks the agent's outstanding work and
-/// decides when the session is over.
-///
-/// The session ends when a turn has ended since the last turn start, every written
-/// message was replayed, no background task is outstanding, no turn is queued, and
-/// either the agent's report exists (close at once) or the stream has been idle for the
-/// idle settle (close with a warning).
-///
-/// Replays are matched to writes by COUNT, in order, never by text: the capture pump
-/// may redact the replayed text (I-2).
+/// The session is over when the last turn ended, every written message was replayed, no background
+/// task is outstanding, no turn is queued, and the report exists or the stream was idle for the
+/// idle settle (warning).
+/// Replays are matched to writes by COUNT, never by text: the capture pump may redact it.
 #[derive(Debug, Clone)]
 pub struct SessionLifecycle {
     written: u32,
@@ -70,7 +57,6 @@ pub struct SessionLifecycle {
     /// When a `result` was last seen with no turn start after it.
     result_since: Option<Instant>,
     idle_settle: Duration,
-    /// When the last stream event was seen.
     last_event: Option<Instant>,
     /// How many `init` events were seen (every one after the first starts a turn).
     inits: u32,
@@ -106,7 +92,6 @@ impl SessionLifecycle {
         }
     }
 
-    /// The same lifecycle with another idle settle.
     pub fn with_idle_settle(mut self, idle_settle: Duration) -> Self {
         self.idle_settle = idle_settle;
         self
@@ -121,7 +106,6 @@ impl SessionLifecycle {
         }
     }
 
-    /// Feed one classified stream event.
     pub fn saw(&mut self, event: &StreamEvent, now: Instant) {
         self.last_event = Some(now);
         match event {
@@ -205,13 +189,12 @@ impl SessionLifecycle {
         self.stdin_open = false;
     }
 
-    /// Whether a message may still be written.
     pub fn can_write(&self) -> bool {
         self.stdin_open
     }
 }
 
-/// How long the session may stay alive after the soft cap's wrap-up message (C-18).
+/// How long the session may stay alive after the soft cap's wrap-up message.
 pub const SOFT_CAP_GRACE: Duration = Duration::from_secs(300);
 
 /// The environment variable that shortens the grace (tests only; 1..=600 seconds). It
@@ -241,19 +224,17 @@ pub fn validate_soft_cap(usd: Option<f64>, hard_usd: f64) -> Result<(), String> 
     }
 }
 
-/// What the soft cap asks of the daemon this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoftCapStep {
     None,
     /// The estimate just reached the cap: send the one wrap-up message.
     WrapUp,
-    /// In the grace.
     Wait,
     /// The grace is over and the session is still alive: stop it.
     Stop,
 }
 
-/// The soft spend cap: off by default, set and cleared live (C-17, C-18, I-11).
+/// The soft spend cap: off by default, set and cleared live.
 #[derive(Debug, Clone)]
 pub struct SoftCap {
     cap: Option<f64>,
@@ -276,12 +257,10 @@ impl SoftCap {
         }
     }
 
-    /// The cap in force.
     pub fn cap(&self) -> Option<f64> {
         self.cap
     }
 
-    /// Whether the estimate ever reached the cap.
     pub fn hit(&self) -> bool {
         self.hit
     }
@@ -297,7 +276,6 @@ impl SoftCap {
         Ok(())
     }
 
-    /// One tick at `estimate` and `now`.
     pub fn tick(&mut self, estimate: f64, now: Instant) -> SoftCapStep {
         let Some(cap) = self.cap else {
             return SoftCapStep::None;
@@ -342,7 +320,6 @@ mod supervisor {
     use crate::oneoff::stream::{SpendEstimate, StreamTail};
     use crate::oneoff::{INBOX_DIR, MAX_INJECTIONS, STREAM_FILE};
 
-    /// What one tick asks of the wait loop.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct TickOutcome {
         /// Stop the session: the soft cap's grace ran out.
@@ -351,14 +328,12 @@ mod supervisor {
         pub persist: bool,
     }
 
-    /// What the supervisor hands back when the session ends.
     #[derive(Debug, Clone, PartialEq)]
     pub struct SessionEnd {
         pub warnings: Vec<String>,
         pub soft_cap_usd: Option<f64>,
         pub soft_cap_hit_at: Option<String>,
-        /// The session's spend as the supervisor last saw it (quick 261103-hx7, I-17):
-        /// the reported total once there is one, not the peak the soft cap is judged by.
+        /// The reported total once there is one, not the peak the soft cap is judged by.
         pub spend_usd: f64,
     }
 
@@ -390,7 +365,7 @@ mod supervisor {
     /// The daemon's per-tick view of its own session.
     pub struct Supervisor {
         run_dir: PathBuf,
-        /// The agent's report file: its presence says the agent is done (D-01).
+        /// Its presence says the agent is done.
         report_file: PathBuf,
         idle_settle: Duration,
         runtime: AgentRuntime,
@@ -429,12 +404,10 @@ mod supervisor {
             }
         }
 
-        /// The soft cap in force.
         pub fn soft_cap_usd(&self) -> Option<f64> {
             self.soft_cap.cap()
         }
 
-        /// When the estimate first reached the soft cap.
         pub fn soft_cap_hit_at(&self) -> Option<&str> {
             self.soft_cap_hit_at.as_deref()
         }
@@ -514,11 +487,9 @@ mod supervisor {
             sent
         }
 
-        /// Deliver a host-made message (the pause message): recorded BEFORE the write,
-        /// not counted against [`MAX_INJECTIONS`]. When the session is ending or its
-        /// input is closed the refusal is recorded instead and returned as `Err` with
-        /// the reason, so the caller can withdraw the request (quick 261103-klf S-01,
-        /// 261103-mnr D-02). `Ok` means the message was recorded `delivered`.
+        /// Recorded BEFORE the write, not counted against [`MAX_INJECTIONS`]. When the session is
+        /// ending or input is closed, the refusal is recorded and returned as `Err`, so the caller
+        /// can withdraw the request.
         pub fn inject_host(
             &mut self,
             kind: InjectionKind,

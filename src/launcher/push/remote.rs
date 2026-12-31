@@ -1,15 +1,6 @@
-//! What the push destination has already.
-//!
-//! The remote is asked for its branches and tags first ([`Remote::ask`]). The mirror often
-//! holds the commits they lead to, and then nothing has to be fetched. What is missing is
-//! fetched only when the scan needs it, and only to make the scan shorter: a commit the
-//! remote has is not sent, so it need not be read.
-//!
-//! * What the remote has is what it named in this push, by commit id. The refs the fetches
-//!   store below [`REMOTE_REFS`] only keep the fetched objects for the next push. They say
-//!   nothing about the remote, which may have been emptied or replaced since.
-//! * A fetch that fails or is cut off is not an error. It leaves refs missing, and the
-//!   scan reads more.
+//! What the push destination already has, so the scan can skip it. Fetches only shorten the scan: a
+//! failed one is no error. Refs under [`REMOTE_REFS`] only keep objects; they say nothing about the
+//! remote, which may have been replaced.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -31,21 +22,16 @@ const REMOTE_URL_KEY: &str = "remote.gsdmm.url";
 /// Carries the resolved push URL into git's configuration.
 const DESTINATION_ENV: &str = "GSDMM_PUSH_DESTINATION";
 
-/// The refs of a remote that count.
 const NAMESPACES: [&str; 2] = ["refs/heads/", "refs/tags/"];
 
-/// One branch or tag of the remote.
 #[derive(Debug, PartialEq, Eq)]
 struct Listed {
-    /// The full name.
     name: String,
     /// What it leads to: for an annotated tag the commit, not the tag.
     id: String,
-    /// Whether the mirror holds `id`.
     held: bool,
 }
 
-/// The push destination and what it named when it was asked.
 #[derive(Debug)]
 pub(super) struct Remote {
     mirror: PathBuf,
@@ -57,14 +43,9 @@ pub(super) struct Remote {
 }
 
 impl Remote {
-    /// Ask the push destination of `url` for its branches and tags. An `Err` means that
-    /// what it has is not known, so nothing may be pushed. It names the failed step and
-    /// git's last line, both without URL userinfo.
-    ///
-    /// The destination is the one `git push <url>` resolves to: the host's `pushInsteadOf`
-    /// and `insteadOf` rules apply to it, once. git reads those for a configured remote
-    /// only, so the pinned URL is written into the mirror's own configuration for the
-    /// question; the push itself still names the pinned URL.
+    /// `Err` means unknown, so nothing may be pushed (URL userinfo removed). Asks the destination
+    /// `git push <url>` resolves to, `insteadOf` applied once; the pinned URL is written into the
+    /// mirror's config only to ask.
     pub(super) fn ask(mirror: &Path, url: &str) -> Result<Remote, String> {
         let quick = |step: &str, args: &[&str]| done(step, git_mirror(mirror, args, GIT_QUICK));
         let recorded = quick(
@@ -123,8 +104,7 @@ impl Remote {
         Ok(remote)
     }
 
-    /// Mark which of the listed ids the mirror holds. On an `Err` the marks stay as they
-    /// were.
+    /// On an `Err` the marks stay as they were.
     pub(super) fn look_up(&mut self, temp_dir: &Path) -> Result<(), String> {
         const STEP: &str = "look up what the remote has";
         if self.listed.is_empty() {
@@ -147,7 +127,6 @@ impl Remote {
         Ok(())
     }
 
-    /// The id the remote named for the ref with the full name `name`.
     pub(super) fn id_of(&self, name: &str) -> Option<&str> {
         self.get(name).map(|listed| listed.id.as_str())
     }
@@ -156,7 +135,6 @@ impl Remote {
         self.listed.iter().find(|listed| listed.name == name)
     }
 
-    /// The full name of the remote's default branch, when it has said.
     pub(super) fn default_branch(&self) -> Option<&str> {
         self.default_branch.as_deref()
     }
@@ -170,7 +148,6 @@ impl Remote {
         ids
     }
 
-    /// How many of the listed refs lead to an id the mirror lacks.
     pub(super) fn missing(&self) -> usize {
         self.listed.iter().filter(|listed| !listed.held).count()
     }
@@ -192,8 +169,7 @@ impl Remote {
         self.look_up(temp_dir)
     }
 
-    /// Fetch everything that is missing: in one call, and when that does not succeed, one
-    /// ref per call, so that whatever arrives stays.
+    /// In one call, else ref by ref so whatever arrives stays.
     pub(super) fn fetch_rest(&mut self, deadline: Instant, temp_dir: &Path) -> Result<(), String> {
         if self.missing() == 0 {
             return Ok(());
@@ -218,13 +194,8 @@ impl Remote {
         Ok(())
     }
 
-    /// One `git fetch` from the destination: `args` are options and refspecs. Returns
-    /// whether it succeeded, which says nothing about what arrived.
-    ///
-    /// It gets half of the time that is left, so that one large branch cannot use up the
-    /// time of the others, and all of it when nothing else is missing. What arrives is
-    /// stored as a pack, which is there as a whole or not at all: single objects could
-    /// make a branch look complete whose fetch was cut off.
+    /// `true` says nothing about what arrived. Gets half the remaining time (all if nothing else is
+    /// missing) and stores a pack, whole or not at all, so a cut-off branch never looks complete.
     fn fetch(&self, args: &[&str], deadline: Instant) -> bool {
         let left = deadline.saturating_duration_since(Instant::now());
         let budget = if self.missing() > 1 { left / 2 } else { left };
@@ -247,10 +218,8 @@ impl Remote {
         self.git(&full, budget).success
     }
 
-    /// `git --git-dir <mirror> <args...>` that reads from the destination when `args` name
-    /// it. The rewrite rules have been applied to it, and reading would apply the
-    /// `insteadOf` ones once more. The longest match wins, so a rule for the whole URL
-    /// that changes nothing keeps it.
+    /// The rewrite rules are already applied; a rule mapping the whole URL to itself keeps
+    /// `insteadOf` from applying again (longest match wins).
     fn git(&self, args: &[&str], budget: Duration) -> GitRun {
         let keep = format!(
             "--config-env=url.{}.insteadOf={DESTINATION_ENV}",
@@ -271,7 +240,6 @@ fn done(step: &str, run: GitRun) -> Result<String, String> {
     }
 }
 
-/// The default branch and the branches and tags in the output of `git ls-remote --symref`.
 fn parse_answer(answer: &str) -> Result<(Option<String>, Vec<Listed>), String> {
     let unknown = || "its list of branches and tags has an unknown line".to_owned();
     let mut default_branch = None;
@@ -376,7 +344,6 @@ mod tests {
             self.ask_at(&self.url())
         }
 
-        /// Ask and look up.
         fn ask_at(&self, url: &str) -> Remote {
             let mut remote = Remote::ask(&self.path("mirror.git"), url).expect("ask");
             remote.look_up(self.0.path()).expect("look up");
@@ -482,9 +449,8 @@ mod tests {
         }
     }
 
-    /// The remote sends everything but the branch `film`, which hangs for as long as the
-    /// file `hold` exists. The mirror reaches it over a stand-in for ssh, because a local
-    /// transport does not read the setting that holds the branch back.
+    /// The branch `film` hangs while `hold` exists; a stand-in for ssh, because a local transport
+    /// ignores the setting that holds it back.
     #[test]
     fn a_branch_that_hangs_costs_neither_the_others_nor_what_arrived() {
         let setup = Setup::new();

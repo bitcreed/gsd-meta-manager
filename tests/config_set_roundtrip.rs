@@ -166,7 +166,7 @@ fn apply_on(
     )
 }
 
-/// The documented object form of `parallelization` (CONFIGURATION.md:996-1006).
+/// The documented object form of `parallelization` (CONFIGURATION.md).
 const PARALLELIZATION_OBJECT: &str = r#"{"mode":"interactive","parallelization":{"enabled":true,"plan_level":true,"task_level":false,"skip_checkpoints":true,"max_concurrent_agents":3,"min_plans_for_parallel":2}}"#;
 
 #[test]

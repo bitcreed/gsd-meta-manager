@@ -1,28 +1,13 @@
 use super::fence;
 use serde_yml::{Mapping, Value};
 
-/// GSD's STATE.md frontmatter, read field-by-field rather than all-or-nothing.
-///
-/// **Why this is not `#[derive(Deserialize)]`.** A derived struct is a single
-/// unit of failure: one value of an unexpected shape anywhere aborts the whole
-/// deserialize, `parse_state_md` returns `None`, and *every* field is lost —
-/// indistinguishably from an absent STATE.md. That is exactly how a
-/// `gsd_state_version: "1.0"` (quoted, which is what GSD actually writes)
-/// against a `f64` field blanked the phase label for every registered project.
-///
-/// `#[serde(default)]` does not prevent it: a default covers an **absent**
-/// field, never a **present** field of the wrong shape.
-///
-/// So the frontmatter is read into a [`Mapping`] first and each field is pulled
-/// out through the lenient accessors below ([`scalar_string`], [`scalar_u32`]).
-/// A value that cannot be read degrades **that field** to its default and
-/// nothing else. The tolerance is structural, not opt-in: reading a mapping is
-/// the only way to populate a field, so a field added later is tolerant by
-/// construction rather than by remembering an attribute.
+/// Read field by field from a mapping, not derived: with a derived struct one value of an
+/// unexpected shape (a quoted `gsd_state_version` against a number) loses every field, and
+/// `#[serde(default)]` covers only an absent one.
 #[derive(Debug, Default, Clone)]
 pub struct StateFrontmatter {
-    /// GSD's schema-version marker. Opaque and comparable — see [`StateVersion`].
-    /// `None` when absent or unreadable; never a reason to reject the document.
+    /// GSD's schema-version marker. `None` when absent or unreadable; never a reason to reject the
+    /// document.
     pub gsd_state_version: Option<StateVersion>,
     pub milestone: String,
     pub milestone_name: String,
@@ -30,41 +15,23 @@ pub struct StateFrontmatter {
     pub stopped_at: String,
     pub last_updated: String,
     pub last_activity: Option<String>,
-    /// `paused_at`: the timestamp `/gsd-pause-work` writes when it records a
-    /// pause. Read only for emptiness (gsd-core v1.23.0 `next` Gate 0, #6431).
+    /// When `/gsd-pause-work` recorded a pause (`paused_at`). Read only for emptiness (gsd-core
+    /// #6431).
     pub paused_at: Option<String>,
-    /// ADR-2207: current phase number (GSD 1.8.0 frontmatter). Stored as a
-    /// string but accepts a YAML string OR number.
+    /// Current phase number; a YAML string or number.
     pub current_phase: Option<String>,
-    /// ADR-2207: human-readable current phase name (GSD 1.8.0 frontmatter).
     pub current_phase_name: Option<String>,
-    /// ADR-2207: current plan identifier (GSD 1.8.0 frontmatter). Accepts a
-    /// YAML string OR number (e.g. `"0.3"` or `14`).
+    /// Current plan identifier; a YAML string or number (`"0.3"`, `14`).
     pub current_plan: Option<String>,
     pub progress: ProgressInfo,
 }
 
-/// The `gsd_state_version` this reader was written against.
-///
-/// Not a floor and not a ceiling — only the point of reference for
-/// [`StateVersion::is_newer_than_supported`]. A STATE.md above it still reads.
+/// The `gsd_state_version` this reader was written against; neither floor nor ceiling, a newer
+/// STATE.md still reads.
 pub const SUPPORTED_STATE_VERSION: (u64, u64) = (1, 0);
 
-/// GSD's `gsd_state_version`, kept as an **opaque, comparable** value.
-///
-/// GSD writes it quoted (`"1.0"`) in every STATE.md this tool has ever seen,
-/// but has also written it bare (`1.0`); both are the same version and neither
-/// is a reason to refuse the file. The raw text is preserved verbatim so an
-/// unrecognised form round-trips into diagnostics unchanged, while the numeric
-/// components — as many as the string carries — drive ordering.
-///
-/// A version this reader does not recognise is **not** an error. Refusing to
-/// read a newer GSD's state file would reintroduce the very class of bug this
-/// type exists to close; the reader degrades to whatever fields it understands.
-///
-/// Equality is **semantic, not textual**: `"1.0"`, `1.0` (which YAML normalises
-/// to `1`) and `1.0.0` are one version, and comparing them by their spelling
-/// would recreate the quoting sensitivity in a new place.
+/// GSD's `gsd_state_version`: the raw text is kept, equality is numeric (`"1.0"`, `1.0` and `1.0.0`
+/// are one version), and an unrecognised version is not an error.
 #[derive(Debug, Clone)]
 pub struct StateVersion {
     raw: String,
@@ -72,9 +39,7 @@ pub struct StateVersion {
 }
 
 impl StateVersion {
-    /// Read a version from its textual form. Infallible by design: a value that
-    /// carries no numbers at all still yields a `StateVersion` that compares
-    /// below every numbered one and prints its original text.
+    /// Infallible: a value without numbers sorts below every numbered one and keeps its text.
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         let parts = trimmed
@@ -90,9 +55,8 @@ impl StateVersion {
         }
     }
 
-    /// The version as the YAML scalar delivered it — verbatim for a quoted
-    /// value, YAML-normalised for a bare one (`1.0` arrives as `1`). Use it for
-    /// diagnostics; use the comparison operators for decisions.
+    /// Verbatim when quoted, YAML-normalised when bare (`1.0` arrives as `1`). For diagnostics, not
+    /// decisions.
     pub fn raw(&self) -> &str {
         &self.raw
     }
@@ -102,10 +66,7 @@ impl StateVersion {
         self.parts.first().copied().unwrap_or(0)
     }
 
-    /// True when this version sorts above [`SUPPORTED_STATE_VERSION`].
-    ///
-    /// Advisory only. It exists so a caller can *say* the file came from a
-    /// newer GSD, never so a caller can decline to read it.
+    /// Advisory only: lets a caller say the file came from a newer GSD, never decline to read it.
     pub fn is_newer_than_supported(&self) -> bool {
         let (major, minor) = SUPPORTED_STATE_VERSION;
         *self > Self::from_parts(major, minor)
@@ -156,12 +117,8 @@ impl std::fmt::Display for StateVersion {
     }
 }
 
-/// Read any YAML **scalar** as its string form.
-///
-/// String, integer, float and bool all have an unambiguous textual reading, and
-/// GSD quotes fields inconsistently between versions, so accepting all of them
-/// costs nothing. A sequence, mapping or null has no scalar reading and yields
-/// `None` — the field degrades, the document does not.
+/// Any YAML scalar as text, since GSD quotes fields inconsistently; a sequence, mapping or null is
+/// `None`, so only that field degrades.
 fn scalar_string(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
@@ -171,10 +128,8 @@ fn scalar_string(value: &Value) -> Option<String> {
     }
 }
 
-/// [`opt_string_field`] for an identifier that can look like a number: a phase, a plan
-/// or a milestone. YAML reads a bare `15.10` as the number `15.1`, which is another
-/// phase, and gsd-core reads every scalar as text, so a number is taken as `block`
-/// writes it ([`written_number`]).
+/// For identifiers that look like numbers: YAML reads a bare `15.10` as `15.1`, another phase, so a
+/// number is taken as `block` writes it ([`written_number`]).
 fn identifier_field(map: &Mapping, block: &str, key: &str) -> Option<String> {
     match field(map, key)? {
         Value::Number(number) => Some(
@@ -184,9 +139,8 @@ fn identifier_field(map: &Mapping, block: &str, key: &str) -> Option<String> {
     }
 }
 
-/// How `block` spells the number at the top-level `key`: the first token behind the last
-/// `key:` line at column zero (of duplicate keys YAML keeps the last), with nothing or a
-/// comment after it. `None` unless it is digits and dots of the same value.
+/// The spelling of the top-level `key`'s number on the last `key:` line at column zero (YAML keeps
+/// the last duplicate). `None` unless digits and dots of the same value.
 fn written_number<'a>(block: &'a str, key: &str, number: &serde_yml::Number) -> Option<&'a str> {
     let value = block
         .lines()
@@ -199,16 +153,9 @@ fn written_number<'a>(block: &'a str, key: &str, number: &serde_yml::Number) -> 
     (alone && plain && token.parse() == Ok(number.as_f64())).then_some(token)
 }
 
-/// Read any YAML scalar as a `u32` count.
-///
-/// Accepts integers, integral-valued floats (`4.0`), and numeric strings
-/// (`"4"`) — the three shapes a count has been written in. A negative or
-/// fractional number, or anything non-numeric, yields `None` rather than a
-/// wrong count.
+/// A count written as integer, integral float (`4.0`) or numeric string; negative, fractional or
+/// non-numeric is `None`, not a wrong count.
 fn scalar_u32(value: &Value) -> Option<u32> {
-    // Via the textual form deliberately: it is the one reading that is the same
-    // for every scalar shape the value could arrive in, so this helper does not
-    // have to track the YAML library's integer/float representation choices.
     let text = scalar_string(value)?;
     let text = text.trim();
     if let Ok(n) = text.parse::<u32>() {
@@ -222,8 +169,7 @@ fn scalar_u32(value: &Value) -> Option<u32> {
     }
 }
 
-/// Look up a key in a frontmatter mapping, ignoring a null value the way an
-/// absent key is ignored (GSD writes `field:` with no value for "not set").
+/// A null value counts as absent: GSD writes `field:` with no value for "not set".
 fn field<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
     match map.get(key) {
         Some(Value::Null) | None => None,
@@ -231,77 +177,48 @@ fn field<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// A field read as a plain `String`, defaulting to empty.
 fn string_field(map: &Mapping, key: &str) -> String {
     field(map, key).and_then(scalar_string).unwrap_or_default()
 }
 
-/// A field read as `Option<String>`; `None` when absent, null or unreadable.
 fn opt_string_field(map: &Mapping, key: &str) -> Option<String> {
     field(map, key).and_then(scalar_string)
 }
 
-/// A YAML null spelling: `null`, `Null`, `NULL` or `~`, after trimming
-/// (upstream `isYamlNullScalar`, `frontmatter.cts`, gsd-core #7010).
+/// As upstream `isYamlNullScalar` (`frontmatter.cts`, gsd-core #7010).
 fn is_yaml_null_scalar(value: &str) -> bool {
     matches!(value.trim(), "null" | "Null" | "NULL" | "~")
 }
 
-/// `current_phase`, read the way gsd-core's `stateFieldValue` reads it (#7010):
-/// trimmed, and a YAML null spelling or an empty value means no current phase.
-///
-/// serde_yml already decodes a BARE `null` / `~` / empty value to `Null`, which
-/// [`field`] drops; a QUOTED `"null"` / `'~'` and `""` arrive here as strings
-/// and used to become a `Phase null` label and an empty phase. Only
-/// `current_phase` is scoped by the rule, as upstream scopes it
-/// (`current_phase_name` and the other fields keep their text).
+/// `current_phase` as gsd-core's `stateFieldValue` reads it (#7010): a quoted YAML null spelling or
+/// an empty value means no phase. Upstream scopes the rule to this field only.
 fn current_phase_field(map: &Mapping, block: &str) -> Option<String> {
     let raw = identifier_field(map, block, "current_phase")?;
     let value = raw.trim();
     (!value.is_empty() && !is_yaml_null_scalar(value)).then(|| value.to_string())
 }
 
-/// ADR-2207: true when `status` denotes milestone termination — the milestone
-/// is fully done (`<version> milestone complete`) or the project is between
-/// milestones (`Awaiting next milestone`). Case-insensitive.
+/// True when the milestone is complete or the project is between milestones. Case-insensitive.
 pub fn is_milestone_terminal(status: &str) -> bool {
     let s = status.to_lowercase();
     s.contains("milestone complete") || s.contains("awaiting next milestone")
 }
 
-/// ADR-2207: true when `status` is the intermediate `All phases complete`
-/// state — every phase is done but the milestone has NOT been terminated
-/// (the project awaits its audit, `/gsd-audit-milestone`, then
-/// `/gsd-complete-milestone`). Case-insensitive.
+/// True when every phase is done but the milestone is not yet terminated (audit and completion
+/// pending). Case-insensitive.
 pub fn is_all_phases_complete(status: &str) -> bool {
     status.to_lowercase().contains("all phases complete")
 }
 
-/// G11: true when a project's `status` is the hard-stop `error` or `failed`.
-///
-/// A **predicate over the existing field, not a new field.** Whether an error
-/// status parks a run is the router's disposition to make; the reader's job is
-/// only to make the fact readable as a gate rather than as ordinary status text
-/// (`next.md:60-69`).
-///
-/// Matched exactly, case-insensitively, after trimming. Deliberately not a
-/// substring test: a `stopped_at` of "failed to reach the registry" or a status
-/// of "recovered from error" is prose about a past failure, not a project in
-/// one, and a substring match would park on both.
+/// Exact match (trimmed, any case), not substring: prose such as "recovered from error" must not
+/// park a project.
 pub fn is_error_status(status: &str) -> bool {
     let s = status.trim().to_ascii_lowercase();
     s == "error" || s == "failed"
 }
 
-/// G15: the phases named by the `## Deferred Verification` table in STATE.md.
-///
-/// GSD's autonomous workflow routes a `verification_deferred_human` row to
-/// `handle_blocker` (`autonomous.md:478-481`). The table's first column is the
-/// phase; the header row (first cell `Phase`) and the alignment row are skipped,
-/// and a row with an empty first cell contributes nothing.
-///
-/// Fail-safe: an absent section, a malformed table or a table with no data rows
-/// all yield an empty vector, never an error.
+/// The phases in the first column of STATE.md's `## Deferred Verification` table. A missing or
+/// malformed table gives an empty list, never an error.
 pub fn deferred_verification_phases(content: &str) -> Vec<String> {
     let mut phases: Vec<String> = Vec::new();
     let mut in_section = false;
@@ -309,8 +226,7 @@ pub fn deferred_verification_phases(content: &str) -> Vec<String> {
     for line in content.lines() {
         let trimmed = line.trim();
 
-        // Any heading opens or closes the section scope, so a table further
-        // down the document is never read as this section's.
+        // Any heading opens or closes the section, so a later table is never read as this one's.
         if trimmed.starts_with('#') {
             in_section = trimmed
                 .trim_start_matches('#')
@@ -328,7 +244,6 @@ pub fn deferred_verification_phases(content: &str) -> Vec<String> {
             .map(|c| c.trim().to_string())
             .collect();
 
-        // Alignment row (`|---|---|`).
         if cells
             .iter()
             .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'))
@@ -338,8 +253,7 @@ pub fn deferred_verification_phases(content: &str) -> Vec<String> {
 
         let Some(first) = cells.first() else { continue };
         let phase = first.trim().trim_matches('*').trim();
-        // Header row, identified by NAME rather than by position, so a table
-        // written without a header still contributes its rows.
+        // By name, not position, so a table without a header still contributes its rows.
         if phase.eq_ignore_ascii_case("Phase") || phase.is_empty() {
             continue;
         }
@@ -349,8 +263,7 @@ pub fn deferred_verification_phases(content: &str) -> Vec<String> {
     phases
 }
 
-/// The `progress:` sub-mapping, read with the same per-field tolerance as its
-/// parent: an unreadable count is 0, and it does not take the others with it.
+/// Per-field tolerance: an unreadable count is 0 and leaves the others.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProgressInfo {
     pub total_phases: u32,
@@ -373,12 +286,9 @@ impl ProgressInfo {
     }
 }
 
-/// The frontmatter block of a STATE.md and whether it closes. It closes by the crate's one
-/// fence rule ([`fence::scan`]), but opens in two more cases, which gsd-core does not
-/// accept: behind blank lines, and with blanks behind the opening `---`. Such a file would
-/// otherwise read as `unknown` without a marker, and a pause recorded in it would not hold.
-///
-/// The block is a slice of `content`, which [`yaml_fault_position`] relies on.
+/// The frontmatter block and whether it closes. Unlike gsd-core it also opens behind blank lines or
+/// blanks after `---`: otherwise a pause recorded there would not hold. The block is a slice of
+/// `content`, which [`yaml_fault_position`] relies on.
 fn state_block(content: &str) -> Option<(&str, bool)> {
     let text = content.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
     let opening = text.split_inclusive('\n').next()?;
@@ -391,38 +301,22 @@ fn state_block(content: &str) -> Option<(&str, bool)> {
     Some((&text[block.body], block.closed))
 }
 
-/// Extract YAML frontmatter from a GSD STATE.md file, without the line ending in front
-/// of the closing `---`. An empty block is an empty text; `None` when no block opens or
+/// The frontmatter without the line ending before the closing `---`; `None` when no block opens or
 /// it never closes.
 pub fn extract_frontmatter(content: &str) -> Option<&str> {
     state_block(content).and_then(|(block, closed)| closed.then_some(block))
 }
 
-/// What reading a STATE.md's frontmatter produced.
-///
-/// **`Absent` and `Unreadable` are separate on purpose.** Collapsing them into
-/// one `None` is what let the original bug ship: a STATE.md that existed but
-/// failed to parse was indistinguishable from a project that has none, so the
-/// dashboard printed a plausible-looking wrong number instead of admitting it
-/// could not read the file.
+/// `Absent` and `Unreadable` stay separate so a broken STATE.md is never shown as a project without
+/// one.
 #[derive(Debug, Clone)]
 pub enum FrontmatterOutcome {
-    /// Frontmatter read. Individual fields may have degraded to their defaults;
-    /// the document as a whole was understood.
+    /// Individual fields may have degraded to their defaults.
     Parsed(Box<StateFrontmatter>),
     /// No frontmatter block at all: the file does not open with a `---` line.
     Absent,
-    /// Frontmatter read, but only after [`repair_frontmatter_block`] rewrote
-    /// `repaired_lines` of it **in memory**. The file on disk is unchanged.
-    ///
-    /// **The third state this enum's own argument demands.** `Absent` and
-    /// `Unreadable` are separate because collapsing outcomes is what let the
-    /// original bug ship; a repaired document is a third thing again — not
-    /// clean, because this tool rewrote it before believing it, and not
-    /// unreadable, because the values did arrive. A `bool` on `Parsed` would
-    /// let a caller that never reads the flag present a repaired file as a
-    /// clean one; a variant makes every exhaustive match site a compile error
-    /// until it has classified the new state.
+    /// Read only after [`repair_frontmatter_block`] rewrote lines in memory (the file is
+    /// unchanged). A variant, not a flag, so every match site must handle a repaired file.
     Recovered {
         frontmatter: Box<StateFrontmatter>,
         /// How many lines the repair rewrote. Always ≥ 1 — a repair that
@@ -432,48 +326,26 @@ pub enum FrontmatterOutcome {
     /// A frontmatter block is present but could not be read as a YAML mapping.
     Unreadable {
         fault: FrontmatterFault,
-        /// Where the fault is, when the parser could say — FILE-relative.
-        /// `None` for every fault this crate classified itself, and for the
-        /// parser errors that carry no location.
+        /// File-relative; `None` for faults this crate classified itself and parser errors without
+        /// a location.
         position: Option<FrontmatterFaultPosition>,
     },
 }
 
-/// Where a YAML fault is, as **numbers**: 1-based line and column, counted in
-/// the FILE rather than in the frontmatter body the parser was handed.
-///
-/// **The only thing the parser knows that may cross into a rendered string.**
-/// The message it came from quotes the third-party document — that is the
-/// reasoning [`FrontmatterFault`]'s own doc makes one field over, and the
-/// reason this is a pair of `u32`s rather than the message that carried them.
-/// A number cannot carry an instruction, and it cannot be prose an untrusted
-/// repository wrote.
-///
-/// A position that cannot name a line in the block it came from is dropped
-/// rather than clamped ([`file_relative_position`]), which also bounds the
-/// width of any label built from it by the file's own line count.
+/// 1-based line and column in the file. Numbers only: the parser's message quotes third-party text
+/// and must not reach a rendered string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontmatterFaultPosition {
     pub line: u32,
     pub column: u32,
 }
 
-/// Why a STATE.md that is there could not be read: the file itself, or its frontmatter.
-///
-/// **A classification rather than the parser's message, deliberately.** A
-/// serde error quotes the document that produced it, and that document is
-/// third-party text (every such string this tool holds is `Untrusted` or a
-/// fixed phrase this crate wrote). Carrying it as a `String` on `ProjectState` would
-/// put unclassified third-party prose one field-access away from a model seam
-/// to buy a line number. The full parser message still goes to the log; what
-/// the UI carries is a fixed phrase this crate wrote.
+/// A fixed classification, not the parser's message, which quotes third-party text; the full
+/// message only goes to the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontmatterFault {
-    /// Opened with `---` and never closed.
     Unterminated,
-    /// Valid YAML, but a sequence or a bare scalar rather than a mapping.
     NotAMapping,
-    /// Not valid YAML at all.
     InvalidYaml,
     /// The file itself could not be read: no permission, not a regular file, over the
     /// read cap or not UTF-8.
@@ -481,7 +353,7 @@ pub enum FrontmatterFault {
 }
 
 impl FrontmatterFault {
-    /// A fixed, this-crate-authored description. Never third-party text.
+    /// Never third-party text.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Unterminated => "frontmatter block is never closed by a `---` line",
@@ -498,18 +370,8 @@ impl std::fmt::Display for FrontmatterFault {
     }
 }
 
-/// Translate a parser-reported, BODY-relative position into a FILE-relative
-/// one, or drop it.
-///
-/// - `first_body_file_line` is the FILE line that body line 1 occupies — 2 for
-///   an ordinary `---\n…` file, more when the file opens with blank lines.
-/// - `body_lines` is how many lines the frontmatter block itself has, which is
-///   what makes the validity test a check against measured reality rather than
-///   an invented ceiling.
-///
-/// Yields `None` for a 0 line, for a line past the block's own end, and on any
-/// narrowing overflow — a position that wrapped would be a confident wrong
-/// number, which is the class of answer this whole module refuses to give.
+/// Body-relative to file-relative. `None` for line 0, a line past the block's end or an overflow:
+/// never a wrong number.
 fn file_relative_position(
     first_body_file_line: u64,
     body_lines: u64,
@@ -522,7 +384,6 @@ fn file_relative_position(
     let file_line = body_line
         .checked_add(first_body_file_line)?
         .checked_sub(1)?;
-    // The last nameable line of the block, in file coordinates.
     let last_file_line = body_lines
         .checked_add(first_body_file_line)?
         .checked_sub(1)?;
@@ -535,20 +396,9 @@ fn file_relative_position(
     })
 }
 
-/// The FILE-relative position of a `serde_yml` error raised against `body`, a
-/// subslice of `content`.
-///
-/// The derivation, written down because it is the part that is easy to get
-/// subtly wrong: `body` is a slice **into** `content`, so the distance between
-/// their start pointers is the byte length of everything before it — the
-/// leading whitespace, the opening `---` and its newline. Counting the `\n` in
-/// that prefix and adding 1 gives the FILE line that body line 1 occupies.
-/// (`content.len() - body.len()` would NOT do: it also counts the document
-/// body after the closing `---`, which is most of the file.)
-///
-/// The parser was handed the body plus a newline, so a fault at the end of the block
-/// is reported on the line right behind it. That line is not in the block: the fault
-/// is at the end of the block's last line.
+/// `body` is a slice into `content`, so the start-pointer distance is the prefix before it (a
+/// length difference would also count the document after the block). A fault reported one line past
+/// the block belongs to its last line.
 fn yaml_fault_position(
     content: &str,
     body: &str,
@@ -573,43 +423,9 @@ fn yaml_fault_position(
     file_relative_position(first_body_file_line, body_lines, line, column)
 }
 
-/// One conservative quote-in-place pass over a frontmatter block that failed to
-/// parse.
-///
-/// Returns the rewritten block and the number of lines it changed, or `None`
-/// when it changed nothing. **`None` is the contract that protects every valid
-/// file**: a block this function declines is byte-identical to the one it was
-/// given, so no valid document's meaning can be altered by the repair path
-/// existing. The tests assert `None` directly rather than merely observing that
-/// the error branch never fired.
-///
-/// The fault it exists for is the one measured on a real foreign STATE.md: a
-/// top-level PLAIN scalar containing a colon followed by a space, which YAML
-/// reads as a nested mapping key and then refuses ("mapping values are not
-/// allowed in this context"). Quoting that one value makes the whole document
-/// parse.
-///
-/// A line is a candidate only when EVERY one of these holds. Anything uncertain
-/// is left exactly as it is — the repair may only ever fix the one shape it
-/// understands:
-///
-/// - no leading whitespace (a top-level mapping entry; an indented key is out
-///   of scope, and an indented line may be the continuation of a quoted scalar);
-/// - it does not open with `#` (a comment) or `-` (a list item);
-/// - it splits on the FIRST `:` that is followed by a space or ends the line;
-/// - the key is a plain identifier-shaped token — this is what keeps a
-///   continuation line of a multi-line quoted scalar from being rewritten;
-/// - the value, trimmed, is non-empty (so `progress:` opening a nested mapping
-///   is never touched);
-/// - the value does not open with a quote (`"` `'`), a block-scalar indicator
-///   (`|` `>`), a flow opener (`[` `{`), a comment (`#`) or an anchor/alias/tag
-///   sigil (`&` `*` `!`);
-/// - and the value is genuinely not a legal plain scalar: it carries a
-///   colon-space, or it ends on a bare colon.
-///
-/// All of it is done over `char`s. The value is third-party text and a
-/// multi-byte character is exactly what arrives without warning — the defect
-/// class the retired Phase 21 `untrusted::bounded` helper documented.
+/// One quote-in-place pass over unparsable frontmatter: only a top-level plain scalar with a
+/// colon-space or trailing colon is rewritten. `None` when nothing changed, so a valid file is
+/// never altered. Char-wise: the value is third-party text.
 pub(crate) fn repair_frontmatter_block(yaml: &str) -> Option<(String, u32)> {
     let mut repaired_lines = 0u32;
     let mut out = String::with_capacity(yaml.len() + 16);
@@ -617,8 +433,7 @@ pub(crate) fn repair_frontmatter_block(yaml: &str) -> Option<(String, u32)> {
         if index > 0 {
             out.push('\n');
         }
-        // A `\r` belongs to the line terminator, not to the value; it is
-        // stripped for the decision and restored verbatim on re-emission.
+        // `\r` is part of the line ending: stripped for the decision, restored on output.
         let (line, carriage_return) = match raw_line.strip_suffix('\r') {
             Some(stripped) => (stripped, true),
             None => (raw_line, false),
@@ -637,23 +452,19 @@ pub(crate) fn repair_frontmatter_block(yaml: &str) -> Option<(String, u32)> {
     (repaired_lines > 0).then_some((out, repaired_lines))
 }
 
-/// The candidate rule for a single line. `None` means "leave it alone".
 fn repair_line(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let first = *chars.first()?;
     if first.is_whitespace() || first == '#' || first == '-' {
         return None;
     }
-    // The FIRST `:` that is followed by a space or ends the line.
     let split_at = chars
         .iter()
         .position(|&c| c == ':')
         .filter(|&i| chars.get(i + 1).is_none_or(|&c| c == ' '))?;
     let key: String = chars[..split_at].iter().collect();
-    // DELEGATED to the one spelling of the identity alphabet rather than
-    // respelled here — `text::exactly_one_executable_spelling_of_the_identity_alphabet_exists_under_src`
-    // holds the claim that there is exactly one, and a second spelling is a
-    // boundary that can stop agreeing with the boundary.
+    // Not respelled here: the identity alphabet has exactly one spelling, held by
+    // `text::exactly_one_executable_spelling_of_the_identity_alphabet_exists_under_src`.
     if key.is_empty() || !key.chars().all(crate::text::is_identity_char) {
         return None;
     }
@@ -669,20 +480,14 @@ fn repair_line(line: &str) -> Option<String> {
     ) {
         return None;
     }
-    // A value with none of these is a legal plain scalar; rewriting it would
-    // change a document that was never at fault on this line.
+    // Already a legal plain scalar: rewriting it would change a line that is not at fault.
     if !value.contains(": ") && !value.ends_with(':') {
         return None;
     }
     Some(format!("{key}: {}", yaml_double_quoted(value)))
 }
 
-/// A value wrapped as a YAML double-quoted scalar.
-///
-/// Char-wise, never byte-wise: a naive byte scan for `"` or `\` over a value
-/// carrying em-dashes and 4-byte characters is the panic class this crate has
-/// already paid for twice (the retired Phase 21 bounded-truncation helper, the
-/// since-deleted Roadmap boxes widget).
+/// Char-wise: byte indexing panics on multi-byte values.
 fn yaml_double_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -703,12 +508,8 @@ fn yaml_double_quoted(value: &str) -> String {
     out
 }
 
-/// Build a [`StateFrontmatter`] from a frontmatter mapping and the block it was read
-/// from. A line the in-memory repair rewrote is a string, never a number, so the block
-/// as written is the right source for both.
-///
-/// One construction site for both the clean and the repaired path, so a field
-/// added to one cannot go missing from the other.
+/// The one construction site for clean and repaired reads. The block as written is right for both:
+/// a repaired line is a string, never a number.
 fn frontmatter_from_mapping(map: &Mapping, block: &str) -> StateFrontmatter {
     let progress = match field(map, "progress") {
         Some(Value::Mapping(m)) => ProgressInfo::from_mapping(m),
@@ -732,13 +533,8 @@ fn frontmatter_from_mapping(map: &Mapping, block: &str) -> StateFrontmatter {
     }
 }
 
-/// Read STATE.md content, distinguishing "no frontmatter" from "broken
-/// frontmatter".
-///
-/// Only two things can make frontmatter unreadable now: an unterminated block,
-/// or YAML that is not a mapping. Everything else — an unknown key, a value of
-/// an unexpected shape, a version from a newer GSD — degrades the individual
-/// field and leaves the rest intact.
+/// Only an unterminated block or non-mapping YAML makes it unreadable; anything else degrades the
+/// single field.
 pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
     let Some((yaml, closed)) = state_block(content) else {
         return FrontmatterOutcome::Absent;
@@ -753,14 +549,12 @@ pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
         };
     }
 
-    // One repair attempt inside, never a loop: every further rewrite would widen what
-    // this tool can silently change in a document it failed to understand.
+    // One repair attempt, never a loop: each further rewrite widens what is silently changed in a
+    // document not understood.
     let (value, repaired_lines) = match fence::parse(yaml) {
         Ok(parsed) => parsed,
         Err(e) => {
-            // The parser's message quotes the document, so it goes to the log and stops
-            // there; the caller gets the classification and where the document as
-            // written broke.
+            // The parser's message quotes the document, so it goes only to the log.
             tracing::warn!("Unreadable STATE.md frontmatter: {}", e);
             return FrontmatterOutcome::Unreadable {
                 fault: FrontmatterFault::InvalidYaml,
@@ -776,8 +570,7 @@ pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
         _ => {
             let fault = FrontmatterFault::NotAMapping;
             tracing::warn!("Unreadable STATE.md frontmatter: {}", fault);
-            // This crate's own classification of a document the parser
-            // accepted; there is no fault position to report.
+            // This crate's own classification: no fault position.
             return FrontmatterOutcome::Unreadable {
                 fault,
                 position: None,
@@ -796,16 +589,11 @@ pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
     }
 }
 
-/// Parse STATE.md content into a [`StateFrontmatter`].
-///
-/// Returns `None` only when there is no readable frontmatter block at all.
-/// Callers that must tell an absent block from a broken one want
-/// [`read_frontmatter`].
+/// `None` only without a readable frontmatter block; [`read_frontmatter`] tells absent from broken.
 pub fn parse_state_md(content: &str) -> Option<StateFrontmatter> {
     match read_frontmatter(content) {
         FrontmatterOutcome::Parsed(fm) => Some(*fm),
-        // A repaired file IS readable through this entry point — the caller
-        // that needs to know it was repaired uses `read_frontmatter`.
+        // Repaired files read too; only `read_frontmatter` tells them apart.
         FrontmatterOutcome::Recovered { frontmatter, .. } => Some(*frontmatter),
         FrontmatterOutcome::Absent | FrontmatterOutcome::Unreadable { .. } => None,
     }
@@ -847,21 +635,13 @@ mod tests {
         assert!(extract_frontmatter("# Just markdown").is_none());
     }
 
-    /// The shape GSD actually writes, copied from a real `.planning/STATE.md`:
-    /// `gsd_state_version` is QUOTED, `current_phase` is bare. The fixture below
-    /// this one keeps the unquoted-version form, so both are covered.
-    ///
-    /// This is the fixture the original bug needed and did not have — every
-    /// pre-existing test wrote a version form GSD never emits, so they all
-    /// passed while every real project's phase label was blank.
+    /// The shape GSD writes: `gsd_state_version` quoted, `current_phase` bare.
     const REAL_GSD_STATE_MD: &str = "---\ngsd_state_version: \"1.0\"\nmilestone: v2.0\nmilestone_name: Autonomous Orchestration\ncurrent_phase: 19\ncurrent_phase_name: GITSAFE — Git & Blast-Radius Envelope\nstatus: verifying\nstopped_at: Completed 19-33-PLAN.md\nlast_updated: \"2026-09-10T02:35:05.863Z\"\nlast_activity: 2026-09-08\nstate_head: ae76ce98b0b6ecd90cb48efa68cb624b8d4e3c57\nprogress:\n  total_phases: 10\n  completed_phases: 6\n  total_plans: 112\n  completed_plans: 112\n  percent: 60\n---\n\n# Project State\n";
 
     #[test]
     fn the_quoted_version_gsd_actually_writes_does_not_discard_the_frontmatter() {
         let fm = parse_state_md(REAL_GSD_STATE_MD).expect("real GSD frontmatter must parse");
-        // The field that used to abort the whole parse.
         assert_eq!(fm.gsd_state_version.as_ref().unwrap().raw(), "1.0");
-        // And everything that used to be lost along with it.
         assert_eq!(fm.status, "verifying");
         assert_eq!(fm.current_phase.as_deref(), Some("19"));
         assert_eq!(
@@ -885,7 +665,6 @@ mod tests {
 
     #[test]
     fn test_parse_state_md_real_content() {
-        // Unquoted version — the older form. Still accepted.
         let content = "---\ngsd_state_version: 1.0\nmilestone: v1.0\nmilestone_name: milestone\nstatus: planning\nstopped_at: Phase 1 context gathered\nlast_updated: \"2026-03-25T04:22:49.224Z\"\nprogress:\n  total_phases: 4\n  completed_phases: 0\n  total_plans: 0\n  completed_plans: 0\n  percent: 0\n---\n# Project State\n\n---\n\nSome body content";
         let fm = parse_state_md(content).unwrap();
         assert_eq!(fm.status, "planning");
@@ -915,7 +694,6 @@ mod tests {
         let v = fm.gsd_state_version.as_ref().unwrap();
         assert_eq!(v.raw(), "2.4");
         assert!(v.is_newer_than_supported());
-        // Degrading sensibly means the fields it DOES understand still arrive.
         assert_eq!(fm.status, "executing");
         assert_eq!(fm.current_phase.as_deref(), Some("7"));
     }
@@ -941,20 +719,16 @@ mod tests {
 
     #[test]
     fn a_garbage_value_in_one_field_does_not_take_the_others_with_it() {
-        // Every field the tool reads, each given a shape it cannot possibly
-        // want. Each must degrade alone.
+        // Every field in an impossible shape: each degrades alone.
         let content = "---\ngsd_state_version: \"1.0\"\nstatus: executing\nmilestone:\n  nested: mapping\ncurrent_phase_name: [a, list]\ncurrent_phase: 12\nstopped_at: 42\nprogress:\n  total_phases: 8\n  completed_phases: not-a-number\n  percent: 12.5\n---\n";
         let fm = parse_state_md(content).expect("one bad field must not discard the rest");
         assert_eq!(fm.status, "executing");
         assert_eq!(fm.current_phase.as_deref(), Some("12"));
         assert_eq!(fm.progress.total_phases, 8);
-        // Degraded, individually.
         assert_eq!(fm.milestone, "");
         assert_eq!(fm.current_phase_name, None);
         assert_eq!(fm.progress.completed_phases, 0);
-        // A scalar of the wrong primitive type is still readable as text.
         assert_eq!(fm.stopped_at, "42");
-        // ...and an integral float count reads as the count it plainly is.
         assert_eq!(fm.progress.percent, 0); // 12.5 is not a whole percent
     }
 
@@ -976,22 +750,18 @@ mod tests {
             FrontmatterOutcome::Absent
         ));
         assert!(matches!(read_frontmatter(""), FrontmatterOutcome::Absent));
-        // Opened but never closed.
         assert!(matches!(
             read_frontmatter("---\nstatus: executing\n"),
             FrontmatterOutcome::Unreadable { .. }
         ));
-        // Closed, but not a mapping.
         assert!(matches!(
             read_frontmatter("---\n- one\n- two\n---\n"),
             FrontmatterOutcome::Unreadable { .. }
         ));
-        // Genuinely malformed YAML.
         assert!(matches!(
             read_frontmatter("---\nstatus: [unclosed\n---\n"),
             FrontmatterOutcome::Unreadable { .. }
         ));
-        // And the real thing still parses.
         assert!(matches!(
             read_frontmatter(REAL_GSD_STATE_MD),
             FrontmatterOutcome::Parsed(_)
@@ -1154,7 +924,6 @@ mod tests {
         assert!(StateVersion::parse("2.0").is_newer_than_supported());
         assert!(!StateVersion::parse("1.0").is_newer_than_supported());
         assert!(!StateVersion::parse("0.9").is_newer_than_supported());
-        // A value carrying no numbers sorts below everything and keeps its text.
         let junk = StateVersion::parse("beta");
         assert_eq!(junk.raw(), "beta");
         assert_eq!(junk.major(), 0);
@@ -1163,8 +932,7 @@ mod tests {
 
     #[test]
     fn the_real_planning_state_md_of_this_repository_parses() {
-        // Reads the repo's OWN STATE.md — the fixture that cannot drift from
-        // what GSD writes, because GSD writes it.
+        // The repo's own STATE.md, written by GSD, so the fixture cannot drift.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".planning/STATE.md");
         let Ok(content) = std::fs::read_to_string(&path) else {
             return; // not a checkout with planning artifacts; nothing to assert
@@ -1189,8 +957,8 @@ mod tests {
         let content = "---\nstatus: active\n---\n";
         let fm = parse_state_md(content).unwrap();
         assert_eq!(fm.status, "active");
-        assert_eq!(fm.progress.total_phases, 0); // default
-        assert_eq!(fm.milestone, ""); // default
+        assert_eq!(fm.progress.total_phases, 0);
+        assert_eq!(fm.milestone, "");
     }
 
     #[test]
@@ -1204,8 +972,6 @@ mod tests {
 
     #[test]
     fn test_frontmatter_current_phase_numeric_form() {
-        // A bare (unquoted) numeric current_phase / current_plan must NOT abort
-        // frontmatter parsing — it is coerced to its string form.
         let content = "---\nstatus: executing\ncurrent_phase: 14\ncurrent_plan: 2\n---\n";
         let fm = parse_state_md(content).unwrap();
         assert_eq!(fm.status, "executing");
@@ -1224,8 +990,7 @@ mod tests {
 
     #[test]
     fn test_frontmatter_current_phase_yaml_null_spellings_are_no_phase() {
-        // gsd-core #7010: a quoted YAML null spelling and an empty or blank
-        // string are "no current phase", as `stateFieldValue` reads them.
+        // gsd-core #7010: a quoted null spelling or a blank string is no current phase.
         for value in [
             "\"null\"", "'~'", "\"NULL\"", "\"Null\"", "null", "~", "Null", "NULL", "\"\"",
             "\"   \"", "",
@@ -1272,7 +1037,7 @@ mod tests {
     fn test_is_milestone_terminal() {
         assert!(is_milestone_terminal("v1.5.0 milestone complete"));
         assert!(is_milestone_terminal("Awaiting next milestone"));
-        assert!(is_milestone_terminal("V1.5.0 MILESTONE COMPLETE")); // case-insensitive
+        assert!(is_milestone_terminal("V1.5.0 MILESTONE COMPLETE"));
         assert!(!is_milestone_terminal("All phases complete"));
         assert!(!is_milestone_terminal("executing"));
     }
@@ -1280,18 +1045,12 @@ mod tests {
     #[test]
     fn test_is_all_phases_complete() {
         assert!(is_all_phases_complete("All phases complete"));
-        assert!(is_all_phases_complete("all phases complete")); // case-insensitive
+        assert!(is_all_phases_complete("all phases complete"));
         assert!(!is_all_phases_complete("v1.5.0 milestone complete"));
         assert!(!is_all_phases_complete("Awaiting next milestone"));
         assert!(!is_all_phases_complete("executing"));
     }
 
-    // ========================================================================
-    // The quote-in-place repair pass
-    // ========================================================================
-
-    /// The one fault the repair exists for: a top-level PLAIN scalar carrying a
-    /// colon-space, which YAML reads as a nested mapping key and then refuses.
     #[test]
     fn a_plain_value_carrying_a_colon_space_is_quoted_in_place() {
         let (repaired, count) =
@@ -1306,26 +1065,24 @@ mod tests {
         );
     }
 
-    /// Everything the candidate rule must decline to touch. Each of these is a
-    /// line shape the real sentriq STATE.md contains, and quoting any of them
-    /// would change a valid document's meaning.
+    /// Line shapes of a real STATE.md that the repair must leave alone.
     #[test]
     fn every_uncertain_line_shape_is_left_exactly_as_it_was() {
         for untouched in [
-            "k: \"x: y\"\n",         // already double-quoted
-            "k: 'x: y'\n",           // already single-quoted
-            "k: |\n  a: b\n",        // block scalar (literal)
-            "k: >\n  a: b\n",        // block scalar (folded)
-            "k: [a, b]\n",           // flow sequence
-            "k: {a: 1}\n",           // flow mapping
-            "- x: y\n",              // list item
-            "# a: comment\n",        // comment
-            "k:\n  nested: 1\n",     // empty value opening a nested mapping
-            "  k: a: b\n",           // indented (not a top-level entry)
-            "k: &anchor\n",          // anchor
-            "k: *alias\n",           // alias
-            "k: !tag a: b\n",        // tag
-            "k: plain value\n",      // a legal plain scalar
+            "k: \"x: y\"\n",
+            "k: 'x: y'\n",
+            "k: |\n  a: b\n",
+            "k: >\n  a: b\n",
+            "k: [a, b]\n",
+            "k: {a: 1}\n",
+            "- x: y\n",
+            "# a: comment\n",
+            "k:\n  nested: 1\n",
+            "  k: a: b\n",
+            "k: &anchor\n",
+            "k: *alias\n",
+            "k: !tag a: b\n",
+            "k: plain value\n",
             "k: 2026-09-11T02:30\n", // a timestamp: colon, but no colon-SPACE
         ] {
             assert!(
@@ -1336,9 +1093,7 @@ mod tests {
         }
     }
 
-    /// A repaired value carrying the two characters a double-quoted YAML scalar
-    /// gives meaning to must come back byte-identical. Without this an escape
-    /// bug degrades to `Unreadable` and reads as "not recoverable".
+    /// An escaping bug here would show as `Unreadable` and read as "not recoverable".
     #[test]
     fn a_value_containing_a_quote_and_a_backslash_round_trips_through_the_repair() {
         let original = r#"he said "no": C:\path\to"#;
@@ -1355,22 +1110,12 @@ mod tests {
         );
     }
 
-    /// The sentriq shape, carrying the structural features measured on the real
-    /// file: ONE plain `stopped_at` carrying `. Earlier: ` and em-dashes, an
-    /// ALREADY-QUOTED sibling whose quoted value also carries a colon-space, a
-    /// bare `progress:` opening an indented mapping, and a plain numeric
+    /// Shaped like a real file: one faulty plain `stopped_at` on file line 7 (the position tests
+    /// depend on it), an already-quoted sibling with a colon-space, a nested `progress:`, a bare
     /// `current_phase`.
-    ///
-    /// **The key order is the real file's**, so `stopped_at` — the one faulty
-    /// line — sits on FILE LINE 7 exactly as it does in the file this was
-    /// measured from. That is what lets the position tests pin the
-    /// body-relative-to-file-relative arithmetic against real geometry instead
-    /// of restating it.
     const SENTRIQ_SHAPED_STATE_MD: &str = "---\ngsd_state_version: 1.0\nmilestone: v0.12\ncurrent_phase: 9\ncurrent_phase_name: Routine Event Logging\nstatus: planning\nstopped_at: Completed 260910-p8v (DTC history is vehicle-scoped — the trace recorder covers the connect path) and a follow-up. Earlier: 260910-x8d — the discovery keystone.\nlast_updated: \"2026-09-11T02:30:00.000Z\"\nlast_activity: 2026-09-10\nlast_activity_desc: \"260910-x8d, the discovery keystone: Phase 5 builds its worklist PER MODULE\"\nstate_head: a3a060725c82eb2a8fa1b5324ba4c13085e4c86f\nprogress:\n  total_phases: 4\n  completed_phases: 0\n  total_plans: 2\n  completed_plans: 0\nmilestone_name: Actuation Routines\n---\n\n# Project State\n";
 
-    /// The FILE line `SENTRIQ_SHAPED_STATE_MD` puts its one fault on — counted
-    /// in the fixture itself rather than restated, so the offset arithmetic is
-    /// pinned by the fixture's own geometry.
+    /// Counted in the fixture, not restated.
     fn sentriq_fault_file_line() -> u32 {
         let line = SENTRIQ_SHAPED_STATE_MD
             .lines()
@@ -1381,9 +1126,7 @@ mod tests {
         u32::try_from(line).unwrap()
     }
 
-    /// The exact `stopped_at` the fixture above carries. Asserted by equality
-    /// rather than by `contains`, so a repair that mangled or truncated the
-    /// value fails here instead of passing on a surviving substring.
+    /// Compared by equality, so a mangled or truncated repair fails.
     const SENTRIQ_STOPPED_AT: &str = "Completed 260910-p8v (DTC history is vehicle-scoped — the trace recorder covers the connect path) and a follow-up. Earlier: 260910-x8d — the discovery keystone.";
 
     #[test]
@@ -1420,8 +1163,6 @@ mod tests {
         assert_eq!(frontmatter.progress.total_plans, 2);
     }
 
-    /// The already-quoted sibling must arrive byte-identical — it is the line
-    /// the candidate rule exists to decline.
     #[test]
     fn the_already_quoted_sibling_of_a_repaired_line_is_untouched() {
         let yaml = extract_frontmatter(SENTRIQ_SHAPED_STATE_MD).unwrap();
@@ -1438,9 +1179,7 @@ mod tests {
         );
     }
 
-    /// A file with no fault must never take the repair path — `Recovered` is a
-    /// claim about the document, and claiming it falsely is the spoofing risk
-    /// the distinct variant exists to close.
+    /// A false `Recovered` claim about a document is a spoofing risk.
     #[test]
     fn a_clean_block_is_parsed_and_never_recovered() {
         assert!(matches!(
@@ -1449,10 +1188,6 @@ mod tests {
         ));
     }
 
-    // ========================================================================
-    // The YAML fault position — FILE-relative numbers, and nothing else
-    // ========================================================================
-
     fn fault_position(content: &str) -> Option<FrontmatterFaultPosition> {
         match read_frontmatter(content) {
             FrontmatterOutcome::Unreadable { position, .. } => position,
@@ -1460,9 +1195,8 @@ mod tests {
         }
     }
 
-    /// The body handed to the YAML parser starts AFTER the opening `---`, so
-    /// every line the parser names is one line short of the file's own count.
-    /// Here the fault is on the file's line 2, and the parser calls it line 1.
+    /// The parser sees the block after the opening `---`, so its line numbers are one short of the
+    /// file's.
     #[test]
     fn a_reported_line_is_translated_from_the_body_to_the_file() {
         assert_eq!(
@@ -1471,14 +1205,10 @@ mod tests {
         );
     }
 
-    /// The same translation against the real file's geometry: the one fault
-    /// sits on file line 7, which the parser reports as body line 6.
     #[test]
     fn the_sentriq_shape_made_unrecoverable_names_file_line_seven() {
-        // The repair rewrites the `stopped_at` line, but the document carries a
-        // second fault the repair is not allowed to touch (an unclosed flow
-        // collection on an indented line), so it stays unreadable — and the
-        // position still names the FIRST fault, where the parser stopped.
+        // A second fault the repair must not touch: it stays unreadable, and the position names the
+        // first.
         let unrecoverable =
             SENTRIQ_SHAPED_STATE_MD.replace("  total_phases: 4", "  total_phases: [4");
         let position = fault_position(&unrecoverable).expect("a located fault");
@@ -1486,29 +1216,14 @@ mod tests {
         assert!(position.column > 0, "columns are 1-based");
     }
 
-    /// Not every fault has a location, and an invented one would be worse than
-    /// none: the label falls back to its bare form.
+    /// An invented location would be worse than none.
     #[test]
     fn a_fault_the_parser_cannot_locate_carries_no_position() {
-        // Not a mapping — this crate's own classification, never the parser's.
         assert_eq!(fault_position("---\n- one\n- two\n---\n"), None);
-        // Unterminated — the block never reaches the parser at all.
         assert_eq!(fault_position("---\nstatus: executing\n"), None);
     }
 
-    // ========================================================================
-    // The proofs: the repair is a no-op on valid files, and char-safe on the
-    // multi-byte content that actually arrives
-    // ========================================================================
-
-    /// **The property that protects every valid STATE.md**, asserted by the
-    /// repair's own contract and not merely by observing that the error branch
-    /// did not fire.
-    ///
-    /// `read_frontmatter` returning `Parsed` would be satisfied by a repair
-    /// that mangles documents it is never handed. `repair_frontmatter_block`
-    /// returning `None` is the stronger statement: the block comes back
-    /// byte-identical because the function declined every line in it.
+    /// `None` is stronger than reading `Parsed`: the function declined every line.
     #[test]
     fn the_repair_is_a_no_op_on_every_valid_frontmatter_this_module_knows() {
         let own_state_md = std::fs::read_to_string(
@@ -1522,9 +1237,6 @@ mod tests {
                 "---\ngsd_state_version: 1.0\nmilestone: v1.0\nstatus: planning\nstopped_at: Phase 1 context gathered\nlast_updated: \"2026-03-25T04:22:49.224Z\"\nprogress:\n  total_phases: 4\n---\n# Project State\n",
             ),
         ];
-        // The repo's OWN STATE.md — the fixture that cannot drift from what
-        // GSD writes, because GSD writes it. Self-skipping, as its sibling
-        // `the_real_planning_state_md_of_this_repository_parses` is.
         if let Some(ref content) = own_state_md {
             fixtures.push(("this repository's .planning/STATE.md", content));
         }
@@ -1544,14 +1256,8 @@ mod tests {
         }
     }
 
-    /// A repaired value is rebuilt from its characters, never from its bytes.
-    ///
-    /// The fixture puts a 4-byte character and two em-dashes in the value and
-    /// then asserts the PRECONDITION that the classic byte-index-equals-
-    /// character-count confusion lands INSIDE a character — following
-    /// the retired `truncation_inside_a_multibyte_character_lands_on_a_character_boundary`
-    /// test, because without it the test would pass against a byte-indexing
-    /// implementation and prove nothing.
+    /// Asserts first that a byte-index slip would land inside a character; otherwise a
+    /// byte-indexing repair would pass too.
     #[test]
     fn a_multibyte_value_survives_the_repair_without_a_byte_index_panic() {
         let value = "Completed 260910-p8v. Earlier: ———🚗 vehicle";
@@ -1582,8 +1288,6 @@ mod tests {
         );
     }
 
-    /// A line number that cannot name a line in the block it came from is not
-    /// information. It is DROPPED rather than clamped to an invented ceiling.
     #[test]
     fn a_position_beyond_the_blocks_own_line_count_is_dropped_not_clamped() {
         // body line 1 is file line 2; the block has 3 lines, so file lines 2-4

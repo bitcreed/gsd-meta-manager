@@ -1,23 +1,8 @@
-//! Starting, launching and relaunching launcher runs from the Driver tab (Phase 30,
-//! plan 30-05, D-18 to D-21): the launch form and its pure helpers.
-//!
-//! **A key handler here never touches the filesystem, never spawns a process and never
-//! calls the launcher** (D-25). The form collects a [`LaunchArgs`], dispatches
-//! [`Action::DriverLaunchRequested`] with it as plain data, and the App builds the
-//! [`LaunchOptions`] and calls the launcher library on `spawn_blocking`. The launch is
-//! the library's *detached* path: the daemon it starts owns the run lock and the
-//! driver socket, so the run outlives this process (D-19).
-//!
-//! **The defaults and every edited value come from clap's own parser**
-//! ([`crate::cli::launch_defaults`], [`crate::cli::parse_launch_field`]): the form
-//! accepts exactly what `driver launch` accepts and carries no copy of its bounds.
-//!
-//! **Nothing here claims a hard per-run spend ceiling.** `--max-budget-usd` is passed
-//! to each `claude` session the launcher starts, so the form says "each driver
-//! session" and, in `fresh-per-item` mode, that a run can spend a multiple of it.
-//!
-//! Every value drawn or interpolated that came from a file or a registry goes through
-//! [`crate::text::render_for_terminal`].
+//! Launch and relaunch form for launcher runs.
+//! Key handlers never touch the filesystem or spawn: the form dispatches plain [`LaunchArgs`] and
+//! the App launches detached on `spawn_blocking`, so the run outlives this process. Defaults and
+//! validation come from clap's parser. Claims no hard per-run spend ceiling (`--max-budget-usd` is
+//! per session). File and registry values are escaped.
 
 use super::confirm_popup::{
     body_room, click_as_key, dim_background, fit_list, render_confirm_popup, wrapped_rows,
@@ -52,39 +37,27 @@ fn shown(text: &str) -> String {
     crate::text::render_for_terminal(text).to_string()
 }
 
-// ── Which launch a run offers (D-21) ────────────────────────────────────────
-
-/// What `R` does for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchKind {
-    /// A run directory that was never launched: the CLI defaults, then launch.
     Launch,
-    /// A run that ended or crashed: prefilled from what it recorded, then relaunch
-    /// the SAME run id.
     Relaunch,
 }
 
-/// Why `R` opens no form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchRefusal {
-    /// The run lock is held: the run is running.
     LockHeld,
-    /// The lock probe could not tell.
     LivenessUnknown,
-    /// The run is in a state a relaunch does not apply to (`done`, an unknown word);
-    /// carries the word.
     NothingToRelaunch(String),
 }
 
-/// The pure decision `R` makes from a run's derived status. Liveness is the lock's
-/// (`DerivedStatus`), never the frontmatter alone (D-09).
+/// Liveness comes from the run lock, never the frontmatter alone.
 pub fn launch_kind_for(derived: &DerivedStatus) -> Result<LaunchKind, LaunchRefusal> {
     match derived {
         DerivedStatus::NotLaunched => Ok(LaunchKind::Launch),
         DerivedStatus::Crashed { .. } => Ok(LaunchKind::Relaunch),
         DerivedStatus::LivenessUnknown { .. } => Err(LaunchRefusal::LivenessUnknown),
         DerivedStatus::AsWritten(status) => match status {
-            // The reader returns these two only while the run lock is held.
+            // Returned only while the run lock is held.
             RunStatus::Running | RunStatus::Starting => Err(LaunchRefusal::LockHeld),
             RunStatus::Parked
             | RunStatus::Stopped
@@ -97,7 +70,6 @@ pub fn launch_kind_for(derived: &DerivedStatus) -> Result<LaunchKind, LaunchRefu
     }
 }
 
-/// The status line for a refused `R`.
 pub fn refusal_copy(run_id: &str, refusal: &LaunchRefusal) -> String {
     let id = super::driver::shown_capped(run_id);
     match refusal {
@@ -114,9 +86,6 @@ pub fn refusal_copy(run_id: &str, refusal: &LaunchRefusal) -> String {
     }
 }
 
-// ── The form's values (D-19, D-21) ──────────────────────────────────────────
-
-/// The six editable values, in the order the form shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Model,
@@ -148,7 +117,6 @@ impl Field {
         }
     }
 
-    /// The `driver launch` flag the field is validated through.
     fn flag(self) -> &'static str {
         match self {
             Field::Model => "--model",
@@ -161,8 +129,7 @@ impl Field {
     }
 }
 
-/// Which values are the CLI defaults because the run recorded nothing for them
-/// (shown ` (default)`, D-21).
+/// Defaults shown ` (default)` because the run recorded nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchDefaulted {
     pub model: bool,
@@ -197,26 +164,18 @@ impl LaunchDefaulted {
     }
 }
 
-/// What the launch form holds: the `driver launch` arguments it will confirm, which of
-/// them are defaults, and what the run has already used up.
 #[derive(Debug, Clone)]
 pub struct LaunchForm {
-    /// The arguments the confirmation launches with. `unsandboxed` is always `false`
-    /// here: the unsandboxed launch is a separate confirmation (D-20).
+    /// `unsandboxed` is always false here; that launch is a separate confirmation.
     pub args: LaunchArgs,
     pub defaulted: LaunchDefaulted,
-    /// The run recorded a wall-clock limit that its used minutes already reach, so the
-    /// launcher would refuse it as `CapExhausted` until `minutes` is raised.
+    /// The launcher would refuse as `CapExhausted` until `minutes` is raised.
     pub minutes_used_up: bool,
-    /// Active wall-clock minutes the run has used (0 when nothing is recorded).
     pub minutes_used: f64,
-    /// Dispatches the run has used (0 when nothing is recorded).
     pub dispatches_used: u32,
 }
 
 impl LaunchForm {
-    /// The CLI defaults, for a run that was never launched. Nothing is "recorded", so
-    /// nothing is flagged ` (default)`.
     pub fn fresh() -> Self {
         Self {
             args: launch_defaults(),
@@ -227,18 +186,13 @@ impl LaunchForm {
         }
     }
 
-    /// The run has used as many dispatches as the form's limit allows, a default one
-    /// included, so the launcher would refuse the launch until the limit is raised.
     fn dispatches_used_up(&self) -> bool {
         self.dispatches_used >= self.args.cap_dispatches
     }
 }
 
-/// A model name the form accepts, typed or recorded: the conservative rule
-/// `^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,63}$` (T-30-17, T-30-30). A recorded connection is not
-/// trusted as an argument the user did not type, and a typed value that looks like a
-/// flag (`-x`, `--foreground`) never reaches the detached launch's argv. The brackets
-/// admit Claude Code's `[1m]` long-context suffix (WR-07).
+/// `^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,63}$`: a recorded or typed value that looks like a flag never
+/// reaches the launch argv. Brackets admit `[1m]`.
 fn model_name_ok(model: &str) -> bool {
     let mut chars = model.chars();
     let Some(first) = chars.next() else {
@@ -250,13 +204,8 @@ fn model_name_ok(model: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '[' | ']'))
 }
 
-/// The form for relaunching the run whose frontmatter is `fm` (D-21).
-///
-/// The caps come from `caps.*.limit` and the model from the latest driver connection. Each
-/// recorded number is re-judged by clap's own parser, so a forged `limit: 1e308` or a
-/// negative one falls back to the default instead of reaching the form. The spend
-/// ceiling and the loop mode are not recorded on the run (the connection's `mode` is
-/// `headless`, not a loop mode), so they show the defaults.
+/// Recorded numbers are re-judged by clap's parser, so a forged `limit: 1e308` or negative falls
+/// back to the default.
 pub fn relaunch_prefill(fm: &DriverFrontmatter) -> LaunchForm {
     let mut form = LaunchForm {
         args: launch_defaults(),
@@ -307,14 +256,7 @@ pub fn relaunch_prefill(fm: &DriverFrontmatter) -> LaunchForm {
     form
 }
 
-// ── What the launcher is given (D-19) ───────────────────────────────────────
-
-/// The [`LaunchOptions`] `driver launch` builds from `args` (`src/driver_cli.rs`), so
-/// the tab launches exactly what the CLI would: the registry alias and project path,
-/// all three caps, `open_pr` from the preferences, the PR policy from the project's
-/// opt-in, the project's resolved egress allowlist (`egress_allow`, D-07) and no prompt
-/// override.
-///
+/// The [`LaunchOptions`] `driver launch` builds, so the tab launches exactly what the CLI would.
 /// [`LaunchOptions`]: crate::launcher::run::LaunchOptions
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn launch_options_for(
@@ -352,38 +294,23 @@ pub fn launch_options_for(
     }
 }
 
-// ── The preflight (D-20) ────────────────────────────────────────────────────
-
-/// What the launch form needs to know before `y` can do anything, computed off the
-/// render thread. Plain data, so it travels as an [`Action`] payload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchPreflight {
-    /// The sandbox pieces the host lacks (`bwrap`, `systemd-run`, `user-systemd`).
     pub missing: Vec<String>,
-    /// Why the host's `claude` is refused in both postures, when it is.
     pub claude_refusal: Option<String>,
-    /// The `control` word the launcher would read: the first `- control:` under
-    /// `## Direction` (`driver_templates::lint::control_line`), as written.
+    /// First `- control:` under `## Direction`, as written.
     pub control: Option<String>,
-    /// `driver check` problems, rendered `DIRECTION.md:<line>: <message>`, the line
-    /// counted from the first body line (the numbering the editor shows).
+    /// Lines counted from the first body line, as the editor shows.
     pub lint_problems: Vec<String>,
-    /// `driver check` warnings, numbered the same way; they do not block a launch.
+    /// Warnings do not block a launch.
     pub lint_warnings: Vec<String>,
-    /// The protections a sandboxed launch would lack on this host (D-27): empty on a
-    /// full host, `registry-overlay` on a bwrap host without overlay support, and empty
-    /// when the host cannot sandbox at all (see `unsandboxed_absent`).
+    /// Protections a sandboxed launch would lack; empty when the host cannot sandbox at all (see
+    /// `unsandboxed_absent`).
     pub protections_absent: Vec<String>,
-    /// The protections an `--unsandboxed` launch would lack: every word of the
-    /// vocabulary, in order (D-27). Filled whatever the probes found.
     pub unsandboxed_absent: Vec<String>,
 }
 
-/// Run the host check's decision and the `driver check` lint for `run_dir`.
-///
-/// **Blocking: background thread only.** It reads `DIRECTION.md` (under the edit flow's
-/// 1 MiB cap); the host probes themselves ran in `caps`, which the caller got from the
-/// injectable `detect` seam.
+/// **Blocking: background thread only.**
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn launch_preflight(run_dir: &Path, caps: &crate::launcher::host::HostCaps) -> LaunchPreflight {
     use crate::driver::direction::split_frontmatter;
@@ -413,9 +340,7 @@ pub fn launch_preflight(run_dir: &Path, caps: &crate::launcher::host::HostCaps) 
     }
     match crate::driver::steer::read_direction(run_dir) {
         Ok(text) => {
-            // The edit flow shows the user the body alone, so findings are numbered from
-            // its first line: the line the editor shows (WR-04). The control word is the
-            // launcher's own reading of the file (IN-03).
+            // The editor shows the body alone, so findings are numbered from its first line.
             let report = lint_direction(split_frontmatter(&text).1);
             pre.lint_problems = report.problems.iter().map(ToString::to_string).collect();
             pre.lint_warnings = report.warnings.iter().map(|f| f.as_warning()).collect();
@@ -428,15 +353,9 @@ pub fn launch_preflight(run_dir: &Path, caps: &crate::launcher::host::HostCaps) 
     pre
 }
 
-// ── Launch failures (T-30-20) ───────────────────────────────────────────────
-
-/// At most this many lines, and this many characters, of a launcher detail reach the
-/// status line.
 const DETAIL_MAX_LINES: usize = 3;
 const DETAIL_MAX_CHARS: usize = 300;
 
-/// `text` cut to [`DETAIL_MAX_LINES`] lines of [`DETAIL_MAX_CHARS`] characters in all,
-/// each line escaped, joined with ` / `.
 fn capped_detail(text: &str) -> String {
     let joined = text
         .lines()
@@ -454,7 +373,6 @@ fn capped_detail(text: &str) -> String {
     cut
 }
 
-/// The refusal for a host that cannot sandbox the driver (D-20).
 pub fn sandbox_refused_copy(missing: &[String]) -> String {
     format!(
         "Launch refused: this host cannot sandbox the driver (missing: {}). Press [U] to launch it unsandboxed instead.",
@@ -462,9 +380,6 @@ pub fn sandbox_refused_copy(missing: &[String]) -> String {
     )
 }
 
-/// The status or error line for a launch that did not start a run. Every variant says
-/// that nothing was started (or that the launch was refused), and every value in it is
-/// escaped and capped.
 pub fn launch_error_copy(run_id: &str, error: &LauncherError) -> String {
     let id = super::driver::shown_capped(run_id);
     let general = |error: &LauncherError| {
@@ -507,14 +422,10 @@ pub fn launch_error_copy(run_id: &str, error: &LauncherError) -> String {
     }
 }
 
-/// The control word that stops a launch, when the live body holds one: the launcher
-/// refuses to start a run whose DIRECTION.md says anything but `control: run`, comparing
-/// the word exactly (`launcher::run::preflight_direction`), so the form does too.
 fn control_blocking(preflight: &LaunchPreflight) -> Option<&str> {
     preflight.control.as_deref().filter(|word| *word != "run")
 }
 
-/// The Yellow control row, and the refusal `y` gives with it.
 fn control_copy(word: &str) -> String {
     let word = shown(word);
     format!(
@@ -522,35 +433,26 @@ fn control_copy(word: &str) -> String {
     )
 }
 
-/// The Red lint headline, and the refusal `y` gives with it. `[e]` is the Driver tab's
-/// edit key: inside the form `e` edits a field, hence "close this form" (the spec's
-/// string, which lacked it, was `[inferred — audit]`).
+/// `[e]` is the Driver tab's edit key; inside the form `e` edits a field, hence "close this form".
 fn lint_copy(count: usize) -> String {
     format!(
         "driver check found {count} problem(s). Close this form, then fix them with [e] before launching."
     )
 }
 
-/// The most rows the form gives its lint problems and warnings, the `… k more` count
-/// row included (the old 3 + 3 + one count row). `[inferred — audit]`
+/// Count row included.
 const FORM_FINDINGS_MAX_ROWS: u16 = 7;
 
-// ── The launch form (D-19, D-20, D-21) ──────────────────────────────────────
-
-/// What the sandbox row of the form says before the preflight arrives.
 const SANDBOX_LOADING: &str = "Sandbox: Loading...";
-/// And once it passed.
 const SANDBOX_OK: &str = "Sandbox: bwrap + systemd scope (host check passed)";
 
-/// The per-field edit hint and the key row.
 const KEY_ROW: &str = "[j/k] field  [e] edit field";
 
-/// `$10.00`: the spend ceiling as the form prints it.
 fn dollars(amount: f64) -> String {
     format!("${amount:.2}")
 }
 
-/// A number as the user would type it: `60`, not `60.0`; `2.5` stays `2.5`.
+/// As typed: `60`, not `60.0`; `2.5` stays.
 fn plain_number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         format!("{value:.0}")
@@ -559,28 +461,23 @@ fn plain_number(value: f64) -> String {
     }
 }
 
-/// The launch form: `Launch driver run`, a Yellow `ConfirmPopup` whose default focus
-/// is No. `y` launches nothing until the preflight for this very run has arrived.
+/// `y` launches nothing until the preflight for this very run has arrived; default focus is No.
 pub struct LaunchFormScreen {
     alias: String,
     run_id: String,
     kind: LaunchKind,
     form: LaunchForm,
-    /// Which of the six fields the cursor is on.
     cursor: usize,
-    /// The text being typed into the cursor's field, when editing.
     editing: Option<String>,
-    /// The edit's refusal (`must be a positive number`), shown Red while editing.
     error: Option<String>,
-    /// Why `y` launched nothing (the refusal copy), shown Red until the next key.
     refusal: Option<String>,
     popup: ConfirmPopup,
 }
 
 impl LaunchFormScreen {
     pub fn new(alias: String, run_id: String, kind: LaunchKind, mut form: LaunchForm) -> Self {
-        // The real project and run travel with the arguments (the launcher takes them
-        // from the options, built from these); the placeholders clap parsed are gone.
+        // The launcher takes project and run from the options, so these replace clap's
+        // placeholders.
         form.args.project = alias.clone();
         form.args.run_id = run_id.clone();
         form.args.unsandboxed = false;
@@ -597,7 +494,6 @@ impl LaunchFormScreen {
         }
     }
 
-    /// The form's current arguments (for tests and the confirmation).
     pub fn args(&self) -> &LaunchArgs {
         &self.form.args
     }
@@ -610,7 +506,6 @@ impl LaunchFormScreen {
         Field::ALL[self.cursor.min(Field::ALL.len() - 1)]
     }
 
-    /// This run's preflight, once it has arrived.
     fn preflight<'a>(&self, ctx: &'a AppContext) -> Option<&'a LaunchPreflight> {
         ctx.view_cache
             .get(&self.alias)
@@ -619,7 +514,6 @@ impl LaunchFormScreen {
             .map(|(_, preflight)| preflight)
     }
 
-    /// The value a field shows, without the cursor or the `(default)` note.
     fn value_text(&self, field: Field) -> String {
         let args = &self.form.args;
         match field {
@@ -635,7 +529,6 @@ impl LaunchFormScreen {
         }
     }
 
-    /// The text an edit of `field` starts from: what the field holds, as typed.
     fn edit_seed(&self, field: Field) -> String {
         let args = &self.form.args;
         match field {
@@ -648,13 +541,11 @@ impl LaunchFormScreen {
         }
     }
 
-    /// Validate `text` for `field` through clap's parser and store it. The refusal is
-    /// the copy to show.
+    /// Validates through clap's parser; the error is the copy to show.
     fn commit_edit(&mut self, field: Field, text: &str) -> Result<(), &'static str> {
         let text = text.trim();
         if field == Field::Model {
-            // The 64-character bound replaces the old 100 `[inferred — audit]`; clap's own
-            // parser still has the last word, as for every other field.
+            // clap's own parser still has the last word, as for every field.
             if !model_name_ok(text) || parse_launch_field(field.flag(), text).is_err() {
                 return Err("must be a model name");
             }
@@ -678,9 +569,8 @@ impl LaunchFormScreen {
         Ok(())
     }
 
-    /// Why a launch of ANY posture must go no further: the host's `claude` is refused
-    /// (both postures refuse it), the live body says `control: pause|stop`, or
-    /// `driver check` found problems. These block the unsandboxed launch too.
+    /// Blockers for either posture, sandboxed or not: refused host `claude`, `control: pause|stop`
+    /// in the live body, `driver check` problems.
     fn body_blocker(preflight: &LaunchPreflight) -> Option<String> {
         if let Some(detail) = &preflight.claude_refusal {
             return Some(format!("Launch refused: {}", shown(detail)));
@@ -694,9 +584,8 @@ impl LaunchFormScreen {
         None
     }
 
-    /// Why `y` must launch nothing right now, as the copy to show; `None` when the
-    /// launch may go ahead. A host that cannot sandbox refuses a sandboxed launch with
-    /// the sandbox copy; the unsandboxed launch is a separate confirmation (`U`).
+    /// A host that cannot sandbox refuses a sandboxed launch; the unsandboxed one is a separate
+    /// confirmation (`U`).
     fn blocker(preflight: &LaunchPreflight) -> Option<String> {
         if let Some(detail) = &preflight.claude_refusal {
             return Some(format!("Launch refused: {}", shown(detail)));
@@ -707,9 +596,7 @@ impl LaunchFormScreen {
         Self::body_blocker(preflight)
     }
 
-    /// `U`: offer the unsandboxed launch, through its own confirmation (D-20). Only a
-    /// host that is missing sandbox pieces offers it, and only when nothing else would
-    /// refuse the launch anyway; every other case is inert or says why.
+    /// Offered only when the host lacks sandbox pieces and nothing else would refuse the launch.
     fn offer_unsandboxed(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let Some(preflight) = self.preflight(ctx).cloned() else {
             return ScreenAction::None;
@@ -726,8 +613,7 @@ impl LaunchFormScreen {
         args.project = self.alias.clone();
         args.run_id = self.run_id.clone();
         ctx.needs_redraw = true;
-        // Replace, not Push: the form that handed off is gone, so neither answer can
-        // return the user to a screen they can submit again.
+        // Replace, not Push: neither answer may return to a form that can be submitted again.
         ScreenAction::Replace(Box::new(UnsandboxedConfirmScreen::new(
             self.alias.clone(),
             self.run_id.clone(),
@@ -737,8 +623,7 @@ impl LaunchFormScreen {
         )))
     }
 
-    /// `c`: close the form and open the control chooser for this run, when the live
-    /// body says `pause` or `stop`. Nothing is written automatically.
+    /// Nothing is written automatically.
     fn open_control_chooser(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let Some(preflight) = self.preflight(ctx) else {
             return ScreenAction::None;
@@ -754,10 +639,8 @@ impl LaunchFormScreen {
         )))
     }
 
-    /// `y` (or Enter on Yes, or a click on Yes).
     fn confirm(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let Some(preflight) = self.preflight(ctx).cloned() else {
-            // The host check has not answered: `y` is inert (UI loading).
             return ScreenAction::None;
         };
         if let Some(copy) = Self::blocker(&preflight) {
@@ -816,10 +699,8 @@ impl LaunchFormScreen {
         ScreenAction::None
     }
 
-    /// The rows the confirmation cannot be given without: the title, what a launch may
-    /// spend and that it keeps running, how it is sandboxed (or why it is refused), the
-    /// blockers, the six fields and the hints on used-up caps. WR-05: these are what the user must
-    /// read before `y`, so they come first and are never the rows that give way.
+    /// What must be read before `y`: spend and keep-running, sandbox posture, blockers, fields,
+    /// used-up cap hints. These never give way.
     fn essential_lines(&self, ctx: &AppContext) -> Vec<Line<'static>> {
         let yellow = Style::default().fg(Color::Yellow);
         let red = Style::default().fg(Color::Red);
@@ -900,8 +781,7 @@ impl LaunchFormScreen {
             }
         }
         if let Some(refusal) = &self.refusal {
-            // A refusal whose text is already a row above (the claude refusal, the
-            // control row, the lint headline) is not said twice.
+            // Refusal text already shown above is not said twice.
             let said = lines.iter().any(|line| {
                 line.spans
                     .iter()
@@ -970,8 +850,7 @@ impl LaunchFormScreen {
         lines
     }
 
-    /// The `driver check` findings, one line each: the problems (Red), then the warnings
-    /// (Yellow). They are the rows that give way when the terminal is short.
+    /// These rows give way when the terminal is short.
     fn finding_lines(&self, ctx: &AppContext) -> Vec<Line<'static>> {
         let Some(preflight) = self.preflight(ctx) else {
             return Vec::new();
@@ -989,8 +868,7 @@ impl LaunchFormScreen {
         problems.chain(warnings).collect()
     }
 
-    /// Every body line, unfitted: the essentials, all the findings, the key row. Tests
-    /// read this; [`Self::fitted_body_lines`] is what is drawn.
+    /// Unfitted, for tests; [`Self::fitted_body_lines`] is what is drawn.
     #[cfg(test)]
     fn body_lines(&self, ctx: &AppContext) -> Vec<Line<'static>> {
         let mut lines = self.essential_lines(ctx);
@@ -999,17 +877,13 @@ impl LaunchFormScreen {
         lines
     }
 
-    /// The body as drawn in `area` (WR-05, UI D5): the essentials in full, then as many
-    /// findings as the rows left hold (at most [`FORM_FINDINGS_MAX_ROWS`]) with a
-    /// `… {k} more` row counting the rest, then the key row when a row is still free. The
-    /// findings always give way first. When the essentials alone exceed the room the
-    /// popup is clipped, and the popup guard keeps `y` inert.
+    /// Essentials in full, then findings (at most [`FORM_FINDINGS_MAX_ROWS`]) with a `… {k} more`
+    /// row, then the key row if free. A clipped popup keeps `y` inert.
     fn fitted_body_lines(&self, ctx: &AppContext, area: Rect) -> Vec<Line<'static>> {
         let (inner, room) = body_room(area);
         let mut lines = self.essential_lines(ctx);
         let left = room.saturating_sub(wrapped_rows(&lines, inner));
-        // No row left: no findings and no count row either (it would not fit, and a row
-        // too many would clip a confirmation whose essentials are all on screen).
+        // A count row here would clip a confirmation whose essentials all fit.
         if left > 0 {
             lines.extend(fit_list(
                 self.finding_lines(ctx),
@@ -1046,8 +920,7 @@ impl Screen for LaunchFormScreen {
         modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
-        // While a field is being typed, every key is text or an edit key: `y` and `n`
-        // are letters here, never a confirmation (the Defaults-tab input rule).
+        // While a field is typed, `y` and `n` are letters, never a confirmation.
         if self.editing.is_some() {
             return self.handle_edit_key(code, modifiers, ctx);
         }
@@ -1124,7 +997,6 @@ impl Screen for LaunchFormScreen {
     }
 }
 
-/// `items` escaped one by one and joined with `, `.
 fn joined_shown(items: &[String]) -> String {
     items
         .iter()
@@ -1133,19 +1005,13 @@ fn joined_shown(items: &[String]) -> String {
         .join(", ")
 }
 
-// ── The unsandboxed launch (D-20) ───────────────────────────────────────────
-
-/// `Launch UNSANDBOXED`: the one way to launch a driver without bwrap and a systemd
-/// scope, and only from a host that cannot sandbox. A Red `ConfirmPopup`, default focus
-/// No, naming the missing pieces. Only its `y` launches, with `unsandboxed = true`; the
-/// choice lives in this screen's arguments and nowhere else, so nothing is remembered
-/// for the next launch (28 D-29).
+/// The only way to launch without bwrap and a systemd scope, only from a host that cannot sandbox.
+/// The choice lives in this screen's arguments alone, so nothing is remembered.
 pub struct UnsandboxedConfirmScreen {
     alias: String,
     run_id: String,
     args: LaunchArgs,
     missing: Vec<String>,
-    /// What the unsandboxed run would lack (D-27), shown in the prompt.
     protections_absent: Vec<String>,
     popup: ConfirmPopup,
 }
@@ -1170,7 +1036,6 @@ impl UnsandboxedConfirmScreen {
         }
     }
 
-    /// The prompt the popup shows, every value escaped.
     fn prompt(&self) -> String {
         format!(
             "Launch {} on \"{}\" WITHOUT a sandbox? The driver runs as an ordinary process group with your full user permissions: no bwrap, no systemd scope. Missing: {}. Absent protections: {}. [y/n]",
@@ -1256,32 +1121,24 @@ impl Screen for UnsandboxedConfirmScreen {
     }
 }
 
-// ── A new run (D-18) ────────────────────────────────────────────────────────
-
-/// What the slug input says besides its preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewRunStatus {
-    /// The run id the slug would make exists already; nothing was written.
     Exists(String),
 }
 
 static SLUG: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(crate::driver_templates::SLUG_RE).expect("static regex"));
 
-/// Why a slug cannot make a run id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlugProblem {
-    /// Nothing typed yet.
     Empty,
-    /// It fails the slug pattern: ASCII, one path component, no leading `.` or `-`.
+    /// ASCII, one path component, no leading `.` or `-`.
     NotUsable,
-    /// The slug is fine but `<yyyymmdd>-<slug>` would pass the 80-byte run-id bound.
+    /// `<yyyymmdd>-<slug>` would pass the 80-byte run-id bound.
     TooLong,
 }
 
-/// `<yyyymmdd>-<slug>` when `slug` makes a usable run id: the same two checks
-/// `driver new` makes (`SLUG_RE`, then the run-id shape with its 80-byte bound), so the
-/// input never offers an id the creation would refuse.
+/// The same two checks `driver new` makes, so the input never offers an id creation would refuse.
 pub fn slug_run_id(slug: &str, date: &str) -> Result<String, SlugProblem> {
     if slug.is_empty() {
         return Err(SlugProblem::Empty);
@@ -1296,12 +1153,10 @@ pub fn slug_run_id(slug: &str, date: &str) -> Result<String, SlugProblem> {
     Ok(run_id)
 }
 
-/// The Red row for a slug that cannot be used.
 const SLUG_NOT_USABLE: &str =
     "not usable: use letters, digits, \".\", \"_\" or \"-\", starting with a letter or digit";
 const SLUG_TOO_LONG: &str = "not usable: the run id <yyyymmdd>-<slug> may be at most 80 bytes";
 
-/// `A run named {run id} already exists. Pick another slug.`
 pub fn exists_copy(run_id: &str) -> String {
     format!(
         "A run named {} already exists. Pick another slug.",
@@ -1309,7 +1164,6 @@ pub fn exists_copy(run_id: &str) -> String {
     )
 }
 
-/// `Created run {run id}. It is checked before launch.`
 pub fn created_copy(run_id: &str) -> String {
     format!(
         "Created run {}. It is checked before launch.",
@@ -1317,25 +1171,20 @@ pub fn created_copy(run_id: &str) -> String {
     )
 }
 
-/// `{run id} created, not launched: [R] launches it.` (58 cells for an 18-character id,
-/// inside the 62-cell status room at 80 columns; UI D4 `[inferred — audit]`).
+/// 58 cells for an 18-character id, inside the 62-cell status room at 80 columns.
 pub fn left_unlaunched_copy(run_id: &str) -> String {
     format!("{} created, not launched: [R] launches it.", shown(run_id))
 }
 
-/// `{run id} created, not opened: [e] edits it.`: the user had left the slug input when the
-/// run was there. Like the next two, it fits the 62 cells of the status line with an
-/// 18-character id.
+/// These late copies fit the 62-cell status line with an 18-character id.
 pub fn late_created_copy(run_id: &str) -> String {
     format!("{} created, not opened: [e] edits it.", shown(run_id))
 }
 
-/// `{run id} exists already, nothing was created.`: the user had left the slug input.
 pub fn late_exists_copy(run_id: &str) -> String {
     format!("{} exists already, nothing was created.", shown(run_id))
 }
 
-/// What the check of a new run found while the user was elsewhere, and the key that goes on.
 pub fn late_check_copy(run_id: &str, problems: usize) -> String {
     let run_id = shown(run_id);
     match problems {
@@ -1345,27 +1194,18 @@ pub fn late_check_copy(run_id: &str, problems: usize) -> String {
     }
 }
 
-/// `Could not create the run: {err}`
 pub fn create_failed_copy(error: &str) -> String {
     format!("Could not create the run: {}", shown(error))
 }
 
-/// The longest slug the input takes: well past anything that makes a usable id, so the
-/// not-usable row can explain a too-long one instead of the keys going dead.
+/// Well past any usable id, so a too-long slug gets the explanation instead of dead keys.
 const SLUG_INPUT_MAX_CHARS: usize = 90;
 
-/// `s`: the slug input, `New run slug> {buffer}_   [Enter] create  [Esc] cancel`, and
-/// under it the run id the slug would make (UTC date), or why it cannot.
-///
-/// Enter on an empty, unusable or already-submitted slug does nothing; a usable one
-/// dispatches [`Action::DriverNewRunRequested`] and waits for the App's answer. The App
-/// pops this screen when the run is created; when the id already exists it leaves the
-/// screen open and sets [`NewRunStatus::Exists`], which this screen shows under the
-/// buffer it kept.
+/// `s`: slug input with a run-id preview. On "exists" the App leaves it open with
+/// [`NewRunStatus::Exists`]; on creation the App pops it.
 pub struct SlugInputScreen {
     alias: String,
     buffer: String,
-    /// A request is in flight: Enter does nothing until the App answers.
     pending: bool,
 }
 
@@ -1400,7 +1240,6 @@ impl Screen for SlugInputScreen {
         modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
-        // The App answered a request with "exists": the input is open again.
         if ctx
             .view_cache
             .get(&self.alias)
@@ -1423,8 +1262,7 @@ impl Screen for SlugInputScreen {
                 ScreenAction::Pop
             }
             KeyCode::Enter => {
-                // An id that exists is final until the slug changes: the row under the
-                // buffer says to pick another one.
+                // An existing id is final until the slug changes.
                 let exists = ctx
                     .view_cache
                     .get(&self.alias)
@@ -1490,9 +1328,8 @@ impl Screen for SlugInputScreen {
                 Style::default().fg(Color::Red),
             )),
         };
-        // The second row wraps (UI D8): the not-usable copy is longer than 80 columns
-        // with its indent. The footer is one input row plus the rows that wrap needs,
-        // never more than half the screen. It is not a scrolling pane.
+        // The second row wraps (the not-usable copy exceeds 80 columns); the footer takes at most
+        // half the screen.
         let second =
             ratatui::widgets::Paragraph::new(second).wrap(ratatui::widgets::Wrap { trim: false });
         let second_rows = u16::try_from(second.line_count(area.width.max(1))).unwrap_or(u16::MAX);
@@ -1528,13 +1365,10 @@ impl Screen for SlugInputScreen {
     }
 }
 
-/// How many problems the `Check DIRECTION.md` popup lists before `… k more`.
 const POPUP_PROBLEMS_SHOWN: u16 = 8;
 
-/// `Check DIRECTION.md`: `driver check` found problems in the new run's edited body.
-/// Launch is blocked until they are fixed. `y` opens the editor on the body again (the
-/// new-run flow carries on from the edit), `n` and Esc leave the run created and
-/// unlaunched. A Red `ConfirmPopup`, default focus No.
+/// `driver check` found problems, so launch is blocked: `y` edits the body again, `n`/Esc leave the
+/// run unlaunched.
 pub struct LintPopupScreen {
     alias: String,
     run_id: String,
@@ -1611,11 +1445,8 @@ impl Screen for LintPopupScreen {
             red,
         ));
         let question = Line::from("Edit it again now?");
-        // The problems give way, the question does not (WR-05, UI D5): they are fitted
-        // to the rows left after the header and the question, and at most
-        // `POPUP_PROBLEMS_SHOWN` plus a count row are listed on a tall terminal. At a
-        // zero budget the list is left out, so the header and the question still fit
-        // and `y` stays live.
+        // The problems give way, not the question; at a zero budget the list is omitted so `y`
+        // stays live.
         let (inner, room) = body_room(area);
         let taken = wrapped_rows(&[header.clone(), question.clone()], inner);
         let rows = room.saturating_sub(taken).min(POPUP_PROBLEMS_SHOWN + 1);
@@ -1695,7 +1526,6 @@ mod tests {
             .collect()
     }
 
-    /// The body row of `label`'s field (`> model           opus`), wherever the order puts it.
     fn field_row<'a>(rows: &'a [String], label: &str) -> &'a str {
         let padded = format!("{label:<16}");
         rows.iter()
@@ -1758,7 +1588,6 @@ mod tests {
             refusal_copy(RUN, &LaunchRefusal::NothingToRelaunch("done".to_string())),
             format!("{RUN} is done: there is nothing to relaunch. Start a new run with [s].")
         );
-        // A hostile word and id are escaped.
         let hostile = refusal_copy(
             "a\u{1b}[2Jb",
             &LaunchRefusal::NothingToRelaunch("x\u{1b}[31my".to_string()),
@@ -1777,7 +1606,6 @@ mod tests {
         assert!(!form.defaulted.dispatches);
         assert!(!form.defaulted.minutes);
         assert!(!form.defaulted.gap_rounds);
-        // Not recorded on the run: the defaults, flagged.
         assert!(form.defaulted.budget);
         assert!(form.defaulted.loop_mode);
         assert_eq!(form.args.max_budget_usd, 10.0);
@@ -1850,7 +1678,7 @@ mod tests {
         let form = relaunch_prefill(&fm);
         assert_eq!(form.args.model, "opus[1m]");
         assert!(!form.defaulted.model);
-        // A cap clap refuses falls back to the default instead of reaching the form.
+        // A cap clap refuses falls back to the default.
         fm.caps.wall_clock_min.limit = Some(f64::INFINITY);
         let form = relaunch_prefill(&fm);
         assert_eq!(form.args.cap_minutes, 60.0);
@@ -1865,7 +1693,6 @@ mod tests {
         fm.caps.wall_clock_min.used = 90.0;
         let form = relaunch_prefill(&fm);
         assert!(form.minutes_used_up);
-        // Raising the minutes in the form clears the hint.
         let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Relaunch, form);
         for _ in 0..4 {
             press(&mut screen, &mut ctx, 'j');
@@ -1880,7 +1707,6 @@ mod tests {
         screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
         assert_eq!(screen.args().cap_minutes, 120.0);
         assert!(!screen.form.minutes_used_up);
-        // The limit alone does not flag a run that recorded none.
         fm.caps.wall_clock_min.limit = None;
         assert!(!relaunch_prefill(&fm).minutes_used_up);
     }
@@ -1895,7 +1721,6 @@ mod tests {
                 .any(|row| row == HINT)
         }
         let mut fm = fm();
-        // 1 of 10 used, and a run that was never launched.
         for form in [relaunch_prefill(&fm), LaunchForm::fresh()] {
             let (screen, ctx, _rx) = form_screen(LaunchKind::Relaunch, form);
             assert!(!hinted(&screen, &ctx));
@@ -1904,7 +1729,6 @@ mod tests {
         fm.caps.dispatches.used = 10;
         let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm));
         assert!(hinted(&screen, &ctx));
-        // The hint follows the limit in the form.
         for (limit, expected) in [("12", false), ("10", true)] {
             screen.cursor = 3;
             press(&mut screen, &mut ctx, 'e');
@@ -1914,7 +1738,6 @@ mod tests {
             assert_eq!(hinted(&screen, &ctx), expected, "limit {limit}");
         }
 
-        // The launcher judges the default limit as it does a recorded one.
         fm.caps.dispatches.limit = None;
         let (screen, ctx, _rx) = form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm));
         assert!(hinted(&screen, &ctx));
@@ -1959,7 +1782,6 @@ mod tests {
         );
     }
 
-    /// The golden argv: the daemon is started with exactly this vector.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_launch_the_default_options_produce_the_golden_argv() {
@@ -2002,8 +1824,6 @@ mod tests {
     fn launcher_launch_the_form_shows_the_six_fields_and_the_loading_sandbox_row() {
         let (screen, ctx, _rx) = form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm()));
         let rows = text_of(&screen.body_lines(&ctx));
-        // WR-05: the title, the spend paragraph and the sandbox row come before the
-        // fields; the key row is last.
         assert_eq!(rows[0], format!("Launch {RUN} on \"{ALIAS}\"?"));
         assert!(rows[1].starts_with("Each driver session may spend up to $10.00"));
         assert_eq!(rows[2], "Sandbox: Loading...");
@@ -2031,7 +1851,6 @@ mod tests {
             rx.try_recv().is_err(),
             "nothing is dispatched while loading"
         );
-        // A preflight for ANOTHER run does not count.
         ctx.view_cache
             .entry(ALIAS.to_string())
             .or_default()
@@ -2080,7 +1899,6 @@ mod tests {
     fn launcher_launch_editing_validates_through_clap_and_y_n_are_text() {
         let (mut screen, mut ctx, mut rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
         arrive(&mut ctx, LaunchPreflight::default());
-        // spend ceiling
         press(&mut screen, &mut ctx, 'j');
         press(&mut screen, &mut ctx, 'j');
         press(&mut screen, &mut ctx, 'e');
@@ -2097,7 +1915,6 @@ mod tests {
         );
         assert!(budget.contains("0_"), "{rows:?}");
         assert_eq!(screen.args().max_budget_usd, 10.0, "nothing was stored");
-        // While editing, y and n are text: nothing is dispatched and the form stays.
         for c in ['y', 'n'] {
             assert!(matches!(
                 press(&mut screen, &mut ctx, c),
@@ -2118,12 +1935,10 @@ mod tests {
             field_row(&rows, "spend ceiling"),
             "> spend ceiling   $25.50"
         );
-        // Esc cancels an edit without storing it.
         press(&mut screen, &mut ctx, 'e');
         press(&mut screen, &mut ctx, '9');
         screen.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx);
         assert_eq!(screen.args().max_budget_usd, 25.5);
-        // And Esc outside an edit closes the form.
         assert!(matches!(
             screen.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx),
             ScreenAction::Pop
@@ -2132,7 +1947,6 @@ mod tests {
 
     #[test]
     fn launcher_launch_every_numeric_field_is_judged_by_the_launch_parser() {
-        // field index, bad text, good text, check
         let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
         let cases: [(usize, &str, &str); 5] = [
             (2, "-1", "7"),
@@ -2286,7 +2100,7 @@ mod tests {
     #[test]
     fn launcher_launch_a_used_up_cap_names_the_form_field_once() {
         use crate::driverctl::store::CapLimits;
-        // The launcher's own refusal, so the copy is tested on the text it really gets.
+        // The launcher's own refusal, so the copy is tested on real text.
         let refusal = |state: serde_json::Value| {
             let dir = tempfile::tempdir().expect("temp dir");
             std::fs::write(dir.path().join("state.json"), state.to_string()).unwrap();
@@ -2337,9 +2151,6 @@ mod tests {
         assert!(long.ends_with("Nothing was started."));
     }
 
-    // ── Task 2: refusals, the unsandboxed confirmation, the spend copy ──────
-
-    /// Draw `screen` into a `TestBackend` and join the cells row by row.
     fn draw(screen: &dyn Screen, ctx: &AppContext, width: u16, height: u16) -> String {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -2392,14 +2203,11 @@ mod tests {
         let rows = text_of(&screen.body_lines(&ctx));
         assert!(rows.iter().any(|r| r
             .starts_with("Launch refused: this host cannot sandbox the driver (missing: bwrap)")));
-        // The args the form would launch with stay sandboxed whatever happened.
         assert!(!screen.args().unsandboxed);
     }
 
     #[test]
     fn launcher_launch_u_then_n_dispatches_nothing() {
-        // `n`, Esc and Enter (default focus is No) all decline, and a decline neither
-        // launches anything nor leaves a screen the user can submit again.
         for key in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
             let (mut screen, mut ctx, mut rx) =
                 form_screen(LaunchKind::Launch, LaunchForm::fresh());
@@ -2418,7 +2226,6 @@ mod tests {
             form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm()));
         arrive(&mut ctx, degraded());
         let (_, mut confirm) = replaced_name(press(&mut screen, &mut ctx, 'U'));
-        // Nothing is dispatched by merely opening the confirmation.
         assert!(rx.try_recv().is_err());
         let action = confirm.handle_key(KeyCode::Char('y'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::Pop));
@@ -2435,8 +2242,6 @@ mod tests {
         assert_eq!(args.cap_minutes, 90.0, "the form's values travel with it");
         assert!(rx.try_recv().is_err(), "exactly one request");
 
-        // The choice is not remembered: the form's own arguments never carried it, and
-        // a form opened again (what `R` builds) starts sandboxed.
         assert!(!screen.args().unsandboxed);
         let reopened = LaunchFormScreen::new(
             ALIAS.to_string(),
@@ -2461,13 +2266,12 @@ mod tests {
         let text = draw(confirm.as_ref(), &ctx, 100, 30);
         assert!(text.contains("Launch UNSANDBOXED"), "{text}");
         assert!(text.contains("WITHOUT a sandbox?"), "{text}");
-        // The popup wraps its prose, so each phrase is checked on its own.
+        // The popup wraps prose, so phrases are checked separately.
         assert!(text.contains("no systemd scope."), "{text}");
         assert!(text.contains("Missing: bwrap, user-systemd."), "{text}");
         assert!(text.contains("[ No ]"), "{text}");
     }
 
-    /// The eight words of the vocabulary, as the preflight copies them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn all_eight() -> Vec<String> {
         crate::launcher::host::PROTECTIONS
@@ -2525,7 +2329,6 @@ mod tests {
         assert_eq!(absent.style.fg, Some(Color::Yellow));
         assert!(absent.content.starts_with("; absent: "));
 
-        // A full host keeps the unchanged line.
         let (screen, mut ctx, _rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
         arrive(&mut ctx, LaunchPreflight::default());
         let rows = text_of(&screen.body_lines(&ctx));
@@ -2577,7 +2380,6 @@ mod tests {
         );
         let (_, confirm) = replaced_name(press(&mut screen, &mut ctx, 'U'));
         let text = draw(confirm.as_ref(), &ctx, 120, 40);
-        // The popup wraps its prose inside a border, so each phrase is checked on its own.
         assert!(text.contains("Absent protections:"), "{text}");
         for word in all {
             assert!(text.contains(word), "{word} missing from {text}");
@@ -2650,7 +2452,6 @@ mod tests {
             ScreenAction::None
         ));
         assert!(rx.try_recv().is_err());
-        // Said once, not twice.
         let rows = text_of(&screen.body_lines(&ctx));
         assert_eq!(
             rows.iter()
@@ -2684,7 +2485,6 @@ mod tests {
                 ScreenAction::None
             ));
             assert!(rx.try_recv().is_err(), "y launches nothing on {word}");
-            // `c` closes the form and opens the chooser; nothing is written for the user.
             let (name, _chooser) = replaced_name(press(&mut screen, &mut ctx, 'c'));
             assert_eq!(name, "driver_control");
             assert!(rx.try_recv().is_err(), "no control write is dispatched");
@@ -2739,7 +2539,6 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err(), "y launches nothing with problems");
 
-        // Warnings alone never block.
         let (mut screen, mut ctx, mut rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
         arrive(
             &mut ctx,
@@ -2767,13 +2566,11 @@ mod tests {
         let multiple =
             "fresh-per-item starts one session per item, so the run can spend a multiple of this.";
         assert!(!rows.contains(&multiple.to_string()));
-        // Toggle the loop mode to fresh-per-item.
         press(&mut screen, &mut ctx, 'j');
         press(&mut screen, &mut ctx, 'e');
         let rows = text_of(&screen.body_lines(&ctx));
         assert!(rows.contains(&spend.to_string()));
         assert!(rows.contains(&multiple.to_string()), "{rows:?}");
-        // And the ceiling follows an edit.
         press(&mut screen, &mut ctx, 'j');
         press(&mut screen, &mut ctx, 'e');
         screen.editing = Some("2.5".to_string());
@@ -2782,7 +2579,6 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.starts_with("Each driver session may spend up to $2.50 of")));
-        // It never claims a hard per-run ceiling.
         for row in &rows {
             assert!(!row.starts_with("This run"), "{row}");
         }
@@ -2817,13 +2613,9 @@ mod tests {
         assert!(text.contains("Sandbox: bwrap + systemd scope"), "{text}");
     }
 
-    // ── Plan 30-09 Task 1: the essentials outlive the findings (WR-05, UI D5) ──
-
     const SPEND_SENTENCE: &str = "Each driver session may spend up to $10.00 of Claude usage (claude --max-budget-usd). It runs detached and keeps running after you close this TUI.";
 
-    /// The popup's inner text of an 80-column draw (the popup is 72 wide, inner 70 from
-    /// column 5), rows joined by one space with runs of blanks collapsed, so a wrapped
-    /// sentence reads as the sentence.
+    /// Popup inner text of an 80-column draw (width 72, inner 70 from column 5), blanks collapsed.
     fn popup_prose(drawn: &str) -> String {
         drawn
             .lines()
@@ -2844,8 +2636,6 @@ mod tests {
         }
     }
 
-    /// How many `DIRECTION.md:{n}: warning` rows the drawing lists, and the `k` of the
-    /// `… k more` row (0 when there is none).
     fn warnings_shown(prose: &str) -> (usize, usize) {
         let shown = prose.matches(": warning: item I-0").count();
         let more = prose
@@ -2860,12 +2650,10 @@ mod tests {
     #[test]
     fn launcher_launch_the_spend_and_sandbox_rows_outlive_the_findings() {
         use crate::ui::screens::confirm_popup::{body_room, wrapped_rows};
-        // The essential rows at the default form: the title, the spend paragraph, the
-        // sandbox row and the six fields, counted the way the popup wraps them.
         let (mut screen, mut ctx, mut rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
         arrive(&mut ctx, LaunchPreflight::default());
         let mut essential = screen.body_lines(&ctx);
-        essential.pop(); // the key row is not essential
+        essential.pop();
         let (inner, room) = body_room(Rect::new(0, 0, 80, 18));
         assert_eq!((inner, room), (70, 13));
         assert_eq!(
@@ -2874,7 +2662,6 @@ mod tests {
             "title 1 + spend 3 + sandbox 1 + six fields 6, leaving 2 finding rows at 80x18"
         );
 
-        // 80x24, three warnings: everything is on screen and y launches.
         arrive(&mut ctx, warnings(3));
         let tall = popup_prose(&draw(&screen, &ctx, 80, 24));
         assert!(tall.contains(SPEND_SENTENCE), "{tall}");
@@ -2885,8 +2672,6 @@ mod tests {
         assert_eq!(warnings_shown(&tall), (3, 0), "{tall}");
         assert!(!screen.popup.clipped());
 
-        // 80x18, six warnings: the warnings give way, the spend and sandbox rows do not,
-        // and the confirmation is still live.
         arrive(&mut ctx, warnings(6));
         let mid = popup_prose(&draw(&screen, &ctx, 80, 18));
         assert!(mid.contains(SPEND_SENTENCE), "{mid}");
@@ -2947,7 +2732,6 @@ mod tests {
             "{prose}"
         );
         assert!(screen.popup.clipped());
-        // y, and Enter on Yes, dispatch nothing while the form is cut off.
         assert!(matches!(
             press(&mut screen, &mut ctx, 'y'),
             ScreenAction::None
@@ -2958,7 +2742,6 @@ mod tests {
             ScreenAction::None
         ));
         assert!(rx.try_recv().is_err(), "a cut-off form launches nothing");
-        // n still leaves.
         assert!(matches!(
             press(&mut screen, &mut ctx, 'n'),
             ScreenAction::Pop
@@ -2995,8 +2778,7 @@ mod tests {
         ));
     }
 
-    /// IN-04: at the height where the header and the question exactly fill the room, the
-    /// problems get no rows. They are left out, so the popup is not clipped and `y` lives.
+    /// Where header and question exactly fill the room, problems are omitted so `y` stays live.
     #[test]
     fn launcher_launch_the_lint_popup_confirms_when_its_problems_get_no_rows() {
         use crate::ui::screens::confirm_popup::{body_room, wrapped_rows, CLIPPED_HINT};
@@ -3025,11 +2807,8 @@ mod tests {
         ));
     }
 
-    // ── Plan 30-09 Task 3: the form agrees with the launcher and the editor ──
-
-    /// WR-01 and WR-07: a typed model is judged by the rule a recorded model meets, so a
-    /// value that looks like a flag never reaches the detached launch's argv, while the
-    /// `[1m]` long-context suffix and a provider-qualified id are accepted.
+    /// A typed model meets the recorded-model rule: flags never reach argv; `[1m]` and
+    /// provider-qualified ids pass.
     #[test]
     fn launcher_launch_a_typed_model_that_looks_like_a_flag_is_refused() {
         let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
@@ -3067,14 +2846,11 @@ mod tests {
             assert_eq!(screen.args().model, good);
             press(&mut screen, &mut ctx, 'e');
         }
-        // A 64-character name is the longest.
         screen.editing = Some("a".repeat(64));
         screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
         assert!(screen.editing.is_none());
     }
 
-    /// IN-03: the form reads `control` with the launcher's reader and blocks exactly
-    /// when the launcher would.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_launch_preflight_reads_control_like_the_launcher() {
@@ -3087,8 +2863,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("temp dir");
 
-        // `control: run` under `## Direction`, a stray `control: pause` elsewhere: the
-        // launcher accepts this run, so the form must not block it.
+        // A stray `control: pause` outside `## Direction` must not block.
         let stray = format!(
             "{}\n## Notes\n\n- control: pause\n",
             crate::driver::steer::tests::clean_body()
@@ -3098,7 +2873,6 @@ mod tests {
         assert_eq!(pre.control.as_deref(), Some("run"), "{pre:?}");
         assert_eq!(control_blocking(&pre), None);
 
-        // `control: pause` under `## Direction` is what the launcher refuses.
         let paused =
             crate::driver::steer::set_control(&crate::driver::steer::tests::clean_body(), "pause")
                 .expect("a control write");
@@ -3107,7 +2881,6 @@ mod tests {
         assert_eq!(pre.control.as_deref(), Some("pause"));
         assert_eq!(control_blocking(&pre), Some("pause"));
 
-        // The launcher compares the word exactly: anything but `run` blocks.
         for (word, blocks) in [("run", false), ("Run", true), ("stop", true)] {
             let pre = LaunchPreflight {
                 control: Some(word.to_string()),
@@ -3117,8 +2890,7 @@ mod tests {
         }
     }
 
-    /// WR-04: a finding's `DIRECTION.md:<line>:` counts from the first body line, the
-    /// numbering the body-only edit temp shows in the editor.
+    /// Matches the body-only edit temp the editor shows.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_launch_preflight_numbers_lint_lines_like_the_editor() {
@@ -3160,7 +2932,6 @@ mod tests {
         assert_eq!(pre.lint_warnings, warnings);
     }
 
-    /// The preflight over real files: the same lint and control the launcher applies.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_launch_preflight_reads_the_lint_and_the_control_word() {
@@ -3173,7 +2944,6 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("temp dir");
 
-        // A clean body: nothing blocks.
         crate::driver::steer::tests::write_run(
             dir.path(),
             &crate::driver::steer::tests::clean_body(),
@@ -3184,7 +2954,6 @@ mod tests {
         assert!(clean.lint_problems.is_empty(), "{clean:?}");
         assert_eq!(clean.control.as_deref(), Some("run"));
 
-        // The template, unedited, has placeholders: problems.
         crate::driver::steer::tests::write_run(
             dir.path(),
             crate::driver_templates::DIRECTION_TEMPLATE,
@@ -3193,7 +2962,6 @@ mod tests {
         assert!(!template.lint_problems.is_empty(), "{template:?}");
         assert!(template.lint_problems[0].starts_with("DIRECTION.md:"));
 
-        // A paused body.
         let paused =
             crate::driver::steer::set_control(&crate::driver::steer::tests::clean_body(), "pause")
                 .expect("a control write");
@@ -3201,7 +2969,6 @@ mod tests {
         let pre = launch_preflight(dir.path(), &ready);
         assert_eq!(pre.control.as_deref(), Some("pause"));
 
-        // A host missing pieces, and one with an old claude.
         let degraded = launch_preflight(
             dir.path(),
             &HostCaps {
@@ -3234,7 +3001,6 @@ mod tests {
         );
         assert!(none.claude_refusal.is_some());
 
-        // A run directory with no DIRECTION.md is a problem, not a panic.
         let empty = tempfile::tempdir().expect("temp dir");
         let unreadable = launch_preflight(empty.path(), &ready);
         assert!(unreadable.lint_problems[0].starts_with("DIRECTION.md could not be read"));
@@ -3301,8 +3067,6 @@ mod tests {
         }
     }
 
-    // ── Task 3: a new run (D-18) ─────────────────────────────────────────────
-
     fn slug_screen() -> (SlugInputScreen, AppContext, UnboundedReceiver<Action>) {
         let dir = tempfile::tempdir().expect("temp dir");
         let (ctx, rx) = ctx_with_project(dir.path());
@@ -3350,7 +3114,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        // 9 bytes of `yyyymmdd-` plus the slug: 71 is the longest, 72 is one too many.
+        // `yyyymmdd-` is 9 bytes, so 71 is the longest slug.
         assert!(slug_run_id(&"a".repeat(71), "20261020").is_ok());
         assert_eq!(
             slug_run_id(&"a".repeat(72), "20261020"),
@@ -3358,7 +3122,6 @@ mod tests {
         );
     }
 
-    /// The input never offers an id `driver new` would refuse.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_new_run_the_preview_agrees_with_the_id_driver_new_mints() {
@@ -3420,7 +3183,6 @@ mod tests {
         assert!(text.contains("may be at most 80 bytes"), "{text}");
     }
 
-    /// UI D8: the not-usable row wraps instead of being cut at the window's edge.
     #[test]
     fn launcher_new_run_the_not_usable_copy_wraps_to_its_last_word() {
         let (mut screen, mut ctx, _rx) = slug_screen();
@@ -3442,7 +3204,6 @@ mod tests {
             footer.ends_with("starting with a letter or digit"),
             "{footer}"
         );
-        // The input row is unchanged: it starts the same and is one row.
         assert!(
             narrow
                 .lines()
@@ -3450,7 +3211,6 @@ mod tests {
             "{narrow}"
         );
 
-        // A wide terminal keeps the copy on one row.
         let wide = draw(&screen, &ctx, 120, 40);
         assert!(
             wide.lines().any(|row| row.contains(SLUG_NOT_USABLE)),
@@ -3458,7 +3218,6 @@ mod tests {
         );
     }
 
-    /// UI D4: the left-unlaunched copy fits the 62-cell status room at 80 columns.
     #[test]
     fn launcher_new_run_the_unlaunched_copy_fits_the_status_bar() {
         let copy = left_unlaunched_copy("20261019-0042-abcd");
@@ -3503,7 +3262,6 @@ mod tests {
         type_slug(&mut screen, &mut ctx, "tab");
         screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
         let _ = rx.try_recv();
-        // The App's answer.
         ctx.view_cache
             .entry(ALIAS.to_string())
             .or_default()
@@ -3517,7 +3275,6 @@ mod tests {
             text.contains("A run named 20261020-tab already exists. Pick another slug."),
             "{text}"
         );
-        // Enter on the same slug does nothing; editing clears the row and re-arms Enter.
         screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
         assert!(rx.try_recv().is_err());
         type_slug(&mut screen, &mut ctx, "2");

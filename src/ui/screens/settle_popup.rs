@@ -1,15 +1,7 @@
-//! The screens of settle (`x`, 39): the two-row chooser, the phase step of a Move,
-//! the reason field and the default-No confirm popup: a summary cut from the exact
-//! argv, with the whole argv one `d` away. On a row whose settle is still pending,
-//! `x` opens the default-No stop-waiting popup instead (quick 261125-khh).
-//!
-//! **No screen here writes a file or starts a process.** Yes hands the plan to
-//! `owner_settle::launch_and_track` after `settle_recheck` found the row unchanged;
-//! No, Esc and a clipped popup launch nothing.
-//!
-//! The chooser is replaced by the phase step (Move only) or the reason field, and
-//! each of those by the next screen and finally the popup (`ScreenAction::Replace`,
-//! never `Push`: WR-03), so Esc and No return straight to the host.
+//! The screens of settle (`x`): chooser, Move phase step, reason field and default-No confirm
+//! popup; on a row whose settle is pending, the stop-waiting popup.
+//! No screen here writes a file or starts a process; No, Esc and a clipped popup launch nothing.
+//! Each step replaces the last (never `Push`), so Esc and No return to the host.
 
 use super::ack_confirm::{wrap_at_separators, AckHost};
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
@@ -42,7 +34,6 @@ fn muted() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
-/// The host screen the chooser, the reason field and the popup draw over.
 fn render_host(host: &AckHost, frame: &mut Frame, area: Rect, ctx: &AppContext) {
     match host {
         AckHost::Inbox => InboxScreen::new().render(frame, area, ctx),
@@ -52,12 +43,7 @@ fn render_host(host: &AckHost, frame: &mut Frame, area: Rect, ctx: &AppContext) 
     }
 }
 
-// ── The chooser ─────────────────────────────────────────────────────────────
-
-/// `x`: the two-row chooser `Settle {target}: record it as skipped, so the phase can
-/// close`, then `[w] won't do  [p] defer permanently  [m] move to phase M  [Esc]
-/// cancel`. `w` and `p` replace it with the reason field, `m` with the phase step;
-/// Esc cancels.
+/// `w` and `p` replace it with the reason field, `m` with the phase step; Esc cancels.
 pub struct SettleChooserScreen {
     host: AckHost,
     draft: SettleDraft,
@@ -69,8 +55,7 @@ impl SettleChooserScreen {
     }
 
     fn choose(&self, outcome: Outcome, ctx: &mut AppContext) -> ScreenAction {
-        // Replacing the chooser (not pushing over it) makes Esc and No return to
-        // the host (WR-03).
+        // Replace, not push, so Esc and No return to the host.
         ctx.needs_redraw = true;
         ScreenAction::Replace(Box::new(SettleReasonScreen::new(
             self.host.clone(),
@@ -132,7 +117,6 @@ impl Screen for SettleChooserScreen {
         );
     }
 
-    /// There is nothing to move to on it.
     fn spot(&self, _ctx: &AppContext) -> Option<String> {
         Some(String::new())
     }
@@ -142,17 +126,12 @@ impl Screen for SettleChooserScreen {
     }
 }
 
-// ── The input row ───────────────────────────────────────────────────────────
-
-/// The key hint of an input row that has no room for its full one.
 const SHORT_HINT: &str = "   [Enter] [Esc]";
 
-/// Cells of the typed text that the key hint gives way to.
 const TEXT_MIN_CELLS: usize = 20;
 
-/// `{prompt}{typed}_{hint}` in `width` cells. The hint is shortened, then dropped, while
-/// it leaves less than [`TEXT_MIN_CELLS`] cells to a text that needs them. A text longer
-/// than what is left shows its end, where the caret is.
+/// The hint is shortened, then dropped, while the text would get under [`TEXT_MIN_CELLS`] cells; a
+/// long text shows its end.
 fn input_row(prompt: String, typed: &str, hint: &'static str, width: usize) -> Line<'static> {
     let cells = |text: &str| Span::raw(text).width();
     let text = shown(typed);
@@ -171,24 +150,17 @@ fn input_row(prompt: String, typed: &str, hint: &'static str, width: usize) -> L
     ])
 }
 
-// ── The phase step of a Move ────────────────────────────────────────────────
-
-/// Most characters of a typed phase number (a token is digits, an optional
-/// letter and `.digits` groups).
+/// A token is digits, an optional letter and `.digits` groups.
 const TYPED_PHASE_MAX: usize = 16;
 
-/// Whether `c` goes on with the phase number `typed` so far. A phase token starts with a
-/// digit, so a letter first is not text.
+/// A phase token starts with a digit, so a letter first is not text.
 fn continues_phase(typed: &str, c: char) -> bool {
     (c.is_ascii_digit() || (!typed.is_empty() && (c.is_ascii_alphabetic() || c == '.')))
         && typed.chars().count() < TYPED_PHASE_MAX
 }
 
-/// `m` in the chooser: pick the phase the checks move to (D-01, D-06). The
-/// candidates are the scope's open roadmap phases after the source, then its
-/// backlog phases. A typed number overrides the pick until Up or Down is pressed, which
-/// drops it and moves the pick; `j` and `k` move the pick while nothing is typed. Enter
-/// opens the optional reason field; Esc launches nothing.
+/// Candidates are open roadmap phases after the source, then backlog. A typed number overrides the
+/// pick until Up or Down; `j`/`k` move it only while nothing is typed.
 pub struct SettlePhaseScreen {
     host: AckHost,
     draft: SettleDraft,
@@ -248,8 +220,8 @@ impl SettlePhaseScreen {
         }
     }
 
-    /// [`step`](Self::step) for a key that is never text: what is typed goes, so that
-    /// Enter takes the highlighted phase. Without candidates there is none, and it stays.
+    /// For keys that are never text: typing is dropped so Enter takes the highlighted phase;
+    /// without candidates it stays.
     fn step_from_typed(&mut self, forward: bool) {
         if !self.candidates.is_empty() {
             self.typed.clear();
@@ -347,8 +319,7 @@ impl Screen for SettlePhaseScreen {
                 Style::default().fg(Color::Red),
             ))
         });
-        // One row per candidate (or the empty-list line), the input row and an error
-        // row, at most half the screen.
+        // One row per candidate plus input and error rows, at most half the screen.
         let cap = usize::from((area.height / 2).max(3));
         let list_room = cap.saturating_sub(1 + usize::from(error.is_some())).max(1);
         let mut rows: Vec<Line<'static>> = Vec::new();
@@ -389,8 +360,8 @@ impl Screen for SettlePhaseScreen {
         frame.render_widget(Paragraph::new(rows), chunks[1]);
     }
 
-    /// Always: the prompt is a text field from the start. While it is empty `j` and `k` are
-    /// list keys, but only as key presses.
+    /// A text field from the start; while empty, `j` and `k` are list keys, but only as key
+    /// presses.
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         true
     }
@@ -414,17 +385,13 @@ impl Screen for SettlePhaseScreen {
     }
 }
 
-// ── The reason field ────────────────────────────────────────────────────────
-
-/// The one-line reason field `{label} {target}: reason> {buffer}_`. Won't do needs
-/// a reason, Deferred permanently takes an empty one (D-02); the field stops
-/// taking characters at [`REASON_MAX_CHARS`], which a row below it says then, and the
-/// reason is cleaned to one line before it reaches the popup.
+/// Won't do needs a reason, Deferred permanently takes an empty one; the field stops at
+/// [`REASON_MAX_CHARS`] and says so, and the reason is cleaned to one line.
 pub struct SettleReasonScreen {
     host: AckHost,
     draft: SettleDraft,
     outcome: Outcome,
-    /// The phase a Move goes to (its reason is optional, D-02).
+    /// Its reason is optional.
     move_to: Option<MoveTarget>,
     buffer: String,
     error: Option<String>,
@@ -442,7 +409,6 @@ impl SettleReasonScreen {
         }
     }
 
-    /// The reason field of a Move to `target`.
     pub(crate) fn new_move(host: AckHost, draft: SettleDraft, target: MoveTarget) -> Self {
         Self {
             move_to: Some(target),
@@ -568,13 +534,8 @@ impl Screen for SettleReasonScreen {
     }
 }
 
-// ── The confirm popup ───────────────────────────────────────────────────────
-
-/// The popup in front of Yes: default No, Yellow accent. It opens on a summary (project,
-/// target, outcome, the command that runs, the start of the instruction), every part
-/// cut from the exact argv Yes executes; `d` shows the whole argv and back. Only Yes
-/// launches anything, and only after `settle_recheck` found the row as it was shown. A
-/// cut-off view, either one, cannot be confirmed (the `confirm_popup` guarantee).
+/// Default No. Opens on a summary cut from the exact argv Yes executes; `d` shows all of it. Yes
+/// launches only after `settle_recheck`; a cut-off view cannot be confirmed (`confirm_popup`).
 pub struct SettleConfirmScreen {
     host: AckHost,
     plan: SettlePlan,
@@ -601,9 +562,8 @@ impl SettleConfirmScreen {
         self
     }
 
-    /// Yes: the status line says why nothing launched, or what launched. Yes always
-    /// starts a new session, even beside a live one (quick 261125-khh): it never
-    /// focuses a session and never touches the clipboard.
+    /// Always starts a new session, even beside a live one; never focuses one or touches the
+    /// clipboard.
     fn confirm(&self, ctx: &mut AppContext) -> ScreenAction {
         let refused = owner_settle::launch_and_track(ctx, &self.plan);
         if let ScreenAction::SetStatusMessage(message) = refused {
@@ -613,25 +573,19 @@ impl SettleConfirmScreen {
     }
 }
 
-/// Width of the label column of the popup's header rows.
 const LABEL_W: usize = 11;
 
-/// The confirm button of the settle popup (quick 261127-0ko, I-05): it names what
-/// confirming does. `y` still confirms and Enter activates the focused button.
+/// Names what confirming does; `y` still confirms.
 const LAUNCH_LABEL: &str = "[ Launch prompt session ]";
 
-/// The one footer both views end with, as the popup shows it when the project has
-/// no live Claude session. At most 70 display cells, the inner width at 80 columns,
-/// so the 80x24 fit holds.
+/// At most 70 display cells (the inner width at 80 columns), so the 80x24 fit holds.
 const FOOTER_NEW: &str =
     "Starts a new session \u{b7} GSD records it \u{b7} this app writes nothing";
 
-/// The footer when Claude already runs in the project (D-02): launching still starts
-/// a new session, beside the live one. At most 70 display cells, like [`FOOTER_NEW`].
+/// Shown when Claude already runs in the project. At most 70 display cells, like [`FOOTER_NEW`].
 const FOOTER_BESIDE_LIVE: &str =
     "Starts a new session beside the live one \u{b7} this app writes nothing";
 
-/// `label` (BOLD, in the label column) and `value` wrapped at separators under it.
 fn field(label: &str, value: &str, inner_w: usize) -> Vec<Line<'static>> {
     wrap_at_separators(value, inner_w.saturating_sub(LABEL_W))
         .into_iter()
@@ -647,8 +601,7 @@ fn field(label: &str, value: &str, inner_w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// `label` and `value` on ONE row: the value goes through `shown` first and is then cut
-/// to the column with an ellipsis, so the cut never splits an escape.
+/// The value goes through `shown` before the cut, so an escape is never split.
 fn one_row(label: &str, value: &str, inner_w: usize) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<LABEL_W$}"), bold()),
@@ -656,8 +609,7 @@ fn one_row(label: &str, value: &str, inner_w: usize) -> Line<'static> {
     ])
 }
 
-/// What the popup's Target row says: `phase 01: tests 2, 3 in 01-UAT.md` for a phase,
-/// the check's own words for one check. Not yet through `shown`.
+/// `phase 01: tests 2, 3 in 01-UAT.md`, or one check's own words. Not yet through `shown`.
 fn target_label(plan: &SettlePlan) -> String {
     let target = &plan.draft.target;
     let refs = owner_settle::target_text(target);
@@ -682,8 +634,7 @@ fn outcome_label(plan: &SettlePlan) -> String {
     }
 }
 
-/// D-06: a phase neither the roadmap nor the backlog lists is accepted, with this
-/// warning (Yellow) and a blank row after it. Empty for every other plan.
+/// A phase that neither roadmap nor backlog lists is accepted, with this warning. Empty otherwise.
 fn unknown_phase_warning(plan: &SettlePlan, inner_w: usize) -> Vec<Line<'static>> {
     let Some(to) = plan.choice.move_to.as_ref().filter(|to| !to.known) else {
         return Vec::new();
@@ -700,8 +651,7 @@ fn unknown_phase_warning(plan: &SettlePlan, inner_w: usize) -> Vec<Line<'static>
     rows
 }
 
-/// The one short dim row both views end with, wrapped so a narrow popup still draws
-/// every word.
+/// Wrapped, so a narrow popup still draws every word.
 fn footer(plan: &SettlePlan, inner_w: usize) -> Vec<Line<'static>> {
     let text = if plan.draft.live_session.is_some() {
         FOOTER_BESIDE_LIVE
@@ -714,15 +664,12 @@ fn footer(plan: &SettlePlan, inner_w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The facts of the argv the launcher executes that the summary draws, every one
-/// sliced from `settle_mux_argv(plan)` and already through `shown` (D-02, D-03).
+/// Every fact sliced from `settle_mux_argv(plan)` and already through `shown`.
 struct RunsSummary {
     /// The program words and the slash command, e.g. `claude /gsd-verify-work 01`.
     program: String,
-    /// `env -u (N session vars)`: `env`, then N = how many `-u` elements the argv
-    /// carries. `None` when the argv unsets nothing.
+    /// `env -u (N session vars)`, N being the argv's `-u` elements; `None` when it unsets nothing.
     scrub: Option<String>,
-    /// The prompt after the slash command and its separating space.
     instruction: String,
 }
 
@@ -736,7 +683,6 @@ fn runs_summary(plan: &SettlePlan) -> Result<RunsSummary, String> {
         .ok_or_else(|| "the command line is empty".to_owned())?;
     let program_name = head.first().map(String::as_str).unwrap_or_default();
     let unset = elements.iter().filter(|e| e.as_str() == "-u").count();
-    // The elements that are neither `-u` nor the variable it names.
     let mut words: Vec<String> = Vec::new();
     let mut operand = false;
     for element in head.iter().skip(1) {
@@ -754,8 +700,8 @@ fn runs_summary(plan: &SettlePlan) -> Result<RunsSummary, String> {
     } else {
         Some(format!("{} -u ({unset} session vars)", shown(program_name)))
     };
-    // The prompt is `{command} {instruction}`; when it is not (it always is), none of it
-    // is invented: the whole element is the instruction and no command is drawn.
+    // If the prompt is not `{command} {instruction}`, invent nothing: the whole element is the
+    // instruction.
     let command = plan.draft.target.command.to_string();
     let instruction = match prompt
         .strip_prefix(command.as_str())
@@ -809,15 +755,11 @@ fn runs_lines(summary: &RunsSummary, inner_w: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Most rows of the instruction the summary draws before it cuts it with an ellipsis.
 const INSTRUCTION_ROWS: usize = 3;
 
-/// `text` wrapped to `width` cells with the `needles` found in it in BOLD and the rest
-/// dim, at most `max_rows` rows; a cut ends in a dim ellipsis. Emphasis changes no
-/// character: the spans' contents, joined, are the wrapped text.
-///
-/// A hit is dropped when an ASCII letter or digit follows it (`phase 1` is not the head
-/// of `phase 10`), and overlapping hits keep the earlier, longer one.
+/// `needles` BOLD, the rest dim, a cut ends in an ellipsis; joined spans are the wrapped text. A
+/// hit followed by an ASCII letter or digit is dropped (`phase 1` in `phase 10`); overlaps keep the
+/// earlier, longer one.
 fn emphasized_rows(
     text: &str,
     needles: &[String],
@@ -850,8 +792,7 @@ fn emphasized_rows(
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut cursor = 0;
     for part in wrap_at_separators(text, width) {
-        // The rows are in-order substrings of the text; if one is ever not found it is
-        // drawn dim and whole, so no text is dropped or changed.
+        // A row not found in order is drawn dim and whole, so no text is lost.
         let Some(offset) = text[cursor..].find(part.as_str()) else {
             rows.push(vec![Span::styled(part, muted())]);
             continue;
@@ -887,16 +828,15 @@ fn emphasized_rows(
     rows
 }
 
-/// The popup's default body: a summary cut from the exact argv (D-01..D-03). BOLD
-/// labels, every dynamic value through `shown` before it is cut. `d` swaps it for
-/// [`settle_full_body`]. `inner_w` is the popup's inner width.
+/// Cut from the exact argv, every dynamic value through `shown` before the cut. `d` swaps it for
+/// [`settle_full_body`].
 pub(crate) fn settle_body(plan: &SettlePlan, inner_w: u16) -> Vec<Line<'static>> {
     let inner_w = usize::from(inner_w);
     let mut body: Vec<Line<'static>> = Vec::new();
     body.extend(field("Project", &shown(&plan.draft.target.alias), inner_w));
     body.push(one_row("Target", &target_label(plan), inner_w));
     body.push(one_row("Outcome", &outcome_label(plan), inner_w));
-    // D-09: the note as the instruction quotes it.
+    // The note as the instruction quotes it.
     if !plan.choice.reason.is_empty() {
         body.push(one_row(
             "Reason",
@@ -939,9 +879,8 @@ pub(crate) fn settle_body(plan: &SettlePlan, inner_w: u16) -> Vec<Line<'static>>
     body
 }
 
-/// The popup's `d` body: project, target and outcome wrapped, then the exact argv, every
-/// element through `shown`, the prompt element in double quotes, wrapped at `/` and
-/// spaces, nothing elided (D-04). `inner_w` is the popup's inner width.
+/// The exact argv, every element through `shown`, the prompt quoted, nothing elided. `inner_w` is
+/// the popup's inner width.
 pub(crate) fn settle_full_body(plan: &SettlePlan, inner_w: u16) -> Vec<Line<'static>> {
     let inner_w = usize::from(inner_w);
     let mut body: Vec<Line<'static>> = Vec::new();
@@ -1048,21 +987,13 @@ impl Screen for SettleConfirmScreen {
     }
 }
 
-// ── Stop waiting ────────────────────────────────────────────────────────────
-
-/// The title of the stop-waiting popup.
 const STOP_TITLE: &str = "Stop waiting for this settle?";
 
-/// What the stop-waiting popup says Yes does (D-04).
 const STOP_EXPLAINED: &str = "It may still be running in its session. Yes only clears the badge \
      here: nothing is stopped or written, and x settles the row again.";
 
-/// `x` on a row whose settle is still pending (quick 261125-khh, D-04): a default-No
-/// confirm, Yellow accent. Yes drops every not-done pending entry covering the row,
-/// from memory only, so the row is normal again and `x` settles it again; a session
-/// that was launched keeps running. No, Enter on the default and Esc change nothing.
-/// Nothing here writes a file or starts a process, and nothing drops an entry by
-/// itself (D-05).
+/// Default-No confirm. Yes drops the row's pending entries from memory only; a launched session
+/// keeps running. Nothing drops an entry by itself.
 pub struct SettleStopScreen {
     host: AckHost,
     alias: String,
@@ -1083,7 +1014,6 @@ impl SettleStopScreen {
         }
     }
 
-    /// Yes: drop the row's pending settle and say so, or say nothing was left.
     fn confirm(&self, ctx: &mut AppContext) -> ScreenAction {
         let message = if ctx.settle_pending.stop_waiting(&self.alias, &self.row) {
             format!(
@@ -1097,8 +1027,7 @@ impl SettleStopScreen {
         ScreenAction::Pop
     }
 
-    /// The popup body: Project, Settle (the badge words), a blank line and the muted
-    /// explanation. Every dynamic value goes through `shown`.
+    /// Every dynamic value goes through `shown`.
     fn body(&self, inner_w: u16) -> Vec<Line<'static>> {
         let inner_w = usize::from(inner_w);
         let mut body: Vec<Line<'static>> = Vec::new();
@@ -1178,7 +1107,7 @@ mod tests {
 
     const ALIAS: &str = "alder-api";
 
-    /// The prompt of the Won't do tracer flow on `uat-pending` (D-08).
+    /// The prompt of the Won't do flow on `uat-pending`.
     const TRACER_PROMPT: &str = "/gsd-verify-work 01 The user will not perform tests 2, 3 in 01-UAT.md. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: will not do. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}no device here\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. They must not block phase 01 or be asked again. Keep them in the UAT file and do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
 
     /// A small screen stack: `Push`, `Replace` and `Pop` as the App applies them.
@@ -1244,7 +1173,6 @@ mod tests {
             }
         }
 
-        /// Any OSC 52 sequence a screen handed over, drained.
         pub(crate) fn take_osc52(&mut self) -> Option<String> {
             self.1.take()
         }
@@ -1297,7 +1225,6 @@ mod tests {
         assert_eq!(stack.name(), "settle_confirm");
     }
 
-    /// The tracer plan of `uat-pending` as the popup holds it.
     fn tracer_plan(ctx: &AppContext, outcome: Outcome, reason: &str) -> SettlePlan {
         let row = stop_rows(ctx).remove(0);
         let draft = owner_settle::resolve_draft(ctx, ALIAS, &row.src.key, None)().unwrap();
@@ -1400,8 +1327,8 @@ mod tests {
         (row.src.key, id)
     }
 
-    /// 39-02 SC1 tracer: in the detail Owner block `Space`, `j`, `x`, `w`, a reason,
-    /// Enter and `y` settle ONE check, and the copy of the tree stays identical.
+    /// `Space`, `j`, `x`, `w`, a reason, Enter and `y` settle ONE check and leave the tree
+    /// byte-identical.
     #[test]
     fn the_owner_block_check_flow_launches_one_check_and_writes_nothing() {
         take_settle_launches();
@@ -1449,9 +1376,8 @@ mod tests {
         assert_eq!(tree(&root), before, "the copy is byte-identical");
     }
 
-    /// Quick 261119-f5b: `x` picked in the Enter action menu runs the hotkey path,
-    /// so the chooser, the reason field and the default-No confirm all still stand
-    /// between the menu and a launch, in the inbox and in the Owner block.
+    /// `x` from the action menu runs the hotkey path, so chooser, reason field and default-No
+    /// confirm still stand before a launch.
     #[test]
     fn x_through_the_menu_still_asks_and_the_default_is_no() {
         for host in ["inbox", "owner block"] {
@@ -1465,10 +1391,9 @@ mod tests {
             } else {
                 Stack::detail(&mut ctx, ALIAS, &key)
             };
-            stack.key(&mut ctx, KeyCode::Enter); // the menu
+            stack.key(&mut ctx, KeyCode::Enter);
             assert_eq!(stack.depth(), 1, "{host}: the menu is not a screen");
             assert!(stack.render(&ctx, 100, 30).contains(" Actions "), "{host}");
-            // j to the `x` entry, Enter runs it.
             stack.key(&mut ctx, KeyCode::Char('j'));
             stack.key(&mut ctx, KeyCode::Enter);
             assert_eq!(stack.name(), "settle_chooser", "{host}");
@@ -1519,8 +1444,8 @@ mod tests {
         );
     }
 
-    /// 39-02, D-04: in the inbox, `x` on an item line settles that ONE check, on
-    /// the row the whole phase; a merged row's second file's item is reachable.
+    /// On an item line `x` settles that one check, on the row the whole phase; a merged row's
+    /// second file is reachable.
     #[test]
     fn x_on_an_item_targets_one_check() {
         take_settle_launches();
@@ -1550,9 +1475,7 @@ mod tests {
             "{}",
             launches[0].prompt()
         );
-        // `k` back to the row: `x` is the phase. The first settle still shows its
-        // `settling...` badge on the row, and a second `x` is refused while it runs
-        // (quick 261119-f5b, I-14), so the pending entry is cleared first.
+        // The first settle's badge refuses a second `x`, so the pending entry is cleared first.
         stack.key(&mut ctx, KeyCode::Char('k'));
         stack.key(&mut ctx, KeyCode::Char('k'));
         assert_eq!(ctx.inbox_view.item_cursor, None);
@@ -1566,8 +1489,8 @@ mod tests {
         assert_eq!(tree(&root), before);
     }
 
-    /// WR-02 (39 review): `j` past the last item of the last stop is a no-op; it
-    /// must not drop the item selection, or a following `x` settles the phase.
+    /// `j` past the last item is a no-op; dropping the item selection would make a following `x`
+    /// settle the phase.
     #[test]
     fn j_past_the_last_item_of_the_last_stop_keeps_the_item() {
         take_settle_launches();
@@ -1656,7 +1579,7 @@ mod tests {
         assert!(take_settle_launches().is_empty());
     }
 
-    /// The prompt of the Move flow on `heuristic-labels` phase 01 to phase 02 (D-08).
+    /// The prompt of the Move flow on `heuristic-labels`, phase 01 to phase 02.
     const MOVE_PROMPT: &str = "/gsd-verify-work 01 The user moves tests 1-7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
 
     #[test]
@@ -1715,7 +1638,6 @@ mod tests {
         take_settle_launches();
         let (_dir, root) = temp_fixture("heuristic-labels");
         let mut ctx = fixture_ctx(&root, "pricing-app");
-        // From phase 02 (second row) the first phase after it is 03.
         let rows = stop_rows(&ctx);
         let second = rows
             .iter()
@@ -1767,7 +1689,6 @@ mod tests {
             prompt.contains("moved to phase 7. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}later\u{201d}\u{201d}\u{201d} Record that reason exactly"),
             "{prompt}"
         );
-        // A known phase carries no warning.
         let mut stack = Stack::inbox();
         stack.key(&mut ctx, KeyCode::Char('x'));
         stack.key(&mut ctx, KeyCode::Char('m'));
@@ -1824,7 +1745,6 @@ mod tests {
         assert!(stack.render(&ctx2, 100, 24).contains("Type a phase number"));
     }
 
-    /// The first line of the frame that has `needle`.
     fn row_with(frame: &str, needle: &str) -> String {
         frame
             .lines()
@@ -2030,8 +1950,8 @@ mod tests {
         let (inner_w, room) = confirm_popup::body_room(Rect::new(0, 0, 80, 24));
         let (rows, plain) = rows_of_body(&settle_body(&plan, inner_w), inner_w);
         assert!(rows <= room && plain, "{rows} rows, room {room}");
-        // The full view needs 80x30 since the stop sentence (quick 261127-0ko, I-03);
-        // at 80x24 it clips and `d` goes back to the summary, which fits.
+        // The full view needs 80x30; at 80x24 it clips and `d` goes back to the summary, which
+        // fits.
         let (rows, _) = rows_of_body(&settle_full_body(&plan, inner_w), inner_w);
         assert!(rows > room, "full: {rows} rows <= {room}");
         let (_, room30) = confirm_popup::body_room(Rect::new(0, 0, 80, 30));
@@ -2173,7 +2093,6 @@ mod tests {
             .collect()
     }
 
-    /// Draw `screen` once and hand back the dump.
     fn draw_screen(screen: &SettleConfirmScreen, ctx: &AppContext, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| screen.render(f, f.area(), ctx)).unwrap();
@@ -2199,7 +2118,6 @@ mod tests {
             .join(" ")
     }
 
-    /// How many `-u` the argv carries, and the variable names after them.
     fn unset_in(plan: &SettlePlan) -> (usize, Vec<String>) {
         let argv = settle_mux_argv(plan).unwrap();
         let elements = argv.as_slice();
@@ -2246,8 +2164,7 @@ mod tests {
             screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx),
             ScreenAction::None
         ));
-        // The stop sentence (quick 261127-0ko) makes the whole argv too tall for 80x24:
-        // it is cut off there, with the way back, and unclipped at 80x30.
+        // The whole argv is cut off at 80x24, with the way back, and unclipped at 80x30.
         let cut = draw_screen(&screen, &ctx, 80, 24);
         assert!(screen.popup.clipped(), "{cut}");
         assert!(cut.contains("Cut off"), "{cut}");
@@ -2272,10 +2189,8 @@ mod tests {
         );
     }
 
-    /// The settle confirm button is named for what it does (quick 261127-0ko, I-05
-    /// and I-06): `[ Launch prompt session ]` and `[ No ]`, no `[ Yes ]`. A click
-    /// anywhere on the wider button launches exactly one settle, a click just past
-    /// it launches nothing, and `y` still launches.
+    /// A click anywhere on the wider button launches exactly one settle, one just past it nothing,
+    /// and `y` still launches.
     #[test]
     fn the_confirm_button_reads_launch_prompt_session() {
         let label = "[ Launch prompt session ]";
@@ -2297,7 +2212,6 @@ mod tests {
         let (x, y) = confirm_popup::locate(&text, label).expect("button drawn");
         let width = u16::try_from(label.chars().count()).unwrap();
 
-        // Every cell of the wider button launches once; a cell past it does not.
         for dx in [0, width / 2, width - 1] {
             take_settle_launches();
             let mut screen = fresh(&plan);
@@ -2329,7 +2243,6 @@ mod tests {
         let plan = tracer_plan(&ctx, Outcome::WontDo, "no device here");
         let joined: String = drawn_argv(&plan).split_whitespace().collect();
         let mut screen = SettleConfirmScreen::new(AckHost::Inbox, plan);
-        // 80x30: the full view needs it since the stop sentence (quick 261127-0ko).
         let compact = draw_screen(&screen, &ctx, 80, 30);
         assert!(!squashed(&compact).contains(&joined));
         // A chorded `d` is not the toggle.
@@ -2365,9 +2278,8 @@ mod tests {
         assert_eq!(tree(&root), before);
     }
 
-    /// The tracer summaries fit the 19 body rows an 80x24 terminal gives the popup and
-    /// draw exactly the rows they have lines (no re-wrap); the full view needs the 25
-    /// rows of 80x30 (the stop sentence, quick 261127-0ko).
+    /// The summaries fit the 19 body rows of 80x24 without re-wrap; the full view needs the 25 of
+    /// 80x30.
     #[test]
     fn the_tracer_popups_fit_the_body_room_at_80x24() {
         let (_dir, root) = temp_fixture("uat-pending");
@@ -2489,10 +2401,7 @@ mod tests {
         assert!(take_settle_launches().is_empty());
     }
 
-    /// Quick 261125-khh (D-01, D-02): a live session in the project still gets a
-    /// NEW session. Yes never focuses it and never touches the clipboard: no OSC 52
-    /// sequence reaches the stack and the native-copy seam records nothing, even
-    /// with a native tool available. The popup notes the live session.
+    /// A live session still gets a NEW session: no focus, no OSC 52 and no native copy.
     #[test]
     fn a_live_session_still_gets_a_new_session() {
         use crate::clipboard::ClipboardProbes;
@@ -2504,7 +2413,6 @@ mod tests {
                 on_path: vec!["wl-copy"],
             })
         };
-        // The inbox.
         owner_actions::force_clipboard(wl_copy());
         let (_dir, root) = temp_fixture("uat-pending");
         let before = tree(&root);
@@ -2527,7 +2435,6 @@ mod tests {
         assert!(stack.take_osc52().is_none(), "no OSC 52 sequence");
         assert!(owner_actions::seam_ran().is_empty(), "no native copy");
         assert_eq!(tree(&root), before);
-        // The Owner block host, one check.
         owner_actions::force_clipboard(wl_copy());
         let mut ctx = fixture_ctx(&root, ALIAS);
         ctx.active_sessions.push(session_in(&root));
@@ -2554,7 +2461,7 @@ mod tests {
         assert!(owner_actions::seam_ran().is_empty());
         assert_eq!(tree(&root), before);
         owner_actions::force_clipboard(None);
-        // A prefix-sharing sibling directory is a different project (T-37-06).
+        // A sibling directory sharing the prefix is a different project.
         let mut ctx = fixture_ctx(&root, ALIAS);
         let sibling = root.with_file_name(format!(
             "{}-sibling",
@@ -2571,8 +2478,8 @@ mod tests {
         assert!(launches[0].draft.live_session.is_none());
     }
 
-    /// D-03: Yes does the same with or without a live session, so a session that
-    /// started or ended after the popup opened refuses nothing.
+    /// Yes does the same with or without a live session, so one starting or ending after the popup
+    /// opened refuses nothing.
     #[test]
     fn a_session_that_starts_or_ends_before_yes_still_launches() {
         take_settle_launches();
@@ -2844,9 +2751,8 @@ mod tests {
             let text = draw_screen(&screen, ctx, 80, 24);
             assert!(!screen.popup.clipped(), "{label}\n{text}");
             eprintln!("{label}: {rows} rows of {room}");
-            // The full view no longer fits 80x24 for any case: the stop sentence of
-            // quick 261127-0ko adds about four rows, 21-25 against the 19 of 80x24,
-            // and 80x30 has 25. It clips and `d` goes back to the summary, which fits.
+            // At 80x24 the full view fits no case (21-25 rows against 19; 80x30 has 25): it clips
+            // and `d` goes back to the summary.
             screen.full = true;
             let text = draw_screen(&screen, ctx, 80, 24);
             assert!(screen.popup.clipped(), "{label} (full at 80x24)\n{text}");
@@ -2902,10 +2808,8 @@ mod tests {
         assert_eq!(take_settle_launches().len(), 1);
     }
 
-    /// Quick 261125-khh, D-04: on a settling row `x` opens the stop-waiting confirm;
-    /// Enter (the default No) and Esc change nothing; `y` drops the pending entry from
-    /// memory and `x` opens the settle chooser again. `stack` holds the host with
-    /// the row's settle already pending; the tree stays byte-identical throughout.
+    /// `stack` holds the host with the row's settle pending; the tree stays byte-identical
+    /// throughout.
     fn stop_waiting_flow(stack: &mut Stack, ctx: &mut AppContext, root: &std::path::Path) {
         let before = tree(root);
         let pending = |ctx: &AppContext| {
@@ -2937,14 +2841,12 @@ mod tests {
         assert_eq!(stack.depth(), 1, "No pops");
         assert_eq!(pending(ctx), 1, "No changes nothing");
         assert!(ctx.status_message.is_none());
-        // Esc.
         stack.key(ctx, KeyCode::Char('x'));
         assert_eq!(stack.name(), "settle_stop");
         assert!(stack.key(ctx, KeyCode::Esc));
         assert_eq!(stack.depth(), 1, "Esc pops");
         assert_eq!(pending(ctx), 1, "Esc changes nothing");
         assert!(ctx.status_message.is_none());
-        // y drops the entry; x settles the row again.
         stack.key(ctx, KeyCode::Char('x'));
         assert_eq!(stack.name(), "settle_stop");
         assert!(stack.key(ctx, KeyCode::Char('y')));
@@ -2985,8 +2887,7 @@ mod tests {
         stop_waiting_flow(&mut stack, &mut ctx, &root);
     }
 
-    /// Yes after the entry left (done or dropped meanwhile) says so and changes
-    /// nothing; the stop popup fits 80x24 unclipped.
+    /// Yes after the entry left says so and changes nothing; the stop popup fits 80x24 unclipped.
     #[test]
     fn stop_waiting_after_the_entry_left_changes_nothing() {
         take_settle_launches();
@@ -3015,9 +2916,8 @@ mod tests {
         assert!(take_settle_launches().is_empty());
     }
 
-    /// D-13b (SC5): every outcome x host x target, on a throwaway copy each, through
-    /// the real key path to Yes. Each cell launches exactly the prompt the product
-    /// builds from the resolved target and leaves its copy byte-identical.
+    /// Every outcome, host and target through the real keys to Yes launches exactly the product's
+    /// prompt and leaves its copy byte-identical.
     #[test]
     fn the_flow_matrix_launches_every_expected_prompt_and_writes_nothing() {
         const PRICING: &str = "pricing-app";

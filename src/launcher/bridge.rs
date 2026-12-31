@@ -1,35 +1,8 @@
-//! The in-sandbox bridge: the sandbox's one way out (Phase 28.1, D-08).
-//!
-//! Inside the network-isolated bwrap profile the driver has no route anywhere.
-//! `gsd-meta-manager bridge --port <p> --sock <unix> -- <cmd...>` is bwrap's
-//! command: it listens on `127.0.0.1:<p>`, relays every accepted connection to the
-//! bound-in egress socket of the launcher-side [`egress`](super::egress) server,
-//! and runs the driver as its child.
-//!
-//! # Numbered facts
-//!
-//! 1. **The bridge is bwrap's command and the driver is its child**
-//!    (`[inferred — audit]` RESEARCH Pattern 4): no fork-exec of our own and no
-//!    `libc`. The exit code of `run` is the driver's, so bwrap hands it back to
-//!    the launcher unchanged.
-//! 2. **Bind first, then start the child.** A port the bridge cannot bind fails
-//!    with one stderr line and exit 70, and the driver never starts: a driver
-//!    that came up with no way out would only fail later, less legibly.
-//! 3. **It relays bytes and decides nothing.** Policy and the run token live in
-//!    the launcher-side server (RESEARCH anti-pattern 1), so a driver that kills
-//!    or bypasses the bridge gains nothing (T-28.1-24).
-//! 4. **One dead connection costs one connection.** A failed connect to the
-//!    egress socket drops that TCP stream and the accept loop keeps serving.
-//! 5. **It is silent on stdout and writes no file.** `claude`'s stream-json shares
-//!    stdout, and the sandbox's data directory may be unwritable, so the bridge
-//!    never initialises tracing (`main` dispatches it first) and reports only on
-//!    stderr, one `gsd-meta-manager bridge: ...` line per failure.
-//! 6. **Exit codes follow the shell.** The driver's own code; `128 + signal` when a
-//!    signal ended it; `127` when the program does not exist and `126` when it
-//!    exists but cannot be run; `70` for a port that cannot be bound. A caller
-//!    (bwrap, then the launcher) can tell "no way out" from "the driver failed".
-//! 7. **Synchronous: std threads only** (launcher fact 2). Every connection is two
-//!    detached pump threads, ended by EOF on either side.
+//! The sandbox's one way out: bwrap's command, it relays `127.0.0.1:<port>` to the egress socket
+//! and runs the driver as its child. It decides nothing (policy and token stay launcher-side).
+//! Binds before starting the child, is silent on stdout (shared with stream-json), writes no file,
+//! std threads only. Exit: the driver's, `128 + signal`, 127 not found, 126 not runnable, 70 bind
+//! failed.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -42,24 +15,22 @@ use std::time::Duration;
 
 use super::process::spawn_bridged_child;
 
-/// The exit code when the loopback port cannot be bound (`EX_SOFTWARE`).
+/// `EX_SOFTWARE`.
 const EXIT_BIND_FAILED: i32 = 70;
 
-/// The exit code when the driver program does not exist (the shell's 127).
+/// The shell's 127.
 const EXIT_NOT_FOUND: i32 = 127;
 
-/// The exit code when the driver program exists but cannot be run (the shell's 126).
+/// The shell's 126.
 const EXIT_NOT_RUNNABLE: i32 = 126;
 
 /// The exit code when the bridge itself fails after the port is bound.
 const EXIT_FAILED: i32 = 1;
 
-/// How long the accept loop waits after an `accept` fault before trying again, so
-/// a persistent fault (out of file descriptors) does not spin a core.
+/// So a persistent `accept` fault (out of file descriptors) does not spin a core.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
-/// Bind `127.0.0.1:port`, relay it to `sock`, run `command` and return its exit
-/// code. See the module docs for the contract.
+/// Returns the command's exit code; see the module docs.
 pub fn run(port: u16, sock: &Path, command: &[OsString]) -> i32 {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
@@ -106,8 +77,7 @@ fn accept_loop(listener: &TcpListener, sock: &Path) {
         match listener.accept() {
             Ok((tcp, _)) => {
                 let sock = sock.to_path_buf();
-                // A thread that cannot start costs this one connection (the
-                // stream is dropped with the closure); the loop carries on.
+                // A thread that cannot start costs only this connection.
                 let _ = thread::Builder::new()
                     .name("gsdmm-bridge-conn".to_owned())
                     .spawn(move || serve_connection(tcp, &sock));

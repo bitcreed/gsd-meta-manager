@@ -1,12 +1,5 @@
-//! Which lines of a `*-REVIEW-DISPOSITION.md` are the ledger's own table rows.
-//!
-//! gsd-core generates a ledger as frontmatter, a title, one table and a legend, and a
-//! person may write anything around them: notes, a table of his own, a fenced example.
-//! [`table_rows`] ports the rule that gsd-core reads its own file by (`ledgerLines` in
-//! `src/review-history.cts`, gsd-core #7394), so that a foreign `| CR-01 | … |` row never
-//! counts as a finding.
-//!
-//! Every pass is linear in the number of lines.
+//! Which lines of a `*-REVIEW-DISPOSITION.md` are the ledger's own rows, by gsd-core's
+//! `ledgerLines` rule (#7394), so a row in a person's table never counts as a finding.
 
 use std::sync::OnceLock;
 
@@ -79,9 +72,8 @@ fn is_ledger_header(line: &str) -> bool {
 /// A frontmatter block: the lines of its opening and closing `---`.
 type Block = (usize, usize);
 
-/// The closed blocks that could be the ledger's frontmatter: they start with `phase:` and
-/// hold a `recorded:` or `titles:` line. A note may have been put above the block, so it
-/// is looked for anywhere.
+/// Closed blocks starting with `phase:` and holding `recorded:` or `titles:`; looked for anywhere,
+/// since a note may sit above.
 fn frontmatter_blocks(lines: &[&str]) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut open: Option<usize> = None;
@@ -111,20 +103,8 @@ fn mark_fences(lines: &[&str], from: usize, to: usize, marks: &mut [bool]) {
     }
 }
 
-/// The rows of the ledger in `content`, in file order: the lines of the ledger's shape
-/// between its title and its legend, and the other rows of its table (one whose
-/// disposition is no known word, for example).
-///
-/// An unfenced line wins over a fenced one for each generated part:
-///
-/// - the title is one with a ledger header below it, or an unfenced one in a file without
-///   a ledger header; without a title, the search starts below the frontmatter;
-/// - the table is the one under the ledger's four-column header in front of the first
-///   legend; when nothing in front of the legend is a ledger row, one further down;
-/// - the legend is the first below the table; without one the file is read to its end.
-///
-/// Between them, a fence hides its lines only when it opens and closes there, and a table
-/// with a header of its own and no ledger row is a person's text.
+/// In file order. An unfenced line wins over a fenced one for title, table and legend; a table with
+/// its own header and no ledger row is a person's text.
 pub(super) fn table_rows(content: &str) -> Vec<&str> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let lines: Vec<&str> = content

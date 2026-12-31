@@ -1,11 +1,5 @@
-//! Heuristic labels on owner items (Phase 38, D-11, OWN-28).
-//!
-//! A label is a hint printed next to an item: `decision?` for a check that reads
-//! like a question the owner has to rule on, `looks resolved` for one whose text says
-//! it was fixed. A label changes text only: it never moves, hides, folds, re-ranks or
-//! re-counts a row, and never changes a lane, `closes_phase` or a total. The matcher
-//! reads the raw project text and emits two constants, so nothing project-authored
-//! reaches the output through it.
+//! Heuristic hints printed next to an item. A label only adds text, never changes a lane, order or
+//! count, and nothing project-authored reaches the output through it.
 
 use std::sync::LazyLock;
 
@@ -13,17 +7,13 @@ use regex::Regex;
 
 use super::{Lane, OwnerItem, CONTINUE_HERE_RESULT};
 
-/// One heuristic label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
-    /// The check reads like a decision for the owner.
     Decision,
-    /// The text says the check was fixed or superseded.
     LooksResolved,
 }
 
 impl Label {
-    /// The label as printed.
     pub fn as_str(self) -> &'static str {
         match self {
             Label::Decision => "decision?",
@@ -32,8 +22,7 @@ impl Label {
     }
 }
 
-/// Words that make a check read like a decision, matched on Unicode word
-/// boundaries, case-insensitively.
+/// Matched on Unicode word boundaries, case-insensitively.
 fn decision_words() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -65,12 +54,10 @@ fn any_match(re: &Regex, texts: &[Option<&str>]) -> bool {
     texts.iter().flatten().any(|text| re.is_match(text))
 }
 
-/// The labels of one item in `lane`. `decision?` reads the name and the expected
-/// text and is never given in the Decide lane (everything there is a decision);
-/// `looks resolved` also reads the reason.
+/// `decision?` reads the name and expected text, never in the Decide lane; `looks resolved` also
+/// reads the reason.
 pub fn labels_of(item: &OwnerItem, lane: Lane) -> Vec<Label> {
-    // A continue-here item's name is a path, not a check whose words can say
-    // "resolved" (quick task 261201-nhe, I-nhe-6).
+    // A continue-here item's name is a path, so its words say nothing.
     if item.result == CONTINUE_HERE_RESULT {
         return Vec::new();
     }
@@ -90,7 +77,6 @@ pub fn labels_of(item: &OwnerItem, lane: Lane) -> Vec<Label> {
     out
 }
 
-/// How many items of a group carry each label.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LabelCounts {
     pub decision: usize,
@@ -116,7 +102,6 @@ impl LabelCounts {
     }
 }
 
-/// The label counts over `items` in `lane`.
 pub fn label_counts(items: &[OwnerItem], lane: Lane) -> LabelCounts {
     let mut counts = LabelCounts::default();
     for item in items {

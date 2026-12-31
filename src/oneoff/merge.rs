@@ -1,44 +1,37 @@
-//! The pure half of a merge landing (quick 261103-hx7, D-04, D-05, C-09..C-25).
-//!
-//! The I/O (clone, merge, the resolver session, the final fast-forward) is
-//! [`super::resolve`]; everything it decides from plain values lives here so it can be
-//! unit-tested without git: the resolver's budget, the conflict-marker scan, the parent
-//! check of a resolved merge commit, the test command read from the project's config and
-//! the merge commit's subject. Nothing here names the agent.
+//! The pure half of a merge landing: what [`super::resolve`] decides from plain values, unit-tested
+//! without git. Nothing here names the agent.
 
-/// A landing is attempted at most this many times in total: the target moved under it
-/// each time but the last (C-18).
+/// Total landing attempts: the target moved under it each time but the last.
 pub const MAX_LAND_ATTEMPTS: u32 = 3;
 
-/// The resolver's wall clock per attempt, in minutes (C-24).
+/// The resolver's wall clock per attempt, in minutes.
 pub const RESOLVER_CAP_MINUTES: f64 = 15.0;
 
-/// Below this many remaining dollars the resolver is not started (C-22, I-17).
+/// Below this many remaining dollars the resolver is not started.
 pub const MIN_RESOLVER_BUDGET_USD: f64 = 0.25;
 
-/// The most conflicted file names recorded and shown (I-19).
+/// The most conflicted file names recorded and shown.
 pub const MAX_CONFLICTED: usize = 50;
 
-/// The longest recorded conflicted file name, in characters (I-19).
+/// The longest recorded conflicted file name, in characters.
 pub const MAX_CONFLICTED_NAME: usize = 512;
 
-/// A conflicted file is scanned for markers up to this many bytes (I-16).
+/// A conflicted file is scanned for markers up to this many bytes.
 pub const MARKER_READ_CAP: u64 = 4 * 1024 * 1024;
 
-/// The merge diff the TUI shows is cut at this many lines (I-22).
+/// The merge diff the TUI shows is cut at this many lines.
 pub const DIFF_MAX_LINES: usize = 5000;
 
-/// ... and at this many bytes (I-22).
+/// The merge diff is also cut at this many bytes.
 pub const DIFF_MAX_BYTES: usize = 512 * 1024;
 
 /// The longest headline kept in a merge commit's subject, in characters.
 const MAX_SUBJECT_HEADLINE: usize = 120;
 
-/// The longest `workflow.test_command` the host passes on, in characters (I-20).
+/// The longest `workflow.test_command` the host passes on, in characters.
 const MAX_TEST_COMMAND: usize = 200;
 
-/// The dollars the resolver may spend: the run's budget minus what the run already
-/// spent (C-22). Refuses when less than [`MIN_RESOLVER_BUDGET_USD`] is left.
+/// The run's budget minus its spend; refuses below [`MIN_RESOLVER_BUDGET_USD`].
 pub fn resolver_budget(max_budget_usd: f64, spent_usd: f64) -> Result<f64, String> {
     let remaining = max_budget_usd - spent_usd.max(0.0);
     if remaining.is_finite() && remaining >= MIN_RESOLVER_BUDGET_USD {
@@ -52,9 +45,8 @@ pub fn resolver_budget(max_budget_usd: f64, spent_usd: f64) -> Result<f64, Strin
     }
 }
 
-/// Whether `text` still holds a conflict marker (I-16): a line that starts with exactly
-/// seven `<` or seven `>` followed by a space or the end of the line. A bare `=======`
-/// is a legal markdown setext underline and never counts.
+/// A line starting with exactly seven `<` or `>`, then a space or line end. A bare `=======` is a
+/// legal markdown setext underline and never counts.
 pub fn has_conflict_markers(text: &str) -> bool {
     text.lines().any(|line| {
         ["<<<<<<<", ">>>>>>>"].iter().any(|marker| {
@@ -64,9 +56,8 @@ pub fn has_conflict_markers(text: &str) -> bool {
     })
 }
 
-/// Whether `commit`, the text of `git cat-file commit`, names exactly `[first, second]` as its
-/// parents, in that order. The parents are the `parent` lines directly behind the `tree` line;
-/// whatever comes later is not one.
+/// `commit` is `git cat-file commit` text. Parents are the `parent` lines directly behind the
+/// `tree` line; whatever comes later is not one.
 pub fn merge_parents_ok(commit: &str, first: &str, second: &str) -> bool {
     let mut lines = commit.split('\n');
     let has_tree = lines.next().is_some_and(|line| line.starts_with("tree "));
@@ -74,8 +65,7 @@ pub fn merge_parents_ok(commit: &str, first: &str, second: &str) -> bool {
     has_tree && parents.eq([first, second])
 }
 
-/// `workflow.test_command` of a `.planning/config.json` text, only when it is a string
-/// of 1..=200 characters with no control character (I-20).
+/// Only a string of 1..=200 characters with no control character.
 pub fn test_command_from(config_json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(config_json).ok()?;
     let command = value.get("workflow")?.get("test_command")?.as_str()?;
@@ -87,10 +77,8 @@ pub fn test_command_from(config_json: &str) -> Option<String> {
     usable.then(|| command.to_owned())
 }
 
-/// The distinct paths of `git ls-files -u -z` output (each entry reads
-/// `<mode> <sha> <stage>\t<path>`, NUL-terminated; a conflicted path has up to three
-/// stages), in first-seen order. The path follows a tab, so the host's trimming of git's
-/// output can never eat a path's own leading or trailing blank.
+/// `git ls-files -u -z` entries are `<mode> <sha> <stage>\t<path>`, up to three stages per path.
+/// The path follows a tab, so trimming git's output eats no blank of a path.
 pub fn parse_unmerged(ls_files_z: &str) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for entry in ls_files_z.split('\0') {
@@ -111,8 +99,7 @@ pub fn clean_text(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// The merge commit's subject, `Merge one-off <run-id> (<headline>)` (C-12). The
-/// headline is the run's, control-cleaned and cut.
+/// `Merge one-off <run-id> (<headline>)`, the headline control-cleaned and cut.
 pub fn merge_message(run_id: &str, headline: &str) -> String {
     let headline = clean_text(headline, MAX_SUBJECT_HEADLINE);
     let headline = headline.trim();
@@ -123,8 +110,8 @@ pub fn merge_message(run_id: &str, headline: &str) -> String {
     }
 }
 
-/// The conflicted file names as they are recorded and shown: control-cleaned, each cut
-/// to [`MAX_CONFLICTED_NAME`] characters, at most [`MAX_CONFLICTED`] of them (I-19).
+/// Control-cleaned, each cut to [`MAX_CONFLICTED_NAME`] characters, at most [`MAX_CONFLICTED`] of
+/// them.
 pub fn recorded_names(names: &[String]) -> Vec<String> {
     names
         .iter()
@@ -136,11 +123,10 @@ pub fn recorded_names(names: &[String]) -> Vec<String> {
 /// The longest drawn diff line, in characters. Longer lines are cut, not dropped.
 pub const DIFF_MAX_LINE_CHARS: usize = 1000;
 
-/// The most files the diff summary lists; the rest become a `... N more files` line
-/// (C-20, I-03).
+/// The most files the diff summary lists; the rest become a `... N more files` line.
 pub const DIFF_MAX_FILES: usize = 2000;
 
-/// The numstat read is cut at this many bytes (I-03).
+/// The numstat read is cut at this many bytes.
 pub const NUMSTAT_MAX_BYTES: usize = 1024 * 1024;
 
 /// One file of `git diff --numstat -z`: lines added and deleted, `None` for a binary
@@ -152,9 +138,8 @@ pub struct NumstatRow {
     pub path: String,
 }
 
-/// The complete rows of `git diff --numstat -z --no-renames` output. Each entry is
-/// `<added>\t<deleted>\t<path>` and NUL-terminated; a trailing fragment with no NUL
-/// (an output cut at a byte cap) is dropped, and so is an entry that does not parse.
+/// Entries are `<added>\t<deleted>\t<path>`, NUL-terminated; a trailing fragment without NUL
+/// (output cut at a byte cap) and unparsable entries are dropped.
 pub fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
     let mut parts: Vec<&str> = text.split('\0').collect();
     parts.pop();
@@ -184,7 +169,6 @@ pub fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
         .collect()
 }
 
-/// The totals of `git diff --shortstat`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Shortstat {
     pub files: u64,
@@ -215,16 +199,8 @@ pub fn parse_shortstat(text: &str) -> Shortstat {
     stat
 }
 
-/// The lines the merge-diff popup shows (klf, C-20, I-03): a `conflicted: ...`
-/// header; a per-file summary (`+12 -3  path`, `bin  path` for a binary file) of up
-/// to [`DIFF_MAX_FILES`] files with a `... N more files` line; a blank line; the
-/// hunks; and, when the hunks were cut, a closing `truncated — N more file(s), ~M
-/// more line(s)` marker computed from the shortstat totals minus what was shown.
-///
-/// The file names are control-cleaned like the recorded ones; the hunk lines are cut
-/// by length only, because the screen escapes whatever it draws. `hunks_truncated`
-/// says the hunk text ends at a byte or line cap, so an unterminated last line is a
-/// fragment and is dropped.
+/// Hunk lines are only cut by length, as the screen escapes what it draws. `hunks_truncated`: the
+/// text ends at a cap, so an unterminated last line is dropped.
 pub fn diff_view(
     conflicted: &[String],
     shortstat: &Shortstat,
@@ -296,7 +272,6 @@ pub fn diff_view(
     lines
 }
 
-/// The success line of a merge landing (C-21).
 pub fn landed_line(
     run_id: &str,
     branch: &str,

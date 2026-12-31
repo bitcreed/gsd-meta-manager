@@ -1,10 +1,5 @@
-//! `gsd-meta-manager config set|unset`: one GSD config value for every registered project,
-//! or for the named ones.
-//!
-//! The work is [`gsd_meta_manager::config_apply`]'s, which the Config tab shares. This
-//! module finds the projects, prints one line for each as soon as it is done, and then the
-//! counts. The exit code is 1 when a project failed (or would) or the command was refused,
-//! 2 for a usage error.
+//! `config set|unset`; the work is [`gsd_meta_manager::config_apply`]'s, which the Config tab
+//! shares. Exit code 1 when a project failed (or would) or the command was refused, 2 for usage.
 
 use std::path::PathBuf;
 

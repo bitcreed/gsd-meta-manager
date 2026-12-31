@@ -1,33 +1,7 @@
-//! Run templates: what `driver new` writes and what `driver check` expects
-//! (Phase 29; D-08 .. D-12, PRMT-02).
-//!
-//! A new run is one directory, `<project>/.planning/meta-manager/drivers/<run-id>/`,
-//! holding exactly three files:
-//!
-//! * `.gitignore` containing `*`, written FIRST so the run dir ignores itself and
-//!   its goal text and LOG can never be staged, with no edit to the project's own
-//!   `.gitignore` (D-09, non-intrusive);
-//! * `LOG.md`, the append-only event log, starting with its grammar as a comment;
-//! * `DIRECTION.md`: the tool-owned never-launched frontmatter (the Phase 27
-//!   emitter, never hand-written) followed by the human's template body.
-//!
-//! No `state.json` is written: the run store opens a missing one as a fresh run.
-//!
-//! The filesystem half is Linux and macOS only for the reason the run store is (it builds on
-//! `driverctl::store` and `driverctl::serve`); the templates are plain constants
-//! and compile everywhere.
-//!
-//! # Safety properties
-//!
-//! * Every refusal happens before the first directory is created: the slug shape
-//!   and the composed id are checked first, then `.planning`,
-//!   `.planning/meta-manager` and `.planning/meta-manager/drivers` are refused if
-//!   any is a symlink (a cloned repository can plant one where the tool writes,
-//!   Pitfall 7), then the canonical drivers dir must sit under the canonical
-//!   project root.
-//! * The run dir is made with `create_dir`, so an existing run is `EEXIST` and a
-//!   refusal naming the path (never a suffix, never an overwrite), and every file
-//!   is opened `create_new`.
+//! A run dir under `.planning/meta-manager/drivers/`: `.gitignore` (`*`, written FIRST so goal and
+//! LOG are never staged), `LOG.md`, `DIRECTION.md`.
+//! Refusals precede the first directory, including symlinked parents (a cloned repository can plant
+//! one); nothing is ever overwritten.
 
 pub mod lint;
 
@@ -39,12 +13,10 @@ pub const DIRECTION_TEMPLATE: &str = include_str!("assets/DIRECTION.md");
 /// The LOG.md template: a title and the event grammar as a comment, no events.
 pub const LOG_TEMPLATE: &str = include_str!("assets/LOG.md");
 
-/// The token `driver new` replaces with the minted run id.
 pub const RUN_ID_TOKEN: &str = "{run-id}";
 
-/// What a slug must look like [inferred - audit]: ASCII, one path component, no
-/// leading `.` or `-`. The composed `<yyyymmdd>-<slug>` is bounded separately by
-/// the run-id rule (80 bytes).
+/// ASCII, one path component, no leading `.` or `-`; `<yyyymmdd>-<slug>` is bounded to 80 bytes by
+/// the run-id rule.
 pub const SLUG_RE: &str = r"^[A-Za-z0-9][A-Za-z0-9._-]*$";
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -69,7 +41,6 @@ mod create {
 
     static SLUG: LazyLock<Regex> = LazyLock::new(|| Regex::new(SLUG_RE).expect("static regex"));
 
-    /// A run directory `driver new` created.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NewRun {
         /// `<yyyymmdd>-<slug>`.
@@ -93,9 +64,7 @@ mod create {
         Symlink(PathBuf),
         /// The drivers dir resolves outside the project root.
         OutsideProject(PathBuf),
-        /// The run directory already exists.
         Exists(PathBuf),
-        /// A filesystem fault.
         Io(String),
     }
 
@@ -138,10 +107,8 @@ mod create {
 
     impl std::error::Error for NewRunError {}
 
-    /// Compose `<yyyymmdd>-<slug>` from the UTC date and check it.
-    ///
-    /// The slug shape ([`SLUG_RE`]) is checked first, then the composed id with
-    /// [`valid_run_id`], which also bounds it at 80 bytes (Pitfall 8).
+    /// The slug shape ([`SLUG_RE`]) first, then [`valid_run_id`], which bounds the composed id at
+    /// 80 bytes.
     pub fn mint_run_id(slug: &str, now: DateTime<Utc>) -> Result<String, NewRunError> {
         if !SLUG.is_match(slug) {
             return Err(NewRunError::BadSlug(slug.to_owned()));
@@ -186,12 +153,8 @@ mod create {
             .map_err(|e| io(path, &e))
     }
 
-    /// Create `<project>/.planning/meta-manager/drivers/<yyyymmdd>-<slug>/` with
-    /// `.gitignore`, `LOG.md` and `DIRECTION.md`, in that order.
-    ///
-    /// Nothing outside the new run dir is created or changed, apart from the
-    /// missing `meta-manager/` and `drivers/` parents. See the module docs for the
-    /// refusals, all of which precede the first `create_dir`.
+    /// `.gitignore` is written first. Besides the run dir, only missing `meta-manager/` and
+    /// `drivers/` parents are created.
     pub fn create_run_dir(
         project_root: &Path,
         slug: &str,
@@ -262,8 +225,8 @@ mod create {
             })
             .and_then(|()| write_new(&direction, &format!("{block}{body}")));
         if let Err(e) = written {
-            // The directory was created by this call (EEXIST would have refused), so
-            // its three known files are ours to take back; nothing else is touched.
+            // This call created the directory, so its three known files are ours to remove; nothing
+            // else is touched.
             for name in [".gitignore", "LOG.md", "DIRECTION.md"] {
                 let _ = fs::remove_file(run_dir.join(name));
             }
@@ -356,9 +319,8 @@ mod tests {
 
     #[test]
     fn the_direction_template_promises_no_key_the_prompt_never_reads() {
-        // WR-05: the template once shipped `- isolation: worktree` ("passed through to
-        // workers") while the prompt hard-codes the nested-dispatch isolation and never
-        // reads the key, so a human's `isolation: none` was silently ignored.
+        // The template must not offer `- isolation:`: the prompt hard-codes it and never reads the
+        // key.
         assert!(!DIRECTION_TEMPLATE.contains("- isolation:"));
         for key in [
             "control",
@@ -391,10 +353,8 @@ mod tests {
         );
     }
 
-    /// Every LOG event name the store and the launcher can write, found by reading
-    /// their source (so a newly added event fails the golden below until the
-    /// template's grammar names it). Test modules are cut off: their literals are
-    /// fixtures, not events.
+    /// Read from the store's and launcher's source, so a new event fails until the template's
+    /// grammar names it. Test modules are cut off.
     fn emitted_events() -> BTreeSet<String> {
         let patterns = [
             r#"LogEntry::run\(\s*"([a-z][a-z-]*)""#,

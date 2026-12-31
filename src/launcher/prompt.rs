@@ -1,47 +1,26 @@
-//! The driver's master prompt, embedded and versioned (Phase 29, PRMT-01, D-01..D-04).
-//!
-//! `assets/MASTER-PROMPT.md` is the single source of the contract text the headless
-//! driver is given. It is compiled in with `include_str!`, so a release binary
-//! carries exactly the prompt its tests checked. Its first line is an HTML comment
-//! starting `<!-- driver-prompt/X.Y.Z`; [`DRIVER_PROMPT_VERSION`] must agree with
-//! it (a test in `tests/driver_prompt.rs` asserts that), so a run never records a
-//! version it did not use.
-//!
-//! Placeholders keep the spike spelling (`{RUN_DIR}`, `{PROJECT_ROOT}`, `{MODE}`)
-//! and are filled by [`super::sandbox::render_prompt`], unchanged.
-//!
-//! A prompt that is NOT the embedded one (the hidden `--prompt-file` override,
-//! D-04) is recorded as `custom:<sha256-8 of its bytes>` ([`custom_version`]), so
-//! a run never claims the shipped version for text it did not use.
-//!
-//! This module is pure text and hashing: it is deliberately not gated to Linux and
-//! macOS, like [`super::sandbox`].
+//! The master prompt, compiled in from `assets/MASTER-PROMPT.md`, so a release carries what its
+//! tests checked. A run never records a version it did not use: an override is recorded as
+//! `custom:<hash>`.
 
 use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
 
-/// The shipped prompt version. Must equal the version in line 1 of the asset.
+/// Must equal the version in line 1 of the asset.
 pub const DRIVER_PROMPT_VERSION: &str = "driver-prompt/1.0.0";
 
-/// The embedded master prompt template (placeholders unfilled).
+/// Placeholders unfilled.
 pub const MASTER_PROMPT: &str = include_str!("assets/MASTER-PROMPT.md");
 
-/// The line that opens the stop-rule precedence block (shared with the DIRECTION
-/// template, which copies the block byte for byte).
+/// Opens the stop-rule precedence block, which the DIRECTION template copies byte for byte.
 pub const STOP_RULES_BEGIN: &str = "<!-- stop-rules:begin -->";
 
-/// The line that closes the stop-rule precedence block.
 pub const STOP_RULES_END: &str = "<!-- stop-rules:end -->";
 
-/// The prefix of the version token on line 1 of a prompt.
 const HEADER_PREFIX: &str = "<!-- ";
 
-/// The slice of `text` from [`STOP_RULES_BEGIN`] through [`STOP_RULES_END`],
-/// inclusive.
-///
-/// `None` when either marker is missing, the end precedes the begin, or the begin
-/// marker occurs twice (an ambiguous block is never guessed at).
+/// Inclusive. `None` when a marker is missing, reversed or the begin occurs twice: an ambiguous
+/// block is never guessed at.
 pub fn stop_rules_block(text: &str) -> Option<&str> {
     let begin = text.find(STOP_RULES_BEGIN)?;
     if text[begin + STOP_RULES_BEGIN.len()..].contains(STOP_RULES_BEGIN) {
@@ -51,9 +30,7 @@ pub fn stop_rules_block(text: &str) -> Option<&str> {
     Some(&text[begin..begin + end_rel + STOP_RULES_END.len()])
 }
 
-/// The `driver-prompt/X.Y.Z` token on line 1 (`<!-- driver-prompt/X.Y.Z ...`).
-///
-/// Only line 1 is read. `None` when line 1 is not that shape.
+/// Only line 1 is read (`<!-- driver-prompt/X.Y.Z ...`).
 pub fn header_version(text: &str) -> Option<&str> {
     let first = text.lines().next()?;
     let rest = first.strip_prefix(HEADER_PREFIX)?;
@@ -61,16 +38,14 @@ pub fn header_version(text: &str) -> Option<&str> {
     token.starts_with("driver-prompt/").then_some(token)
 }
 
-/// A prompt template and the version a run records for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPrompt {
-    /// The template, placeholders unfilled (render with `sandbox::render_prompt`).
+    /// Placeholders unfilled (render with `sandbox::render_prompt`).
     pub template: Cow<'static, str>,
     /// `driver-prompt/X.Y.Z` for the embedded prompt, `custom:<hash8>` otherwise.
     pub version: String,
 }
 
-/// The embedded prompt with its shipped version.
 pub fn embedded() -> ResolvedPrompt {
     ResolvedPrompt {
         template: Cow::Borrowed(MASTER_PROMPT),
@@ -78,7 +53,6 @@ pub fn embedded() -> ResolvedPrompt {
     }
 }
 
-/// A caller-supplied template with a `custom:` version.
 pub fn custom(template: String) -> ResolvedPrompt {
     let version = custom_version(template.as_bytes());
     ResolvedPrompt {
@@ -87,8 +61,7 @@ pub fn custom(template: String) -> ResolvedPrompt {
     }
 }
 
-/// `custom:` plus the first four bytes of `sha256(bytes)` as eight lowercase hex
-/// digits (the same shape as `driverctl::serve::hash8`, which hashes paths).
+/// `custom:` plus eight hex digits of `sha256(bytes)`.
 pub fn custom_version(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();

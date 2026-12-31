@@ -27,17 +27,14 @@ enum CreatePhase {
         name: String,
         alias: Alias,
         path: PathBuf,
-        /// Whether the folder exists already. Shared with the job that looks, because
-        /// the effect of a job gets the `AppContext` and not the screen.
+        /// Shared with the job that looks: a job's effect gets the `AppContext`, not the screen.
         exists: Arc<AtomicBool>,
     },
 }
 
 pub struct CreateProjectScreen {
     phase: CreatePhase,
-    /// The Confirm phase's Yes/No popup. Focus starts on Yes: creating a
-    /// folder is non-destructive and Enter used to mean "create" here
-    /// (INFERRED; the destructive popups default to No).
+    /// Focus starts on Yes, unlike destructive popups: creating a folder loses nothing.
     popup: ConfirmPopup,
 }
 
@@ -283,11 +280,7 @@ impl CreateProjectScreen {
     }
 }
 
-/// The exact question the Confirm popup draws.
-///
-/// Read, not created: `name` and `path` are still used verbatim by
-/// `handle_confirm_key` to create the directory; only this last-chance prompt
-/// is escaped.
+/// Only the shown text is escaped; the directory is created from `name` and `path` verbatim.
 fn prompt_text(name: &str, path: &Path) -> String {
     format!(
         "Create \"{}\" at {}? [y/n]",
@@ -309,7 +302,6 @@ mod tests {
         screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, ctx);
     }
 
-    /// A screen in its Confirm phase for `name` at `/tmp/where`.
     fn confirm_screen(name: &str) -> (CreateProjectScreen, AppContext) {
         let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
         let mut screen = CreateProjectScreen::new_name();
@@ -350,7 +342,6 @@ mod tests {
         }
     }
 
-    /// The frame at 80x24.
     fn frame(screen: &CreateProjectScreen, ctx: &AppContext) -> String {
         crate::ui::screens::tests::drawn(screen, ctx).0.join("\n")
     }
@@ -502,8 +493,8 @@ mod tests {
 
     #[test]
     fn enter_defaults_to_yes_and_reaches_creation() {
-        // No event channel in the fixture, so a confirmed create reports that
-        // instead of spawning: proof that Enter took the Yes path.
+        // No event channel here, so a confirmed create reports that instead of spawning: proof
+        // Enter took Yes.
         let (mut screen, mut ctx) = confirm_screen("fresh");
         assert_eq!(screen.popup.focus, confirm_popup::ConfirmFocus::Yes);
         let act = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
@@ -530,7 +521,6 @@ mod tests {
             assert!(ctx.error_message.is_none());
         }
 
-        // Tab moves focus to No; Enter then cancels.
         let (mut screen, mut ctx) = confirm_screen("fresh");
         let act = screen.handle_key(KeyCode::Tab, KeyModifiers::NONE, &mut ctx);
         assert!(matches!(act, ScreenAction::None));

@@ -1,16 +1,7 @@
-//! What counts as plain data in a git directory.
-//!
-//! Plain data is what git, git-lfs, git's own tools, GSD and Claude Code write there in
-//! the course of ordinary work and later only read, show or check: objects, refs, logs,
-//! the index, notes, locks and temporary files. [`PLAIN`] lists every such entry with its
-//! place, the kinds of git directory it belongs to, its type and what its content has to
-//! be. Whatever is not on that list is not plain data, a link and an entry that cannot be
-//! read included.
-//!
-//! [`is_plain`] judges one entry by its type, its place and its content alone. It takes no
-//! snapshot, baseline or project, so every caller in this crate gets the same answer.
-//! Entries that are only sound in relation to the project (a `config`, a `commondir`, the
-//! alternates, a hook) are never plain data; [`super::findings`] judges them.
+//! Plain data: what git, git-lfs, git's tools, GSD and Claude Code write in a git directory and
+//! only read, show or check ([`PLAIN`]); links and unreadable entries are not.
+//! [`is_plain`] judges by type, place and content only; `config`, `commondir`, alternates and hooks
+//! are judged by [`super::findings`].
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
@@ -23,13 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{is_absence, ConfigKey};
 
-/// The two layouts of a git directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Kind {
     /// One with objects and refs of its own: the project's, a nested repository's or a
     /// submodule's.
     Repository,
-    /// The directory of a linked worktree, `<repository>/worktrees/<name>`.
+    /// `<repository>/worktrees/<name>`.
     Worktree,
 }
 
@@ -77,7 +67,6 @@ enum Content {
     Dots,
 }
 
-/// What an entry has to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum What {
     Folder,
@@ -112,8 +101,7 @@ const fn folder(place: &'static str, kinds: &'static [Kind]) -> Row {
     }
 }
 
-/// The list. The lock of a file on it (`<file>.lock`) is plain data as well, see
-/// [`is_plain_entry`].
+/// The lock of a file on it (`<file>.lock`) is plain too, see [`is_plain_entry`].
 const PLAIN: &[Row] = &[
     file("HEAD", BOTH, Content::Ref),
     file("ORIG_HEAD", BOTH, Content::Ids),
@@ -266,11 +254,7 @@ const PLAIN: &[Row] = &[
 /// The most bytes of a file whose whole content counts.
 const MAX_WHOLE: u64 = 1024 * 1024;
 
-/// Whether the entry at `inside` of the git directory `git_dir` is plain data.
-///
-/// No link is followed, neither the entry nor a folder above it in the git directory. An
-/// entry of a git directory further down, whatever its name and place, belongs to that one
-/// and is judged with its path and kind.
+/// No link is followed; entries of a git directory further down are judged as that one's.
 pub(crate) fn is_plain(git_dir: &Path, kind: Kind, inside: &Path) -> bool {
     let mut path = git_dir.to_path_buf();
     let mut parts = inside.components().peekable();
@@ -329,16 +313,9 @@ pub(super) fn is_plain_entry(kind: Kind, inside: &Path, is: FileType, path: &Pat
     listed || is_lock().is_some()
 }
 
-/// Whether git takes the directory `path` for a git directory. This is the only place that
-/// decides it, and neither the name of the directory nor its place counts.
-///
-/// It has a `HEAD` that is no folder, and `objects` and `refs` that git may enter, in it or
-/// in the directory a `commondir` names. git also reads what `HEAD` and `commondir` say;
-/// both are one write away from saying it, so that is not asked. The names are looked up and
-/// not compared with a listing, so a file system that ignores case answers as it answers
-/// git. For an ordinary folder `HEAD` is the only one that is looked up.
-///
-/// An error when one of them cannot be looked at: nobody can say then.
+/// The only place that decides it, whatever the name: a non-folder `HEAD`, plus `objects` and
+/// `refs` git may enter, here or via `commondir`; content is not asked (one write away). Names are
+/// looked up, so case-insensitive file systems answer as for git. Err when unknowable.
 pub(crate) fn is_git_directory(path: &Path) -> io::Result<bool> {
     let asked = |found: io::Result<fs::Metadata>, test: fn(&fs::Metadata) -> bool| match found {
         Ok(meta) => Ok(test(&meta)),
@@ -360,9 +337,8 @@ fn is_executable(meta: &fs::Metadata) -> bool {
     meta.permissions().mode() & 0o111 != 0
 }
 
-/// Whether a git directory has a place for an entry with this name directly in it: one on the
-/// list, or one that is judged in relation to the project. Names that differ only in case
-/// count as one, as on some file systems.
+/// On the list or judged in relation to the project; names differing only in case count as one, as
+/// on some file systems.
 pub(super) fn has_a_place(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["config", "config.worktree", "commondir", "gitdir"].contains(&&*name)
@@ -372,10 +348,7 @@ pub(super) fn has_a_place(name: &str) -> bool {
         })
 }
 
-// ---------------------------------------------------------------- names
-
-/// Whether the names of a path are those of `place`, which never starts with a
-/// placeholder: most places differ from a path in the first byte.
+/// `place` never starts with a placeholder: most differ in the first byte.
 fn fits(place: &str, names: &[&[u8]]) -> bool {
     let first = names.first().and_then(|name| name.first());
     if first != place.as_bytes().first() {
@@ -396,7 +369,6 @@ fn fits(place: &str, names: &[&[u8]]) -> bool {
     names.next().is_none()
 }
 
-/// Whether the whole of `name` is what `pattern` describes.
 fn name_fits(pattern: &str, name: &[u8]) -> bool {
     let Some((before, rest)) = pattern.split_once('<') else {
         return pattern.as_bytes() == name;
@@ -452,8 +424,7 @@ fn is_id(text: &[u8]) -> bool {
     matches!(text.len(), 40 | 64) && text.iter().all(is_hex)
 }
 
-/// Whether `name` is the name of a reftable: `0x<12 hex>-0x<12 hex>-<8 hex>.ref`, or
-/// `.log`.
+/// `0x<12 hex>-0x<12 hex>-<8 hex>.ref` or `.log`.
 fn is_table(name: &[u8]) -> bool {
     let Some(name) = name
         .strip_suffix(b".ref")
@@ -470,10 +441,7 @@ fn is_table(name: &[u8]) -> bool {
     matches!(parts[..], [from, to, suffix] if index(from) && index(to) && hex(suffix, 8))
 }
 
-// ---------------------------------------------------------------- content
-
-/// Whether the regular file at `path` holds what `content` says. One that cannot be read
-/// does not.
+/// One that cannot be read does not.
 fn is_sound(content: Content, path: &Path) -> bool {
     match content {
         Content::Any => true,
@@ -537,7 +505,7 @@ fn is_sound(content: Content, path: &Path) -> bool {
     }
 }
 
-/// Whether the first bytes of the file pass `test`: enough of them for two ids.
+/// Enough bytes for two ids.
 fn starts(path: &Path, test: impl Fn(&[u8]) -> bool) -> bool {
     let mut text = Vec::new();
     File::open(path)
@@ -574,7 +542,6 @@ pub(super) fn lines(text: &[u8]) -> Vec<&[u8]> {
     text.split(|byte| *byte == b'\n').collect()
 }
 
-/// The only line of `text`.
 pub(super) fn one_line(text: &[u8]) -> Option<&[u8]> {
     match lines(text)[..] {
         [line] => Some(line),
@@ -603,12 +570,9 @@ fn has_no_control(line: &[u8]) -> bool {
     !line.iter().any(u8::is_ascii_control)
 }
 
-// ---------------------------------------------------------------- configuration
-
-/// The keys git, git-lfs and the user's ordinary commands leave in the config of a new
-/// submodule or a new worktree, none of which runs a program: the section, whether the key
-/// has a subsection, and the names in lowercase. `core.worktree` is judged by the caller, and
-/// so is where the address of a remote leads, see [`address`].
+/// Keys git, git-lfs and ordinary commands leave in a new submodule or worktree config, none
+/// running a program: section, has subsection, lowercase names. The caller judges `core.worktree`
+/// and remote addresses ([`address`]).
 const PLAIN_KEYS: &[(&str, bool, &[&str])] = &[
     (
         "core",
@@ -707,9 +671,7 @@ pub(super) fn is_plain_update(value: &str) -> bool {
     ["checkout", "merge", "rebase", "none"].contains(&value)
 }
 
-/// Whether `value` is the name or the address of a remote and nothing else: no
-/// `<helper>::` in front, which makes git start that helper, no option, and no quote
-/// inside, which git would take out.
+/// A bare name or address: no `<helper>::` (git would start it), option or inner quote.
 fn is_ordinary_address(value: &str) -> bool {
     let is_scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
     !value.starts_with('-')
@@ -719,7 +681,6 @@ fn is_ordinary_address(value: &str) -> bool {
             .is_some_and(|(helper, _)| helper.chars().all(is_scheme))
 }
 
-/// Where the address of a remote leads, by its text alone.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Address {
     Server,
@@ -729,8 +690,7 @@ pub(super) enum Address {
     Unclear,
 }
 
-/// Read `text` as git reads an address: `<scheme>://` and a colon in front of the first slash
-/// name a server, except for `file://`, and everything else is a path.
+/// As git: `<scheme>://` and a colon before the first slash mean a server, except `file://`.
 pub(super) fn address(text: &str) -> Address {
     let is_scheme = |text: &str| {
         text.starts_with(|c: char| c.is_ascii_alphanumeric())

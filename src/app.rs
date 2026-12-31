@@ -18,48 +18,25 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum DetailSubView {
-    /// The Roadmap tab — index 0 and the default the detail view opens on
-    /// (D-B07).
+    /// The default tab of the detail view.
     #[default]
     RoadmapViz,
-    /// The tab labelled `Phases` (index 1, D-B03). The variant keeps its old
-    /// name; only the label and block titles changed.
+    /// The tab labelled `Phases`.
     Pipeline,
     Backlog,
     GitHistory,
     Queue,
     Sessions,
-    /// The running agents: the Sessions tab's `Agents` sub-view (D-C15), not a
-    /// tab of its own. It shares Sessions' index; inside the Sessions tab it
-    /// is reached with `→`, `]` or the `m` alias, and the tab's digit (or the
-    /// tab-bar arrows) re-open it when it was the tab's last-used sub-tab
-    /// (quick 260926-1t1). It observes only — no key on it acts on an agent.
-    /// Per-project view state is in memory only, so a stored `Agents` needs no
-    /// migration: it renders as Sessions with Agents active.
+    /// The Sessions tab's `Agents` sub-view, not a tab of its own. Observe only: no key acts on an
+    /// agent.
     Agents,
-    /// The milestone archive: the Docs tab's `Milestones` sub-view (D-B04),
-    /// not a tab of its own. It shares Docs' index with [`Self::Browse`];
-    /// inside the Docs tab it is reached with `→`, `]` or the `m` alias, or by
-    /// `Enter` on the Roadmap's collapsed shipped-milestones row, and the
-    /// tab's digit re-opens it when it was the tab's last-used sub-tab (quick
-    /// 260926-1t1). Per-project view state is in memory only, so a stored
-    /// `Archive` needs no migration: it renders as Docs with Milestones active.
+    /// The Docs tab's `Milestones` sub-view, not a tab of its own; shares Docs' index with
+    /// [`Self::Browse`].
     Archive,
     Defaults,
-    /// The Docs tab's `Files` sub-view (index 7) — the `.planning/` browser,
-    /// and what Docs' index resolves to.
+    /// The Docs tab's `Files` sub-view, the `.planning/` browser and Docs' default.
     Browse,
-    /// The Driver tab: run list, run detail, live output (D-15, OBS-04).
-    ///
-    /// **Index 8, and fully reachable.** `TAB_COUNT` is 9, `TAB_LABELS_FULL`
-    /// has nine entries, `Left`/`Right` reach it, `Shift+D` jumps to it, the
-    /// footer tiers carry its hints, and both render dispatches call
-    /// [`super::ui::screens::driver::render_driver_tab`].
-    ///
-    /// This doc said the opposite until WR-04 of plan 18's review — plan 18-09
-    /// landed all five of those and the paragraph describing the staged gap was
-    /// not updated with them. It is the definitional site for the enum, so a
-    /// reader starting here was told the tab does not exist.
+    /// Run list, run detail and live output.
     Driver,
 }
 
@@ -69,19 +46,11 @@ pub enum FilterColumn {
     Name,
     Phase,
     Status,
-    /// Rows satisfying [`crate::ui::screens::needs_human`] (OBS-07, D-25).
-    ///
-    /// Unlike the three column filters this one is a **predicate**, not a
-    /// column: the term still matches across every column and this narrows what
-    /// survives. `/h` alone (an empty term) is therefore "every project waiting
-    /// on a human" with no special case in the grammar.
+    /// Rows satisfying [`crate::ui::screens::needs_human`]. A predicate, not a column: `/h` alone
+    /// lists every project waiting on a human.
     NeedsHuman,
-    /// Rows with owner work (36 OWN-18, D-14), optionally in one lane.
-    ///
-    /// A predicate like [`FilterColumn::NeedsHuman`]: the term still matches
-    /// across every column and this narrows what survives, so `/y` alone is
-    /// "every project with owner work". `None` is any lane; `Some(lane)` keeps
-    /// rows whose count in that lane is above zero. `blocked` is not a lane.
+    /// A predicate like [`FilterColumn::NeedsHuman`]. `None` is any lane, `Some` keeps rows with a
+    /// count in that lane; `blocked` is not a lane.
     OwnerWork(Option<crate::ui::screens::owner::OwnerLane>),
 }
 
@@ -94,18 +63,12 @@ pub enum StatusCategory {
     Unknown,
 }
 
-/// Split a filter string into its term and the column or predicate it narrows.
-///
-/// The suffix grammar is `term/x`; `y` adds owner work and takes an optional
-/// lane (`/y test`, `/y decide`, `/y fix`, short `/yt /yd /yf`). `h` joins `n`, `p` and `s` for "needs a
-/// human" (OBS-07): the other three letters were taken and `h` is both free and
-/// mnemonic. On screen the search prompt supplies its own leading `/`, so the
-/// all-rows form renders as `//h` while the stored `filter_text` is `/h`.
+/// The suffix grammar is `term/x`; `y` takes an optional lane (`/y test`, `/yt`). The search prompt
+/// adds its own `/`, so `//h` on screen is `/h` stored.
 pub fn parse_filter(input: &str) -> (String, FilterColumn) {
     use crate::ui::screens::owner::OwnerLane;
-    // `/y [lane]` (D-14): the long lane words and the short forms are matched
-    // before the bare `/y`. Any other word after `/y ` falls through to a plain
-    // term, so `//y bogus` matches nothing.
+    // Lane words and short forms match before bare `/y`; any other word after `/y ` is a plain
+    // term.
     for (suffix, lane) in [
         ("/y test", Some(OwnerLane::Test)),
         ("/y decide", Some(OwnerLane::Decide)),
@@ -132,15 +95,8 @@ pub fn parse_filter(input: &str) -> (String, FilterColumn) {
     }
 }
 
-/// Whether the selected launcher run's heartbeat age needs a frame this tick (D-08).
-///
-/// The age is `now − heartbeat`, recomputed at render time, so it changes every
-/// second a live run is on screen and a frame only on a file event would freeze it
-/// (and with it the `stale` flag). The Driver tab is on top **and** the highlighted launcher run is live, so an idle
-/// fleet, a finished run and every other tab repaint nothing. It rides the existing
-/// 250 ms tick (no new timer) and reads only the cache (no file I/O per tick).
-///
-/// Pure, so its truth table is assertable without a terminal.
+/// The age is recomputed at render, so only a live selected run on the Driver tab needs a frame
+/// each tick; reads only the cache.
 pub fn launcher_heartbeat_redraw_wanted(
     top_screen_name: &str,
     sub_view: Option<&DetailSubView>,
@@ -150,35 +106,15 @@ pub fn launcher_heartbeat_redraw_wanted(
         && crate::ui::screens::driver_run::selected_run_is_live(cache)
 }
 
-/// Whether the Driver tab is the surface the user is actually looking at.
-///
-/// Shared by the heartbeat repaint gate and the Driver tab's rescan rather than
-/// written twice: both questions ("should the heartbeat age repaint" and "should
-/// the launcher run list be rescanned") have the same visibility half and differ
-/// only in whether they also require a live run.
-///
-/// **The rescan must NOT require a live run** (CR-04), and that difference is
-/// the whole reason this is its own function. A run that has just ended is
-/// precisely when the run list's glyph and the outcome become stale and most
-/// need re-reading; a rescan gated on liveness would stop firing exactly when
-/// it started mattering.
-///
-/// Pure, so its truth table is assertable without a terminal.
+/// Shared by the heartbeat repaint and the run-list rescan. The rescan must not require a live run:
+/// a run that just ended is when the list goes stale.
 pub fn driver_tab_is_on_top(top_screen_name: &str, sub_view: Option<&DetailSubView>) -> bool {
     top_screen_name == crate::ui::screens::detail::DetailScreen::NAME
         && matches!(sub_view, Some(DetailSubView::Driver))
 }
 
-/// Every registered project's launcher-run marker (30-03, D-12, D-13).
-///
-/// Per project: [`list_driver_runs`](crate::state_reader::driver_frontmatter::list_driver_runs)
-/// (at most [`LAUNCHER_RUNS_LISTED`](crate::ui::screens::LAUNCHER_RUNS_LISTED) runs, each
-/// `DIRECTION.md` read capped at 1 MiB, one lock probe per run) reduced by
-/// [`launcher_marker`](crate::ui::screens::driver_run::launcher_marker). **Blocking**: it
-/// runs on a background thread, started by the existing 20-tick counter,
-/// never on its own timer, and never on the render thread. A project with no launcher
-/// runs still gets an entry (no class), so the handler's wholesale replacement is the
-/// only place a marker is cleared.
+/// Blocking (run listing and lock probes), so never on the render thread. A project without runs
+/// still gets an entry, so the handler's wholesale replacement is what clears markers.
 pub fn launcher_markers_for(
     projects: &HashMap<String, crate::config::RegisteredProject>,
     now: std::time::SystemTime,
@@ -198,15 +134,11 @@ pub fn launcher_markers_for(
         .collect()
 }
 
-/// The category of a status from STATE.md: one of gsd-core's canonical values
-/// (`STATUS_LIFECYCLE_ENUM`) or free text. The checks go from the most to the least
-/// important one, because free text can name several.
+/// A canonical gsd-core status (`STATUS_LIFECYCLE_ENUM`) or free text; checks run from most to
+/// least important, as free text can name several.
 pub fn classify_status(status: &str) -> StatusCategory {
-    // ADR-2207 status vocabulary takes precedence over the generic keyword
-    // matching below. Milestone-terminal statuses are truly Complete; the
-    // intermediate `All phases complete` is NOT (the milestone awaits its audit,
-    // `/gsd-audit-milestone`, then `/gsd-complete-milestone`) — classify it as
-    // Idle so it doesn't fall through to the `contains("complete")` branch.
+    // Only milestone-terminal statuses are Complete; `All phases complete` still awaits audit and
+    // completion, so it is Idle.
     if state_reader::state_md::is_milestone_terminal(status) {
         return StatusCategory::Complete;
     }
@@ -229,13 +161,8 @@ pub fn classify_status(status: &str) -> StatusCategory {
         || s.contains("ready for verification")
         || s.contains("verifying")
     {
-        // gsd-core's awaiting-verification status, in both forms: the upstream
-        // body wording (`Phase complete — ready for verification`) and the
-        // normalized frontmatter token (`verifying`). Neither may fall through
-        // to the `complete` branch below (or to Unknown). The same goes for a
-        // discussion and for a verification that waits for a human. Ranks below
-        // Active/Blocked and above Complete (upstream: "verif outranks
-        // complete"). Idle = a user step is next, as for `ready to plan`.
+        // gsd-core's awaiting-verification, discussion and human-verification statuses: a user step
+        // is next, so Idle, never Complete or Unknown.
         StatusCategory::Idle
     } else if s.contains("complete") || s.contains("done") {
         StatusCategory::Complete
@@ -246,8 +173,7 @@ pub fn classify_status(status: &str) -> StatusCategory {
     }
 }
 
-/// Precedence of a [`StatusCategory`] when several scopes of one project
-/// disagree: higher wins. Private; only [`project_status_category`] ranks.
+/// Higher wins when a project's scopes disagree.
 fn status_precedence(category: &StatusCategory) -> u8 {
     match category {
         StatusCategory::Blocked => 4,
@@ -258,19 +184,8 @@ fn status_precedence(category: &StatusCategory) -> u8 {
     }
 }
 
-/// The one status category a project's dashboard row stands for: the
-/// highest-precedence [`classify_status`] across the root `STATE.md` and every
-/// parallel workstream, with precedence Blocked > Active > Idle > Unknown >
-/// Complete.
-///
-/// Most-attention / most-active wins, so a project counts as `done` only when
-/// every scope is Complete (a root at `phase_complete` with a workstream still
-/// `executing` is Active, not done). Unknown outranks Complete because a scope
-/// whose status cannot be read is not demonstrably finished. With no
-/// workstreams the result is exactly `classify_status` of the root status.
-///
-/// Pure and in-memory: it reads only the already-parsed state, so the render
-/// loop may call it per frame without touching the disk.
+/// Highest of root `STATE.md` and every workstream: Blocked > Active > Idle > Unknown > Complete,
+/// so done means every scope is. Pure: safe to call per frame.
 pub fn project_status_category(state: &ProjectState) -> StatusCategory {
     let mut best = classify_status(&state.status);
     for ws in &state.workstreams {
@@ -282,57 +197,22 @@ pub fn project_status_category(state: &ProjectState) -> StatusCategory {
     best
 }
 
-/// The cell shown when STATE.md is present but its frontmatter is unreadable.
-///
-/// Deliberately not a phase. A wrong number that looks right is worse than an
-/// admission — this is the whole point of tracking `state_md_unreadable`
-/// separately from an absent STATE.md.
+/// Deliberately not a phase: a wrong number that looks right is worse than an admission.
 pub const UNREADABLE_STATE_LABEL: &str = "! STATE.md unreadable";
 
-/// Prefixed onto the phase cell when STATE.md parsed only after this tool
-/// repaired it in memory (`ProjectState::state_md_recovered`).
-///
-/// **Why a marker rather than a silent success.** The label behind it is
-/// derived from a document this tool rewrote before believing; a strict reader
-/// would still refuse the file, and the value shown may not be the value a
-/// fixed file would show. A reader who cannot tell has been told something
-/// slightly false about the repository — the same argument a string's
-/// truncation marker makes, here applied to a document.
+/// Prefixed when STATE.md parsed only after an in-memory repair: a fixed file might show another
+/// value.
 pub const RECOVERED_STATE_MARKER: &str = "~ ";
 
-/// The phase cell of a registered project whose folder no longer exists
-/// ([`ProjectPresence::FolderMissing`]).
-///
-/// **Why a marker rather than a count-derived phase.** Every read of a missing
-/// folder fails silently, so the counts behind a phase label are all defaults;
-/// "P1: Unknown" would be a guess that looks like a fact, and would read exactly
-/// like an unreadable STATE.md. The literal text keeps the state readable
-/// without color, and because the dashboard filter matches against
-/// [`format_phase_display`], typing `/missing` lists every such project.
+/// A missing folder makes every count a default, so no phase is guessed. The filter matches this
+/// text (`/missing`).
 pub const MISSING_FOLDER_LABEL: &str = "(missing)";
 
-/// The phase cell of a registered project whose folder exists but has no
-/// `.planning/` directory ([`ProjectPresence::NoPlanning`]).
-///
-/// **Distinct from [`MISSING_FOLDER_LABEL`] on purpose.** "The folder is gone"
-/// and "the folder is no longer a GSD project" are different fixes for a user,
-/// so they must not read the same. Still drawn red: either way the entry is not
-/// a working GSD project.
-///
-/// **Known transient.** Right after create-project the folder exists before
-/// GSD writes `.planning/`, so the row reads this for up to about 60s, until the
-/// existing post-create poll sees the directory and triggers a reparse.
+/// Distinct from [`MISSING_FOLDER_LABEL`]: a different fix. A just-created project shows it until
+/// GSD writes `.planning/`.
 pub const NO_PLANNING_LABEL: &str = "(no .planning)";
 
-/// The unreadable-state cell, naming the fault's FILE line when one is known.
-///
-/// The bare constant is unchanged and is still what a location-less fault
-/// renders: an invented line number would be worse than none.
-///
-/// **The column is deliberately absent here.** The cell is width-constrained
-/// and a line is what a user acts on — they open the file and go to it. The
-/// column rides on the state and is rendered in the detail pane, which has the
-/// room.
+/// Names the fault's line when known, never an invented one. The column is left to the detail pane.
 pub fn unreadable_state_label(
     position: Option<crate::state_reader::state_md::FrontmatterFaultPosition>,
 ) -> String {
@@ -356,8 +236,7 @@ pub fn format_phase_display(state: &ProjectState) -> String {
     document_phase_display(&facts, || Some(numbered_phase_label(state))).unwrap_or_default()
 }
 
-/// [`format_phase_display`] from the documents alone, or `None` when the label
-/// needs the project's phases, which a summary does not read (quick 261222-ih3).
+/// `None` when the label needs the project's phases, which a summary does not read.
 pub fn summary_phase_display(summary: &ProjectSummary) -> Option<String> {
     let facts = PhaseFacts {
         presence: summary.presence,
@@ -372,8 +251,6 @@ pub fn summary_phase_display(summary: &ProjectSummary) -> Option<String> {
     document_phase_display(&facts, || None)
 }
 
-/// What the phase label takes from STATE.md and ROADMAP.md, whichever reader
-/// brought it.
 struct PhaseFacts<'a> {
     presence: ProjectPresence,
     unreadable: bool,
@@ -385,28 +262,22 @@ struct PhaseFacts<'a> {
     milestone: &'a str,
 }
 
-/// The phase label; `numbered` is asked only when the documents name no phase and
-/// no finished milestone.
+/// `numbered` is asked only when the documents name no phase and no finished milestone.
 fn document_phase_display(
     facts: &PhaseFacts,
     numbered: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    // A project that is no longer on disk (or no longer has `.planning/`) has
-    // no phase to show; every value behind a label would be a default.
-    // Outranks the unreadable and recovered branches, which both describe a
-    // file that is not there.
+    // A missing project has no phase; this outranks the unreadable and recovered branches.
     match facts.presence {
         ProjectPresence::FolderMissing => return Some(MISSING_FOLDER_LABEL.to_string()),
         ProjectPresence::NoPlanning => return Some(NO_PLANNING_LABEL.to_string()),
         ProjectPresence::Present => {}
     }
-    // A phase label derived from counts while the file that names the phase is
-    // unreadable is a guess wearing a fact's clothes. Say so instead.
+    // A count-derived label while STATE.md is unreadable would be a guess that looks like fact.
     if facts.unreadable {
         return Some(unreadable_state_label(facts.fault_position));
     }
-    // ADR-2207: an explicit `current_phase_name` from STATE.md frontmatter is
-    // the most accurate label; prefer it over the count-derived fallback.
+    // STATE.md's `current_phase_name` is more accurate than the count-derived label.
     let label = if !facts.phase_name.is_empty() {
         facts.phase_name.to_string()
     } else if facts.completed >= facts.total && facts.total > 0 {
@@ -426,11 +297,8 @@ fn document_phase_display(
 
 /// The label of the active phase, for a project whose documents do not name it.
 fn numbered_phase_label(state: &ProjectState) -> String {
-    // A custom or bracket project's active phase is no `PhaseNum` (D-17): draw
-    // the id the project writes, bare (`AUTH: Login`, `[GSD.02] 05: Real work`),
-    // named by the roadmap row the identity layer finds for it. A numeric id
-    // takes the established path below and keeps its `P`, so its label is
-    // byte-identical.
+    // A custom or bracket phase is no `PhaseNum`: draw the id the project writes. A numeric id
+    // keeps its `P`.
     let active_id = state.active_phase_id();
     if crate::state_reader::phase_num::PhaseNum::parse(&active_id).is_none() {
         let phase_name = state
@@ -452,11 +320,7 @@ fn numbered_phase_label(state: &ProjectState) -> String {
     format!("P{}: {}", phase_num, phase_name)
 }
 
-/// The marker that says "this is a parallel workstream" wherever one is drawn:
-/// `ws*` for the workstream `.planning/active-workstream` names, plain `ws`
-/// otherwise. The dashboard line ([`format_workstream_display`]) and the Detail
-/// screen's Roadmap and Phases tabs ([`workstream_tag`]) share it, so the one
-/// word means the one thing on every screen.
+/// `ws*` for the workstream `.planning/active-workstream` names, else `ws`; used on every screen.
 pub fn workstream_marker(ws: &crate::state_reader::workstreams::WorkstreamState) -> &'static str {
     if ws.active {
         "ws*"
@@ -465,9 +329,7 @@ pub fn workstream_marker(ws: &crate::state_reader::workstreams::WorkstreamState)
     }
 }
 
-/// The milestone a workstream is identified by on screen: STATE.md's
-/// `milestone`; a workstream whose STATE.md names none shows its directory name
-/// instead. Third-party text: the caller escapes it.
+/// STATE.md's `milestone`, else the directory name. Third-party text: the caller escapes it.
 pub fn workstream_milestone_label(ws: &crate::state_reader::workstreams::WorkstreamState) -> &str {
     let milestone = ws.state.milestone.trim();
     if milestone.is_empty() {
@@ -477,12 +339,7 @@ pub fn workstream_milestone_label(ws: &crate::state_reader::workstreams::Workstr
     }
 }
 
-/// What marks a workstream's phases on the Detail screen: `ws v0.14` (its
-/// [`workstream_marker`], then its [`workstream_milestone_label`]). A phase row
-/// reads `ws v0.14 P26: Push-to-Talk Voice` — the dashboard's own line, minus
-/// the live-claim logic that picks one phase for a one-line summary.
-///
-/// Third-party text: the caller escapes it for the terminal.
+/// E.g. `ws v0.14`. Third-party text: the caller escapes it.
 pub fn workstream_tag(ws: &crate::state_reader::workstreams::WorkstreamState) -> String {
     format!(
         "{} {}",
@@ -491,33 +348,10 @@ pub fn workstream_tag(ws: &crate::state_reader::workstreams::WorkstreamState) ->
     )
 }
 
-/// The dashboard text of one parallel workstream: `ws v0.14 P26: Push-to-Talk
-/// Voice` — its milestone, then the phase it is working.
-///
-/// **Why this exists, and why it is a line of its own.** Workstreams used to
-/// reach the dashboard only as a `[N ws]` count appended to the project's phase
-/// label. sentriq's root label is 54 cells wide and the Phase column is a
-/// percentage of the terminal, so the count was clipped away at every ordinary
-/// width — and even drawn it named neither a milestone nor a phase. A parallel
-/// milestone is a line of work in its own right, so each gets its own line,
-/// with the identifying words first so a narrow column clips the phase *name*
-/// and never the milestone or the number.
-///
-/// - `ws*` marks the workstream `.planning/active-workstream` names; plain `ws`
-///   otherwise. (GSD 1.18 mostly keeps that pointer per session in a temp dir,
-///   so on disk there often is none.)
-/// - The milestone is STATE.md's `milestone`; a workstream whose STATE.md names
-///   none shows its directory name instead.
-/// - The phase is [`WorkstreamState::focus_phase_id`]: a live
-///   `milestone.lock` claim, else the workstream's most advanced real
-///   unfinished phase, else the established active-phase rule.
-/// - An unreadable STATE.md says so rather than guess a phase, exactly as
-///   [`format_phase_display`] does, and a repaired one carries
-///   [`RECOVERED_STATE_MARKER`].
-///
-/// The result is third-party text: the caller escapes it for the terminal.
-///
-/// [`WorkstreamState::focus_phase_id`]: crate::state_reader::workstreams::WorkstreamState::focus_phase_id
+/// `ws v0.14 P26: Name`, a line of its own because a count in the phase label gets clipped; the
+/// identifying words come first. Unreadable or repaired STATE.md shows as in
+/// [`format_phase_display`].
+/// Third-party text: the caller escapes it.
 pub fn format_workstream_display(
     ws: &crate::state_reader::workstreams::WorkstreamState,
     now: chrono::DateTime<chrono::Utc>,
@@ -535,8 +369,7 @@ pub fn format_workstream_display(
     } else {
         ""
     };
-    // The focus is an id (D-17): a numeric one draws as it always did (`P5`); a
-    // custom or bracket one as the project writes it, bare (`AUTH: Login`).
+    // A numeric focus draws `P5`; a custom or bracket one as the project writes it.
     match ws.focus_phase_id(now) {
         Some(id) => {
             let name = ws
@@ -550,47 +383,33 @@ pub fn format_workstream_display(
     }
 }
 
-/// How the user's editor ended, as the main loop saw it (30-04, D-17).
-///
-/// Built by `src/main.rs` from the child's `ExitStatus` or spawn error and handed to
-/// [`App::after_editor`], so the library, not the loop, decides what a failed editor
-/// means for an edit temp.
+/// Built by `src/main.rs`, so the library, not the loop, decides what a failed editor means for an
+/// edit temp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorExit {
-    /// The editor exited with status 0.
     Success,
-    /// The editor exited unsuccessfully; the string is the status as displayed.
+    /// The status as displayed.
     Failed(String),
-    /// The editor could not be started; the string is the program and the error.
+    /// The program and the error.
     SpawnError(String),
 }
 
-/// One open editor session on a run's DIRECTION.md body (30-04, D-17).
-///
-/// Recorded when the temp is ready and keyed by the temp's path in
-/// [`App::edit_sessions`]. `base` is the body the editor session started from, which
-/// the apply checks the live body against; `run_dir` is where the temp lives and where
-/// the write goes. Plan data, so a later plan's new-run flow chains the same session.
+/// Keyed by temp path in [`App::edit_sessions`]. The apply checks the live body against `base`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditSession {
     pub alias: String,
     pub run_id: String,
     pub run_dir: PathBuf,
     pub base: String,
-    /// The edit belongs to the new-run flow (30-05, D-18): once it is applied or found
-    /// unchanged, `driver check` runs over the body and the launch form follows.
+    /// Part of the new-run flow: once applied or unchanged, `driver check` runs and the launch form
+    /// follows.
     pub then_launch: bool,
 }
 
-/// The two process-facing calls the Driver tab's launch makes, injectable so a test can
-/// replace them with fakes (30-05, D-26).
-///
-/// `launch` is the launcher library's *detached* start: it re-executes `current_exe`, so
-/// calling it from a unit test would start the test binary again (RESEARCH Pitfall 5).
-/// The production value is the real function; the tests' value records the options it
-/// is given and returns a pid, and the real path is proven through the real binary with
-/// the same argv in `tests/driver_tab_launch_e2e.rs`. `detect` is the host probe, which
-/// runs `bwrap`, `systemd-run`, `systemctl` and `claude --version`.
+/// The Driver tab's two process-facing calls, injectable because `launch` re-executes `current_exe`
+/// (a unit test would start the test binary). The real path is proven in
+/// `tests/driver_tab_launch_e2e.rs`. `detect` runs `bwrap`, `systemd-run`, `systemctl` and `claude
+/// --version`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub struct LaunchSeams {
@@ -611,10 +430,8 @@ impl Default for LaunchSeams {
     }
 }
 
-/// The one-off launch the Driver tab's confirm popup reaches (quick 261103-f5y).
-/// A seam for the reason [`LaunchSeams`] is one: the production value re-executes
-/// this binary, which a unit test must not do. A sibling, not a field of
-/// `LaunchSeams`, so the tests that build that struct literally stay unchanged.
+/// A seam like [`LaunchSeams`], as the real one re-executes this binary; separate so tests building
+/// that struct stay unchanged.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub struct OneoffSeams {
@@ -633,8 +450,7 @@ impl Default for OneoffSeams {
     }
 }
 
-/// The start of the line that says that a project's state has changed. It is news and not
-/// an answer to the user, so it only replaces another one of its kind.
+/// News, not an answer, so it only replaces another line of its kind.
 const UPDATED: &str = "Updated: ";
 
 /// The longest a message stays on the status line.
@@ -648,17 +464,15 @@ fn status_lifetime(text: &str) -> std::time::Duration {
     std::time::Duration::from_secs(secs).min(LONGEST_STATUS)
 }
 
-/// A status line for the outcome of work that ran on for a while: a merge, a stop, an
-/// acknowledge, a failed project creation. Nothing else tells the user, who may look
-/// elsewhere when it comes, so it stays [`LONGEST_STATUS`] whatever its length: its stamp
-/// is ahead of now (`elapsed` reads zero until then).
+/// For work that ran on for a while, when the user may look away: it stays [`LONGEST_STATUS`], its
+/// stamp set ahead of now.
 fn lasting_status(text: String) -> Option<(String, std::time::Instant)> {
     let now = std::time::Instant::now();
     let extra = LONGEST_STATUS.saturating_sub(status_lifetime(&text));
     Some((text, now.checked_add(extra).unwrap_or(now)))
 }
 
-/// What the status line says while the Driver tab waits for an answer. The answer removes it.
+/// Removed by the answer.
 const OPENING_EDIT: &str = "Opening DIRECTION.md...";
 const APPLYING_EDIT: &str = "Applying the edit...";
 const CREATING_RUN: &str = "Creating the run...";
@@ -671,16 +485,12 @@ pub struct App {
     pub screen_stack: Vec<Box<dyn Screen>>,
     pub active_sessions: Vec<ClaudeSession>,
     pub session_poll_counter: u32,
-    /// When set, the main loop should suspend the TUI and open this file in
-    /// $EDITOR, at the 1-based line when one is carried (see [`editor_args`]).
+    /// File to open in $EDITOR after suspending the TUI, at the 1-based line if given (see
+    /// [`editor_args`]).
     pub pending_editor: Option<(PathBuf, Option<usize>)>,
-    /// A complete OSC 52 sequence the main loop writes to the terminal after the
-    /// next frame, then clears (37-07, D-09). Never written from `render` or a
-    /// key handler.
+    /// Written by the main loop after the next frame, never from `render` or a key handler.
     pub pending_osc52: Option<String>,
-    /// The stop flag of every landing this App started, by `<alias>/<run-id>`. A stop of
-    /// such a landing sets it, and so does quitting ([`App::stop_oneoff_work`]). The
-    /// landing removes its entry when it has ended and sent its answer.
+    /// Stop flags of this App's landings by `<alias>/<run-id>`, set by a stop or quit.
     pub oneoff_landings: std::sync::Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -688,66 +498,38 @@ pub struct App {
     >,
     /// Ends the cleanup scan ([`App::start_oneoff_recycle`]) before its next project.
     recycle_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The DIRECTION.md edit sessions awaiting their editor's exit, keyed by the temp's
-    /// path (30-04, D-17). A path here is what makes [`App::after_editor`] apply it.
+    /// Pending DIRECTION.md edits by temp path; [`App::after_editor`] applies them.
     pub edit_sessions: HashMap<PathBuf, EditSession>,
-    /// The temps in [`App::edit_sessions`] whose editor did not open, because the user was
-    /// elsewhere when they were ready. The next `e` on the run opens it.
+    /// Temps whose editor did not open because the user was elsewhere; the next `e` opens them.
     prepared_edits: std::collections::HashSet<PathBuf>,
-    /// The runs `(alias, run id)` whose next editor session is the new-run flow's
-    /// (30-05, D-18): inserted when `s` creates the run, read when the edit temp is
-    /// ready (it becomes [`EditSession::then_launch`]), and removed when the flow ends:
-    /// the check is clean, the user leaves the run unlaunched, the editor fails, the
-    /// kept text is discarded, or the run is launched.
+    /// Runs whose next editor session belongs to the new-run flow, until the flow ends.
     pub new_run_flow: std::collections::HashSet<(String, String)>,
-    /// Aliases whose `.planning/` changed inside the 500 ms re-parse window (WR-06).
-    ///
-    /// The dedup in the `FileChanged` handler drops a write that lands within
-    /// 500 ms of the previous re-parse. Owner files change in bursts (a verify
-    /// step writes the UAT file, `STATE.md` and `ROADMAP.md` back to back), so the
-    /// dropped write is often the one the digest needed. A dropped alias is
-    /// marked here, and the tick re-parses it once its window has passed: the
-    /// dedup becomes trailing-edge without a timer of its own.
+    /// Aliases whose change fell inside the 500 ms re-parse window: a burst's last write is often
+    /// the one the digest needs, so the tick re-parses them after it.
     pub reparse_pending: std::collections::HashSet<String>,
-    /// The UTC hour (hours since the epoch) the owner ages were last swept at
-    /// (WR-07); `None` until the first sweep. See [`App::sweep_owner_ages`].
+    /// UTC hour of the last owner-age sweep; see [`App::sweep_owner_ages`].
     pub owner_age_hour: Option<i64>,
-    /// `(modified, length)` of `config.json` as last seen by [`App::new`] or
-    /// [`App::reload_config_if_changed`]; `None` while the file is missing or
-    /// unreadable. The session poll adopts the file only when this moves.
-    ///
-    /// Shared with the job that looks at the file; only one of those runs at a time.
+    /// `(modified, length)` of `config.json` last seen; the session poll adopts the file only when
+    /// it moves. Only one job looks at a time.
     config_stamp: std::sync::Arc<std::sync::Mutex<Option<(std::time::SystemTime, u64)>>>,
     /// A session poll has not answered yet, so no second one is started.
     session_poll_in_flight: bool,
     /// A launcher-marker scan has not answered yet.
     marker_scan_in_flight: bool,
-    /// The host check and the launch call the launch form reaches (30-05).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub launch_seams: LaunchSeams,
-    /// The one-off launch the Driver tab reaches (quick 261103-f5y).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub oneoff_seams: OneoffSeams,
-    /// The DESIRED terminal mouse-capture state (quick 260926-dyf, D-06).
-    ///
-    /// Initialised from `preferences.mouse` and flipped by `M`; the binary's
-    /// main loop applies it to the terminal each iteration (I-14). While it is
-    /// false every mouse action is ignored.
+    /// From `preferences.mouse`, flipped by `M`; the main loop applies it to the terminal.
     pub mouse_capture: bool,
-    /// Double-click detection (I-6); reset by every key press.
+    /// Reset by every key press.
     click_tracker: crate::ui::mouse::ClickTracker,
     /// The keys and clicks so far ([`Spot::Inputs`]).
     inputs: u64,
 }
 
-/// The argv (after the program name) that opens `path` in `editor`, positioned
-/// at the 1-based `line` when the editor is one whose line syntax is known
-/// (quick-260924-drx).
-///
-/// Keyed on the editor's file name, so `/usr/bin/nvim` and `nvim` agree.
-/// **An unknown editor gets the path alone** (INFERRED): a guessed `+N` handed
-/// to an editor that does not understand it would open a file literally named
-/// `+N` — worse than opening at the top.
+/// The argv that opens `path`, at `line` for editors with known syntax. An unknown editor gets the
+/// path alone: a guessed `+N` could open a file named `+N`.
 pub fn editor_args(
     editor: &str,
     path: &std::path::Path,
@@ -782,31 +564,11 @@ pub fn editor_args(
     }
 }
 
-/// The program and argv that open `path` in the user's `editor` string (WR-06, D-17).
-///
-/// `$VISUAL` / `$EDITOR` may carry arguments (`code -w`, `emacs -nw`,
-/// `nvim -u NONE`), so the string is not always one program name. On unix this
-/// follows git's `prepare_shell_cmd` rule:
-///
-/// - a string that names **one existing file** (`Path::is_file`, e.g. an
-///   unquoted `/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl`)
-///   is the program, exactly as it was spawned before;
-/// - otherwise a string with no shell-special character (space, tab, newline,
-///   `|&;<>()$` backtick, backslash, quotes, `*?[#~=%`) is the program too;
-/// - anything else runs as `sh -c '<editor> "$@"' '<editor>' <args...>`.
-///
-/// **The path is never interpolated into the script.** It (and the line
-/// argument) ride as separate argv elements after `$0`, so a run directory whose
-/// name holds `$(...)`, `;` or quotes reaches the editor as one literal
-/// argument and runs nothing (T-30-27). Line positioning is keyed on the file
-/// name of the string's first word, so `nvim -u NONE` still opens at the line.
-///
-/// A leading `~` (`~/bin/nvim`) never spawned directly (exec does no tilde
-/// expansion); it now goes through `sh` and expands. An empty string is `vi`.
-///
-/// Spawn-free: it builds no `Command` (the library stays off the spawn
-/// allowlist; the binary builds the process from this pair) and its only system
-/// call is the one `is_file` stat. Off unix the shipped pair is returned.
+/// `$VISUAL`/`$EDITOR` may carry arguments: like git, an existing file or a string without shell
+/// characters is the program, anything else runs `sh -c '<editor> "$@"'`.
+/// The path is never interpolated into the script, only passed as argv, so a hostile directory name
+/// runs nothing.
+/// Builds no `Command` (spawn allowlist). An empty string is `vi`.
 pub fn editor_command(
     editor: &str,
     path: &std::path::Path,
@@ -874,26 +636,22 @@ fn first_word(editor: &str) -> &str {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const ONEOFF_TAIL_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What the viewer's background tail follows (quick 261103-hx7, C-30).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct TailSpec {
     alias: String,
     run_id: String,
     epoch: u64,
-    /// The directory holding the followed `stream.jsonl`: the run dir, or its
-    /// `land/<n>` attempt dir.
+    /// The run dir, or its `land/<n>` attempt dir.
     stream_dir: PathBuf,
-    /// The project's one-off dir (the run dir's parent), for the liveness re-read.
+    /// The run dir's parent, for the liveness re-read.
     project_dir: PathBuf,
-    /// The conflict-resolver attempt followed, `None` for the run's own stream.
+    /// `None` for the run's own stream.
     attempt: Option<u32>,
 }
 
-/// The viewer's background tail (blocking file I/O, so always on a thread of its own):
-/// replay the stream from the start, then follow it. It stops when `cancel` is
-/// set (the viewer dropped), when the channel is gone, or once the run is finished and
-/// the stream is drained. A resolver attempt is live while its run's land lock is held
-/// and it is the newest attempt.
+/// Blocking I/O, so on its own thread: replays then follows until cancelled, the channel closes or
+/// the finished run is drained. A resolver attempt is live while the land lock is held and it is
+/// the newest.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn oneoff_tail_loop(
     spec: &TailSpec,
@@ -962,16 +720,13 @@ fn oneoff_tail_loop(
     }
 }
 
-/// Whether the conflict-resolver attempt `n` of `view` is running right now: a landing
-/// is in progress and `n` is the newest attempt (a resolver's liveness is its run's
-/// land lock, C-30).
+/// A resolver's liveness is its run's land lock: live only if landing and `n` is newest.
 fn resolver_live(
     view: &crate::oneoff::store::OneoffView,
     n: u32,
 ) -> crate::oneoff::store::LiveState {
     use crate::oneoff::store::LiveState;
-    // klf I-20: the resolver attempt of a `--from master` resume belongs to a run that is
-    // still preparing: it is live while the run is, and it is the newest attempt.
+    // A `--from master` resume's resolver runs while the run is still preparing.
     let resume_merge_runs = view.live == LiveState::Preparing
         && view.record.resumed_from.is_some()
         && view.land_attempts.last() == Some(&n);
@@ -983,8 +738,8 @@ fn resolver_live(
 }
 
 impl App {
-    /// Called when `$EDITOR` returns: re-read any cached browser or archive file that
-    /// was just edited, and the Backlog of its project, so that no pre-edit text is shown.
+    /// Re-reads cached files that were edited, and the project's Backlog, so no stale text is
+    /// shown.
     pub fn refresh_after_editor(&mut self, edited: &std::path::Path) {
         const REREAD: Job = Job::read("reread edited file");
         self.needs_redraw = true;
@@ -1013,15 +768,8 @@ impl App {
         self.process_screen_action(action);
     }
 
-    /// Called by the main loop when the editor returns (30-04, D-17): the shipped
-    /// refresh of any cached file, then, for a path that is an open DIRECTION.md edit
-    /// session, the next step.
-    ///
-    /// A clean exit dispatches the apply on `spawn_blocking` (the library compares the
-    /// base, lints and writes under the lock; nothing blocking happens here). A failed
-    /// editor or a spawn error writes nothing, keeps the temp and says where the text
-    /// is. A GUI editor that returns at once looks like a clean exit with an unchanged
-    /// file, which the apply answers as "no changes" (RESEARCH Pitfall 7).
+    /// A clean exit dispatches the apply off the render thread; a failed editor writes nothing and
+    /// keeps the temp. A GUI editor that returns at once reads as "no changes".
     pub fn after_editor(&mut self, path: &Path, exit: EditorExit) {
         self.refresh_after_editor(path);
         let Some(session) = self.edit_sessions.get(path).cloned() else {
@@ -1044,12 +792,9 @@ impl App {
         }
     }
 
-    /// Apply the edit of `session` on `spawn_blocking` and answer
-    /// [`Action::DriverEditDone`]. The temp stays on disk until the library says it was
-    /// applied or found unchanged.
+    /// The temp stays until the library says it was applied or unchanged.
     fn start_apply(&mut self, temp: PathBuf, session: &EditSession, accept_lint: bool) {
-        // No session exists on a build that cannot steer (the arms that open one refuse
-        // first), but the apply is a DIRECTION.md write and keeps its own refusal.
+        // The apply writes DIRECTION.md, so it keeps its own refusal.
         if !crate::ui::screens::driver_steer::can_steer() {
             self.refuse_steering(
                 crate::ui::screens::driver_steer::STEERING_UNSUPPORTED_PLATFORM.to_string(),
@@ -1083,36 +828,18 @@ impl App {
     }
 
     pub fn new(config_path: PathBuf) -> anyhow::Result<Self> {
-        // Plain `load_config`: the first frame waits for this, so no project is
-        // touched here. TUI launch is still where stale git-worktree entries (e.g. a
-        // finished agent's `.claude/worktrees/agent-*`) are removed from
-        // `config.json` (quick 260925-x0v), but in the background after the first
-        // frame (`App::start_housekeeping`). Log-only — no banner [inferred].
+        // Plain `load_config`, as the first frame waits for it; stale worktree entries are pruned
+        // in the background ([`App::start_housekeeping`]).
         let config = config::load_config(&config_path)?;
         Ok(Self::from_config(config, config_path))
     }
 
-    /// Build an `App` with an empty config and no disk access.
-    ///
-    /// `App::new` reads `config.json` from disk, which makes it useless in a
-    /// unit test: the result depends on whatever the developer or the CI runner
-    /// happens to have registered. This constructor is what makes the
-    /// `main_loop` property tests possible without a config file.
+    /// An `App` with an empty config and no disk access, so tests do not depend on what the machine
+    /// has registered.
     pub fn new_for_test() -> Self {
         let mut app = Self::from_config(Config::new(), PathBuf::from("/nonexistent/config.json"));
-        // The experimental surfaces are ON in this fixture, matching every
-        // `AppContext` fixture in the tree (260917-fko). Two reasons, and the
-        // second is the load-bearing one:
-        //
-        // 1. The driver tests written before the flag existed keep asserting
-        //    exactly what they always asserted.
-        // 2. `from_config` resolves the flag from the PROCESS ENVIRONMENT, so
-        //    without this line every driver test's verdict would depend on
-        //    whether the developer or the CI runner happened to export
-        //    `GSDMM_EXPERIMENTAL_FEATURES` — the same "depends on the machine"
-        //    defect this constructor exists to remove for `config.json`.
-        //
-        // The flag-off tests set `app.ctx.experimental = false` explicitly.
+        // On in this fixture, or test verdicts would depend on whether
+        // `GSDMM_EXPERIMENTAL_FEATURES` is exported. Flag-off tests set it false.
         app.ctx.experimental = true;
         app
     }
@@ -1157,9 +884,7 @@ impl App {
             active_sessions: Vec::new(),
             session_locations: Default::default(),
             archive_cache: crate::archive::ArchiveCache::default(),
-            // The ONE production read of `GSDMM_EXPERIMENTAL_FEATURES`, at
-            // startup, resolved into the one field every gate point reads
-            // (260917-fko D1, threat T-fko-02).
+            // The one production read of `GSDMM_EXPERIMENTAL_FEATURES`.
             experimental: crate::experimental::experimental_features_enabled(),
             background: Default::default(),
         };
@@ -1195,23 +920,9 @@ impl App {
         }
     }
 
-    /// **The only place a full project re-parse is scheduled.**
-    ///
-    /// That claim is not decoration — the OBS-06 test asserts
-    /// `ctx.reparse_dispatches` does not move across five hundred journal
-    /// appends, and the assertion is only as strong as this being the sole
-    /// writer of that counter. If a second dispatch site ever appears, route it
-    /// through here rather than duplicating the body.
-    ///
-    /// `parse_project_state` reads STATE.md, ROADMAP.md, QUEUE.md, HANDOFF,
-    /// every phase directory's disk inference and every workstream. It is the bill
-    /// "free watching" was quietly running up.
-    ///
-    /// The parse runs on the loader pool ([`crate::loader`]), which answers with
-    /// `ProjectStateLoaded`, the owner digest included (36 D-01). It never runs two
-    /// parses of one alias at once: requests made during one are one more parse
-    /// after it. The counter counts requests, and is incremented here so the count
-    /// is synchronous and cannot race a worker (RESEARCH §7.3).
+    /// The only place a full re-parse is scheduled; tests count `ctx.reparse_dispatches`, so route
+    /// any new site through here. Runs on the loader pool, never two parses of one alias at once.
+    /// Counted here so the count is synchronous.
     fn schedule_reparse(&mut self, alias: &str, project_path: &Path) {
         let stale_days = self.ctx.config.preferences.owner_stale_days();
         let Some(loader) = self.ctx.loader() else {
@@ -1224,11 +935,9 @@ impl App {
             .insert(alias.to_string(), std::time::Instant::now());
     }
 
-    /// The window inside which a `.planning/` change does not re-parse `alias`
-    /// again: 500 ms from the last dispatch.
+    /// 500 ms from the last dispatch.
     const REPARSE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
-    /// Whether `alias` was re-parsed less than [`Self::REPARSE_WINDOW`] before `now`.
     fn reparse_window_open(&self, alias: &str, now: std::time::Instant) -> bool {
         self.ctx
             .last_refresh
@@ -1236,9 +945,7 @@ impl App {
             .is_some_and(|last| now.saturating_duration_since(*last) < Self::REPARSE_WINDOW)
     }
 
-    /// Re-parse every alias in [`App::reparse_pending`] whose window has passed
-    /// (WR-06), through [`Self::schedule_reparse`], the only dispatch site. An
-    /// alias no longer registered is dropped. Runs on the existing tick, no timer.
+    /// Through [`Self::schedule_reparse`], the only dispatch site.
     fn flush_pending_reparses(&mut self, now: std::time::Instant) {
         if self.reparse_pending.is_empty() {
             return;
@@ -1257,22 +964,8 @@ impl App {
         }
     }
 
-    /// Re-parse, once per UTC hour, every project whose owner digest shows an age
-    /// (WR-07).
-    ///
-    /// The reader stores ages, the `stale` flag and the oldest-todo age as whole
-    /// days counted at read time, and a digest is otherwise re-read only when a
-    /// `.planning/` file changes. On a dashboard left open for days a quiet
-    /// project would keep `3 d`, keep `stale` off past `stale_days`, and keep its
-    /// Todos fold at the old age. This sweep bounds that lag to an hour.
-    ///
-    /// It rides the existing 20-tick counter (no timer of its own) and goes
-    /// through [`Self::schedule_reparse`], the only dispatch site, so a swept
-    /// result is ordered like any watcher re-parse. A digest without groups or
-    /// todos shows no age and is skipped, as is the first call, which only
-    /// records the hour (the startup load has just read every digest). This
-    /// relaxes 36 D-03's "no timer-driven recompute" for ages only; a warm
-    /// re-parse costs a `stat` per owner file thanks to the reader's caches.
+    /// Digest ages are whole days counted at read time and re-read only on a file change, so once
+    /// per UTC hour projects showing an age are re-parsed. The first call only records the hour.
     fn sweep_owner_ages(&mut self, now: chrono::DateTime<chrono::Utc>) {
         let hour = now.timestamp().div_euclid(3600);
         match self.owner_age_hour.replace(hour) {
@@ -1296,21 +989,18 @@ impl App {
         }
     }
 
-    /// The project the user looks at: that of the topmost screen that shows one, else the
-    /// selected row. An open project view keeps its project when the dashboard behind it
-    /// selects another row, for example because its project has left the filter.
+    /// The topmost screen's project, else the selected row: an open view keeps its project when the
+    /// dashboard selects another row.
     fn project_on_screen(&self) -> Option<String> {
         let open = self.open_project().map(str::to_owned);
         open.or_else(|| self.ctx.selected_alias())
     }
 
-    /// The project of the topmost screen that shows one.
     fn open_project(&self) -> Option<&str> {
         let mut screens = self.screen_stack.iter().rev();
         screens.find_map(|screen| screen.project_alias())
     }
 
-    /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on.
     fn launcher_heartbeat_redraw_due(&self) -> bool {
         let Some(top) = self.screen_stack.last() else {
             return false;
@@ -1325,8 +1015,6 @@ impl App {
         )
     }
 
-    /// Whether a pending settle's badge is on screen: any entry exists and the top
-    /// screen is the inbox or the detail view (quick 261118-v6l, I-2).
     fn settle_pending_redraw_due(&self) -> bool {
         !self.ctx.settle_pending.is_empty()
             && self.screen_stack.last().is_some_and(|top| {
@@ -1335,20 +1023,9 @@ impl App {
             })
     }
 
-    /// Re-list the launcher runs of the project on screen **if the Driver tab is the
-    /// surface on screen**.
-    ///
-    /// The launcher rows are refreshed by watcher events under a run's directory, but a
-    /// lock released by `SIGKILL` emits no file event, so without this the tab is
-    /// frozen at the moment it was entered: a run that crashed while you watch would
-    /// keep its `running` glyph until the next write.
-    ///
-    /// **Gated on visibility, and deliberately so.** The listing is a `read_dir` plus
-    /// a bounded read and a lock probe per run; running it for every registered project
-    /// on every tick would pay a fleet-sized cost for one pane's freshness.
-    ///
-    /// Skipped while a listing of the project still runs, so a disk that does not answer
-    /// gets no further waiting thread every five seconds.
+    /// A `SIGKILL` emits no file event, so without this a crashed run keeps its `running` glyph.
+    /// Only for the visible Driver tab (fleet-sized cost otherwise), and skipped while a listing
+    /// still runs.
     fn rescan_driver_tab_if_open(&mut self) {
         let Some(top) = self.screen_stack.last() else {
             return;
@@ -1370,15 +1047,11 @@ impl App {
         if listing_runs {
             return;
         }
-        // The launcher rows ride the same slow tick (D-13): a lock released by
-        // SIGKILL emits no file event, so this is what turns that run into
-        // `crashed` within one tick while the tab is open.
+        // A SIGKILLed lock emits no file event; this turns the run into `crashed`.
         self.ctx.schedule_launcher_refresh(&alias, &path);
     }
 
-    /// Resolve one alias's project root, or refuse visibly (S4): a message in
-    /// `ctx.error_message` and a redraw, never a bare `return`, so the refusal has
-    /// one wording.
+    /// Refuses visibly, never a bare `return`.
     fn project_path_for(&mut self, alias: &str) -> Option<PathBuf> {
         match self.ctx.config.projects.get(alias) {
             Some(project) => Some(project.path.clone()),
@@ -1390,13 +1063,8 @@ impl App {
         }
     }
 
-    /// Stop launcher run `run_id` of `alias` (28-07, D-11).
-    ///
-    /// The same `launcher::stop::stop_run` the `driver stop` CLI calls, on
-    /// `spawn_blocking`: it probes the run lock, signals the launcher and waits up to
-    /// a minute for the lock to clear, so it must never run on the render thread
-    /// (WR-10). The outcome returns as [`Action::LauncherStopped`]. Gated on the
-    /// experimental surfaces: the key that reaches this exists only on the Driver tab.
+    /// Same `stop_run` as the `driver stop` CLI, on `spawn_blocking` as it waits up to a minute.
+    /// Experimental only.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn stop_launcher_run(&mut self, alias: &str, run_id: &str) {
         if !self.ctx.experimental {
@@ -1405,8 +1073,7 @@ impl App {
         let Some(path) = self.project_path_for(alias) else {
             return;
         };
-        // Refuse visibly, never silently (S4): a stop whose result cannot be
-        // reported is a stop the user cannot tell happened.
+        // A stop whose result cannot be reported must be refused visibly.
         let Some(tx) = &self.ctx.event_tx else {
             self.ctx.error_message = Some(format!(
                 "Could not stop the launcher run on '{alias}': this session has no event channel."
@@ -1440,9 +1107,8 @@ impl App {
         );
     }
 
-    /// What a launch needs before it can start: the experimental gate, a registered
-    /// project, a run id that names a plain directory, and a channel to report on. A
-    /// failure is refused visibly (S4) and says that nothing was started.
+    /// Experimental gate, registered project, plain-directory run id and reply channel; a refusal
+    /// says nothing was started.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn launch_target(
         &mut self,
@@ -1470,9 +1136,7 @@ impl App {
         Some((project, run_dir, tx))
     }
 
-    /// The hosts a run of `alias` may reach, from `driver.egress` in the registry. A
-    /// malformed entry refuses the launch: the status line says `refusal`, which is safe to
-    /// draw, and why, and the caller must start nothing.
+    /// From `driver.egress`; a malformed entry refuses the launch and the caller starts nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn egress_allow_for(&mut self, alias: &str, refusal: &str) -> Option<Vec<String>> {
         match self.ctx.config.egress_allowlist_for(alias) {
@@ -1485,9 +1149,8 @@ impl App {
         }
     }
 
-    /// The launch form opened: run the host check and the `driver check` lint off the
-    /// render thread and answer [`Action::DriverLaunchPreflighted`]. The host probes go
-    /// through the `detect` seam.
+    /// Host check and `driver check` lint off the render thread; probes go through the `detect`
+    /// seam.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn request_launch_preflight(&mut self, alias: &str, run_id: &str) {
         let Some((_project, run_dir, tx)) = self.launch_target(alias, run_id) else {
@@ -1506,15 +1169,8 @@ impl App {
         });
     }
 
-    /// `y` on the launch form (30-05, D-19): build the launcher options exactly as
-    /// `driver launch` does and call the launcher library's detached start through the
-    /// `launch` seam, on `spawn_blocking` (it waits up to the daemon's budget for the
-    /// run lock). The registry path travels with it so the daemon resolves the same
-    /// registry.
-    ///
-    /// The registry reads (`open_pr`, the project's opt-in) happen BEFORE the spawn, on
-    /// this thread; the closure owns plain data. This process starts a daemon and holds
-    /// nothing of the run afterwards, so closing the TUI never stops a launched run.
+    /// Same options as `driver launch`, through the detached `launch` seam on `spawn_blocking`.
+    /// Registry reads happen first; closing the TUI never stops the run.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn request_launch(&mut self, alias: &str, run_id: &str, mut args: crate::cli::LaunchArgs) {
         let Some((project, _run_dir, tx)) = self.launch_target(alias, run_id) else {
@@ -1564,8 +1220,7 @@ impl App {
         ));
     }
 
-    /// Show a one-off outcome and re-read the project's Driver tab (and so its
-    /// one-off status line).
+    /// Also re-reads the Driver tab's one-off status.
     fn finish_oneoff(&mut self, alias: &str, message: &str) {
         self.ctx.status_message =
             lasting_status(crate::text::render_for_terminal(message).to_string());
@@ -1575,10 +1230,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// `v` / `r` in the `T` run list: open the live viewer on the cached run `run_id`
-    /// (or on its conflict-resolver attempt `land/<n>`) and start ONE background tail
-    /// (never on the render thread). The tail stops when the viewer drops (its cancel
-    /// flag) or, by itself, once the stream is finished and drained.
+    /// Opens the viewer and starts one background tail, which stops when the viewer drops or the
+    /// stream is drained.
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -1617,8 +1270,7 @@ impl App {
                 soft_cap_usd: view.record.soft_cap_usd,
                 soft_cap_hit_at: view.record.soft_cap_hit_at.clone(),
             },
-            // A resolver session has no soft cap and its own clock the viewer does not
-            // show; its ceiling is the run's budget as the meter's denominator.
+            // A resolver has no soft cap; the run's budget is the meter's denominator.
             Some(n) => RunInfo {
                 live: resolver_live(&view, n),
                 hard_usd: view.record.max_budget_usd,
@@ -1674,9 +1326,8 @@ impl App {
         let _ = (run_id, stream_dir, info, cancel, tx);
     }
 
-    /// `d` in the `T` run list: read the landed merge's diff off the render thread. The
-    /// run, its recorded merge commit and its conflicted files come from the cache; the
-    /// git read runs on a background thread (quick 261103-hx7, C-30, I-22).
+    /// The run, merge commit and conflicted files come from the cache; git runs on a background
+    /// thread.
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -1717,8 +1368,6 @@ impl App {
         let _ = (project, sha, conflicted);
     }
 
-    /// `o` in the merge diff (quick 261103-klf, C-21, I-04): export the named run's full
-    /// merge diff on `spawn_blocking`, answered by [`Action::OneoffDiffExported`].
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -1764,7 +1413,7 @@ impl App {
         let _ = (project, sha, run_dir);
     }
 
-    /// New lines from the viewer's tail: kept only for the viewer that asked.
+    /// Kept only for the viewer that asked.
     #[allow(clippy::too_many_arguments)]
     fn oneoff_stream_batch(
         &mut self,
@@ -1828,9 +1477,8 @@ impl App {
         }
     }
 
-    /// The registered project and the event channel a one-off action needs, refusing
-    /// visibly (S4) when the surfaces are off, the platform cannot run one-offs, the
-    /// project is unknown or there is no channel.
+    /// Refuses visibly when the surfaces are off, the platform cannot run one-offs, or project or
+    /// channel is missing.
     fn oneoff_target(
         &mut self,
         alias: &str,
@@ -1855,7 +1503,6 @@ impl App {
         Some((path, tx))
     }
 
-    /// `t`: list the project's pending todos off the render thread.
     fn request_oneoff_todos(&mut self, alias: &str) {
         let Some((path, tx)) = self.oneoff_target(alias) else {
             return;
@@ -1867,9 +1514,7 @@ impl App {
         });
     }
 
-    /// The confirm popup's Enter: start a detached one-off through [`OneoffSeams`].
-    /// The registry reads happen here, on this thread; the TUI never offers
-    /// `--unsandboxed` (C-09).
+    /// Registry reads happen here; the TUI never offers `--unsandboxed`.
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -1890,9 +1535,8 @@ impl App {
                 return;
             };
             let defaults = crate::cli::task_run_defaults();
-            // Quick 261103-ubn: a backlog dispatch names its item (the number has passed
-            // `valid_backlog_number`; it is rendered anyway), so this message does not
-            // replace the key handler's with a less specific one.
+            // The number is already validated; naming the item keeps this from replacing a more
+            // specific message.
             let starting = match &task {
                 crate::oneoff::TaskSpec::Backlog { number, .. } => format!(
                     "Starting one-off {} for backlog {} on {}...",
@@ -1936,13 +1580,9 @@ impl App {
         let _ = (project, tx);
     }
 
-    /// The cleanup scan of the one-off run directories (quick 261103-o2r, D-B), run once
-    /// at TUI start: dead runs are finished as `crashed` and their work preserved, landed
-    /// runs lose their clone, orphan dirs and old records go. Off the render thread on
-    /// `spawn_blocking`, answered by ONE [`Action::OneoffRecycled`], and before that by an
-    /// [`Action::OneoffScanned`] for each project that has run folders. It does nothing with
-    /// the experimental flag off or without an event channel. Quitting stops it between two
-    /// projects.
+    /// Run once at TUI start: dead runs become `crashed` with their work preserved, landed runs
+    /// lose their clone, orphan dirs and old records go. Off the render thread; inert with the flag
+    /// off; quitting stops it between projects.
     pub fn start_oneoff_recycle(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1973,10 +1613,8 @@ impl App {
         let _ = self;
     }
 
-    /// The app ends: stop the landings this App started and the cleanup scan, which the
-    /// runtime would otherwise wait for. Returns whether a landing runs. It ends before the
-    /// target moves, or finishes when the target is being moved already, and answers
-    /// either way.
+    /// Stops this App's landings and the cleanup scan, which the runtime would otherwise wait for.
+    /// Returns whether a landing runs; each still answers.
     pub fn stop_oneoff_work(&self) -> bool {
         use std::sync::atomic::Ordering;
         self.recycle_stop.store(true, Ordering::SeqCst);
@@ -1988,8 +1626,7 @@ impl App {
         !landings.is_empty()
     }
 
-    /// `b` / `M` after `u` (quick 261103-klf, C-01, I-17): resume the named run as a new,
-    /// detached run, on `spawn_blocking`; the answer is a [`Action::OneoffCommandDone`].
+    /// Resume as a new detached run.
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -2011,8 +1648,7 @@ impl App {
             let config_path = self.ctx.config_path.clone();
             let alias_for_task = alias.to_string();
             tokio::task::spawn_blocking(move || {
-                // The TUI always detaches; a paused landing is retried by `u` through the
-                // merge question, never from here.
+                // A paused landing is retried by `u` through the merge question, never from here.
                 let result = crate::oneoff::resume::start(
                     &project,
                     &alias_for_task,
@@ -2064,8 +1700,8 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use crate::oneoff::OneoffCommand;
-            // A merge landing may need a conflict-resolver session, which runs with the
-            // project's egress allowlist as a run does (quick 261103-hx7, C-20, I-12).
+            // A merge may need a conflict-resolver session, which uses the project's egress
+            // allowlist.
             let egress_allow = if command == OneoffCommand::Merge {
                 match self.egress_allow_for(alias, "Not merging") {
                     Some(hosts) => hosts,
@@ -2077,10 +1713,8 @@ impl App {
             let alias_for_task = alias.to_string();
             let landings = std::sync::Arc::clone(&self.oneoff_landings);
             let landing_key = format!("{alias}/{}", run_id.clone().unwrap_or_default());
-            // A landing this App starts gets a stop flag the App can set; a stop of the
-            // landing sets it and writes the request file. Quitting sets it too and waits
-            // for the answer. When the process is ended during that wait, bwrap's
-            // `--die-with-parent` ends the resolver with it.
+            // Quitting sets the flag and waits; if the process is ended meanwhile, bwrap's
+            // `--die-with-parent` ends the resolver.
             let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if command == OneoffCommand::Merge {
                 let mut map = landings
@@ -2108,8 +1742,7 @@ impl App {
                 use crate::oneoff::launch::StopTarget;
                 let id = run_id.unwrap_or_default();
                 let stop_with = |kind: StopKind, target: StopTarget| {
-                    // A landing this App started also gets its flag set for a hard cut
-                    // or a kill (a pause waits for the attempt to end).
+                    // A hard cut or kill sets the flag; a pause waits for the attempt to end.
                     if target == StopTarget::Landing && kind != StopKind::Pause {
                         if let Ok(map) = landings.lock() {
                             if let Some(flag) = map.get(&landing_key) {
@@ -2117,9 +1750,8 @@ impl App {
                             }
                         }
                     }
-                    // A landing request comes back at once; a pause of a run waits up to
-                    // 10 s for the launcher to confirm or refuse it (mnr, D-02); a hard
-                    // cut or a kill of a run waits for it to end.
+                    // A landing request returns at once; a run pause waits up to 10 s for the
+                    // launcher, a hard cut or kill for the run to end.
                     let wait = if target == StopTarget::Landing {
                         std::time::Duration::ZERO
                     } else if kind == StopKind::Pause {
@@ -2135,8 +1767,7 @@ impl App {
                         target,
                         wait,
                     ) {
-                        // A pause the launcher refused, or has not confirmed, is a
-                        // failure the status line must show as one.
+                        // A refused or unconfirmed pause must show as a failure.
                         Ok(outcome) if outcome.is_refusal() => Err(outcome.message()),
                         Ok(outcome) => Ok(outcome.message()),
                         Err(error) => Err(error.to_string()),
@@ -2182,10 +1813,7 @@ impl App {
         let _ = (project, tx);
     }
 
-    /// `Enter` on a usable slug (30-05, D-18): create the run directory with the same
-    /// `driver_templates::create_run_dir` `driver new` calls, on `spawn_blocking`, and
-    /// answer [`Action::DriverNewRunCreated`]. `Exists` is its own failure so the input
-    /// can stay open. A build that cannot write refuses with the read-only copy.
+    /// Same `create_run_dir` as `driver new`; `Exists` is its own failure so the input stays open.
     fn request_new_run(&mut self, alias: &str, slug: &str) {
         if !self.ctx.experimental {
             return;
@@ -2230,8 +1858,7 @@ impl App {
         let _ = (alias, slug);
     }
 
-    /// A new run cannot be asked for: close the slug input, which would wait for an answer
-    /// that never comes, and say why.
+    /// Close the slug input, which would otherwise wait forever, and say why.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn refuse_new_run(&mut self, why: &str) {
         if self.top_screen_name() == "driver_slug_input" {
@@ -2241,11 +1868,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The answer to the slug input. While it still waits for `slug`: a created run closes
-    /// it, is selected, and its body opens in the editor through the same temp-and-apply path
-    /// `e` uses, as the new-run flow; an id that exists keeps it open with the buffer; any
-    /// other failure closes it and says why. Otherwise the user is at something else, and the
-    /// answer is only said.
+    /// While the input still waits: a created run is selected and opened in the editor as the
+    /// new-run flow; an existing id keeps the input open. Otherwise the answer is only said.
     fn finish_new_run(
         &mut self,
         alias: &str,
@@ -2297,8 +1921,6 @@ impl App {
         }
     }
 
-    /// `driver check` over the new run's edited DIRECTION.md, on a background thread
-    /// (30-05, D-18). Answers [`Action::DriverNewRunChecked`].
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn request_new_run_check(&mut self, alias: &str, run_id: &str) {
         let Some((_project, run_dir, tx)) = self.launch_target(alias, run_id) else {
@@ -2309,8 +1931,8 @@ impl App {
             use crate::driver_templates::lint::lint_direction;
             let problems = match crate::driver::steer::read_direction(&run_dir) {
                 Ok(text) => {
-                    // The editor shows the body alone, so the findings are numbered
-                    // from its first line (WR-04), as `apply_edit` reports them.
+                    // The editor shows the body alone, so findings are numbered from its first
+                    // line, as `apply_edit` does.
                     let report =
                         lint_direction(crate::driver::direction::split_frontmatter(&text).1);
                     report.problems.iter().map(ToString::to_string).collect()
@@ -2332,11 +1954,8 @@ impl App {
         );
     }
 
-    /// The check finished: problems open the `Check DIRECTION.md` popup (launch stays
-    /// blocked), a clean body opens the launch form with the CLI defaults and asks for
-    /// its host check. The warnings are listed by the form's own preflight. While the run is
-    /// not on screen neither opens: the flow ends, and the status line names the key that
-    /// goes on.
+    /// Problems open the `Check DIRECTION.md` popup, a clean body the launch form. With the run off
+    /// screen neither opens and the status line names the key to go on.
     fn finish_new_run_check(&mut self, alias: &str, run_id: &str, problems: Vec<String>) {
         use crate::ui::screens::driver_launch::{
             late_check_copy, LaunchForm, LaunchFormScreen, LaunchKind, LintPopupScreen,
@@ -2378,7 +1997,6 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Show a finished launch and re-list the runs so the row's status catches up.
     fn finish_launch(&mut self, alias: &str, run_id: &str, result: Result<u32, String>) {
         match result {
             Ok(_pid) => {
@@ -2398,9 +2016,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// The run directory of launcher run `run_id` of project `project`, or `None` when
-    /// the id is not a plain directory name. The id came from the listing or from a
-    /// watcher path, so it is validated before it names a directory (30-02).
+    /// The id comes from a listing or watcher path, so it is validated before naming a directory.
     fn launcher_run_dir(project: &std::path::Path, run_id: &str) -> Option<PathBuf> {
         crate::state_reader::driver_frontmatter::is_plain_run_id(run_id).then(|| {
             project
@@ -2409,15 +2025,13 @@ impl App {
         })
     }
 
-    /// Refuse a steering request visibly (S4): a write whose result cannot be
-    /// reported, or that this build cannot make, says so and writes nothing.
+    /// A write that cannot be reported or made says so and writes nothing.
     fn refuse_steering(&mut self, message: String) {
         self.ctx.error_message = Some(message);
         self.needs_redraw = true;
     }
 
-    /// A launch request reached a build that cannot launch (neither Linux nor
-    /// macOS): say so and start nothing.
+    /// Neither Linux nor macOS: say so and start nothing.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn refuse_unsupported_launch(&mut self) {
         self.ctx.error_message = Some(format!(
@@ -2427,10 +2041,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// What every Driver-tab DIRECTION.md write needs before it can start: the
-    /// experimental gate, a build that can write (Linux and macOS), a registered project,
-    /// a run id that names a plain directory, and a channel to report back on. Each
-    /// failure is refused visibly (S4) except the gate, which is silent like the stop path.
+    /// Experimental gate (silent), supported platform, registered project, plain-directory run id
+    /// and reply channel; other failures are refused visibly.
     fn steering_target(
         &mut self,
         alias: &str,
@@ -2463,14 +2075,8 @@ impl App {
         Some((run_dir, tx))
     }
 
-    /// Run one steering edit (30-04, D-14, D-15, D-25).
-    ///
-    /// **One of two DIRECTION.md writes the Driver tab makes** (the other is the editor
-    /// apply): `steer::steer_run`, a `write_body` closure under `DIRECTION.lock` that
-    /// keeps the `---` tool block byte-identical, on `spawn_blocking`. The key handler
-    /// that asked for it touched no file. On a build that cannot steer (neither Linux nor
-    /// macOS) the request is refused here with the read-only copy, whatever reached this
-    /// arm.
+    /// One of the Driver tab's two DIRECTION.md writes: `steer::steer_run` under `DIRECTION.lock`,
+    /// keeping the `---` tool block byte-identical.
     fn request_steer(&mut self, alias: &str, run_id: &str, op: crate::driver::steer::SteerOp) {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return;
@@ -2487,14 +2093,8 @@ impl App {
         });
     }
 
-    /// `e`: make the body-only edit temp (30-04, D-17) on `spawn_blocking`. The result
-    /// is [`Action::DriverEditReady`] (the editor opens), [`Action::DriverEditStale`]
-    /// (an earlier temp is there; it is never overwritten) or
-    /// [`Action::DriverEditFailed`]. `DIRECTION.lock` is not held: the lock exists for
-    /// single writes, not for an editor session.
-    ///
-    /// A temp that is ready since an earlier `e` opens at once. Returns whether an answer
-    /// will come.
+    /// Makes the body-only edit temp; a stale one is never overwritten. `DIRECTION.lock` is not
+    /// held: it guards single writes, not a session. Returns whether an answer will come.
     fn request_edit(&mut self, alias: &str, run_id: &str) -> bool {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return false;
@@ -2533,9 +2133,8 @@ impl App {
         true
     }
 
-    /// `r` in the edit chooser: read the live body NOW and answer
-    /// [`Action::DriverEditReady`] with it as the new base, over the kept temp. The
-    /// user's text is untouched; saving it will replace what changed meanwhile.
+    /// Reads the live body now as the new base; the user's text is untouched and saving it replaces
+    /// what changed.
     fn request_reopen(&mut self, alias: &str, run_id: &str) {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return;
@@ -2572,8 +2171,8 @@ impl App {
         }
     }
 
-    /// `d` in the edit chooser: remove the kept temp. The path comes from the run
-    /// directory, never from the action, so only `<run>/.DIRECTION.md.edit` can go.
+    /// The path comes from the run directory, never the action, so only `<run>/.DIRECTION.md.edit`
+    /// can go.
     fn request_discard(&mut self, alias: &str, run_id: &str) {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return;
@@ -2595,11 +2194,8 @@ impl App {
         });
     }
 
-    /// Show a finished edit apply (30-04, D-17): a status line for the outcomes that
-    /// need no screen, the chooser for a conflict or an insane body, and the lint
-    /// confirmation for `driver check` problems. Only an applied or unchanged edit ends
-    /// the session and re-reads the run; the others keep the temp. While the run is not on
-    /// screen no screen opens: the session ends, and the next `e` finds the kept text.
+    /// Only an applied or unchanged edit ends the session; others keep the temp. With the run off
+    /// screen no screen opens and the next `e` finds the text.
     fn finish_edit(
         &mut self,
         alias: &str,
@@ -2613,8 +2209,7 @@ impl App {
             EditLintConfirmScreen,
         };
         self.ctx.stop_saying(APPLYING_EDIT);
-        // Read before the session is dropped: the new-run flow checks the body once the
-        // edit is applied or found unchanged.
+        // Read before the session is dropped.
         let then_launch = self
             .edit_sessions
             .get(&temp)
@@ -2677,8 +2272,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Whether a driver runs `run_id`, as far as the last listing knows. A run that is
-    /// not listed or could not be read counts as not running.
+    /// As of the last listing; unlisted or unreadable counts as not running.
     fn run_is_live(&self, alias: &str, run_id: &str) -> bool {
         let cache = self.ctx.view_cache.get(alias);
         cache
@@ -2687,10 +2281,8 @@ impl App {
             .is_some_and(|view| crate::ui::screens::driver_run::is_live(&view.derived))
     }
 
-    /// Whether the user looks at launcher run `run_id` of `alias`: its Driver tab is on top
-    /// with the run selected and nothing over it. An answer about the run may open a screen
-    /// or the editor only then. The selection counts and not the listing, because a run that
-    /// was just created is not listed yet.
+    /// Only then may an answer open a screen or the editor. The selection counts, not the listing,
+    /// as a new run is not listed yet.
     fn run_is_on_screen(&self, alias: &str, run_id: &str) -> bool {
         let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
         let cache = self.ctx.view_cache.get(alias);
@@ -2700,18 +2292,14 @@ impl App {
             && cache.and_then(|cache| cache.launcher_selected_id.as_deref()) == Some(run_id)
     }
 
-    /// Put `line` on the status line until the answer it speaks of, which removes it.
+    /// Until the answer removes it.
     fn say_waiting(&mut self, line: &str) {
         self.ctx.status_message = lasting_status(line.to_string());
         self.needs_redraw = true;
     }
 
-    /// Show a finished steering write and schedule the re-read that makes the header
-    /// show it (30-04, D-05, D-28).
-    ///
-    /// The wording comes from `driver_steer::steered_message`: it says the file was
-    /// written, never that the driver applied it. The selected run is re-read at once
-    /// so the control line reads `{word} (pending)` without waiting for the watcher.
+    /// Says the file was written, never that the driver applied it; the re-read shows `{word}
+    /// (pending)`.
     fn finish_steer(
         &mut self,
         alias: &str,
@@ -2721,8 +2309,7 @@ impl App {
     ) {
         use crate::driver::steer::SteerOp;
         let live = self.run_is_live(alias, run_id);
-        // The rule the LOG recorded for an answered item, valid only while the cached
-        // tail is for this very run (D-16).
+        // Valid only while the cached tail is for this run.
         let park_rule = match op {
             SteerOp::Answer { item, .. } => self
                 .ctx
@@ -2760,12 +2347,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Return an `answer` that was not written to the user, with `error`, the escaped
-    /// reason.
-    ///
-    /// While the Driver tab still shows that run with nothing over it, the input opens
-    /// again. Otherwise the user is at something else, which no screen may cover: the
-    /// text waits for the next `a` on the item.
+    /// Reopens the input if the run is still on screen with nothing over it; else the text waits
+    /// for the next `a`.
     fn give_answer_back(
         &mut self,
         alias: &str,
@@ -2804,24 +2387,8 @@ impl App {
         self.ctx.error_message = Some(kept.unwrap_or_default() + &error);
     }
 
-    // The one-line `App::schedule_*` wrappers that stood here are gone (WR-09). They
-    // delegated to the identically named `AppContext` methods and neither had a
-    // caller anywhere in `src/` or `tests/`: every real call goes to `ctx.schedule_*`
-    // directly, because a
-    // `Screen` is handed an `&mut AppContext` and never an `&mut App`. They were
-    // `pub`, so no `dead_code` warning fired and the duplication was invisible to
-    // the compiler. `App`'s own callers, such as the tick rescan, go through
-    // `self.ctx` for the same reason.
-
-    /// Set the one startup status line naming the effective global gsd-core
-    /// install against the synced version (quick 260926-j0a). The caller
-    /// ([`Self::announce_install_when_due`]) decides when: once, after the first
-    /// load of every project.
-    ///
-    /// Sets exactly one status message. The winning `gsd-core` path goes to
-    /// the log file only, never the TUI (T-j0a-05). A rarer "Auto-registered"
-    /// message set later in startup may supersede it (inferred I-9); the
-    /// Config tab and dashboard border keep carrying the information.
+    /// Exactly one status message, after the first load. The gsd-core path goes only to the log,
+    /// never the TUI.
     pub fn announce_gsd_install_with(
         &mut self,
         global: &state_reader::gsd_install::GsdInstallStatus,
@@ -2844,14 +2411,8 @@ impl App {
         self.show_status(text);
     }
 
-    /// Resolve where every detected session lives in a terminal multiplexer, off
-    /// the render path (quick 261111-h9f). The result arrives as
-    /// `Action::SessionLocationsResolved` and lands in `ctx.session_locations`.
-    ///
-    /// At most one resolution runs at a time: `in_flight` is set with the
-    /// spawn and cleared first in the handler, and `catch_unwind` makes the send
-    /// unconditional, so a wedged tmux or herdr CLI delays the next result but
-    /// can never stack blocking threads (the `AgentsScans` pattern).
+    /// At most one at a time (`in_flight`, with `catch_unwind` so it always answers), so a wedged
+    /// tmux or herdr cannot stack threads.
     pub fn dispatch_session_locations(&mut self) {
         if self.ctx.session_locations.in_flight {
             return;
@@ -2869,9 +2430,7 @@ impl App {
         });
     }
 
-    /// Look for running sessions, off the UI thread. The answer is
-    /// `Action::SessionsDetected`, which clears the flag; one look at a time. The
-    /// first one starts with the app, the others ride the tick.
+    /// One at a time; the answer clears the flag.
     pub(crate) fn poll_sessions(&mut self) {
         if self.session_poll_in_flight {
             return;
@@ -2887,12 +2446,7 @@ impl App {
         });
     }
 
-    /// Look at every project's launcher runs for the dashboard's markers (30-03, D-13):
-    /// one `read_dir` plus bounded reads per project. The answer is
-    /// `Action::LauncherMarkersRescanned`, which clears the flag; one scan at a time, so
-    /// a disk that does not answer gets one waiting thread and not one every five
-    /// seconds. With the experimental flag off no launcher surface is shown and nothing
-    /// is read.
+    /// One scan at a time, so a hung disk holds one thread. Nothing is read with the flag off.
     fn scan_launcher_markers(&mut self) {
         if !self.ctx.experimental || self.marker_scan_in_flight {
             return;
@@ -2911,17 +2465,8 @@ impl App {
         });
     }
 
-    /// Scan every registered project for running agents and for what only its worktrees
-    /// hold. Each project answers with an `Action::AgentsScanned` of its own as soon as it
-    /// is scanned, and `Action::AgentsScanEnded` allows the next scan; one scan at a time
-    /// (see `AgentsScans`).
-    ///
-    /// The open project comes first, then those without an answer yet, then the others. A
-    /// row that is only selected on the dashboard is no open project.
-    ///
-    /// Off the UI thread, because it runs `git worktree list`, `git status` and small reads
-    /// per project, and on a detached thread, because on a busy machine that takes long
-    /// enough for the runtime's wait for a blocking task to keep `q` from ending the
+    /// Each project answers on its own; the open project goes first, then unanswered ones. On a
+    /// detached thread: the runtime's wait for a blocking task could keep `q` from ending the
     /// process.
     pub(crate) fn start_agents_scan(&mut self) {
         if self.ctx.agents_scans.is_running() {
@@ -2940,8 +2485,7 @@ impl App {
         let shared = Arc::clone(&cursor);
         let started = spawn_detached("agents", move || {
             let scan = std::panic::AssertUnwindSafe(|| {
-                // One probe per scan. Off Linux it answers "unknown" to everything and the
-                // scan goes by file times only.
+                // Off Linux it answers "unknown" and the scan goes by file times.
                 let probe = crate::session_detector::process_probe();
                 let now = std::time::SystemTime::now();
                 let answer = |alias: &str, root: &Path, agents| {
@@ -2959,8 +2503,7 @@ impl App {
                     answer,
                 );
             });
-            // Whatever happened, the end is sent, so a scan cannot stay running. The panic
-            // hook has logged a panic.
+            // The end is always sent, so a scan cannot stay running.
             let _ = std::panic::catch_unwind(scan);
             let _ = tx.send(Action::AgentsScanEnded);
         });
@@ -2969,21 +2512,11 @@ impl App {
         }
     }
 
-    /// Make `agents`, the newest answer of a scan, what `alias` shows.
-    ///
-    /// The wave model is derived here, once per answer, against the parsed `ProjectState`,
-    /// never at render time. Without a state the view has no waves, so the answer is kept
-    /// and shown again when the state arrives ([`App::settle_first_load`]).
+    /// The wave model is derived here, never at render; without a state the answer is kept and
+    /// shown when it arrives.
     pub(crate) fn show_agents(&mut self, alias: &str, agents: crate::agents::ProjectAgents) {
-        // No entry for a project with nothing to show, so that its dashboard row says
-        // nothing about agents. Unmerged worktree work alone is something to show: its `∆N`
-        // is a pending action. Worktree-held plans are too, in the Phases pane and on the
-        // Roadmap; the Status cell has no form for them. The same goes for the lists of a
-        // workstream main has: a scan entry exists only when one of them is non-empty, and
-        // the Status cell does not count them, because that workstream has a dashboard line
-        // of its own. A phase only a worktree holds is something to show even without plans
-        // or agents: on the Roadmap, on the Phases tab and, for the project itself and for
-        // a workstream main does not have, in the Status cell.
+        // No entry when there is nothing to show. Unmerged work, worktree-held plans, worktree-only
+        // phases and a workstream's non-empty lists all count as something.
         let nothing = agents.rows.is_empty()
             && agents.worktreeless.is_empty()
             && agents.unmerged.is_empty()
@@ -3001,12 +2534,10 @@ impl App {
         if self.ctx.agent_views.get(alias) == view.as_ref() {
             return;
         }
-        // The count only. Descriptions, agent types and branch names are agent-authored
-        // text and never reach a log.
+        // The count only: agent-authored text never reaches a log.
         let rows = view.as_ref().map_or(0, |view| view.agents.len());
         tracing::debug!(rows, "agents scan applied");
-        // The rows of the Phases tab come from the views: its selection is held by phase
-        // before they change.
+        // Phase selections are held by phase before the views change.
         crate::ui::screens::detail::hold_phase_selections(&mut self.ctx);
         match view {
             Some(view) => self.ctx.agent_views.insert(alias.to_owned(), view),
@@ -3015,16 +2546,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Adopt `config.json` when another process changed it since the last look.
-    ///
-    /// Compares the file's `(modified, length)` stamp, and only on a change reads
-    /// and parses it (quick 261125-kfc). A file that is missing or does not parse
-    /// is not adopted: the in-memory registry stays as it is, and nothing is
-    /// written. After the TUI's own write the next call finds an identical
-    /// registry and changes nothing.
-    ///
-    /// Takes its turn among the writes although it only reads: so it sees every write asked
-    /// for earlier, and its answer cannot overtake that of a later one.
+    /// Re-read only when the stamp moves; a missing or unparsable file is not adopted. Queued with
+    /// the writes so its answer cannot overtake a later one.
     fn reload_config_if_changed(&mut self) {
         const RELOAD: Job = Job::read_in_order("reload registry");
         if self.ctx.background.is_running(RELOAD) {
@@ -3052,24 +2575,14 @@ impl App {
         self.process_screen_action(action);
     }
 
-    /// Auto-register any active agent sessions (Claude or Codex) whose working_dir is an
-    /// unregistered GSD project, and surface a status message per newly-added
-    /// project.
-    ///
-    /// The additions are applied to `config.json` as it is on disk now, not
-    /// written from the TUI's copy: [`config::update_config`] re-reads the file and
-    /// re-runs the registration on it, so an entry another process removed stays
-    /// removed and one it added survives (quick 261125-kfc). The TUI then adopts
-    /// what that produced ([`AppContext::adopt_config`]), which watches every alias
-    /// new to it and has the loader read it. When the file cannot be read or written the project is
-    /// still registered in memory for this session.
+    /// Additions are applied to `config.json` as on disk now ([`config::update_config`]), so
+    /// another process's edits survive. If it cannot be read or written, the project is registered
+    /// in memory for this session.
     pub fn auto_register_new_sessions(&mut self) {
         self.auto_register_new_sessions_using(registry::auto_register_from_sessions);
     }
 
-    /// [`Self::auto_register_new_sessions`] with the registration function
-    /// injected, so a test can register a root the production guards (temp dir,
-    /// data dir) refuse by design.
+    /// Injectable so tests can register roots the production guards refuse.
     fn auto_register_new_sessions_using(&mut self, register: RegisterFromSessions) {
         const REGISTER: Job = Job::write("register sessions");
         // The next session poll comes in five seconds.
@@ -3078,8 +2591,7 @@ impl App {
         }
         let sessions = self.active_sessions.clone();
         let path = self.ctx.config_path.clone();
-        // Probe a copy first: only when it finds something new does this touch
-        // the config file, so an idle session poll stays free of config I/O.
+        // Probe a copy first, so an idle poll does no config I/O.
         let mut probe = self.ctx.config.clone();
         let action = self.ctx.run_in_background(REGISTER, move || {
             let probed = register(&mut probe, &sessions);
@@ -3119,7 +2631,6 @@ impl App {
         self.process_screen_action(action);
     }
 
-    /// Tell the background where the user is, while an answer is awaited.
     fn note_where_the_user_is(&mut self) {
         if !self.ctx.background.is_awaiting() {
             return;
@@ -3148,18 +2659,14 @@ impl App {
                     }
                 }
 
-                // The selected launcher run's heartbeat age (30-02, D-08): gated on the
-                // Driver tab being on top with a live run, on this tick, with no timer of
-                // its own. The age is `now - heartbeat`, so it differs every tick forever;
-                // an unconditional redraw would repaint an idle dashboard four times a
-                // second for the life of the process.
+                // The age differs every tick, so gate on a live run on the Driver tab, or an idle
+                // dashboard repaints forever.
                 if self.launcher_heartbeat_redraw_due() {
                     self.needs_redraw = true;
                 }
 
-                // A pending settle's spinner and timer move on their own (quick
-                // 261118-v6l, I-2): redraw on the tick, only while the inbox or the
-                // detail view (the two hosts of the badge) is on top.
+                // The settle spinner and timer move by themselves; redraw only while the badge's
+                // host is on top.
                 if self.ctx.settle_pending.expire(std::time::Instant::now()) {
                     self.needs_redraw = true;
                 }
@@ -3173,55 +2680,37 @@ impl App {
                     self.needs_redraw = true;
                 }
 
-                // The trailing edge of the 500 ms re-parse dedup (WR-06): a write
-                // the dedup dropped is re-parsed on the first tick after its window.
+                // The trailing edge of the 500 ms re-parse dedup.
                 self.flush_pending_reparses(std::time::Instant::now());
 
                 // A startup line that waited for another message to expire.
                 self.announce_install_when_due();
 
-                // Poll for Claude and Codex sessions every 20 ticks (~5s at 250ms interval)
+                // Every 20 ticks (~5 s).
                 self.session_poll_counter += 1;
                 if self.session_poll_counter >= 20 {
                     self.session_poll_counter = 0;
                     self.poll_sessions();
 
-                    // The launcher-marker scan rides THIS counter and must never
-                    // get a timer of its own (D-13, ARCHITECTURE §4.4(c) are both
-                    // explicit). Two timers reading run state at slightly
-                    // different phases would double the syscall load for no extra
-                    // freshness and would make "how stale can the dashboard be?" a
-                    // question with two answers. Do not tidy this into its own
-                    // interval.
-                    //
-                    // On a thread, because lock probes and `DIRECTION.md` reads are
+                    // Rides this counter, never a timer of its own: two timers would double the
+                    // syscalls and blur how stale the dashboard is. On a thread, as it does
                     // synchronous fs work.
                     self.scan_launcher_markers();
 
-                    // One listing of the open project's launcher runs, off the UI thread.
-                    // On this counter and no timer of its own, because a lock released by
-                    // a kill makes no file event.
+                    // A lock released by a kill makes no file event.
                     self.rescan_driver_tab_if_open();
 
-                    // The running-agents scan rides this counter too: a timer of its own
-                    // would add a second answer to "how old is what I see". Nor does it add
-                    // a watcher on `~/.claude` or on any agent worktree: this poll already
-                    // bounds the staleness at about five seconds, and one watcher per
-                    // worktree would turn a wave of thirteen agents into thirteen more
-                    // inotify trees for no extra freshness.
+                    // Rides this counter too: no watcher on `~/.claude` or agent worktrees, which
+                    // would add inotify trees for no freshness.
                     self.start_agents_scan();
 
-                    // Adopt a `config.json` another process changed (`add`,
-                    // `remove`, a second TUI, an editor). It rides this same counter
-                    // like everything in the block, never a timer of its own.
+                    // Adopt a `config.json` another process changed.
                     self.reload_config_if_changed();
 
-                    // The prune is work on maps in memory, without a syscall or a file
-                    // read, so it runs here and not on a thread.
+                    // Memory only, so no thread needed.
                     self.prune_driver_maps();
 
-                    // The hourly owner-age sweep rides this counter too (WR-07):
-                    // at most one re-parse per aged project per UTC hour.
+                    // At most one re-parse per aged project per UTC hour.
                     self.sweep_owner_ages(chrono::Utc::now());
                 }
             }
@@ -3274,15 +2763,11 @@ impl App {
                 state,
                 digest,
             } => {
-                // A result read from a path the alias does not have (any more).
+                // A result read from a path the alias no longer has.
                 if !self.ctx.is_registered_at(&alias, &state.project_root) {
                     return;
                 }
-                // Detect changes before replacing the old state.
-                // `changed` is true if there was no prior state (first load) or
-                // the freshly-parsed snapshot differs from the cached one.
-                // Watcher events that don't actually move state (e.g. unrelated
-                // .planning/ writes) skip the user-facing notification.
+                // Only a real change notifies; unrelated `.planning/` writes do not.
                 let first = !self.ctx.project_states.contains_key(&alias);
                 let changed = match self.ctx.project_states.get(&alias) {
                     Some(old_state) => {
@@ -3296,15 +2781,9 @@ impl App {
                 self.ctx.project_states.insert(alias.clone(), *state);
                 self.settle_first_load(&alias);
                 self.ctx.loads.unranked.remove(&alias);
-                // A digest-only change (a UAT row flipped, a ruling made) must
-                // redraw and re-sort but never post `Updated:` (36 Pitfall 1).
-                // A late result for an unregistered alias must not outlive the
-                // prune, and a project whose folder or `.planning/` is gone holds
-                // no digest at all, so it never reads as clean (WR-01, D-09).
-                // `None` is a reader panic (WR-04): the numbers are unknown, so
-                // the old digest goes too rather than show a past moment.
-                // A stored digest clears the alias's unreadable mark; a missing one
-                // on a storable alias sets it (37-04: it will not arrive).
+                // A digest-only change redraws but never posts `Updated:`. No digest for a missing
+                // project or a reader panic, so it never reads as clean; a missing one on a
+                // storable alias marks it unreadable.
                 let mut digest_changed = match digest {
                     Some(digest) if self.ctx.owner_digest_storable(&alias) => {
                         let differs = self.ctx.owner_digests.get(&alias) != Some(&*digest);
@@ -3320,8 +2799,7 @@ impl App {
                 if !self.ctx.owner_digest_storable(&alias) {
                     digest_changed |= self.ctx.owner_digest_failed.remove(&alias);
                 }
-                // The reparse is what a settle waits on (quick 261118-v6l, I-1): step
-                // this alias's pending badges from the file change and the digest.
+                // The reparse is what a pending settle waits on.
                 crate::ui::screens::settle_pending::on_refresh(
                     &mut self.ctx,
                     &alias,
@@ -3338,7 +2816,7 @@ impl App {
                     self.show_status(format!("{UPDATED}{alias}"));
                 }
             }
-            // Startup answers (quick 261222-ih3): `src/startup.rs`.
+            // Startup answers: `src/startup.rs`.
             Action::InitialStateLoaded { alias, state } => self.on_initial_state(&alias, *state),
             Action::ProjectSummaryLoaded { alias, summary } => self.on_summary(&alias, *summary),
             Action::ProjectLoadFailed { alias, root } => self.on_load_failed(&alias, &root),
@@ -3366,8 +2844,7 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::PlanningGitignoreProbed { alias, ignored } => {
-                // Only a project whose Config tab already built a cache cares:
-                // an answer for an unknown alias must not create an entry.
+                // An unknown alias must not create a cache entry.
                 if let Some(cache) = self.ctx.view_cache.get_mut(&alias) {
                     cache.defaults_planning_gitignored = Some(ignored);
                     self.needs_redraw = true;
@@ -3383,9 +2860,7 @@ impl App {
                     return;
                 }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                // The hash guard lives on the cache, beside the three fields it
-                // touches, so the pane's state has exactly one writer. A detail the
-                // pane does not wait for changes nothing.
+                // The hash guard lives on the cache, so the pane's state has one writer.
                 cache.apply_loaded_commit_detail(&hash, detail);
                 self.needs_redraw = true;
             }
@@ -3398,8 +2873,7 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::SessionLocationsResolved { locations } => {
-                // First and unconditionally: whatever the payload holds, the
-                // resolution that was in flight has ended.
+                // First and unconditionally: the in-flight resolution has ended.
                 self.ctx.session_locations.in_flight = false;
                 if self.ctx.session_locations.entries != locations {
                     self.ctx.session_locations.entries = locations;
@@ -3416,14 +2890,10 @@ impl App {
                 let name = alias.as_str().to_string();
                 if success {
                     self.ctx.error_message = None;
-                    // Applied to `config.json` as it is on disk now, then adopted
-                    // (quick 261125-kfc): an `add` or `remove` another process made
-                    // meanwhile is kept. `.planning/` may not exist yet; the watcher
-                    // reports it when it appears.
+                    // Applied to `config.json` as on disk now, so another process's edits are kept.
                     const REGISTER: Job = Job::write("register created project");
-                    // The hooks of a creation can run for minutes. A cursor that moves
-                    // by then lets the next key act on a project the user never chose
-                    // (`AppContext::pin_selection_to_alias`).
+                    // Hooks can run for minutes; a moved cursor must not let the next key act on an
+                    // unchosen project.
                     let still_there = move |ctx: &AppContext| {
                         selected.is_none() || ctx.selected_alias() == selected
                     };
@@ -3454,8 +2924,7 @@ impl App {
                     self.process_screen_action(action);
                     self.needs_redraw = true;
                 } else {
-                    // The create screen closed long ago, and what is in the input
-                    // buffer by now belongs to another one.
+                    // The input buffer now belongs to another screen.
                     let error = error.as_deref().unwrap_or("unknown error");
                     self.ctx.status_message =
                         lasting_status(format!("Could not create \"{name}\": {error}"));
@@ -3472,9 +2941,7 @@ impl App {
                     return;
                 }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                // The producer for `archive_milestones` (D-21-20): these are
-                // directory-derived names scanned out of `.planning/archive/`,
-                // and this is the one place they reach the cache.
+                // The one place these directory names reach the cache.
                 cache.archive_milestones = milestones
                     .into_iter()
                     .map(crate::text::Untrusted::from_untrusted_source)
@@ -3505,14 +2972,7 @@ impl App {
                 self.ctx.archive_cache.insert(alias, milestone, data);
                 self.needs_redraw = true;
             }
-            // The launcher-run markers (30-03, D-13), replaced wholesale: the scan is
-            // authoritative, so a project absent from it has no marker, and one never
-            // scanned has none either (no guessed class). A merge would keep a badge
-            // after its project was unregistered or its run ended; the absence of an
-            // entry is how the scan says both. The filter and the attention sort read
-            // the marker, so they are recomputed when any marker moved. The redraw is
-            // equality-guarded (`apply_launcher_markers` returns whether anything
-            // changed): a scan lands every ~5s for the life of the process.
+            // Replaced wholesale, as the scan is authoritative; redraw only when a marker changed.
             Action::LauncherMarkersRescanned { launcher_markers } => {
                 self.marker_scan_in_flight = false;
                 if self.ctx.apply_launcher_markers(&launcher_markers) {
@@ -3520,18 +2980,14 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            // `AgentView` carries the scan instant, so a project with agents compares
-            // unequal on every scan and redraws once per scan: that is what advances the
-            // age column. A project without any redraws for its first answer only, which
-            // takes the scan line away.
+            // `AgentView` carries the scan instant, so a project with agents redraws per scan,
+            // which advances the age column.
             Action::AgentsScanned {
                 alias,
                 root,
                 agents,
             } => {
-                // A project removed while the scan ran must not come back through its
-                // answer, and one that got another path has none yet: this one is about
-                // the old folder.
+                // A removed or re-pathed project must not take this answer.
                 if !self.ctx.is_registered_at(&alias, &root) {
                     return;
                 }
@@ -3541,8 +2997,7 @@ impl App {
                 self.show_agents(&alias, *agents);
             }
             Action::AgentsScanEnded => self.ctx.agents_scans.finish(),
-            // 28-07, D-11: stop a launcher run through the library function the
-            // `driver stop` CLI calls. On Linux and macOS, like the launcher itself.
+            // Stop through the same library function as the `driver stop` CLI.
             Action::LauncherStopRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.stop_launcher_run(&alias, &run_id);
@@ -3554,16 +3009,13 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            // The stop already happened; `report` is its outcome. It is shown on the
-            // status line, and the Driver runs are re-listed so the row's derived
-            // status catches up without waiting for the next event.
+            // Re-list so the row's status catches up.
             Action::LauncherStopped {
                 alias,
                 run_id: _,
                 report,
             } => {
-                // `render_for_terminal`: the report embeds the final status word the
-                // launcher read back out of `state.json`, which is run-dir content.
+                // The report embeds a status word read from `state.json` (run-dir content).
                 let line =
                     crate::text::render_for_terminal(&format!("{alias}: {report}")).to_string();
                 self.ctx.status_message = lasting_status(line);
@@ -3572,9 +3024,7 @@ impl App {
                 }
                 self.needs_redraw = true;
             }
-            // 37 D-15, D-16: the acknowledge child answered. The outcome carries
-            // gsd-core's own refusal line and a project file name, so it is
-            // escaped here; the row itself disappears on the next watcher refresh.
+            // The outcome carries gsd-core's refusal line and a file name, so it is escaped.
             Action::OwnerAcknowledged {
                 alias,
                 file,
@@ -3585,16 +3035,12 @@ impl App {
                     lasting_status(crate::text::render_for_terminal(&outcome).to_string());
                 self.needs_redraw = true;
             }
-            // 37-07 D-09: the clipboard tool answered. The outcome names the tool
-            // and its exit, never project text, but it is escaped like every
-            // status line composed off the render thread.
+            // Escaped like every off-thread status line.
             Action::ClipboardCopied { outcome } => {
                 self.ctx.owner_copy_busy = false;
                 self.show_status(crate::text::render_for_terminal(&outcome).to_string());
             }
-            // 30-04, D-14, D-15: a steering key asked for one edit to the selected
-            // launcher run's DIRECTION.md body. The key handler touched no file; the
-            // write runs on `spawn_blocking` and answers `DriverSteered`.
+            // The key handler touched no file; the write runs off thread.
             Action::DriverSteerRequested { alias, run_id, op } => {
                 self.request_steer(&alias, &run_id, op);
             }
@@ -3606,9 +3052,7 @@ impl App {
             } => {
                 self.finish_steer(&alias, &run_id, &op, &outcome);
             }
-            // 30-04, D-17: edit DIRECTION.md's body in the user's editor. The temp is
-            // made and applied off the render thread; the library holds the no-clobber
-            // rule. Every arm that reaches a write has its unsupported-platform refusal in
+            // The library holds the no-clobber rule; unsupported platforms are refused in
             // `steering_target`.
             Action::DriverEditRequested { alias, run_id } => {
                 if self.request_edit(&alias, &run_id) {
@@ -3741,9 +3185,7 @@ impl App {
                 }
                 self.needs_redraw = true;
             }
-            // 30-05, D-19, D-20: the launch form's host check, and the launch itself
-            // through the launcher library's detached start. On Linux and macOS, like the
-            // launcher; the other arms say so and start nothing.
+            // Unsupported platforms say so and start nothing.
             Action::DriverLaunchPreflightRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.request_launch_preflight(&alias, &run_id);
@@ -3785,8 +3227,7 @@ impl App {
             } => {
                 self.finish_launch(&alias, &run_id, result);
             }
-            // Quick 261103-f5y: one-off tasks. Every arm is inert with the
-            // experimental surfaces off; the reads, the launch and the landings run on
+            // All inert with the experimental flag off; reads, launch and landings run on
             // `spawn_blocking`.
             Action::OneoffTodosRequested { alias } => self.request_oneoff_todos(&alias),
             Action::OneoffTodosListed { alias, todos } => {
@@ -3835,8 +3276,8 @@ impl App {
                 result,
             } => {
                 self.ctx.stop_saying(WRITING_DIFF);
-                // The export can take minutes. An editor that opens over something else
-                // would take the keys meant for that.
+                // The export can take minutes; an editor opening over something else would take its
+                // keys.
                 let still_shown = self
                     .screen_stack
                     .last()
@@ -3929,8 +3370,7 @@ impl App {
                 }
             }
             Action::OneoffScanned { alias } => {
-                // Not only when the cached list shows a landing: a listing that is still on
-                // its way may have been read during the scan.
+                // A listing still on its way may have been read during the scan.
                 let project = self.ctx.config.projects.get(&alias);
                 let path = project.map(|project| project.path.clone());
                 if let (true, Some(path)) = (self.ctx.experimental, path) {
@@ -3948,8 +3388,6 @@ impl App {
                     self.show_status(text);
                 }
             }
-            // 30-05, D-18: `s` minted a slug; create the run, edit it, check it, then
-            // offer the launch.
             Action::DriverNewRunRequested { alias, slug } => {
                 self.request_new_run(&alias, &slug);
             }
@@ -3973,9 +3411,7 @@ impl App {
                     &run_id,
                 ));
             }
-            // The launcher rows have exactly one producer
-            // (`AppContext::schedule_launcher_refresh`) and are replaced, never
-            // merged: a run directory no longer on disk is expressed by its absence.
+            // One producer, replaced and never merged.
             Action::LauncherRunsRefreshed {
                 alias,
                 launcher_runs,
@@ -3984,10 +3420,7 @@ impl App {
             } => {
                 let alias_for_marker = alias.clone();
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                // Pinned to the run id, not the index: a newer run landing above the
-                // selected one must not move the selection onto a different run.
-                // The run being gone clamps the index into range instead. The same
-                // rule chose which run's detail the task read.
+                // Pinned to the run id, not the index; if the run is gone, the index is clamped.
                 let before = cache.launcher_selected_id.clone();
                 cache.launcher_selected = crate::ui::screens::driver_run::pinned_index(
                     &launcher_runs,
@@ -4003,15 +3436,12 @@ impl App {
                 }
                 cache.launcher_runs = launcher_runs;
                 cache.launcher_listed = true;
-                // Stored only for the run now selected; a stale result is dropped.
+                // A stale result is dropped.
                 crate::ui::screens::driver_run::store_detail(cache, detail);
-                // The log delta: applied only if it started where the tail stands
-                // (`LogRead::from_offset` equals the tail's cursor), so a duplicated
-                // or stale read can never show a line twice.
+                // Applied only if it started at the tail's cursor, so no line shows twice.
                 if let Some(log) = log {
                     crate::ui::screens::driver_run::apply_log_read(cache, *log);
                 }
-                // The dashboard marker follows the rows just stored (30-03, D-13).
                 if self
                     .ctx
                     .refresh_launcher_marker_from_cache(&alias_for_marker)
@@ -4020,10 +3450,7 @@ impl App {
                 }
                 self.needs_redraw = true;
             }
-            // One launcher run was re-read (30-02, D-24): its row and the cached
-            // detail are replaced, nothing else is touched. A read that failed, or a
-            // run that is not in the listing yet, is answered by a full re-listing,
-            // which yields the typed unreadable row (or the new row).
+            // A failed read, or a run not listed yet, triggers a full re-listing.
             Action::LauncherRunRefreshed {
                 alias,
                 run_id,
@@ -4031,8 +3458,7 @@ impl App {
                 log,
             } => {
                 let cache = self.ctx.view_cache.entry(alias.clone()).or_default();
-                // The log first: a re-listing scheduled below must start from the
-                // cursor this read advanced.
+                // Log first: a re-listing must start from the advanced cursor.
                 if let Some(log) = log {
                     crate::ui::screens::driver_run::apply_log_read(cache, *log);
                 }
@@ -4053,19 +3479,13 @@ impl App {
                         }
                     }
                 }
-                // The dashboard marker follows the row just replaced (30-03, D-13).
                 if self.ctx.refresh_launcher_marker_from_cache(&alias) {
                     self.ctx.recompute_filtered_aliases();
                 }
                 self.needs_redraw = true;
             }
-            // The digest-only first fill (36 D-03). A registered alias without a
-            // digest takes it; one that has a digest keeps it, because a digest
-            // from the reparse task is never older than a first-fill one
-            // (RESEARCH Pitfall 2). This holds only because removing a
-            // project drops its digest (WR-02): otherwise a re-added alias would
-            // hold the removed project's digest and refuse its own first fill.
-            // Never a status message.
+            // Fills only a registered alias without a digest; a reparse digest is never older.
+            // Relies on removal dropping the digest. Never a status message.
             Action::OwnerDigestLoaded { alias, digest } => {
                 if self.ctx.owner_digest_storable(&alias)
                     && !self.ctx.owner_digests.contains_key(&alias)
@@ -4078,9 +3498,7 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            // The first fill's reader panicked (37-04): the digest will not
-            // arrive, so the inbox says `unreadable` instead of `loading`. Only
-            // a storable alias without a digest enters the set (T-37-12).
+            // The digest will not arrive, so the inbox says `unreadable`, not `loading`.
             Action::OwnerDigestFailed { alias } => {
                 if self.ctx.loads.unranked.remove(&alias) {
                     self.ctx.recompute_filtered_aliases();
@@ -4092,9 +3510,7 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            // A one-project marker scan landed (30-03, D-13). Only a registered alias
-            // is accepted, so a scan answered after the project was removed leaves no
-            // cache entry behind.
+            // Only a registered alias, so a late scan leaves no cache entry.
             Action::LauncherMarkerScanned { alias, marker } => {
                 if self.ctx.experimental && self.ctx.config.projects.contains_key(&alias) {
                     let cache = self.ctx.view_cache.entry(alias).or_default();
@@ -4108,12 +3524,11 @@ impl App {
         }
     }
 
-    /// `changed_path` changed below the folder `project_path` of `alias`.
     fn on_file_change(&mut self, alias: &str, project_path: &Path, changed_path: &Path) {
-        // Before the check of the re-parse window: a write of a running driver must not
-        // open that window, or it would hold back the re-parse for a change of STATE.md.
+        // Before the re-parse window check, so a running driver's writes cannot hold back a
+        // STATE.md re-parse.
         match crate::journal::classify_change(project_path, changed_path) {
-            // A launcher run's own files: only what shows the run is read again.
+            // Only what shows the run is re-read.
             crate::journal::ChangeKind::DriverRun { run_id } => {
                 let on_top = self.screen_stack.last().is_some_and(|top| {
                     driver_tab_is_on_top(
@@ -4122,9 +3537,7 @@ impl App {
                     )
                 });
                 if on_top && self.project_on_screen().as_deref() == Some(alias) {
-                    // The selected run: one DIRECTION.md read and one lock probe
-                    // replace just that run. Any other run changes only its list row,
-                    // so the whole listing is refreshed instead.
+                    // The selected run is re-read alone; any other refreshes the listing.
                     let selected = self
                         .ctx
                         .view_cache
@@ -4137,9 +3550,7 @@ impl App {
                         self.ctx.schedule_launcher_refresh(alias, project_path);
                     }
                 } else {
-                    // The tab is not open for this project, so only its dashboard
-                    // marker is refreshed. With the tab on top the refresh handlers
-                    // compute the marker from the rows they stored.
+                    // Tab not open: only the dashboard marker is refreshed.
                     self.ctx.schedule_launcher_marker(alias, project_path);
                 }
             }
@@ -4147,9 +3558,8 @@ impl App {
             // reads them.
             crate::journal::ChangeKind::Ignored => {}
             crate::journal::ChangeKind::Planning => {
-                // Ahead of the window below, which holds back the last write of a
-                // burst: for a milestone being archived that is the one that matters.
-                // It reads a few directories, and only for an opened Archive tab.
+                // Ahead of the window, which would hold back a burst's last write (the one that
+                // matters for archiving).
                 self.ctx.schedule_archive_refresh(alias, project_path);
                 // For the same reasons; only for an opened Backlog tab.
                 self.ctx.schedule_backlog_refresh(alias);
@@ -4167,70 +3577,39 @@ impl App {
         }
     }
 
-    /// Drop driver state the registry no longer justifies (D-27).
-    ///
-    /// **The leak this closes.** The alias-keyed maps are keyed by alias and
-    /// `registry::remove_project` does not touch them (it has no access to
-    /// `AppContext`; see its doc, which names the cleanup sites), so an unregistered
-    /// alias would otherwise keep its entries for the whole life of the process. A
-    /// project that is no longer a key in `config.projects` cannot produce another
-    /// refresh or another view, so every entry it owns is dead weight.
-    ///
-    /// (Phase 31 removed the journal-cursor and live-output maps, and with them the
-    /// second pass that kept the newest `RETAIN_RUNS` run ids per alias: nothing in
-    /// the TUI tails a journal any more.)
-    ///
-    /// Called from the **existing** 20-tick block, never from a timer of its own
-    /// (D-13, D-27).
+    /// `registry::remove_project` cannot reach these alias-keyed maps, so an unregistered alias
+    /// would keep its entries for the process's life. Runs in the 20-tick block, never its own
+    /// timer.
     fn prune_driver_maps(&mut self) {
         let registered = &self.ctx.config.projects;
-        // `view_cache` joins the pass too, and plan 18-09 is what makes that
-        // necessary rather than tidy. It is keyed by alias and was never pruned,
-        // which cost little while it held browse listings and git logs for
-        // projects the user had merely visited — but the driver payloads it holds
-        // (the launcher rows, their detail and LOG tail) are exactly the per-alias
-        // driver state the phase's carry-forward is about, so leaving them in an
-        // unpruned map would satisfy the obligation for the maps it names while
-        // breaking it for the one it does not.
-        //
-        // Dropping the whole entry for an unregistered alias is correct rather
-        // than merely convenient: the project is gone, so every view state it
-        // held — driver and otherwise — describes something the user can no
-        // longer open.
+        // `view_cache` holds per-alias driver state too (launcher rows, LOG tail).
         self.ctx
             .view_cache
             .retain(|alias, _| registered.contains_key(alias));
-        // The caches of unregistered aliases go here as the backstop for
-        // `AppContext::forget_project`.
+        // Backstop for `AppContext::forget_project`.
         self.ctx
             .last_refresh
             .retain(|alias, _| registered.contains_key(alias));
-        // One digest per alias ever loaded; a removed project's numbers describe
-        // nothing the user can open, and the dashboard must not rank on them.
+        // A removed project must not be ranked on.
         self.ctx
             .owner_digests
             .retain(|alias, _| registered.contains_key(alias));
-        // A settle's pending badge describes a row of a registered project only
-        // (quick 261118-v6l); the entries are memory-only and small, but a removed
-        // project's `settling…` must not outlive the project.
+        // A removed project's `settling…` must not outlive it.
         self.ctx.settle_pending.retain_registered(registered);
-        // The loader's marks: the backstop for `forget_project` (quick 261222-ih3).
+        // Backstop for `forget_project`.
         self.ctx
             .loads
             .retain(|alias| registered.contains_key(alias));
-        // The unreadable marks follow their digests: an unregistered alias has
-        // nothing to be unreadable about (37-04).
+        // Unreadable marks follow their digests.
         self.ctx
             .owner_digest_failed
             .retain(|alias| registered.contains_key(alias));
-        // Keyed by alias first, then by milestone.
         self.ctx
             .archive_cache
             .retain_aliases(|alias| registered.contains_key(alias));
         self.ctx
             .change_tracker
             .retain(|alias| registered.contains_key(alias));
-        // The backstop for `forget_project` here too.
         self.ctx
             .agents_scans
             .retain(|alias| registered.contains_key(alias));
@@ -4239,11 +3618,7 @@ impl App {
             .retain(|alias, _| registered.contains_key(alias));
     }
 
-    /// One mouse event from the reader (quick 260926-dyf).
-    ///
-    /// Ignored while capture is off. A left press goes through the click tracker
-    /// to decide `double` (I-6); the result reaches the TOP screen only, whose
-    /// default `handle_mouse` ignores it (I-13).
+    /// Ignored while capture is off; reaches only the top screen.
     pub fn handle_mouse(&mut self, event: crossterm::event::MouseEvent, now: std::time::Instant) {
         use crate::ui::mouse::{routed, MouseInput, Routed};
         if !self.mouse_capture {
@@ -4267,18 +3642,9 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Open `alias`'s project view at launch, exactly as if the user had
-    /// selected its overview row and pressed Enter (quick 260930-vvk, D-05).
-    ///
-    /// Returns whether the project view is now on top. Does nothing (and
-    /// returns `false`) unless the root overview is the only screen, or when
-    /// `alias` is not among the overview's rows.
-    ///
-    /// It drives the overview's OWN Enter handler rather than pushing a
-    /// `DetailScreen` itself: a parallel push would drift from Enter the first
-    /// time Enter gains behaviour, and Esc would stop being identical to a
-    /// drilled-in view. Selecting the row first is what makes Esc land on the
-    /// overview with this project selected.
+    /// At launch, as if the user pressed Enter on the row: it drives the overview's own Enter so
+    /// Esc and behavior cannot drift. `false` unless the overview is the only screen and lists
+    /// `alias`.
     pub fn open_project_view(&mut self, alias: &str) -> bool {
         if self.screen_stack.len() != 1 {
             return false;
@@ -4293,17 +3659,15 @@ impl App {
             .is_some_and(|top| top.name() == crate::ui::screens::detail::DetailScreen::NAME)
     }
 
-    /// Whether the top screen has a text field that takes the next character.
+    /// Whether the top screen has a text field.
     pub fn captures_text(&self) -> bool {
         self.screen_stack
             .last()
             .is_some_and(|screen| screen.captures_text(&self.ctx))
     }
 
-    /// Put `screen` on top. The one place a screen is opened after startup, so that an
-    /// answer from the background can tell that the user has moved on.
-    ///
-    /// A running agents scan takes the project of the screen next.
+    /// The one place a screen opens after startup, so background answers can tell the user moved
+    /// on; a running agents scan takes its project next.
     fn open_screen(&mut self, screen: Box<dyn Screen>) {
         if let Some(alias) = screen.project_alias() {
             self.ctx.scan_next(alias);
@@ -4312,28 +3676,24 @@ impl App {
         self.ctx.background.screens_changed();
     }
 
-    /// Remove the top screen; the counterpart of [`Self::open_screen`].
     fn close_screen(&mut self) {
         self.screen_stack.pop();
         self.ctx.background.screens_changed();
     }
 
-    /// The fixed name of the top screen, for the log.
     pub fn top_screen_name(&self) -> &str {
         self.screen_stack.last().map_or("nothing", |top| top.name())
     }
 
-    /// Put one line on the status row.
     pub fn show_status(&mut self, text: String) {
         self.ctx.status_message = Some((text, std::time::Instant::now()));
         self.needs_redraw = true;
     }
 
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        // A key between two presses means they are not a double-click (I-6).
+        // A key between two presses means no double-click.
         self.click_tracker.reset();
         self.inputs += 1;
-        // Ctrl+C always quits regardless of mode
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -4357,9 +3717,7 @@ impl App {
         }
     }
 
-    /// Type a pasted text into the open text field as one line. Without a field it does
-    /// nothing: what is pasted is never a command. A screen can take the line in a way of its
-    /// own ([`Screen::paste`]).
+    /// Pasted text goes into the text field as one line, or nowhere: it is never a command.
     fn paste(&mut self, text: &str) {
         let line = crate::input::pasted_line(text);
         if line.is_empty() || !self.captures_text() {
@@ -4373,8 +3731,8 @@ impl App {
             }
         }
         for c in line.chars() {
-            // Asked every time: a character could close the field, and the rest must not
-            // reach the screen behind it.
+            // Checked every time: a character can close the field and the rest must not reach the
+            // screen behind.
             if !self.captures_text() {
                 return;
             }
@@ -4389,9 +3747,7 @@ impl App {
                 self.open_screen(screen);
                 self.needs_redraw = true;
             }
-            // Pop-then-push, and the guard is the same one `Pop` carries: the
-            // root screen is never removed, so a `Replace` from it degrades to a
-            // plain `Push` rather than emptying the stack.
+            // The root screen is never removed, so a `Replace` from it is a `Push`.
             ScreenAction::Replace(screen) => {
                 if self.screen_stack.len() > 1 {
                     self.close_screen();
@@ -4419,12 +3775,12 @@ impl App {
                     let _ = tx.send(*action);
                 }
             }
-            // 37-07 D-09: held for the main loop, which writes it after the frame.
+            // Held for the main loop to write after the frame.
             ScreenAction::WriteOsc52(sequence) => {
                 self.pending_osc52 = Some(sequence);
                 self.needs_redraw = true;
             }
-            // Runtime only: nothing is written to `config.json` (D-06, I-2).
+            // Runtime only; `config.json` is not written.
             ScreenAction::ToggleMouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
                 self.show_status(
@@ -4435,13 +3791,10 @@ impl App {
     }
 }
 
-/// The landings an App started, by `<alias>/<run-id>`, with their stop flags.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type Landings = std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>;
 
-/// The answer of a one-off command. It is sent when this is dropped, so also when the
-/// command panics, and only then does a landing stop counting as running: whoever sees that
-/// none runs has its answer in the queue.
+/// Sent on drop, so also after a panic; only then does a landing stop counting as running.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct OneoffAnswer {
     tx: tokio::sync::mpsc::UnboundedSender<Action>,
@@ -4453,7 +3806,6 @@ struct OneoffAnswer {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OneoffAnswer {
-    /// Answer with `message`.
     fn send(mut self, message: String) {
         self.message = message;
     }
@@ -4524,9 +3876,8 @@ fn discard_and_tell(
     ended
 }
 
-/// The cleanup scan of `projects`, each with its alias, until `stop` is set. Hands `tell` an
-/// [`Action::OneoffScanned`] once it is done with a project that has run folders, and at the
-/// end one [`Action::OneoffRecycled`]. Blocks.
+/// Sends [`Action::OneoffScanned`] per project with run folders, then one
+/// [`Action::OneoffRecycled`]. Blocks.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scan_oneoffs(
     projects: &[(String, PathBuf)],
@@ -4615,8 +3966,7 @@ mod tests {
     use crate::loader::testing::{connect, wait_loaded};
     use crate::state_reader::roadmap_md::RoadmapPhase;
 
-    /// Todo 2026-07-29: after `$EDITOR` exits the browser viewer re-reads the
-    /// edited file; a different file's cache is left alone.
+    /// Only the edited file's cache is re-read.
     #[test]
     fn editor_exit_reloads_browser_file_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -4676,7 +4026,7 @@ mod tests {
 
         app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
         update_until(&mut app, &mut rx, |app| backlog_len(app) == 1).await;
-        // The first change was just now, so these fall into the window of the re-parse.
+        // These fall inside the re-parse window.
         for (name, len) in [("999.2-two", 2), ("999.3-three", 3)] {
             add(name);
             app.update(changed());
@@ -4719,8 +4069,7 @@ mod tests {
         update_until(&mut app, &mut rx, |app| shows(app, "the new goal")).await;
     }
 
-    /// After `$EDITOR` exits the archive viewer re-reads the edited file; a
-    /// different file's cache is left alone.
+    /// Only the edited file's cache is re-read.
     #[test]
     fn editor_exit_reloads_archive_file_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -4744,8 +4093,7 @@ mod tests {
         assert!(app.needs_redraw);
     }
 
-    /// quick 260926-j0a: the startup line is exactly `startup_summary`'s text
-    /// over the injected global install and the loaded project states.
+    /// The startup line is exactly `startup_summary`'s text.
     #[test]
     fn announce_gsd_install_sets_the_startup_summary() {
         use crate::state_reader::config_json::GSD_CORE_SYNCED_TREE_VERSION;
@@ -4802,7 +4150,7 @@ mod tests {
         assert!(app.needs_redraw);
     }
 
-    /// quick-260924-drx: the line reaches the editor in the syntax it reads.
+    /// The line reaches the editor in its own syntax.
     #[test]
     fn editor_args_positions_known_editors_and_leaves_unknown_ones_alone() {
         use std::ffi::OsString;
@@ -4844,7 +4192,7 @@ mod tests {
         );
     }
 
-    /// WR-06: a bare program keeps the shipped direct spawn, argv unchanged.
+    /// A bare program is spawned directly.
     #[test]
     fn editor_command_runs_a_bare_program_directly() {
         use std::ffi::OsString;
@@ -4869,8 +4217,7 @@ mod tests {
         );
     }
 
-    /// WR-06 / git's `prepare_shell_cmd` rule: an editor string with arguments runs as
-    /// `sh -c '<editor> "$@"' '<editor>' <args...>`.
+    /// git's `prepare_shell_cmd` rule: an editor string with arguments runs through `sh -c`.
     #[cfg(unix)]
     #[test]
     fn editor_command_wraps_an_editor_with_arguments_in_sh() {
@@ -4904,8 +4251,7 @@ mod tests {
         );
     }
 
-    /// T-30-27: the path (inside a run directory a cloned repository or a sibling sandbox
-    /// names) is only ever a separate argv element after `$0`, never part of the script.
+    /// The path is only ever a separate argv element after `$0`, never part of the script.
     #[cfg(unix)]
     #[test]
     fn editor_command_never_puts_the_path_in_the_shell_script() {
@@ -4939,7 +4285,7 @@ mod tests {
         }
     }
 
-    /// WR-06: line positioning is keyed on the file name of the editor string's first word.
+    /// Line positioning is keyed on the file name of the first word.
     #[cfg(unix)]
     #[test]
     fn editor_command_positions_the_line_for_the_first_word() {
@@ -4970,9 +4316,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_state_md_is_admitted_not_guessed_around() {
-        // The exact shape the bug produced: STATE.md on disk, frontmatter lost,
-        // counts arriving from ROADMAP's Progress table. The old code printed a
-        // confident "P3: ..." here.
+        // STATE.md frontmatter lost while ROADMAP counts exist: no confident phase.
         let state = ProjectState {
             state_md_unreadable: true,
             state_md_fault: Some(crate::state_reader::state_md::FrontmatterFault::NotAMapping),
@@ -4992,8 +4336,7 @@ mod tests {
         assert_eq!(format_phase_display(&state), UNREADABLE_STATE_LABEL);
     }
 
-    /// A folder that exists without `.planning/` is not "gone": it gets its own
-    /// marker so the two fixes a user needs are not confused (quick-260922-hdh).
+    /// A folder without `.planning/` gets its own marker, as the fix differs.
     #[test]
     fn folder_presence_no_planning_shows_its_own_marker() {
         let state = ProjectState {
@@ -5003,8 +4346,7 @@ mod tests {
         assert_eq!(format_phase_display(&state), "(no .planning)");
     }
 
-    /// A missing folder outranks the unreadable and recovered branches: both
-    /// describe a file that is not there any more.
+    /// A missing folder outranks the unreadable and recovered branches.
     #[test]
     fn folder_presence_marker_outranks_unreadable_and_recovered() {
         let unreadable = ProjectState {
@@ -5028,9 +4370,7 @@ mod tests {
         assert!(!present.contains(NO_PLANNING_LABEL));
     }
 
-    /// "Unreadable" tells a user the file is broken; the line tells them where
-    /// to look. The number is the only thing the parser knew that crosses into
-    /// the cell — no parser vocabulary comes with it.
+    /// Only the line number crosses into the cell, no parser vocabulary.
     #[test]
     fn an_unreadable_state_md_with_a_located_fault_names_its_file_line() {
         let state = ProjectState {
@@ -5052,8 +4392,7 @@ mod tests {
                 "the parser's vocabulary must not reach the cell: {cell:?}"
             );
         }
-        // The column is carried on the state for the detail pane, not spent on
-        // a width-constrained cell.
+        // The column is left to the detail pane.
         assert!(!cell.contains("218"));
     }
 
@@ -5064,9 +4403,7 @@ mod tests {
         assert_eq!(unreadable_state_label(None), UNREADABLE_STATE_LABEL);
     }
 
-    /// A repaired STATE.md is a third state: the phase IS known, so the cell
-    /// must not read as unreadable — but the document was rewritten to get it,
-    /// so the cell must not read as a clean one either.
+    /// Repaired: the phase is known, but the cell must read neither unreadable nor clean.
     #[test]
     fn a_recovered_state_md_renders_neither_the_plain_label_nor_the_unreadable_one() {
         let state = ProjectState {
@@ -5081,7 +4418,6 @@ mod tests {
             "a repaired document must not present as a clean one"
         );
         assert_eq!(cell, "~ Routine Event Logging");
-        // And the clean read of the same label is the bare form.
         let clean = ProjectState {
             current_phase_name: "Routine Event Logging".to_string(),
             ..Default::default()
@@ -5091,8 +4427,7 @@ mod tests {
 
     #[test]
     fn an_absent_state_md_still_renders_a_phase() {
-        // Same defaulted fields, but nothing failed to be read — so the
-        // count-derived label is a legitimate inference, not a cover-up.
+        // Nothing failed to read, so the count-derived label is legitimate.
         let state = ProjectState {
             state_md_unreadable: false,
             completed_phases: 2,
@@ -5110,8 +4445,6 @@ mod tests {
         };
         assert_ne!(format_phase_display(&state), UNREADABLE_STATE_LABEL);
     }
-
-    // --- debug session `workstreams-not-surfaced`: format_workstream_display ----
 
     use crate::state_reader::workstreams::WorkstreamState;
 
@@ -5146,9 +4479,7 @@ mod tests {
         }
     }
 
-    /// The milestone and the phase NUMBER come before the phase name, so a
-    /// narrow Phase column clips the name and never the two facts that identify
-    /// the line of work.
+    /// Milestone and phase number precede the name, so a narrow column clips only the name.
     #[test]
     fn a_workstream_line_leads_with_its_milestone_and_phase_number() {
         let ws = workstream(
@@ -5162,9 +4493,8 @@ mod tests {
         assert!(line.find("v0.14").unwrap() < line.find("Push-to-Talk").unwrap());
     }
 
-    /// Quick 261023-05m: with the claim lapsed the line names the phase that is
-    /// really being built (28), not the directory-less frontier (27). A live
-    /// claim still leads, and a workstream with nothing unfinished is unchanged.
+    /// With the claim lapsed the line names the phase being built (28), not the directory-less
+    /// frontier (27). A live claim still leads.
     #[test]
     fn a_lapsed_workstream_line_names_its_real_unfinished_phase() {
         let td = tempfile::TempDir::new().unwrap();
@@ -5210,8 +4540,7 @@ mod tests {
         );
     }
 
-    /// A workstream whose roadmap lists no phase has none to name; the line is
-    /// still drawn, because the workstream exists.
+    /// A workstream without roadmap phases still draws a line.
     #[test]
     fn a_workstream_without_roadmap_phases_still_gets_a_line() {
         let ws = workstream("beta", "v0.9", &[], None);
@@ -5226,17 +4555,15 @@ mod tests {
     #[test]
     fn an_unrecognised_active_phase_draws_unknown() {
         let ws = workstream("gamma", "v0.8", &[("1", "One")], Some(5));
-        // Declared 5 is above the roadmap; the active-phase rule clamps up to
-        // max(declared, frontier) = 5, which the roadmap does not list.
+        // Declared 5 is above the roadmap: max(declared, frontier) = 5, which the roadmap does not
+        // list.
         assert_eq!(
             format_workstream_display(&ws, chrono::Utc::now()),
             "ws v0.8 P5: Unknown"
         );
     }
 
-    /// The same honesty as the project cell: a STATE.md that could not be read
-    /// says so instead of naming a phase derived from counts, and a repaired
-    /// one carries the repaired marker.
+    /// An unreadable STATE.md says so; a repaired one carries the marker.
     #[test]
     fn an_unreadable_or_repaired_workstream_state_md_is_admitted() {
         let mut ws = workstream("delta", "v0.7", &[("3", "Slice")], Some(3));
@@ -5415,7 +4742,7 @@ mod tests {
 
     #[test]
     fn test_classify_status_all_phases_complete_is_idle() {
-        // Intermediate ADR-2207 state — NOT Complete.
+        // Intermediate state, not Complete.
         assert_eq!(classify_status("All phases complete"), StatusCategory::Idle);
     }
 
@@ -5425,7 +4752,6 @@ mod tests {
         assert_eq!(classify_status("blocked"), StatusCategory::Blocked);
         assert_eq!(classify_status("ready to plan"), StatusCategory::Idle);
         assert_eq!(classify_status("shipped"), StatusCategory::Unknown);
-        // A plain phase-completion status still classifies as Complete.
         assert_eq!(classify_status("phase complete"), StatusCategory::Complete);
     }
 
@@ -5436,9 +4762,8 @@ mod tests {
             classify_status("Phase complete — ready for verification"),
             StatusCategory::Idle
         );
-        // The value actually read from disk: `ProjectState.status` is the
-        // frontmatter `status:` (state_md.rs:683) and upstream
-        // `STATUS_EXACT_TOKENS` normalizes the wording above to `verifying`.
+        // The frontmatter `status:` value: gsd-core's `STATUS_EXACT_TOKENS` normalizes the wording
+        // above to `verifying`.
         assert_eq!(classify_status("verifying"), StatusCategory::Idle);
         // Upstream's anchored `verifying phase N` form.
         assert_eq!(classify_status("Verifying phase 5"), StatusCategory::Idle);
@@ -5458,8 +4783,6 @@ mod tests {
     fn test_classify_status_ready_to_execute_is_idle() {
         assert_eq!(classify_status("Ready to execute"), StatusCategory::Idle);
     }
-
-    // --- quick 261023-05j: aggregate status over root + workstreams ----------
 
     fn ws_with_status(status: &str) -> crate::state_reader::workstreams::WorkstreamState {
         crate::state_reader::workstreams::WorkstreamState {
@@ -5557,38 +4880,16 @@ mod tests {
         assert_eq!(format_phase_display(&state), "Live State");
     }
 
-    // ── OBS-06: counting the re-parses ───────────────────────────────────
-    //
-    // The seam is a plain `u64` on `AppContext`, bumped in `schedule_reparse`.
-    // A `static AtomicUsize` inside `parse_project_state` would be more literal
-    // and is deliberately REJECTED: cargo runs a crate's tests as threads
-    // inside one process, so every other test that constructs project state
-    // would increment the same static concurrently, and the failure would be
-    // intermittent. Per-`App` state is the right scope — please do not
-    // "improve" this seam back into a flaky one (RESEARCH §7.4).
-    //
-    // Deliberately NOT written: any wall-clock timing assertion. `main_loop.rs`
-    // already records the reasoning for the same repository (its tests module,
-    // "it passes on a developer laptop, fails on a loaded runner, gets
-    // `#[ignore]`d within a month, and at that point the requirement has no
-    // verification at all"). D-17 permits a generous comparative timing number
-    // as corroboration, but the counter is the load-bearing evidence and a
-    // timing number must never be the only evidence. Read this absence as a
-    // choice.
-    //
-    // `#[tokio::test]` is required throughout: both schedulers call
-    // `spawn_blocking`, which panics without a runtime.
+    // Re-parses are counted in a per-`App` `u64`, not a static: tests run as threads and would
+    // share it.
+    // Deliberately no wall-clock assertions (flaky on loaded runners). `#[tokio::test]` is
+    // required: the schedulers call `spawn_blocking`.
 
     const OBS_ALIAS: &str = "proj";
     const OBS_RUN: &str = "2026-07-29T09-00-00Z-a3f9";
 
-    /// One `App` with one registered project at `root`, and a live `event_tx`.
-    ///
-    /// Every OBS-06 test below builds through this one helper, so a handler
-    /// change cannot satisfy the zero-arm by breaking the control arm.
-    /// `App::new_for_test` leaves `event_tx` as `None`, and `schedule_reparse`
-    /// returns early without a sender — so without this the counter would read
-    /// zero for the wrong reason.
+    /// One `App` with one project and a live `event_tx`: without a sender `schedule_reparse`
+    /// returns early and the count reads zero for the wrong reason.
     fn obs_app(root: &std::path::Path) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
         use crate::config::RegisteredProject;
 
@@ -5602,9 +4903,7 @@ mod tests {
                 extra: Default::default(),
             },
         );
-        // The fixtures carry fixed dates that grow older with the clock: a fold
-        // threshold of ten years keeps their rows in the inbox lanes instead of the
-        // Stale fold (38 D-09), whatever day the suite runs.
+        // Fixture dates age, so a ten-year fold threshold keeps rows out of the Stale fold.
         app.ctx
             .config
             .preferences
@@ -5615,7 +4914,6 @@ mod tests {
         (app, rx)
     }
 
-    /// A launcher-marker scan result carrying `markers`.
     fn rescanned(markers: Vec<(&str, crate::ui::screens::driver_run::LauncherMarker)>) -> Action {
         Action::LauncherMarkersRescanned {
             launcher_markers: markers
@@ -5635,9 +4933,7 @@ mod tests {
         }
     }
 
-    /// A write under the legacy `meta-manager/runs/<id>/` directory: inert since
-    /// Phase 31 (`classify_change` maps it to `Ignored`), so it must neither tail nor
-    /// re-parse nor touch the dedup map.
+    /// A legacy `meta-manager/runs/<id>/` write is `Ignored`: no tail, re-parse or dedup entry.
     fn journal_change(root: &std::path::Path) -> Action {
         Action::FileChanged {
             project_path: root.to_path_buf(),
@@ -5695,10 +4991,7 @@ mod tests {
         );
     }
 
-    // The control arm, and it is NOT optional. A test that only asserts zero
-    // would pass against a handler that dropped `FileChanged` entirely — which
-    // would break the dashboard outright while satisfying OBS-06 (RESEARCH
-    // §7.3).
+    // Control arm: asserting zero alone would pass with `FileChanged` dropped entirely.
     #[tokio::test]
     async fn a_planning_write_still_triggers_a_reparse() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -5731,8 +5024,6 @@ mod tests {
              journal append could suppress a genuine state refresh"
         );
 
-        // And the planning route still records into it, so the assertion above
-        // is not passing because the map went unused everywhere.
         app.update(planning_change(root));
         assert!(app.ctx.last_refresh.contains_key(OBS_ALIAS));
     }
@@ -5752,8 +5043,7 @@ mod tests {
             Some(marker_of(MarkerClass::Crashed))
         );
 
-        // The new scan expresses "that run is gone" by NOT returning it, and a
-        // merge would keep the crashed badge forever.
+        // A scan expresses a gone run by omitting it; a merge would keep the crashed badge forever.
         app.update(rescanned(Vec::new()));
         assert_eq!(
             app.ctx.view_cache[OBS_ALIAS].launcher_marker, None,
@@ -5770,9 +5060,7 @@ mod tests {
 
         app.update(rescanned(vec![(OBS_ALIAS, marker_of(MarkerClass::Driven))]));
 
-        // The scan lands every ~5s for the whole life of the process. Without
-        // the equality guard this would repaint twelve times a minute forever
-        // with nothing on screen changed.
+        // Without the equality guard each 5 s scan would repaint.
         app.needs_redraw = false;
         app.update(rescanned(vec![(OBS_ALIAS, marker_of(MarkerClass::Driven))]));
         assert!(
@@ -5780,7 +5068,6 @@ mod tests {
             "an identical scan result must not request a redraw"
         );
 
-        // The control arm: a real change still does.
         app.update(rescanned(vec![(
             OBS_ALIAS,
             marker_of(MarkerClass::Crashed),
@@ -5792,7 +5079,6 @@ mod tests {
         );
     }
 
-    /// The heartbeat gate wired through a real `Action::Tick`, not just the predicate.
     #[tokio::test]
     async fn a_tick_repaints_only_when_the_driver_tab_is_watching_a_live_launcher_run() {
         use crate::state_reader::driver_frontmatter::{
@@ -5844,9 +5130,6 @@ mod tests {
         );
     }
 
-    // ── The Driver tab must not freeze while it is open (CR-04) ────────────
-
-    /// An app whose Driver tab for `OBS_ALIAS` is the surface on screen.
     fn app_on_the_driver_tab(
         root: &std::path::Path,
     ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
@@ -5863,13 +5146,8 @@ mod tests {
         (app, rx)
     }
 
-    /// The rescan gate is **visibility, not liveness**, and the difference is
-    /// the whole finding.
-    ///
-    /// A run that has just ended is exactly when the run list's glyph and its
-    /// outcome go stale and most need re-reading. Gating the rescan on
-    /// `launcher_heartbeat_redraw_wanted` would stop it firing at the moment it
-    /// started mattering.
+    /// The rescan gate is visibility, not liveness: a run that just ended is when the list goes
+    /// stale.
     #[test]
     fn the_rescan_gate_is_visibility_and_deliberately_not_liveness() {
         use crate::ui::screens::detail::DetailScreen;
@@ -5902,8 +5180,7 @@ mod tests {
         ));
     }
 
-    /// D-08: the heartbeat age is recomputed at render time, so a frame is wanted every
-    /// tick while the Driver tab shows a live launcher run, and in no other case.
+    /// A frame is wanted every tick only while the Driver tab shows a live run.
     #[test]
     fn the_launcher_heartbeat_gate_truth_table() {
         use crate::state_reader::driver_frontmatter::{
@@ -5998,7 +5275,7 @@ mod tests {
         let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
         app.update(run_file_change(dir.path(), "DIRECTION.md"));
         deliver_launcher_refresh(&mut app, &mut rx).await;
-        // `write_items_run` writes a paused run: not live, so a tick draws nothing.
+        // `write_items_run` writes a paused run, so a tick draws nothing.
         app.needs_redraw = false;
         app.update(Action::Tick);
         assert!(!app.needs_redraw, "a paused run has a frozen age");
@@ -6015,17 +5292,14 @@ mod tests {
         assert!(app.needs_redraw, "a live run's age advances every tick");
     }
 
-    /// CR-04's first failure: the tab froze at the moment it was entered.
-    ///
-    /// The launcher listing had only two call sites — tab entry and a file event
-    /// under a run directory — so a lock released by `SIGKILL`, which emits no
-    /// file event, never moved a run off `running` while the user watched.
+    /// A `SIGKILL` releases the lock without a file event; only the rescan moves the run off
+    /// `running`.
     #[tokio::test]
     async fn the_driver_tab_rescans_on_the_existing_twenty_tick_block() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
 
-        // The 20-tick block, and no second timer: nothing fires before it.
+        // Nothing fires before the 20th tick.
         for _ in 0..19 {
             app.update(Action::Tick);
         }
@@ -6060,8 +5334,7 @@ mod tests {
         None
     }
 
-    /// D-13: a lock released by SIGKILL emits no file event, so the slow tick is the
-    /// only thing that can turn that run into `crashed` while the tab is open.
+    /// Only the slow tick can turn a SIGKILLed run into `crashed` while the tab is open.
     #[tokio::test]
     async fn launcher_view_the_slow_tick_schedules_the_launcher_refresh() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6085,7 +5358,7 @@ mod tests {
         assert_eq!(rows[0].0, LAUNCHER_RUN);
     }
 
-    /// S4: no event channel means a visible refusal, never a silent return.
+    /// No event channel means a visible refusal.
     #[tokio::test]
     async fn launcher_view_a_refresh_without_an_event_channel_refuses_visibly() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6107,8 +5380,7 @@ mod tests {
         }
     }
 
-    /// D-24 / OBS-06: a launcher run's own files refresh the launcher list and never
-    /// re-parse the project.
+    /// A launcher run's files refresh the launcher list, never the project.
     #[tokio::test]
     async fn launcher_view_a_driver_run_event_refreshes_without_a_reparse() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6128,9 +5400,7 @@ mod tests {
         );
     }
 
-    /// The same event for a tab that is not open schedules no launcher listing, no
-    /// run read and no re-parse. Since 30-03 it does schedule the one-project marker
-    /// scan that keeps the dashboard badge current (D-13), and nothing else.
+    /// A tab that is not open schedules only the one-project marker scan.
     #[tokio::test]
     async fn launcher_view_a_driver_run_event_with_the_tab_closed_schedules_only_the_marker_scan() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6150,8 +5420,7 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, 0);
     }
 
-    /// The splice rewrites `state.json` on every heartbeat; none of it may cost a
-    /// listing, let alone a re-parse (T-30-03).
+    /// `state.json` is rewritten every heartbeat; it must cost no listing or re-parse.
     #[tokio::test]
     async fn launcher_view_a_state_json_event_schedules_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6188,10 +5457,8 @@ mod tests {
         }
     }
 
-    /// SC2 end to end (D-04, D-09, D-11): a run whose frontmatter says `running`
-    /// reads `crashed` while its run lock is free, and `running` once a lock holder
-    /// exists. The frontmatter never changes between the two reads; only the lock
-    /// does.
+    /// A run whose file says `running` reads `crashed` while its lock is free and `running` once
+    /// held.
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_view_a_free_lock_reads_crashed_and_a_held_lock_reads_running() {
@@ -6211,8 +5478,7 @@ mod tests {
         frontmatter.status = RunStatus::Running;
         frontmatter.status_reason = None;
         frontmatter.launches = 1;
-        // A held lock must read `running`, not stale: the fixture's own heartbeat
-        // stamps are fixed dates.
+        // Heartbeats are refreshed, as the fixture's stamps are fixed dates.
         crate::ui::screens::driver_run::refresh_heartbeats(&mut frontmatter);
         std::fs::write(
             run_dir.join("DIRECTION.md"),
@@ -6245,8 +5511,8 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, 0, "no project re-parse");
     }
 
-    /// A run dir whose body lists I-01 and I-02 and whose frontmatter records I-01 as
-    /// parked and I-09 as done (an item the body no longer lists).
+    /// Body lists I-01 and I-02; frontmatter records I-01 as parked and I-09 (absent from the body)
+    /// as done.
     fn write_items_run(root: &std::path::Path, extra_body: &str) {
         use crate::state_reader::driver_frontmatter::{
             parse_driver_frontmatter, ItemState, ItemStateEntry, ItemStates, RunStatus,
@@ -6289,9 +5555,8 @@ mod tests {
         .expect("DIRECTION.md");
     }
 
-    /// D-06 end to end: a body with I-01 and I-02 and a frontmatter with I-01 parked
-    /// and I-09 done give one merged list; the cursor starts on the parked item; and a
-    /// later edit to DIRECTION.md re-reads only the selected run.
+    /// Body items and frontmatter states merge into one list; the cursor starts on the parked item;
+    /// an edit re-reads only the selected run.
     #[tokio::test]
     async fn launcher_view_items_merge_body_and_frontmatter() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6350,9 +5615,8 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, 0, "no project re-parse");
     }
 
-    /// D-23 end to end: appended LOG.md bytes arrive through the refresh actions, only
-    /// the new bytes are read, and a read whose `from_offset` is not the tail's cursor
-    /// is discarded when it is delivered as an action.
+    /// Only new LOG.md bytes are read; a read whose `from_offset` is not the tail's cursor is
+    /// discarded.
     #[tokio::test]
     async fn launcher_log_appends_arrive_once_through_the_refresh_actions() {
         use std::io::Write as _;
@@ -6437,9 +5701,7 @@ mod tests {
         drop(rx);
     }
 
-    /// The gate really refuses: a dashboard with no Driver tab open pays nothing
-    /// for it. The listing is a `read_dir` and a lock probe per run, so an ungated
-    /// rescan would cost the whole fleet for one pane's freshness.
+    /// The gate refuses without an open Driver tab.
     #[tokio::test]
     async fn a_tick_with_no_driver_tab_open_schedules_no_scan() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6459,10 +5721,7 @@ mod tests {
         }
     }
 
-    /// The driver payloads live on `ProjectViewCache` (the launcher rows, their detail
-    /// and the LOG tail), so the map that holds it joins the prune pass. Without
-    /// this, the cache of a project the user unregistered would sit in memory for
-    /// the life of the process.
+    /// Driver payloads live on `ProjectViewCache`, so that map must be pruned too.
     #[tokio::test]
     async fn pruning_drops_the_view_cache_for_an_unregistered_alias() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6493,9 +5752,7 @@ mod tests {
              can no longer open"
         );
 
-        // The control arm: a registered alias keeps its cache AND its contents,
-        // so the assertion above is not passing because the prune emptied the
-        // map.
+        // Control arm: a registered alias keeps its cache.
         let kept = app
             .ctx
             .view_cache
@@ -6508,8 +5765,6 @@ mod tests {
             "the prune must not clear a live cache's contents"
         );
     }
-
-    // ── The owner digest (36 D-01, D-02, D-04) ────────────────────────────
 
     fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).expect("create dir");
@@ -6549,8 +5804,7 @@ mod tests {
         app.update(action);
     }
 
-    /// D-04: a watcher refresh puts a fresh digest in the map, and a UAT row
-    /// flipped to `pass` lowers the count the `You` cell is built from.
+    /// A watcher refresh puts a fresh digest in the map.
     #[tokio::test]
     async fn a_watcher_refresh_delivers_a_fresh_owner_digest() {
         use crate::ui::screens::owner::{owner_numbers, you_cell_line};
@@ -6589,9 +5843,8 @@ mod tests {
         assert_ne!(first_cell, second_cell, "the You cell text changes");
     }
 
-    /// Quick 261118-v6l, I-1: a settle's badge steps on the watcher-driven reparse
-    /// alone (no key press), `launched` -> `recorded` -> done, and the tick drops the
-    /// done line after its linger and asks for a redraw.
+    /// A settle's badge steps on the watcher reparse alone, and the tick drops the done line after
+    /// its linger.
     #[tokio::test]
     async fn a_reparse_steps_the_pending_settle_and_the_tick_expires_it() {
         use crate::ui::screens::owner_settle::{
@@ -6661,8 +5914,7 @@ mod tests {
         assert!(app.needs_redraw);
     }
 
-    /// The redraw gate: ticks repaint for a pending settle only while the inbox or
-    /// the detail view is on top.
+    /// Ticks repaint for a pending settle only while the inbox or detail view is on top.
     #[tokio::test]
     async fn the_tick_redraws_a_pending_settle_only_on_its_hosts() {
         use crate::ui::screens::settle_pending::PendingSettle;
@@ -6689,8 +5941,7 @@ mod tests {
         crate::ui::screens::inbox::digest_state(&app.ctx, alias)
     }
 
-    /// 37-04, directive 2: a first fill whose reader panicked reads `unreadable`
-    /// (not loading forever), and any later digest clears it.
+    /// A panicked first fill reads `unreadable`; any later digest clears it.
     #[tokio::test]
     async fn a_failed_owner_digest_reads_unreadable_until_one_arrives() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -6710,7 +5961,7 @@ mod tests {
             "the header changes, so the screen redraws"
         );
 
-        // An alias the registry does not hold never enters the set (T-37-12).
+        // An unregistered alias never enters the set.
         app.update(Action::OwnerDigestFailed {
             alias: "gone".to_string(),
         });
@@ -6731,9 +5982,8 @@ mod tests {
         assert_eq!(inbox_state(&app, OBS_ALIAS), DigestState::Loaded);
     }
 
-    /// 37-04: a reparse whose reader panicked (`digest: None`) marks the project
-    /// unreadable; the next reparse that delivers a digest clears it. A project
-    /// whose folder is gone is unreadable through its presence, not the set.
+    /// A reparse with `digest: None` marks the project unreadable until one delivers a digest; a
+    /// gone folder is unreadable through its presence.
     #[tokio::test]
     async fn a_panicked_reparse_marks_the_project_unreadable() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -6776,7 +6026,7 @@ mod tests {
         );
     }
 
-    /// 37-04: removing a project prunes its unreadable mark.
+    /// Removing a project prunes its unreadable mark.
     #[tokio::test]
     async fn unregistering_prunes_the_failed_set() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6855,9 +6105,8 @@ mod tests {
             .map(|row| row.src.group.phase.clone())
     }
 
-    /// SC3 / D-10: a UAT flipped to passed leaves the inbox on the next watcher
-    /// refresh, and a cursor resting on it moves to the next row (else the
-    /// previous).
+    /// A passed UAT leaves the inbox on the next refresh; a cursor on it moves to the next row,
+    /// else the previous.
     #[tokio::test]
     async fn sc3_a_passed_uat_leaves_the_inbox_and_the_cursor_moves_on() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6887,8 +6136,7 @@ mod tests {
         assert!(!after.contains(&"01".to_owned()), "{after:?}");
         assert_eq!(cursor_phase(&app).as_deref(), Some("02"));
 
-        // The last row passes: the cursor moves to the previous row, which is
-        // none here, so the inbox is empty and there is no cursor at all.
+        // The last row passes: the inbox is empty and there is no cursor.
         refresh_after(
             &mut app,
             &mut rx,
@@ -6902,7 +6150,7 @@ mod tests {
         assert_eq!(app.ctx.inbox_view.cursor, None);
     }
 
-    /// SC3: the last of two rows passes and the cursor falls back to the previous.
+    /// The last of two rows passes and the cursor falls back to the previous.
     #[tokio::test]
     async fn sc3_the_cursor_falls_back_to_the_previous_row_when_the_last_one_passes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -6983,9 +6231,8 @@ mod tests {
         None
     }
 
-    /// The cursor moves on, or the menu of the row opens, before the answer is there: the
-    /// answer is dropped and the status line says so. Without a move, and after moving back,
-    /// it does what the key is for.
+    /// If the cursor moves on or a menu opens before the answer, the answer is dropped and the
+    /// status line says so.
     #[tokio::test]
     async fn a_late_answer_of_a_row_key_opens_nothing_and_says_so() {
         use crate::ui::screens::detail::DetailScreen;
@@ -7172,8 +6419,8 @@ mod tests {
         status.map(|(text, _)| text.as_str())
     }
 
-    /// SC3: a file that gains a matching `audit_acknowledged` marker leaves the
-    /// inbox the same way; stripping the marker brings it back.
+    /// A matching `audit_acknowledged` marker removes the file from the inbox; stripping it brings
+    /// it back.
     #[tokio::test]
     async fn sc3_an_acknowledged_file_leaves_the_inbox() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7208,7 +6455,7 @@ mod tests {
         assert_eq!(inbox_phases(&app), ["01"], "unacknowledged work is listed");
         cursor_on(&mut app, "01");
 
-        // The marker arrives (a `/gsd-audit-uat` acknowledgement): the row goes.
+        // A `/gsd-audit-uat` acknowledgement removes the row.
         refresh_after(
             &mut app,
             &mut rx,
@@ -7232,9 +6479,7 @@ mod tests {
         assert_eq!(inbox_phases(&app), ["01"]);
     }
 
-    /// WR-06: a write the 500 ms dedup drops is not lost. The alias is marked and
-    /// the first tick after its window re-parses it, so the digest catches the
-    /// last write of a burst (a UAT row flipped right after the previous parse).
+    /// A write the 500 ms dedup drops is re-parsed by the first tick after the window.
     #[tokio::test]
     async fn a_write_inside_the_reparse_window_is_reparsed_on_a_later_tick() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7290,9 +6535,7 @@ mod tests {
         );
     }
 
-    /// WR-07: ages are whole days counted at read time, so a project whose digest
-    /// shows an age is re-parsed once per UTC hour; a digest without ages is not,
-    /// and neither is the first sweep or a second sweep in the same hour.
+    /// Ages are counted at read time, so only digests with ages are re-parsed, once per UTC hour.
     #[tokio::test]
     async fn the_owner_age_sweep_re_parses_aged_digests_once_an_hour() {
         use crate::config::RegisteredProject;
@@ -7348,8 +6591,7 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, before + 1, "once per hour");
     }
 
-    /// D-02 / Pitfall 1: a digest-only change redraws and re-sorts but never
-    /// posts `Updated:`; a changed state still does.
+    /// A digest-only change never posts `Updated:`.
     #[tokio::test]
     async fn a_digest_only_change_redraws_without_an_updated_message() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -7392,8 +6634,7 @@ mod tests {
         assert_eq!(message, Some("Updated: proj"));
     }
 
-    /// D-02: under attention first, an unchanged state with a new digest that
-    /// carries owner work moves the project up, without an `Updated:` message.
+    /// New owner work moves the project up without an `Updated:` message.
     #[tokio::test]
     async fn a_digest_only_change_re_sorts_under_attention_first() {
         use crate::config::RegisteredProject;
@@ -7594,8 +6835,7 @@ mod tests {
         assert!(app.ctx.view_cache[OBS_ALIAS].git_error.is_none());
     }
 
-    /// Quick task 261201-89j: the Config tab's gitignore probe answer lands in
-    /// its alias' cache, and never creates a cache for an alias without one.
+    /// The gitignore probe never creates a cache for an alias without one.
     #[tokio::test]
     async fn a_planning_gitignore_answer_lands_in_its_alias_cache() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7621,7 +6861,7 @@ mod tests {
         assert!(!app.ctx.view_cache.contains_key("no-such-alias"));
     }
 
-    /// RESEARCH Pitfall 2: a reparse digest is always newer than a first-fill one.
+    /// A reparse digest is always newer than a first-fill one.
     #[tokio::test]
     async fn a_first_fill_never_replaces_a_reparse_digest() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -7645,9 +6885,8 @@ mod tests {
         assert_eq!(app.ctx.owner_digests[OBS_ALIAS], d1);
     }
 
-    /// WR-01 (D-09): a project whose `.planning/` or folder is gone holds no digest,
-    /// so its `You` cell stays empty instead of the clean `·`, it has no owner rank
-    /// and the summary neither counts it nor waits for it.
+    /// A gone project holds no digest, so its `You` cell stays empty rather than clean, with no
+    /// rank or count.
     #[tokio::test]
     async fn a_project_without_planning_holds_no_owner_digest() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -7710,8 +6949,7 @@ mod tests {
         }
     }
 
-    /// WR-04: a panic in the owner reader is caught, so the reparse still delivers
-    /// the parsed state; the project then holds no digest (unknown, not clean).
+    /// A reader panic still delivers the state, with no digest (unknown, not clean).
     #[tokio::test]
     async fn an_owner_reader_panic_still_delivers_the_project_state() {
         use crate::state_reader::owner_items::OwnerDigest;
@@ -7778,8 +7016,6 @@ mod tests {
         );
     }
 
-    // ── The launcher rows and the sub-view ────────────────────────────────
-
     /// An unreadable launcher run row: enough to be listed, no file needed.
     fn launcher_entry(id: &str) -> crate::state_reader::driver_frontmatter::DriverRunEntry {
         (
@@ -7801,7 +7037,6 @@ mod tests {
         }
     }
 
-    /// `LauncherRunsRefreshed` replaces the launcher rows wholesale (28-07, D-30).
     #[tokio::test]
     async fn a_run_list_result_replaces_the_launcher_runs_never_merges() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7851,12 +7086,9 @@ mod tests {
         assert_eq!(cache.launcher_selected_id.as_deref(), Some("20261020-new"));
     }
 
-    // ── 28-07: stopping a launcher run from the Driver tab ───────────────
-
     const LAUNCHER_RUN: &str = "20261019-0042-abcd";
 
-    /// A project with a launcher run dir `LAUNCHER_RUN` holding nothing, so the lock
-    /// probe reads it as free and `stop_run` reports `NotRunning` without touching
+    /// An empty run dir: the lock reads free and `stop_run` reports `NotRunning` without touching
     /// systemd.
     fn launcher_project(root: &std::path::Path) {
         std::fs::create_dir_all(
@@ -7985,8 +7217,7 @@ mod tests {
         );
         assert!(app.needs_redraw);
 
-        // The launcher listing follows: its rows' derived status is what the stop
-        // just changed.
+        // The listing follows, as the stop changed the derived status.
         let mut launcher = None;
         while launcher.is_none() {
             match next_action(&mut rx).await {
@@ -8005,8 +7236,7 @@ mod tests {
         assert_eq!(launcher_runs[0].0, LAUNCHER_RUN);
     }
 
-    /// 37 D-16: the acknowledge child's answer sets the (escaped) status line and
-    /// clears the busy entry of exactly its `(alias, file)`.
+    /// The acknowledge answer sets the escaped status line and clears only its `(alias, file)`.
     #[test]
     fn owner_acknowledged_sets_the_status_and_clears_busy() {
         let mut app = App::new_for_test();
@@ -8062,8 +7292,7 @@ mod tests {
         assert_eq!(app.ctx.input_buffer, "typed meanwhile");
     }
 
-    /// 37-07 D-09: `WriteOsc52` is held for the main loop (never written here) and
-    /// asks for a redraw so the frame precedes the sequence.
+    /// `WriteOsc52` is held for the main loop and asks for a redraw so the frame precedes it.
     #[test]
     fn a_write_osc52_action_is_held_for_the_main_loop() {
         let mut app = App::new_for_test();
@@ -8077,7 +7306,6 @@ mod tests {
         assert!(app.pending_osc52.is_none());
     }
 
-    /// 37-07 D-09: the clipboard tool's answer sets the (escaped) status line.
     #[test]
     fn clipboard_copied_sets_the_status() {
         let mut app = App::new_for_test();
@@ -8130,20 +7358,14 @@ mod tests {
     fn the_driver_sub_view_is_the_last_tab_index_in_both_directions() {
         use crate::ui::screens::detail::{sub_view_from_index, tab_index};
 
-        // Index 8 (the last tab, after the Phase 24 consolidation to eight
-        // tabs plus the Driver), and the two mappings must agree — a tab whose
-        // index does not round-trip lands on a different tab than the one the
-        // user asked for. The literal is the point: it pins the index the key
-        // map and the tab bar both assume.
+        // The literal is the point: key map and tab bar assume index 8.
         assert_eq!(tab_index(&DetailSubView::Driver), 8);
         assert_eq!(sub_view_from_index(8, true), DetailSubView::Driver);
-        // The fallback: an out-of-range index lands on the default Roadmap tab
-        // and never on the newest one.
+        // An out-of-range index lands on the Roadmap tab.
         assert_eq!(sub_view_from_index(9, true), DetailSubView::RoadmapViz);
     }
 
-    /// The interactive removal path cleans the driver maps immediately, rather
-    /// than leaving them to the periodic backstop.
+    /// Removal prunes the driver maps at once.
     #[tokio::test]
     async fn removing_a_project_interactively_clears_its_per_alias_maps() {
         use crate::ui::screens::delete_confirm::DeleteConfirmScreen;
@@ -8152,9 +7374,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx) = obs_app(dir.path());
-        // The removal re-reads `config.json`, so the registry must be on disk, and
-        // somewhere real, or the removal reports a save failure and returns before
-        // it reaches the cleanup block.
+        // The removal re-reads `config.json`, so it must exist or removal returns before cleanup.
         app.ctx.config_path = dir.path().join("config.json");
         crate::config::save_config(&app.ctx.config, &app.ctx.config_path).unwrap();
 
@@ -8183,19 +7403,8 @@ mod tests {
         );
     }
 
-    // ── The phase's negative carry-forward, discharged mechanically ────────
-
-    /// Every per-alias and per-run map on `AppContext` is covered by
-    /// `prune_driver_maps` (D-27, the Phase 16 carry-forward).
-    ///
-    /// **This is the durable form of a promise that was previously kept by
-    /// remembering.** The sibling tests above each prove one map is pruned; this
-    /// one proves the *set* is complete, and the exhaustive destructuring below
-    /// is what makes it stay complete: adding a field to `AppContext` fails to
-    /// compile here until someone has looked at this list and decided whether
-    /// the new field is alias-keyed. A new map that is not pruned reintroduces
-    /// the Phase 16 leak under a new name, which is precisely what the
-    /// carry-forward exists to prevent.
+    /// The exhaustive destructuring below fails to compile when `AppContext` gains a field, forcing
+    /// a decision whether `prune_driver_maps` must cover it.
     #[tokio::test]
     async fn every_per_alias_map_is_pruned() {
         const GONE: &str = "gone";
@@ -8203,13 +7412,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, _rx) = obs_app(dir.path());
 
-        // Populate every alias-keyed map for BOTH a registered alias and an
-        // alias the registry has never heard of, so each assertion below has a
-        // control arm and none of them can pass by emptying the map.
+        // Both a registered and an unknown alias, so no assertion passes by emptying the map.
         for alias in [GONE, OBS_ALIAS] {
-            // The launcher payloads live inside `view_cache`, so they inherit that
-            // map's prune rather than needing their own — and this test is where
-            // that inheritance is checked rather than assumed.
+            // Launcher payloads live in `view_cache` and inherit its prune.
             let cache = app.ctx.view_cache.entry(alias.to_string()).or_default();
             cache.launcher_selected = 1;
             app.ctx
@@ -8241,9 +7446,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            // Keyed alias THEN milestone. This fixture used to insert the alias
-            // as the map's only key, which is how it passed while the real map
-            // was keyed by milestone and the prune emptied it every pass.
+            // Keyed alias, then milestone.
             app.ctx.archive_cache.insert(
                 alias.to_string(),
                 "v1.0".to_string(),
@@ -8257,8 +7460,7 @@ mod tests {
 
         app.prune_driver_maps();
 
-        // ── The enumeration. Destructured exhaustively so a new `AppContext`
-        // field is a compile error here until it has been classified.
+        // Destructured exhaustively so a new field is a compile error until classified.
         let crate::ui::screens::AppContext {
             // Alias-keyed: every one of these must be pruned, and each is asserted
             // below.
@@ -8270,20 +7472,14 @@ mod tests {
             owner_digest_failed,
             agent_views,
 
-            // Alias-keyed but deliberately NOT pruned, with the reason on the
-            // field: `project_states` is the registry's own mirror and loses its
-            // entry in `forget_project`; `detail_sub_view_per_project` holds one
-            // enum per alias and is rewritten on every tab switch.
+            // Deliberately not pruned: `project_states` mirrors the registry (cleared by
+            // `forget_project`); `detail_sub_view_per_project` is rewritten on every tab switch.
             project_states: _,
             detail_sub_view_per_project: _,
             // Holds alias-keyed marks: pruned, asserted below.
             agents_scans,
 
-            // Not alias-keyed at all: scalars, handles and single values.
-            // `experimental` is the startup-resolved
-            // experimental-features flag (260917-fko D1): one scalar bool, not
-            // alias-keyed, never mutated after `from_config`, and therefore
-            // nothing for the prune to reach.
+            // Not alias-keyed: scalars, handles and single values.
             experimental: _,
             // Keyed by job name, a fixed set.
             background: _,
@@ -8304,23 +7500,16 @@ mod tests {
             active_sessions: _,
             // PID-keyed (a session's multiplexer location), not per alias.
             session_locations: _,
-            // The Owner inbox's cursor identity (37-03): one value, not a map. A
-            // vanished project's row simply stops resolving and the cursor clamps
-            // to its neighbor on the next frame, so there is nothing to prune.
+            // One value, not a map: a vanished row stops resolving and the cursor clamps, so
+            // nothing to prune.
             inbox_view: _,
-            // Keyed by (alias, file) but drained by its own answer: every
-            // acknowledge child sends `OwnerAcknowledged` (even after a runner
-            // panic) and the handler removes the entry, so a removed project's
-            // entry cannot outlive the child's 10 s budget (37 D-16).
+            // Keyed by (alias, file) but drained by its own answer, even after a runner panic.
             owner_ack_busy: _,
             // One flag, not a map: the copy's answer clears it.
             owner_copy_busy: _,
-            // Alias-keyed (quick 261118-v6l): pruned with the registry, asserted below.
             settle_pending,
-            // Alias-keyed, but an entry counts for seconds only and the next launch
-            // drops the ones that are over; `forget_project` drops a removed alias.
+            // Alias-keyed, but entries last seconds and `forget_project` drops removed aliases.
             recent_launches: _,
-            // Holds alias-keyed marks (quick 261222-ih3): pruned, asserted below.
             loads,
         } = &app.ctx;
 
@@ -8358,9 +7547,7 @@ mod tests {
         );
         assert!(owner_digest_failed.contains(OBS_ALIAS));
 
-        // The control arm for all of them at once: the registered alias kept
-        // everything, so none of the assertions above passed because the prune
-        // cleared the map.
+        // Control arm: the registered alias kept everything.
         assert!(last_refresh.contains_key(OBS_ALIAS));
         assert!(owner_digests.contains_key(OBS_ALIAS));
         assert!(archive_cache.get(OBS_ALIAS, "v1.0").is_some());
@@ -8370,17 +7557,8 @@ mod tests {
         assert_eq!(kept.launcher_selected, 1);
     }
 
-    // ── The Archive tab's drill-in view across refreshes ───────────────────
-    //
-    // Debug session `archive-milestone-view-loading`. `Archive > v1.2` showed
-    // its content and then, a few seconds later, flipped back to `Loading...`
-    // and stayed there until ESC + re-enter. The few seconds was the 20-tick
-    // block: `prune_driver_maps` retained `archive_cache` entries whose key was
-    // a registered ALIAS, but the map was keyed by MILESTONE, so every entry
-    // went on every pass. These tests drive the real `App` — key events,
-    // channel actions, ticks and a `TestBackend` render — because the defect
-    // lived in the seam between the drill-in, the tick and the render, and a
-    // test of any one of them alone passed.
+    // The Archive tab's drill-in across refreshes is driven through the real `App` (keys, channel,
+    // ticks, render), as drill-in, tick and prune only fail together.
 
     /// Archive fixture: `v1.1` and `v1.2` archived, `v1.2` carrying one
     /// top-level file and one phase directory named `phase_dir`.
@@ -8393,11 +7571,8 @@ mod tests {
         std::fs::write(phase.join("01-PLAN.md"), "plan\n").expect("phase plan");
     }
 
-    /// Open the milestone archive the way a user does: `8` for Docs, then `m`
-    /// for its Milestones sub-tab (D-B04). The detail screen is pushed already
-    /// on Docs › Files, and a real `m` key goes through `App::update`, so the
-    /// milestone discovery is scheduled on the real channel by the Docs sub-tab
-    /// switch itself.
+    /// `8` for Docs, then `m` for Milestones, through `App::update` so discovery runs on the real
+    /// channel.
     fn open_docs_milestones(app: &mut App, alias: &str) {
         let screen = crate::ui::screens::detail::DetailScreen::opened_on(
             alias.to_string(),
@@ -8415,13 +7590,8 @@ mod tests {
         )));
     }
 
-    /// Apply archive actions from the channel until one satisfies `wanted`.
-    ///
-    /// Only the two archive actions are applied. Everything else (session
-    /// detection and reconciliation results scheduled by the tick) is dropped,
-    /// because `SessionsDetected` auto-registers whatever agent sessions happen
-    /// to be running on the test machine — a verdict that depends on the
-    /// machine. Returns `false` if nothing wanted arrives within two seconds.
+    /// Only archive actions are applied: `SessionsDetected` would register this machine's sessions.
+    /// `false` if nothing wanted arrives in 2 s.
     async fn pump_archive_until(
         app: &mut App,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
@@ -8494,8 +7664,7 @@ mod tests {
             .join("\n")
     }
 
-    /// Open Docs › Milestones for `alias` and drill into `v1.2` (second in the
-    /// list), exactly as a user does: `8`, `m`, `Down`, `Enter`.
+    /// `8`, `m`, `Down`, `Enter`.
     async fn drill_into_v1_2(
         app: &mut App,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
@@ -8511,9 +7680,7 @@ mod tests {
         pump_archive_until(app, rx, is_load_for(alias, "v1.2")).await
     }
 
-    /// The reported symptom, reproduced end to end: the drill-in view keeps its
-    /// content across the 20-tick block (~5 s) that runs detection,
-    /// reconciliation and the map prune.
+    /// The drill-in keeps its content across the 20-tick block (detection, reconciliation, prune).
     #[tokio::test]
     async fn archive_milestone_view_keeps_its_content_across_the_periodic_prune() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8529,9 +7696,7 @@ mod tests {
         assert!(before.contains("Phase 01: Core Flow"), "{before}");
         assert!(!before.contains("Loading..."), "{before}");
 
-        // Twenty ticks is one pass of the 20-tick block at 250 ms: the
-        // "after a few seconds" in the report. Two passes, so a fix that only
-        // survives the first prune does not pass.
+        // Two passes of the 20-tick block, so surviving only the first prune is not enough.
         for pass in 1..=2 {
             for _ in 0..20 {
                 app.update(Action::Tick);
@@ -8545,9 +7710,8 @@ mod tests {
         }
     }
 
-    /// Two projects that both archived a `v1.2` each see their OWN archive.
-    /// Keyed by milestone alone, the second drill-in found the first project's
-    /// entry, scheduled no load, and drew the other project's phases.
+    /// Two projects that archived a `v1.2` each see their own: the cache is keyed by alias, then
+    /// milestone.
     #[tokio::test]
     async fn the_same_milestone_version_in_two_projects_does_not_share_a_cache_entry() {
         use crate::config::RegisteredProject;
@@ -8630,7 +7794,6 @@ mod tests {
                 .await;
             }
             let mut frames = String::new();
-            // Files, Milestones, and its second row: v1.2, which both folders have.
             for (keys, wanted) in [
                 (vec![KeyCode::Char('8')], file),
                 (vec![KeyCode::Char('m')], version),
@@ -8732,15 +7895,9 @@ mod tests {
         assert!(!app.ctx.archive_cache.has_alias("gone"));
     }
 
-    /// A change under `.planning/` reloads the open archive IN PLACE: the old
-    /// content stays on screen until the new listing lands, and nothing in
-    /// between is `Loading...`.
-    ///
-    /// The change is reported as `STATE.md`, not as a path under
-    /// `milestones/`, on purpose: the watcher sends one `Planning` event per
-    /// project per debounce batch carrying the FIRST path in the batch, so a
-    /// reload gated on the path naming `milestones/` would miss a
-    /// complete-milestone write that happened to share a batch with STATE.md.
+    /// A change under `.planning/` reloads the open archive in place, never via `Loading...`.
+    /// Reported as `STATE.md`: the watcher sends only the batch's first path, so gating on
+    /// `milestones/` would miss writes.
     #[tokio::test]
     async fn archive_milestone_view_reloads_in_place_when_planning_files_change() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8886,9 +8043,7 @@ mod tests {
         );
     }
 
-    /// The milestone list (the Archive tab's top level) reloads in place too:
-    /// a milestone archived while the list is on screen appears without
-    /// leaving the tab.
+    /// The milestone list reloads in place too.
     #[tokio::test]
     async fn the_archive_milestone_list_picks_up_a_newly_archived_milestone_in_place() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8949,11 +8104,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no row for {version}:\n{screen}"))
     }
 
-    /// Tracer (quick task 261201-89k): an archived milestone's
-    /// `<version>-RELEASE-MAP.json`, written byte for byte as gsd-core 1.24.0
-    /// writes it, shows as a badge on its Docs › Milestones row, through the
-    /// real key path, the real discovery task, `App::update` and a render. A
-    /// milestone without a map shows nothing.
+    /// A `<version>-RELEASE-MAP.json` as gsd-core 1.24.0 writes it shows as a badge on its row;
+    /// none without a map.
     #[tokio::test]
     async fn the_archive_milestone_list_shows_a_release_map_badge_from_the_archived_map() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8975,9 +8127,7 @@ mod tests {
         assert!(!v11.contains("release map"), "{screen}");
     }
 
-    /// A release map written, corrupted or deleted while Docs › Milestones is
-    /// open is reflected after the next `.planning` change event, without
-    /// leaving the tab: each discovery replaces the badge map wholesale.
+    /// Each discovery replaces the badge map wholesale.
     #[tokio::test]
     async fn release_map_badges_follow_planning_changes_in_place() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9030,9 +8180,7 @@ mod tests {
         );
     }
 
-    /// An in-place reload that SHRINKS the listing under the cursor leaves the
-    /// cursor on a row that exists, so `Enter` still opens something. The
-    /// neighbour of the reload test above: there the listing grew.
+    /// A shrinking in-place reload leaves the cursor on a real row.
     #[tokio::test]
     async fn an_in_place_reload_that_shrinks_the_listing_keeps_the_cursor_on_a_row() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9065,9 +8213,8 @@ mod tests {
         assert!(!after.contains("Core Flow"), "{after}");
     }
 
-    /// `Enter` on the Roadmap's collapsed shipped-milestones row lands on Docs
-    /// › Milestones with milestone discovery scheduled on the real channel
-    /// (D-B04) — driven through `App::update`, like the archive tests above.
+    /// `Enter` on the collapsed shipped-milestones row lands on Docs › Milestones with discovery
+    /// scheduled.
     #[tokio::test]
     async fn enter_on_the_shipped_milestones_row_opens_docs_milestones() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9124,8 +8271,6 @@ mod tests {
         assert!(after.contains("[Milestones]"), "{after}");
         assert!(after.contains("v1.2"), "{after}");
     }
-
-    // ── Running agents on the dashboard (AGENT-05, plan 25-04) ─────────────
 
     /// A `ProjectState` whose phase 13 has three plans in two waves — w1:
     /// 13-01, w2: 13-02 and 13-03 — with 13-01's SUMMARY paired in main.
@@ -9187,8 +8332,6 @@ mod tests {
         scan_answer(app, alias, live_executor())
     }
 
-    /// The tracer: a scan result for a live executor turns into a derived wave
-    /// view and a fitted summary in that project's dashboard Status cell.
     #[tokio::test]
     async fn an_agents_scan_reaches_the_dashboard_status_cell() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9205,8 +8348,8 @@ mod tests {
             "the handler must derive a view for a registered alias with a row"
         );
         let screen = render_top_screen(&app);
-        // 120 columns: the Status column is 13 cells, so the ladder settles on
-        // its fourth form (12 cells); the 17-cell third form does not fit.
+        // 120 columns gives a 13-cell Status column: the fourth form (12 cells) fits, the 17-cell
+        // third does not.
         assert!(
             screen.contains("w2/2 \u{2219} 1 run"),
             "the Status cell must carry the fitted agent summary:\n{screen}"
@@ -9217,8 +8360,7 @@ mod tests {
         );
     }
 
-    /// Quick 260929-szq: a project whose scan holds unmerged worktree work but
-    /// no agent row still gets a view, and its Status cell shows `∆N`.
+    /// Unmerged work without agent rows still gets a view, shown as `∆N`.
     #[tokio::test]
     async fn an_unmerged_only_scan_reaches_the_dashboard_status_cell() {
         use crate::agents::unmerged::{UnmergedItem, UnmergedKey, UnmergedState};
@@ -9258,9 +8400,7 @@ mod tests {
         );
     }
 
-    /// Quick 261014-0jv: a scan holding only worktree-held plans still gets a
-    /// view (the Phases pane reads it), but the dashboard Status cell stays
-    /// exactly as it was.
+    /// Worktree-held plans alone give a view, but the Status cell stays unchanged.
     #[tokio::test]
     async fn a_worktree_plans_only_scan_gets_a_view_but_leaves_the_status_cell_alone() {
         use crate::agents::worktree_plans::WorktreePlans;
@@ -9306,9 +8446,7 @@ mod tests {
         );
     }
 
-    /// Quick 261023-05i: a scan whose only data sits in one workstream's own
-    /// lists still gives the alias a view (the Detail tabs read its nested
-    /// workstream view), and the dashboard Status cell does not move (I-5).
+    /// Data in one workstream's lists gives a view, and the Status cell does not move.
     #[tokio::test]
     async fn agents_scan_keeps_a_project_whose_only_worktree_work_is_in_a_workstream() {
         use crate::agents::unmerged::{UnmergedItem, UnmergedKey, UnmergedState};
@@ -9449,9 +8587,8 @@ mod tests {
         (before, render_top_screen(&app))
     }
 
-    /// The phases of a workstream main does not have count in the Status cell, with those
-    /// of the project itself. A workstream main has draws a line of its own and leaves the
-    /// project's row as it was.
+    /// Phases of a workstream main lacks count in the Status cell; a main workstream has its own
+    /// line.
     #[tokio::test]
     async fn the_status_cell_counts_worktree_only_workstream_phases() {
         let (_, screen) = dashboard_with_tide_tables(Vec::new(), true);
@@ -9530,9 +8667,8 @@ mod tests {
         (app, rx)
     }
 
-    /// Main's roadmap stops at phase 41 and a linked worktree holds phase 42 with four
-    /// plans and four summaries: from the scan's own detectors to the drawn screen, Enter
-    /// on the Roadmap opens phase 42 on the Phases tab with all four plans.
+    /// From the scan's detectors to the drawn screen: Enter on the Roadmap opens the worktree-only
+    /// phase 42 with all four plans.
     #[tokio::test]
     async fn enter_on_a_worktree_only_phase_lists_its_plans() {
         use crate::agents::{worktree_phases, worktree_plans, ProjectAgents};
@@ -9569,9 +8705,8 @@ mod tests {
         assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
     }
 
-    /// A linked worktree holds a workstream main does not have: the Roadmap draws a band
-    /// for it with both phases, and Enter on the last one opens it on the Phases tab with
-    /// its plan. The project's own state, which the driver reads, stays as it was.
+    /// A worktree-only workstream draws a Roadmap band and opens on the Phases tab; the project's
+    /// own state is unchanged.
     #[tokio::test]
     async fn enter_on_a_worktree_only_workstream_phase_lists_its_plans() {
         use crate::agents::{
@@ -9642,8 +8777,7 @@ mod tests {
         assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
     }
 
-    /// The first row is selected before any key is pressed. A scan that puts another phase
-    /// above it leaves the selection where it was.
+    /// A scan that puts a phase above the selected row leaves the selection where it was.
     #[tokio::test]
     async fn a_scan_that_adds_a_row_keeps_an_untouched_selection() {
         use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
@@ -9698,9 +8832,7 @@ mod tests {
         assert!(selected(&app).contains("P5: Beta"), "{drawn}");
     }
 
-    /// The actions of the running scan, its end last, draining every other action the
-    /// 20-tick block produces (sessions, reconciliation) meanwhile. `None` when the end
-    /// does not come `within` that time.
+    /// Drains other actions of the 20-tick block; `None` if the scan's end does not come `within`.
     async fn next_agents_scan(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
         within: std::time::Duration,
@@ -9964,8 +9096,7 @@ mod tests {
         }
     }
 
-    /// The view needs the state for its waves. The answer that came first is joined with it
-    /// when it is there, without another scan.
+    /// The first answer is joined with the state when it arrives, without another scan.
     #[tokio::test]
     async fn agents_scan_answer_before_the_state_is_joined_with_it() {
         for initial in [true, false] {
@@ -10016,7 +9147,7 @@ mod tests {
             }
             assert!(app.ctx.agents_scans.take_early(OBS_ALIAS).is_none());
         }
-        // The backstop for a removal that does not come through the adoption.
+        // Backstop for a removal that bypasses the adoption.
         let (mut app, _rx) = obs_app(dir.path());
         app.update(live_executor_scan(&app, OBS_ALIAS));
         app.ctx.config.projects.remove(OBS_ALIAS);
@@ -10097,8 +9228,6 @@ mod tests {
         assert!(app.ctx.agent_views.is_empty());
         assert!(app.needs_redraw, "the row reverts, so the frame repaints");
     }
-
-    // ── The worktree scan line ─────────────────────────────────────────
 
     const WAITING: &str = "Waiting to scan worktrees \u{2026}";
     const SCANNING: &str = "Scanning worktrees \u{2026}";
@@ -10321,8 +9450,6 @@ mod tests {
         assert!(!tick_redraws(&mut app), "the first result is in");
     }
 
-    // ── Mouse (quick 260926-dyf) ────────────────────────────────────────
-
     fn mouse_app(aliases: &[&str]) -> App {
         use crate::config::RegisteredProject;
         let mut app = App::new_for_test();
@@ -10422,8 +9549,6 @@ mod tests {
         assert_eq!(app.ctx.table_state.selected(), Some(2));
     }
 
-    // ── Launch target (quick 260930-vvk) ────────────────────────────────
-
     #[test]
     fn launch_target_open_project_view_puts_the_detail_view_on_top() {
         let mut app = mouse_app(&["proja", "projb", "projc"]);
@@ -10508,11 +9633,7 @@ mod tests {
         assert_eq!(app.ctx.table_state.selected(), Some(2));
     }
 
-    // ── 30-03: the dashboard's launcher-run markers ─────────────────────────────
-
-    /// A launcher run dir under `root` whose frontmatter says `running` with one
-    /// launch and whose run lock is NOT held: the launcher died without a final
-    /// status. Heartbeats are fresh, so the only thing wrong with it is the lock.
+    /// Says `running` but its lock is not held (the launcher died); heartbeats are fresh.
     #[cfg(unix)]
     fn write_dead_launcher_run(root: &std::path::Path, run_id: &str) {
         use crate::state_reader::driver_frontmatter::{
@@ -10561,9 +9682,8 @@ mod tests {
         app
     }
 
-    /// The tracer: a launcher run that died without a final status, in one of two
-    /// registered projects, shows `✗ ` on that project's dashboard row and is the only
-    /// row `//h` lists. With the experimental flag off neither changes.
+    /// A dead launcher run shows `✗ ` on its row and is the only row `//h` lists; unchanged with
+    /// the flag off.
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_marker_a_crashed_run_lights_the_badge_and_the_h_filter() {
@@ -10610,9 +9730,8 @@ mod tests {
         assert!(!app.ctx.needs_attention_for("alpha"));
     }
 
-    /// The scan rides the 20-tick block: on the twentieth tick with the flag on the
-    /// `LauncherMarkersRescanned` it sends carries the marker, and no second scan starts
-    /// before it was applied. With the flag off nothing is read.
+    /// On the twentieth tick with the flag on the scan carries the marker and no second scan starts
+    /// before it is applied; flag off, nothing is read.
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_marker_the_slow_tick_scans_only_with_the_flag_on() {
@@ -10659,13 +9778,9 @@ mod tests {
         assert!(!app.marker_scan_in_flight, "the answer allows the next one");
     }
 
-    /// While the answer of a periodic scan is out, further slow ticks start no second
-    /// one; once it was applied, the next slow tick scans again. The whole list of answers
-    /// is compared, so a scan added to the block without a guard fails here too.
-    ///
-    /// No flag is preset: an answer that waits in the channel stands for a scan that has
-    /// not answered. Only the Driver tab's listing is marked by its thread and not by its
-    /// answer, so a mark the test holds stands for one that hangs.
+    /// While an answer is out, slow ticks start no second scan. The whole list of answers is
+    /// compared, so an unguarded new scan fails too. An answer left in the channel stands for a
+    /// hung scan.
     #[tokio::test]
     async fn the_slow_tick_starts_no_scan_while_its_last_one_runs() {
         use std::time::{Duration, Instant};
@@ -10729,8 +9844,7 @@ mod tests {
             "three slow ticks start each scan once, and no listing beside the hung one"
         );
 
-        // Empty answers, and never the real `SessionsDetected`: it holds the sessions of
-        // this machine, and its handler would register their projects.
+        // Never the real `SessionsDetected`: its handler would register this machine's projects.
         app.update(Action::LauncherMarkersRescanned {
             launcher_markers: HashMap::new(),
         });
@@ -10753,8 +9867,7 @@ mod tests {
         }
     }
 
-    /// The mark the slow tick looks at is held by the listing's thread and by nothing else.
-    /// Tried repeatedly, because the listing of one small run can end before the test looks.
+    /// The listing's thread alone holds the mark; retried because it can end first.
     #[test]
     fn a_running_listing_is_marked_until_its_thread_ends() {
         use std::time::{Duration, Instant};
@@ -10841,9 +9954,8 @@ mod tests {
         );
     }
 
-    /// A `DriverRun` event for a project whose Driver tab is not on top is answered by
-    /// a one-project marker scan (D-13): the badge changes without a slow tick, with no
-    /// launcher listing and no re-parse. With the flag off it schedules nothing.
+    /// A `DriverRun` event off the Driver tab triggers one marker scan, no listing or re-parse;
+    /// flag off, nothing.
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_marker_a_driver_run_event_off_the_tab_rescans_the_one_project() {
@@ -10945,11 +10057,8 @@ mod tests {
         assert!(!app.needs_redraw, "an unchanged marker repaints nothing");
     }
 
-    // ── 30-04: steering a launcher run from the Driver tab ──────────────────
-
-    /// Wait for the next action `pick` accepts, skipping the others (refreshes the
-    /// earlier steps scheduled arrive in between). On Linux and macOS, like every caller,
-    /// so it is not dead code under `-D warnings` elsewhere.
+    /// Skips other actions. Linux and macOS only like its callers, or dead code elsewhere under `-D
+    /// warnings`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn next_matching(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
@@ -10991,10 +10100,8 @@ mod tests {
         (run_dir, block)
     }
 
-    /// The tracer, end to end (D-05, D-14, D-15, D-28): on a live run, `c` then `p`
-    /// writes `control: pause` into the body through `write_body`, the tool block is
-    /// untouched, the status line says it was WRITTEN, and the header reads
-    /// `pause (pending)` until the driver echoes it. Nothing says `paused`.
+    /// `c` then `p` writes `control: pause` to the body only, the status says written, and the
+    /// header reads `pause (pending)`, never `paused`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_c_then_p_shows_pending() {
@@ -11073,8 +10180,7 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, 0, "no project re-parse");
     }
 
-    /// A build without the write primitive refuses every steering request with the
-    /// read-only copy and writes nothing (D-14).
+    /// Without the write primitive every steering request is refused and nothing written.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn launcher_steer_an_unsupported_platform_build_refuses_with_the_read_only_copy() {
@@ -11091,8 +10197,7 @@ mod tests {
         );
     }
 
-    /// With no event channel the result could not be reported, so the request is
-    /// refused visibly and nothing is written (S4).
+    /// No event channel: refused visibly, nothing written.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_without_an_event_channel_refuses_visibly() {
@@ -11136,10 +10241,8 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing was scheduled");
     }
 
-    /// D-15 and D-16 end to end: `a` on the parked cursor item opens the answer input,
-    /// Enter writes `- answer:` and `- hold: false` into that item's segment through
-    /// `write_body`, every item survives, and when the LOG recorded a park rule an
-    /// answer does not lift, the status says so.
+    /// `a` on a parked item writes `- answer:` and `- hold: false` into its segment only; a park
+    /// rule an answer does not lift is named.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_a_then_enter_answers_the_parked_item_and_warns_about_the_rule() {
@@ -11263,8 +10366,7 @@ mod tests {
         next_matching(rx, |a| matches!(a, Action::DriverSteered { .. })).await
     }
 
-    /// The item's heading is renamed before the write, so the write is refused: the
-    /// answer is back with the reason, and Enter writes it once the heading is there.
+    /// Refused write (heading renamed): the answer returns with the reason.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_a_failed_answer_comes_back_with_its_text() {
@@ -11339,8 +10441,8 @@ mod tests {
         ]
     }
 
-    /// Whatever the user is doing when the answer fails stays as it is. The text waits
-    /// for the next `a` on that item of that run, and only there.
+    /// The failed answer's text waits for the next `a` on that item of that run; nothing on screen
+    /// changes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_a_failed_answer_waits_while_the_user_is_elsewhere() {
@@ -11452,8 +10554,7 @@ mod tests {
         assert!(!items[2].is_on_hold());
     }
 
-    /// A failed write is shown as an error that says nothing changed (the UI error
-    /// row): here the item vanished from the body between the key and the write.
+    /// A failed write is shown as an error that says nothing changed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_steer_a_refused_write_is_an_error_not_a_success() {
@@ -11476,8 +10577,6 @@ mod tests {
         );
         assert!(app.ctx.status_message.is_none(), "not reported as success");
     }
-
-    // ── 30-04: editing DIRECTION.md in the user's editor ────────────────────
 
     /// The path of run `LAUNCHER_RUN`'s edit temp under `root`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -11573,7 +10672,7 @@ mod tests {
         assert_eq!(session.base, clean);
         assert_eq!(session.run_dir, run_dir);
 
-        // The editor saved a change (simulated: no process is spawned in src/).
+        // The editor's save is simulated: no process is spawned in src/.
         let edited = clean.replace("Prove the edit flow.", "Prove the edit flow twice.");
         std::fs::write(&temp, &edited).unwrap();
         app.after_editor(&temp, EditorExit::Success);
@@ -11605,7 +10704,7 @@ mod tests {
         let (mut app, mut rx, run_dir, _block) = edit_fixture(dir.path()).await;
         let before = std::fs::read_to_string(run_dir.join("DIRECTION.md")).unwrap();
         let temp = open_the_editor(&mut app, &mut rx).await;
-        // A GUI editor that returned at once looks exactly like this (Pitfall 7).
+        // A GUI editor that returns at once looks exactly like this.
         app.after_editor(&temp, EditorExit::Success);
         let done = next_matching(&mut rx, |a| matches!(a, Action::DriverEditDone { .. })).await;
         app.update(done);
@@ -11664,9 +10763,8 @@ mod tests {
         }
     }
 
-    /// Every answer that would open the editor, a chooser or a popup for a run, while the
-    /// user is on another tab, another run or another screen. The kept text stays, and the
-    /// next `e` on the run offers it.
+    /// Every editor, chooser or popup answer while the user is elsewhere: the text stays and the
+    /// next `e` offers it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_edit_a_late_answer_opens_nothing_and_says_so() {
@@ -11803,9 +10901,8 @@ mod tests {
         }
     }
 
-    /// The body was ready while the user was elsewhere. The next `e` opens that text and does
-    /// not take it for an edit of an earlier session, and its save is checked against the
-    /// body it was made from.
+    /// The next `e` opens the prepared text, not as an old session, and checks its save against the
+    /// body it came from.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_edit_an_editor_that_did_not_open_opens_with_the_next_e() {
@@ -12175,11 +11272,8 @@ mod tests {
         assert!(app.pending_editor.is_none());
     }
 
-    // ── 30-05: launching and relaunching from the Driver tab ────────────────
-
-    /// What the fake `launch` seam was given, per call: the options and the `--config`
-    /// path. A `static` because the seam is a `fn` pointer and the call happens on a
-    /// `spawn_blocking` thread; tests tell their own calls apart by the project path.
+    /// A `static` because the seam is a `fn` pointer called on a `spawn_blocking` thread; tests
+    /// filter by project path.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     type RecordedLaunch = (crate::launcher::run::LaunchOptions, Option<PathBuf>);
 
@@ -12272,10 +11366,8 @@ mod tests {
         app.update(preflighted);
     }
 
-    /// The tracer (D-19, D-21, D-26): `R` on a crashed run opens a form prefilled from
-    /// the run, the host check arrives through the injected `detect`, and `y` relaunches
-    /// the SAME run id through the injected `launch` with the recorded caps, sandboxed,
-    /// the registry path travelling with it. The status names the run.
+    /// `R` on a crashed run opens a prefilled form; `y` relaunches the same run id, sandboxed, with
+    /// the recorded caps and registry path.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_launch_r_then_y_relaunches_the_same_run_through_the_seam() {
@@ -12290,8 +11382,7 @@ mod tests {
         app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert_eq!(top_screen_name(&app), "driver_launch_form", "y is inert");
         assert!(launches_for(dir.path()).is_empty());
-        // Close it and start again through the helper (the first request is still in
-        // flight; its answer is for the same run and is simply stored).
+        // The first request is still in flight; its answer is for the same run.
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(top_screen_name(&app), "detail");
 
@@ -12417,9 +11508,8 @@ mod tests {
         none
     }
 
-    /// D-20 end to end through the App: on a host missing `bwrap`, `y` launches nothing
-    /// and says why; `U` then `n` launches nothing; only `U` then `y` launches, with
-    /// `unsandboxed`, once; and the next form is sandboxed again (nothing is remembered).
+    /// Without `bwrap`, `y` launches nothing; only `U` then `y` launches unsandboxed, once, and
+    /// nothing is remembered.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_launch_a_degraded_host_launches_unsandboxed_only_through_the_second_confirmation(
@@ -12484,7 +11574,7 @@ mod tests {
         assert_eq!(launches_for(dir.path()).len(), 1, "no second launch");
     }
 
-    /// A claude older than the minimum is refused in both postures: no `[U]`, no launch.
+    /// An old claude is refused in both postures.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_launch_an_old_claude_is_refused_without_an_unsandboxed_offer() {
@@ -12505,8 +11595,7 @@ mod tests {
         assert!(launches_for(dir.path()).is_empty());
     }
 
-    /// The template's unfilled placeholders are `driver check` problems: they show in
-    /// the form and block `y`, exactly as the launcher's own preflight would refuse.
+    /// Unfilled placeholders are `driver check` problems that block `y`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_launch_template_placeholders_block_y() {
@@ -12643,8 +11732,6 @@ mod tests {
         assert_eq!(calls[0].0.limits.wall_clock_min, Some(60.0));
     }
 
-    // ── 30-05: a new run from the Driver tab (D-18) ─────────────────────────
-
     /// Today's UTC date, as the run id the slug input previews.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn today() -> String {
@@ -12711,11 +11798,8 @@ mod tests {
         app.update(checked);
     }
 
-    /// The whole flow, through the key handler and the App: `s` mints and creates the
-    /// run (selected, with its DIRECTION.md and LOG.md), the editor opens on its body;
-    /// an unedited template fails `driver check` and opens `Check DIRECTION.md`; `y`
-    /// re-opens the editor; a clean body opens the launch form, whose `y` launches the
-    /// new run through the fake seam. Zero spend.
+    /// `s` creates, the editor opens, a bad body opens the check popup, a clean one the launch
+    /// form. Zero spend.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_new_run_s_creates_edits_checks_and_launches() {
@@ -12913,8 +11997,7 @@ mod tests {
         assert!(app.new_run_flow.is_empty());
     }
 
-    /// The slug input that asked is closed, or open again for another slug, when the answer
-    /// comes: it touches neither the input nor the selection, and starts no editor.
+    /// A closed or re-used slug input is left alone: no selection change, no editor.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_new_run_a_late_answer_leaves_the_input_and_the_selection_alone() {
@@ -12997,9 +12080,7 @@ mod tests {
         }
     }
 
-    /// IN-02: a new-run request the App refuses before it starts (an alias that is no
-    /// longer registered, a session with no event channel) closes the slug input and
-    /// says why; the input is never left pending with Enter dead.
+    /// A new-run request refused up front closes the input and says why, never leaving Enter dead.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn launcher_new_run_a_refused_request_closes_the_slug_input() {
@@ -13041,8 +12122,7 @@ mod tests {
         );
     }
 
-    /// WR-04: the new-run check numbers its findings from the first body line, the way
-    /// the body-only edit temp shows them in the editor.
+    /// Findings are numbered from the first body line, as the body-only temp shows them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_new_run_check_numbers_lint_lines_like_the_editor() {
@@ -13151,12 +12231,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx) = new_run_app(dir.path());
         let (_run_id, _temp) = create_a_run(&mut app, &mut rx, "fresh").await;
-        // Ask for a listing now rather than waiting for the one `create_a_run` set
-        // going. Creating the run starts that listing and the editor's prepare as two
-        // independent tasks, and `create_a_run` skips every action but the editor's:
-        // when the listing lands first it is skipped with them, and waiting for it here
-        // timed out after 10 s ("the launcher listing never reported") whenever the
-        // machine was busy. The run exists on disk by now, so any listing shows it.
+        // Ask for a listing rather than waiting for `create_a_run`'s: that one races the editor's
+        // prepare and may be skipped with the other actions.
         let project = app.ctx.config.projects[OBS_ALIAS].path.clone();
         app.ctx.schedule_launcher_refresh(OBS_ALIAS, &project);
         deliver_launcher_refresh(&mut app, &mut rx).await;
@@ -13173,12 +12249,8 @@ mod tests {
         assert_eq!(top_screen_name(&app), "driver_slug_input");
     }
 
-    /// The Driver tab's keys shadow no global key (D-02, D-03, UI-SPEC "Keymap
-    /// collision check"): `q`, `?`, `M`, `D` and the digits act on the Driver tab exactly
-    /// as on another tab, Ctrl+C still quits, `c a u R L [ ]` keep their shipped meaning
-    /// on the tabs that already bind them (the Roadmap's wave brackets are pinned in
-    /// `detail.rs`, where its fixtures live), and lower-case `r` never opens the launch
-    /// form.
+    /// The Driver tab's keys shadow no global key, keep their meaning where other tabs bind them,
+    /// and lower-case `r` never opens the launch form.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_view_driver_keys_shadow_no_global_key() {
@@ -13226,7 +12298,7 @@ mod tests {
         };
         let sub_view = |app: &App| app.ctx.detail_sub_view_per_project.get(OBS_ALIAS).cloned();
 
-        // (a) The tab-independent detail keys act exactly as they do on another tab.
+        // (a) Tab-independent detail keys act as on other tabs.
         for key in ['q', '?', 'M', 'D', '1', '2', '3', '4', '5', '6', '7', '8'] {
             let modifiers = if key.is_ascii_uppercase() {
                 KeyModifiers::SHIFT
@@ -13267,8 +12339,7 @@ mod tests {
             "Ctrl+C must not open the control chooser"
         );
 
-        // (b) The keys this phase added keep their shipped meaning where they already had
-        // one: `[` / `]` switch the Sessions / Agents sub-tab, `a` adds to the queue.
+        // (b) `[` / `]` switch the Sessions / Agents sub-tab, `a` adds to the queue.
         let (mut sessions, _rx) = fresh(DetailSubView::Sessions);
         sessions.handle_key(KeyCode::Char(']'), KeyModifiers::NONE);
         assert_eq!(
@@ -13314,8 +12385,6 @@ mod tests {
         driver.handle_key(KeyCode::Char('R'), KeyModifiers::SHIFT);
         assert_eq!(top_screen_name(&driver), "driver_launch_form");
     }
-
-    // ── quick 261103-f5y: the one-off seam ───────────────────────────────
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     static RECORDED_ONEOFFS: std::sync::Mutex<
@@ -13522,8 +12591,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "inert with the flag off");
 
         app.ctx.experimental = true;
-        // The project is not a git repository, so the blocking read answers an error:
-        // the answer comes through the channel, not from the update call.
+        // Not a git repository, so the blocking read answers an error through the channel.
         app.update(Action::OneoffDiffRequested {
             alias: OBS_ALIAS.to_string(),
             run_id: id.clone(),
@@ -13728,8 +12796,7 @@ mod tests {
         );
     }
 
-    /// What a discard was refused for stays known until that run has another answer. The
-    /// answer opens nothing, wherever the user is.
+    /// A refused discard stays known until that run has another answer; it opens nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_refused_discard_is_remembered_for_its_run_until_the_next_one() {
@@ -13926,10 +12993,6 @@ mod tests {
         assert_eq!(stream.info.soft_cap_usd, None);
     }
 
-    // -----------------------------------------------------------------------
-    // Registry writes keep other processes' edits (quick 261125-kfc)
-    // -----------------------------------------------------------------------
-
     fn registered(path: &Path, added: &str) -> crate::config::RegisteredProject {
         crate::config::RegisteredProject {
             path: path.to_path_buf(),
@@ -13987,8 +13050,7 @@ mod tests {
         }
     }
 
-    /// The public entry refuses every tempdir root by design (jx7), so the tests
-    /// inject this temp-guard-free registration.
+    /// The public entry refuses every tempdir root, so tests inject this.
     fn register_without_the_temp_guard(
         config: &mut Config,
         sessions: &[ClaudeSession],
@@ -14021,8 +13083,7 @@ mod tests {
         );
     }
 
-    /// The project is registered in the background and the user removes it before that
-    /// has answered. Its state arrives afterwards and must not bring it back.
+    /// A project removed while its registration is pending must not return when its state arrives.
     #[tokio::test]
     async fn a_project_removed_while_it_is_being_read_does_not_come_back() {
         use crate::background::testing::{connect, next_done};
@@ -14079,8 +13140,7 @@ mod tests {
         let mut app = App::new(path.clone()).unwrap();
         assert!(app.ctx.config.projects.contains_key("a"));
 
-        // The new entry is longer than the old one, so the file length moves even
-        // when both writes land inside one coarse mtime tick.
+        // The longer entry moves the file length even within one coarse mtime tick.
         other_writer(dir.path(), &path, "a", ("c-longer", "2026-02-02"));
         let mut rx = connect(&mut app);
         app.reload_config_if_changed();
@@ -14112,10 +13172,6 @@ mod tests {
         app.reload_config_if_changed();
         assert_eq!(sorted_keys(&app.ctx.config), ["a"]);
     }
-
-    // -----------------------------------------------------------------------
-    // An error is on screen until the next key
-    // -----------------------------------------------------------------------
 
     /// The frame at 80x24 with every run of white space as one space, so a sentence
     /// that wraps is still one sentence.
@@ -14202,10 +13258,6 @@ mod tests {
         let frame = joined_frame(&app);
         assert!(frame.contains("the disk is full"), "{frame}");
     }
-
-    // -----------------------------------------------------------------------
-    // The status line: how long a message stays, and what may replace it
-    // -----------------------------------------------------------------------
 
     /// Let `secs` pass for the status line, up to and with the next tick.
     fn pass(app: &mut App, secs: u64) {
@@ -14333,10 +13385,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Two aliases for one folder
-    // -----------------------------------------------------------------------
-
     #[test]
     fn a_change_reaches_every_alias_of_a_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -14438,10 +13486,6 @@ mod tests {
         assert!(reported.is_err(), "nobody has this folder any more");
     }
 
-    // -----------------------------------------------------------------------
-    // The project on screen is not always the selected row
-    // -----------------------------------------------------------------------
-
     #[tokio::test]
     async fn the_open_driver_tab_stays_live_when_its_project_leaves_the_filter() {
         use crate::state_reader::driver_frontmatter::{DerivedStatus, RunStatus};
@@ -14509,10 +13553,6 @@ mod tests {
             );
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Answers that come when the user has moved on
-    // -----------------------------------------------------------------------
 
     #[tokio::test]
     async fn a_created_project_is_selected_only_where_it_was_asked_for() {
@@ -14601,10 +13641,6 @@ mod tests {
             assert_eq!(classify_status(status), category, "{status}");
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Launches and what ends with the app
-    // -----------------------------------------------------------------------
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

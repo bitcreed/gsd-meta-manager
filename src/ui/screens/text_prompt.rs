@@ -12,13 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// Apply an editing key to `text`, whose caret is always at the end. Returns whether the
-/// key was one.
-///
-/// A character is appended when `accept` takes it after the present text, Backspace
-/// removes one, Ctrl+U clears and Ctrl+W deletes the last word. Another character with
-/// only Ctrl or only Alt is a command, not text. With both it is text: Windows reports
-/// AltGr that way.
+/// The caret is always at the end. Ctrl+U clears, Ctrl+W deletes a word. Only Ctrl or only Alt is a
+/// command; both is text, since Windows reports AltGr that way.
 pub(super) fn edit_text(
     text: &mut String,
     code: KeyCode,
@@ -39,8 +34,7 @@ pub(super) fn edit_text(
     true
 }
 
-/// Remove the last word and what separates it from the end. A word ends at white space
-/// or at `/`, so one part of a path goes at a time.
+/// A word ends at white space or `/`, so a path goes one part at a time.
 fn delete_word(text: &mut String) {
     let separates = |c: char| c.is_whitespace() || c == '/';
     let word_end = text.trim_end_matches(separates).len();
@@ -114,12 +108,8 @@ pub(crate) fn status_note(ctx: &AppContext, area: Rect) -> Option<(Paragraph<'st
     ))
 }
 
-/// Draw the prompt `{label}: {ctx.input_buffer}_` at the bottom of `area` and return what
-/// is left above it. A long input shows its end. Below it stands the live error, or else
-/// the live status message, on as many rows as it needs, up to half of `area`.
-///
-/// Only the echo is escaped: what is typed is used as it is. An invisible character in it
-/// can still be noticed here.
+/// A long input shows its end; below it the error, else the status message. Only the echo is
+/// escaped, so an invisible character in it can be noticed.
 pub(super) fn render_prompt(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &str) -> Rect {
     let note = super::error_footer(ctx)
         .map(|error| with_rows(error, area))

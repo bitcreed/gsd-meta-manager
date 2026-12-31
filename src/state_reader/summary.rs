@@ -1,10 +1,5 @@
-//! What a project's STATE.md and ROADMAP.md say on their own (quick 261222-ih3).
-//!
-//! [`read_documents`] is the first step of `parse_project_state_with`. The
-//! dashboard's early row, [`ProjectSummary`], is built from the same step and
-//! nothing else, so every value it shows equals the full parse's by construction.
-//! It costs three small file reads: no walk of `phases/`, no git, no workstreams,
-//! no backlog.
+//! What STATE.md and ROADMAP.md say on their own: the first step of the full parse and all of
+//! [`ProjectSummary`], so the two agree. Three small file reads, no `phases/` walk, no git.
 
 use super::phase_identity::IdentityConfig;
 use super::state_md::FrontmatterFaultPosition;
@@ -12,32 +7,25 @@ use super::{phase_num, roadmap_md, state_md, ProjectPresence, ProjectState};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-/// The result of [`read_documents`].
 pub(super) struct Documents {
-    /// The state as far as the documents decide it; every other field is at its
-    /// default.
+    /// Fields the documents do not decide are at their default.
     pub state: ProjectState,
-    /// ROADMAP.md, for the readers that need the phases or the identity.
     pub roadmap_text: Option<String>,
     pub identity_config: IdentityConfig,
-    /// STATE.md's own `milestone:`, empty when absent. `state.milestone` falls back
-    /// to the roadmap's; the identity and the milestone list want this one.
+    /// STATE.md's own `milestone:` (empty when absent), without the roadmap fallback of
+    /// `state.milestone`.
     pub declared_milestone: String,
-    /// STATE.md's `last_updated`. It feeds the stale HANDOFF decision and is not
-    /// stored on `ProjectState` (no free `String` joins the census). Unparseable
-    /// values are ignored.
+    /// Feeds the stale HANDOFF decision; not on `ProjectState`, which takes no free `String`.
+    /// Unparseable values are ignored.
     pub state_last_updated: Option<chrono::DateTime<chrono::Utc>>,
-    /// STATE.md's `current_phase` text, kept until the identity context exists: a
-    /// custom id in it is resolved there and only the resolved, declared id is
+    /// Kept until the identity context can resolve a custom id; only the resolved, declared id is
     /// stored (`state_md_phase_id`).
     pub state_md_current_phase_text: Option<String>,
 }
 
-/// Decide the project's presence and read its STATE.md and ROADMAP.md.
 pub(super) fn read_documents(planning_dir: &Path) -> Documents {
     let mut state = ProjectState {
         status: "unknown".to_string(),
-        // The project root is the parent of `.planning/`.
         project_root: planning_dir
             .parent()
             .map(Path::to_path_buf)
@@ -45,9 +33,8 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
         ..Default::default()
     };
 
-    // Presence, decided here and nowhere else. No early return: every read
-    // below already fails silently on a missing path, and a single code path
-    // means a field added later cannot be skipped for missing projects.
+    // Presence is decided only here. No early return: every read below fails silently on a missing
+    // path, so no field can be skipped.
     state.presence = if !state.project_root.is_dir() {
         ProjectPresence::FolderMissing
     } else if !planning_dir.is_dir() {
@@ -59,7 +46,6 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
     let mut state_last_updated: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut state_md_current_phase_text: Option<String> = None;
 
-    // Parse STATE.md
     let state_md_path = planning_dir.join("STATE.md");
     let state_md_text = super::disk_status::read_document(&state_md_path);
     if let Err(error) = &state_md_text {
@@ -71,24 +57,16 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
         }
     }
     if let Ok(content) = state_md_text {
-        // ONE exhaustive match with no wildcard arm, deliberately. The two
-        // sequential `if let`s this replaced classified `Parsed` and
-        // `Unreadable` and would have skipped a third outcome in silence —
-        // which is the whole failure mode `FrontmatterOutcome` exists to
-        // prevent. A fourth variant is now a compile error here.
+        // No wildcard arm: a new outcome must be a compile error, not silently skipped.
         let frontmatter = match state_md::read_frontmatter(&content) {
             state_md::FrontmatterOutcome::Parsed(fm) => Some(*fm),
-            // The values arrived, but only after an in-memory repair. Both
-            // facts are recorded: the fields populate exactly as a clean read
-            // populates them (one site below, so the two cannot drift), and the
-            // render path says the document was repaired.
+            // Repaired: fields populate as from a clean read, and the repair is shown.
             state_md::FrontmatterOutcome::Recovered { frontmatter, .. } => {
                 state.state_md_recovered = true;
                 Some(*frontmatter)
             }
             state_md::FrontmatterOutcome::Absent => None,
             state_md::FrontmatterOutcome::Unreadable { fault, position } => {
-                // Recorded rather than swallowed: the render path shows it.
                 state.state_md_unreadable = true;
                 state.state_md_fault = Some(fault);
                 state.state_md_fault_position = position;
@@ -106,7 +84,6 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
             state.total_plans = fm.progress.total_plans;
             state.completed_plans = fm.progress.completed_plans;
 
-            // ADR-2207 frontmatter keys (empty when absent).
             state.state_md_phase_number = fm
                 .current_phase
                 .as_deref()
@@ -127,16 +104,14 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
             state.milestone_name = (!milestone_name.is_empty())
                 .then(|| crate::text::Untrusted::from_untrusted_source(milestone_name.to_string()));
         }
-        // G15 reads the document body, not the frontmatter, so it is parsed
-        // from the same content regardless of whether the frontmatter parsed.
+        // Read from the body, so it works even when the frontmatter does not parse.
         state.deferred_verification_phases = state_md::deferred_verification_phases(&content);
     }
 
     let declared_milestone = state.milestone.clone();
 
-    // ROADMAP.md. The `## Progress` table (GSD 1.8.0) is authoritative for
-    // progress counts when present, read for the current milestone (#5165);
-    // otherwise STATE.md frontmatter stands.
+    // ROADMAP.md's `## Progress` table, read for the current milestone (#5165), overrides
+    // STATE.md's progress counts.
     let identity_config = super::phase_identity_config(planning_dir);
     let roadmap_path = planning_dir.join("ROADMAP.md");
     let roadmap_text = match super::disk_status::read_document(&roadmap_path) {
@@ -149,10 +124,7 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
         }
     };
     if let Some(content) = &roadmap_text {
-        // STATE.md is the milestone's primary source; a project whose STATE.md
-        // carries no `milestone:` key still names it in ROADMAP's
-        // `## Milestones` list, and an empty `Milestone:` field is worse than
-        // the roadmap's own words.
+        // Without a STATE.md `milestone:`, ROADMAP's `## Milestones` list names it.
         if state.milestone.is_empty() {
             if let Some(name) = roadmap_md::active_milestone(content) {
                 state.milestone = name;
@@ -178,11 +150,8 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
     }
 }
 
-/// What a dashboard row can show before the full parse: the values STATE.md and
-/// ROADMAP.md decide alone.
-///
-/// A value a later step of the parse can still change is not here. Third-party
-/// text: a reader escapes it before it reaches a cell, as for [`ProjectState`].
+/// What a dashboard row shows before the full parse: only values no later step can change.
+/// Third-party text: escape it before it reaches a cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSummary {
     pub project_root: PathBuf,
@@ -198,8 +167,7 @@ pub struct ProjectSummary {
 }
 
 impl ProjectSummary {
-    /// Read the summary of the project whose `.planning/` is `planning_dir`. Never
-    /// panics on a missing or malformed file, like the full parse.
+    /// Never panics on a missing or malformed file.
     pub fn read_summary(planning_dir: &Path) -> Self {
         let state = read_documents(planning_dir).state;
         Self {
@@ -216,8 +184,7 @@ impl ProjectSummary {
         }
     }
 
-    /// Whether the bookkeeping calls the milestone complete, as the dashboard's
-    /// Status cell asks it of a full state.
+    /// The same question the dashboard's Status cell asks of a full state.
     pub fn milestone_complete(&self) -> bool {
         self.completed_phases >= self.total_phases && self.total_phases > 0
     }
@@ -229,8 +196,7 @@ mod tests {
     use crate::app::{format_phase_display, summary_phase_display};
     use crate::state_reader::{parse_project_state, workstreams};
 
-    /// Every summary field equals the full parse's, and so does the phase label
-    /// when the documents decide it. Returns whether they did.
+    /// Returns whether the documents decide the phase label.
     fn assert_agrees(planning: &Path) -> bool {
         let full = parse_project_state(planning);
         let summary = ProjectSummary::read_summary(planning);

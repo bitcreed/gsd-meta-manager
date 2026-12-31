@@ -1,15 +1,6 @@
-//! Process evidence for agent worktrees, as pure logic over injected facts
-//! (quick 260926-06g).
-//!
-//! `src/agents` still reads no process table itself (D-B01/D-B03, amended):
-//! the caller takes a read-only snapshot through
-//! [`crate::session_detector::ProcessProbe`] and hands it in as data. Off
-//! Linux, or whenever the probe cannot answer, every verdict here is
-//! [`ProcessEvidence::Unknown`] and liveness stays mtime-only.
-//!
-//! The lock-reason pid is the top-level session every agent shares (D-A05),
-//! so a LIVE owner says nothing per-agent and never upgrades a row. Only its
-//! DEATH is evidence: every agent of that session is over.
+//! Process evidence for agent worktrees, as pure logic over an injected snapshot; without one every
+//! verdict is `Unknown`. The lock pid is the session all agents share, so only its death is
+//! evidence.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -22,21 +13,15 @@ use crate::session_detector::{PidObservation, ProcessProbe};
 /// The owner a worktree lock reason names: `… (pid N start T)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockOwner {
-    /// The owning session's pid; always greater than 1.
+    /// Always greater than 1.
     pub pid: u32,
-    /// The owner's start time, when the reason carries one in procfs
-    /// `starttime` units (all digits). A macOS `ps -o lstart=` date, or any
-    /// other unit, is `None`: not comparable.
+    /// In procfs `starttime` units; anything else (a macOS `ps` date) is not comparable: `None`.
     pub start: Option<u64>,
 }
 
-/// Parse the owner out of a lock reason.
-///
-/// Claude Code (2.1.283) writes `claude agent agent-<id> (pid N start T)`, or
-/// `(pid N)` with no start. The match is on shape only, anchored at the end of
-/// the trimmed reason, and runtime-agnostic like D-A06's branch parse. A pid
-/// of 0 or 1, one over `u32`, a missing close paren or trailing text after it
-/// is `None`. The value is compared, never displayed, logged or spawned with.
+/// Claude Code (2.1.283) writes `(pid N start T)` or `(pid N)`; matched by shape at the end of the
+/// reason. Pid 0 or 1 is `None`. The value is only compared, never displayed, logged or spawned
+/// with.
 pub fn parse_lock_owner(reason: &str) -> Option<LockOwner> {
     static OWNER: OnceLock<Regex> = OnceLock::new();
     let owner = OWNER.get_or_init(|| {
@@ -58,7 +43,6 @@ pub fn parse_lock_owner(reason: &str) -> Option<LockOwner> {
     Some(LockOwner { pid, start })
 }
 
-/// The owner of `wt`'s lock, when it is locked with a parseable reason.
 pub(crate) fn lock_owner(wt: &CoreWorktree) -> Option<LockOwner> {
     match &wt.locked {
         // A parse is a comparison: question 1 of `src/text.rs`'s rule.
@@ -70,29 +54,21 @@ pub(crate) fn lock_owner(wt: &CoreWorktree) -> Option<LockOwner> {
 /// What the process table says about one agent worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcessEvidence {
-    /// Nothing was established: no probe, no parseable owner, or the probe
-    /// could not say. Liveness is decided exactly as without a probe.
+    /// No probe, owner or answer: liveness is as without a probe.
     #[default]
     Unknown,
-    /// The lock owner is alive. Per D-A05 that says nothing per-agent, so it
-    /// never changes the verdict either.
+    /// Alive, which says nothing per agent: never changes the verdict.
     OwnerAlive,
-    /// The lock owner is gone — absent, replaced by another process under the
-    /// same pid, or (with no comparable start) working outside the project.
-    /// Every agent of that session is over: `Ended`.
+    /// Gone, replaced under the same pid, or (with no comparable start) working outside the
+    /// project.
     OwnerGone,
     /// A runtime process (`codex`) is working inside this worktree right now:
     /// `Live`, whatever else is known.
     RuntimeInside,
 }
 
-/// The verdict on a lock owner from what the probe observed of its pid.
-///
-/// `Unknown` → `Unknown`; `Absent` → `OwnerGone`. When the pid exists and both
-/// start times are known, equal is `OwnerAlive` (exact identity, cwd
-/// irrelevant) and different is `OwnerGone` (pid reuse). Otherwise the cwd
-/// decides, component-wise: inside any of `roots` is `OwnerAlive`, outside all
-/// is `OwnerGone`, unreadable is `Unknown`.
+/// With both start times, equality is identity and a difference is pid reuse; otherwise a cwd
+/// inside `roots` is alive, outside is gone, unreadable is `Unknown`.
 pub fn owner_verdict(
     obs: &PidObservation,
     lock_start: Option<u64>,
@@ -115,21 +91,8 @@ pub fn owner_verdict(
     }
 }
 
-/// The process evidence for one agent worktree.
-///
-/// First the runtime check: a `codex` process whose cwd is the worktree or
-/// inside it (component-wise) is [`ProcessEvidence::RuntimeInside`] — unless
-/// the worktree is `prunable`, whose directory is gone. That takes precedence
-/// over a dead owner: something is demonstrably running there. Only then the
-/// lock owner, through [`owner_verdict`].
-///
-/// `roots` are the project root (as given and canonical), the main worktree
-/// and every worktree of the project: where a live owner may legitimately
-/// work.
-///
-/// **Cost bound.** This is the only caller of
-/// [`ProcessProbe::codex_cwds`], and it runs only for agent rows, so the
-/// probe's one pass over the process list per poll never runs for a fleet with no agent worktree.
+/// A `codex` process inside a non-prunable worktree beats a dead owner. `roots` are where a live
+/// owner may work. Only this calls [`ProcessProbe::codex_cwds`], for agent rows only.
 pub(crate) fn worktree_evidence(
     wt: &CoreWorktree,
     probe: &dyn ProcessProbe,

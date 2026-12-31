@@ -1,11 +1,5 @@
-//! R8, the milestone gate: which open phases of the current milestone close after which
-//! owner work (Phase 35, D-12, OWN-08).
-//!
-//! The totals are item counts over the root scope's current-milestone ROADMAP phases
-//! that are not complete, after Layer B (superseded, acknowledged, archived and
-//! deferred work never reach them). Debug sessions and handoffs are root signals, not
-//! phase work, so they never count. A phase without a plan on disk is not built: it is
-//! listed in `not_built` and adds nothing to the totals.
+//! The milestone gate: item counts over the current milestone's open root-scope phases. Debug
+//! sessions and handoffs never count; a phase without a plan is in `not_built` and adds nothing.
 
 use std::collections::BTreeSet;
 
@@ -13,10 +7,8 @@ use super::{ClosesAfter, Kind, Lane, LanePhases, OwnerGroup, Scope};
 use crate::state_reader::phase_num::{phase_key, same_phase};
 use crate::state_reader::ProjectState;
 
-/// The items one group adds to its lane's gate total. A checkpoint is one decision
-/// whatever it lists, as in the digest total. An unreadable file is work in Decide
-/// as in Fix, never clean (a checkpoint's unreadable record is already its one
-/// decision). Shared with [`super::triage::outside_gate`], so the two cannot drift.
+/// A checkpoint is one decision whatever it lists; an unreadable file is work, never clean. Shared
+/// with [`super::triage::outside_gate`] so they cannot drift.
 pub(super) fn lane_items(group: &OwnerGroup) -> usize {
     let items = if group.kind == Kind::Checkpoint {
         1
@@ -34,10 +26,7 @@ pub(super) fn lane_items(group: &OwnerGroup) -> usize {
     }
 }
 
-/// The gate of the root scope (workstream scopes are not exposed). Its phases come in
-/// the project's own order ([`IdentityContext::cmp`]).
-///
-/// [`IdentityContext::cmp`]: crate::state_reader::phase_identity::IdentityContext::cmp
+/// Root scope only; phases in `IdentityContext::cmp` order.
 pub(super) fn closes_after(groups: &[OwnerGroup], state: &ProjectState) -> ClosesAfter {
     let mut gate = ClosesAfter::default();
     let mut seen: BTreeSet<String> = BTreeSet::new();

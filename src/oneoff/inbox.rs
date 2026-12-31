@@ -1,28 +1,22 @@
-//! The host-only injection inbox of a one-off run (quick 261103-gt1, C-09..C-13).
-//!
-//! The operator (the TUI, `task send`) writes `<run-dir>/inbox/<nanos>-<pid>.json`
-//! atomically; the launcher daemon takes the files each tick, in name order, and
-//! records every request in `<run-dir>/injections.jsonl` BEFORE it acts on it. The
-//! inbox lives under the run-dir root, which is never mounted into the sandbox, and the
-//! run dir and the inbox are 0700: only the local operator can inject, never the
-//! agent. No socket: the driverctl socket is bound INTO the sandbox, so reusing it
-//! would hand the agent the same lever.
-//!
-//! The inbox goes away with the session ([`close`]), before the launcher settles the
-//! run's work under the run lock: a request sent then fails instead of being lost.
+//! Host-only inbox of a one-off run: it is never mounted into the sandbox and is 0700, so only the
+//! local operator can inject. No socket: the driverctl socket is bound into the sandbox.
+//! Requests are recorded in `injections.jsonl` before they are acted on; [`close`] ends the inbox
+//! before the run's work is settled, so a late send fails instead of being lost.
 
 use serde::{Deserialize, Serialize};
 
 use super::MAX_MESSAGE_CHARS;
 
-/// One request a client puts in the inbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxRequest {
-    /// A message for the running agent.
-    Message { text: String },
+    Message {
+        text: String,
+    },
     /// Set (`Some`) or clear (`None`) the soft spend cap.
-    SoftCap { usd: Option<f64> },
+    SoftCap {
+        usd: Option<f64>,
+    },
 }
 
 /// What a record in `injections.jsonl` was.
@@ -33,7 +27,7 @@ pub enum InjectionKind {
     SoftCap,
     /// The launcher's own wrap-up message at the soft cap.
     WrapUp,
-    /// The launcher's own message when the user pauses the run (quick 261103-klf).
+    /// The launcher's own message when the user pauses the run.
     Pause,
 }
 
@@ -61,11 +55,10 @@ pub struct InjectionRecord {
     pub reason: Option<String>,
 }
 
-/// The largest request file the daemon reads.
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
-/// Judge a message's text (C-12): 1..=[`MAX_MESSAGE_CHARS`] characters, no control
-/// characters other than `\n` and `\t`, no invisible formatting.
+/// 1..=[`MAX_MESSAGE_CHARS`] characters, no control characters other than `\n` and `\t`, no
+/// invisible formatting.
 pub fn validate_message(text: &str) -> Result<(), String> {
     let count = text.chars().count();
     if count == 0 {
@@ -123,19 +116,16 @@ mod fs_inbox {
     use crate::oneoff::{INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE};
     use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
-    /// The most request files one [`take`] reads.
     const TAKE_MAX: usize = 64;
 
     /// The most times [`close`] calls [`take`]: a file that cannot be deleted would come
     /// back forever.
     const CLOSE_TAKES: usize = 64;
 
-    /// Why a client could not put a request in the inbox.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum InboxError {
         /// The run is not live: its lock is not held by this run id.
         NotLive,
-        /// The request is not valid.
         Invalid(String),
         Io(String),
     }
@@ -239,18 +229,15 @@ mod fs_inbox {
         put(run_dir, &InboxRequest::SoftCap { usd })
     }
 
-    /// One request the daemon took from the inbox.
     #[derive(Debug, Clone, PartialEq)]
     pub struct Taken {
         pub id: String,
         pub request: Result<InboxRequest, String>,
     }
 
-    /// Take the pending requests in the directory `dir`, in name order, deleting each file.
-    /// A missing directory holds none. A symlink, a
-    /// non-regular file, a file of another uid, a file over [`MAX_REQUEST_BYTES`] and a
-    /// malformed or invalid request come back refused. Names that are not request names
-    /// (and `.tmp-` files, which are half-written) are left alone.
+    /// In name order, deleting each file. A symlink, non-regular file, foreign uid, file over
+    /// [`MAX_REQUEST_BYTES`], malformed or invalid request comes back refused; other names (`.tmp-`
+    /// files are half-written) are left alone.
     pub fn take(dir: &Path) -> Vec<Taken> {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
@@ -294,10 +281,8 @@ mod fs_inbox {
         taken
     }
 
-    /// End the inbox of `run_dir` and hand back what was still queued. The directory is
-    /// renamed first: a request that is half-way through [`put`] then fails in the sender's
-    /// hands, and none can slip in between the last [`take`] and the removal. A run dir
-    /// without an inbox (a resolver session) has nothing queued.
+    /// The directory is renamed first, so a half-way [`put`] fails in the sender's hands and none
+    /// slips in between the last [`take`] and the removal. Returns what was still queued.
     pub fn close(run_dir: &Path) -> Vec<Taken> {
         let open = run_dir.join(INBOX_DIR);
         let closed = run_dir.join(INBOX_CLOSED_DIR);
@@ -353,10 +338,8 @@ mod fs_inbox {
         }
     }
 
-    /// The first `pause` record of `injections.jsonl` written at or after `since`
-    /// (quick 261103-mnr, D-02): how the launcher answered a pause request. Both sides
-    /// are `rfc3339` seconds-precision UTC strings, so a text comparison orders them.
-    /// `None` for a missing file, or when no such record exists yet.
+    /// `None` while there is no such record. Both sides are `rfc3339` seconds-precision UTC
+    /// strings, so a text comparison orders them.
     pub fn pause_outcome_since(run_dir: &Path, since: &str) -> Option<InjectionRecord> {
         let mut tail = StreamTail::new(&run_dir.join(INJECTIONS_FILE));
         // `poll` reads a bounded batch; keep going until the file is drained.

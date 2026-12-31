@@ -1,22 +1,6 @@
-//! Launch, supervise and stop one one-off run (C-01, C-02, C-06..C-09, C-11, C-13,
-//! C-14, C-16, C-17).
-//!
-//! The order mirrors the driver launcher's (`launcher::run`'s module header):
-//! validate; the credential, the host probe and the posture (a refusal writes
-//! nothing); the run dir, claimed by an atomic mkdir (any number of runs per project,
-//! quick 261103-hx7); the per-run lock `<run-dir>/run.lock`, held for the run's life;
-//! the signal handlers;
-//! `run.json` as `preparing`; the private clone `<run-dir>/work` (a `--no-hardlinks`
-//! clone on branch `gsd-oneoff/<run-id>` at the project's HEAD, recorded as `base`; beside it
-//! what may lead out of its git data and where its history is cut, see [`clone_project`]);
-//! the planted-file baseline of the clone; the push mirror (pinned before any
-//! sandbox); `report/`; the binary snapshot; the `$HOME` allowlist; the per-run config
-//! dir; the prompt; the egress server and the sandbox argv; the spawn through the
-//! launcher's process seam, whose redacting pump writes `stream.jsonl`; the wait with
-//! the host wall clock; then the host-side finalize (outcome, re-validated report,
-//! commit range, SUMMARY path) and `run.json` as `finished`. git reads the clone only after the
-//! scope of the session is gone ([`settle_work`]). The lock is dropped last.
-//!
+//! Launch, supervise and stop one one-off run. A refusal at the credential, host probe or posture
+//! writes nothing; the run lock is held for the run's life; the push mirror is pinned before any
+//! sandbox; git reads the clone only once the session's scope is gone ([`settle_work`]).
 //! Every agent fact comes from [`AgentRuntime::default`]; this file names none.
 
 use std::ffi::OsString;
@@ -92,10 +76,8 @@ use super::{
     REPORT_SUBDIR, STREAM_FILE, WORK_DIR,
 };
 
-/// The first word of every one-off scope unit name (I-16).
 pub const SCOPE_PREFIX: &str = "gsdmm-oneoff";
 
-/// How often the wait loop looks at the child.
 const WAIT_POLL: Duration = Duration::from_millis(100);
 
 /// The clone of a large repository may take a while.
@@ -110,7 +92,6 @@ const HOLDER_WAIT: Duration = Duration::from_secs(2);
 static MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$").expect("static regex"));
 
-/// What a one-off run is asked to do.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OneoffOptions {
     /// The project root (canonicalized again here).
@@ -121,15 +102,14 @@ pub struct OneoffOptions {
     pub model: String,
     pub max_budget_usd: f64,
     pub cap_minutes: f64,
-    /// `--unsandboxed` (CLI only, C-09).
+    /// `--unsandboxed` (CLI only).
     pub unsandboxed: bool,
     /// The id the detached parent minted; `None` mints one here.
     pub run_id: Option<String>,
-    /// The project's `driver.egress` CONNECT allowlist (I-8).
+    /// The project's `driver.egress` CONNECT allowlist.
     pub egress_allow: Vec<String>,
-    /// Set when this run continues a paused, stopped or killed one (quick 261103-klf,
-    /// C-09). Its task, mode, model and wall clock are the old run's; the budget is the
-    /// caller's.
+    /// Continues a paused, stopped or killed run: task, mode, model and wall clock are the old
+    /// run's, the budget is the caller's.
     pub resume: Option<ResumeSpec>,
 }
 
@@ -141,13 +121,12 @@ pub struct Started {
     pub log: PathBuf,
 }
 
-/// `gsdmm-oneoff-<run-id>-<hash8>` (I-16). systemd appends `.scope`.
+/// `gsdmm-oneoff-<run-id>-<hash8>`; systemd appends `.scope`.
 pub fn scope_unit(run_id: &str, hash8: &str) -> String {
     format!("{SCOPE_PREFIX}-{run_id}-{hash8}")
 }
 
-/// `RuntimeMaxSec` for a `cap_minutes` wall clock: the seconds rounded up plus the
-/// launcher's grace (I-16).
+/// `RuntimeMaxSec`: the wall clock in seconds rounded up, plus the launcher's grace.
 pub fn runtime_max_sec_for(cap_minutes: f64) -> u64 {
     runtime_max_sec(cap_minutes * 60.0)
 }
@@ -222,23 +201,19 @@ fn create_private_dir(dir: &Path) -> Result<(), LauncherError> {
         .map_err(|e| io_error(&format!("create {}", dir.display()), e))
 }
 
-/// Claim a fresh run id and dir for `project` (a resume claims it under the old run's
-/// land lock, quick 261103-klf, I-18); the run then starts with `run_id: Some(id)`.
+/// A resume claims it under the old run's land lock. The run then starts with `run_id: Some(id)`.
 pub(crate) fn claim_new_run(project: &Path) -> Result<(String, PathBuf), LauncherError> {
     let (project, project_dir) = project_dirs(project)?;
     let _ = project;
     claim_run_dir(&project_dir)
 }
 
-/// Claim a fresh run directory under `project_dir` with an atomic, non-recursive
-/// `mkdir` (quick 261103-hx7, I-01): the id minted now, `-2`, `-3`... when the name is
-/// taken. `AlreadyExists` is never treated as success, so two launches at the same
-/// second get distinct ids and distinct directories.
+/// Atomic, non-recursive `mkdir`, then `-2`, `-3`...: `AlreadyExists` is never success, so two
+/// launches in one second get distinct dirs.
 fn claim_run_dir(project_dir: &Path) -> Result<(String, PathBuf), LauncherError> {
     claim_run_dir_at(project_dir, &mint_run_id(Utc::now()))
 }
 
-/// [`claim_run_dir`] for the base id `base`.
 fn claim_run_dir_at(project_dir: &Path, base: &str) -> Result<(String, PathBuf), LauncherError> {
     for n in 1..10_000_u32 {
         let id = if n == 1 {
@@ -259,7 +234,6 @@ fn claim_run_dir_at(project_dir: &Path, base: &str) -> Result<(String, PathBuf),
     ))
 }
 
-/// The refusal for a held per-run lock.
 fn locked(holder: &str) -> LauncherError {
     LauncherError::Locked {
         detail: format!("{holder} is already live"),
@@ -277,8 +251,7 @@ pub fn run_foreground(opts: OneoffOptions) -> Result<RunRecord, LauncherError> {
         detail: "the home directory is unknown".to_owned(),
     })?;
     let (project, project_dir) = project_dirs(&opts.project)?;
-    // I-01: the daemon child opens the dir its parent claimed; a foreground run claims
-    // its own.
+    // The daemon child opens the dir its parent claimed; a foreground run claims its own.
     let (run_id, run_dir) = match &opts.run_id {
         Some(id) => {
             let dir = project_dir.join(id);
@@ -288,8 +261,7 @@ pub fn run_foreground(opts: OneoffOptions) -> Result<RunRecord, LauncherError> {
         None => claim_run_dir(&project_dir)?,
     };
 
-    // C-01: the per-run lock first, before `run.json` exists. Nothing below writes
-    // before this.
+    // The per-run lock first, before `run.json` exists: nothing below writes before this.
     let run_lock = run_lock_path(&run_dir);
     let lock = acquire_at_with_retry(&run_lock, &run_id, std::process::id(), ACQUIRE_RETRY_BUDGET)
         .map_err(|e| match e {
@@ -346,14 +318,13 @@ pub fn run_foreground(opts: OneoffOptions) -> Result<RunRecord, LauncherError> {
         record.ended_at = Some(rfc3339(Utc::now()));
         let _ = write_record(&run_dir, &record);
     }
-    // Lock last: the record is final before the lock goes free. The file goes with the
-    // run (qqm I-06): it is unlinked while still held, and only if it is still ours.
+    // Lock last: the record is final before the lock goes free. The file is unlinked while still
+    // held, and only if it is still ours.
     super::land::unlink_if_held(&lock, &run_lock);
     drop(lock);
     result.map(|()| record)
 }
 
-/// The facts one session runs with.
 struct Ctx<'a> {
     opts: &'a OneoffOptions,
     runtime: AgentRuntime,
@@ -367,7 +338,7 @@ struct Ctx<'a> {
     user_stop: &'a AtomicBool,
 }
 
-/// Clone, sandbox, spawn, wait and finalize. Errors are recorded by the caller.
+/// Errors are recorded by the caller.
 fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherError> {
     let opts = ctx.opts;
     let run_dir = ctx.run_dir;
@@ -378,15 +349,15 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         }
     };
 
-    // klf C-09: a resume continues from the old run's recorded head.
+    // A resume continues from the old run's recorded head.
     let old = match &opts.resume {
         Some(spec) => Some(read_old_run(ctx.project, spec)?),
         None => None,
     };
-    // C-07: the clone, cut at the project's HEAD (a resume: at the old run's head).
+    // The clone is cut at the project's HEAD (a resume: at the old run's head).
     let base = match &old {
         Some(old) => {
-            // o2r D-C: a resume lands where the run it continues was dispatched from.
+            // A resume lands where the run it continues was dispatched from.
             record.dispatch_branch = old.record.dispatch_branch.clone();
             record.dispatch_tip = old.record.dispatch_tip.clone();
             record.dispatch_detached = old.record.dispatch_detached;
@@ -400,8 +371,7 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         None => {
             let (branch, sha) = branch_and_tip(ctx.project)
                 .map_err(|detail| LauncherError::InvalidRun { detail })?;
-            // o2r D-C: the branch HEAD pointed at and the commit the clone starts from,
-            // taken from the one read that yields `base`.
+            // The branch and the start commit come from the one read that yields `base`.
             record.dispatch_detached = branch.is_none();
             record.dispatch_branch = branch;
             record.dispatch_tip = Some(sha.clone());
@@ -424,8 +394,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         return Err(step("create the work branch")(switch.last_error));
     }
 
-    // I-3: a todo must be committed, so the clone has it. A resume skips the check: the
-    // old run passed it and may have moved the todo (klf, I-19).
+    // A todo must be committed, so the clone has it. A resume skips the check: the old run passed
+    // it and may have moved the todo.
     if let (None, TaskSpec::Todo { file_name, .. }) = (&old, &opts.task) {
         let todo = work.join(PENDING_REL).join(file_name);
         if !fs::symlink_metadata(&todo).is_ok_and(|m| m.file_type().is_file()) {
@@ -449,8 +419,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         eprintln!("task run: could not record the project's hooks: {e}");
     }
 
-    // klf C-11, I-20: `--from master` merges the checkout's tip into the old head here,
-    // in the new run's own clone, before the agent session.
+    // `--from master` merges the checkout's tip into the old head in the new run's clone, before
+    // the agent session.
     if let (Some(old), Some(spec)) = (&old, &opts.resume) {
         if spec.start == ResumeFrom::Master {
             let ended = resume_master(ctx, record, old, &work, &report_dir)?;
@@ -460,9 +430,9 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         }
     }
 
-    // The planted-file baseline of the clone, before any session writes there. When the merge
-    // above had a resolver session, it was taken before that one. If it could not be saved
-    // then, it is not made up for here: what the session wrote would count as normal.
+    // Baseline before any session writes in the clone. A resolver of the merge above had it taken
+    // first; if saving failed then, it is not made up for: what that session wrote would count as
+    // normal.
     let merge = record.resume_merge.as_ref();
     let had_a_resolver = merge.is_some_and(|merge| !merge.attempts.is_empty());
     if !had_a_resolver {
@@ -470,13 +440,13 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
             record.warnings.push(no_baseline(RUN_CLONE, &e));
         }
     }
-    // C-20: the push mirror and its pinned URL, before any sandbox exists.
+    // The push mirror and its pinned URL, before any sandbox exists.
     if let Some(root) = driver_root() {
         if let Err(e) = push::prepare_mirror(&root, ctx.project) {
             record.warnings.push(format!("no push mirror: {e}"));
         }
     }
-    // klf I-20: what the resume merge cost comes off the budget the agent session gets.
+    // The resume merge's cost comes off the agent session's budget.
     let budget_usd = session_budget(opts.max_budget_usd, record.spend_usd.unwrap_or(0.0))
         .map_err(|detail| LauncherError::InvalidRun { detail })?;
     let prompt = match &old {
@@ -532,14 +502,14 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     record.warnings.extend(session.warnings);
     record.soft_cap_usd = session.soft_cap_usd;
     record.soft_cap_hit_at = session.soft_cap_hit_at;
-    // I-17: the session's estimate is recorded, so a later resolver knows what is left.
-    // klf I-24: a resume merge's resolver spend is already on the record; add to it.
+    // Recorded so that a later resolver knows what is left; added to a resume merge's resolver
+    // spend.
     record.spend_usd = Some(record.spend_usd.unwrap_or(0.0) + session.spend_usd);
     if session.stop.is_some() {
         record.stop = session.stop;
     }
 
-    // mnr D-02: the agent's report decides whether a delivered pause ended `paused`.
+    // The agent's report decides whether a delivered pause ended `paused`.
     let report_status = read_validated(&report_dir.join(REPORT_FILE))
         .ok()
         .map(|r| r.status);
@@ -555,9 +525,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     write_record(run_dir, record).map_err(|e| io_error("write run.json", e))
 }
 
-/// The budget of the agent session (pure): all of `max_usd` while the run has spent
-/// nothing, however small it is (`validate` demands more than 0); otherwise what a resume
-/// merge's resolver left, refused when that is too little to work with.
+/// All of `max_usd` while nothing is spent (`validate` demands more than 0); otherwise what a
+/// resume merge's resolver left, refused when too little to work with.
 fn session_budget(max_usd: f64, spent_usd: f64) -> Result<f64, String> {
     if spent_usd <= 0.0 {
         return Ok(max_usd);
@@ -570,10 +539,8 @@ fn session_budget(max_usd: f64, spent_usd: f64) -> Result<f64, String> {
     }
 }
 
-/// A delivered pause ends the run `Paused` only when the agent answered it with a
-/// `partial` report; a `done` report means it finished anyway, and a missing, `blocked`
-/// or `failed` one falls back to the ordinary classification. Every other end passes
-/// through unchanged (mnr, D-02).
+/// A delivered pause ends `Paused` only when answered with a `partial` report: `done` means it
+/// finished anyway; a missing, `blocked` or `failed` one is classified as usual.
 fn pause_end_with_report(end: HostEnd, report: Option<ReportStatus>) -> HostEnd {
     match (end, report) {
         (HostEnd::Paused, Some(ReportStatus::Partial)) => HostEnd::Paused,
@@ -582,7 +549,6 @@ fn pause_end_with_report(end: HostEnd, report: Option<ReportStatus>) -> HostEnd 
     }
 }
 
-/// The run a resume continues, read from disk.
 fn read_old_run(
     project: &Path,
     spec: &ResumeSpec,
@@ -595,8 +561,7 @@ fn read_old_run(
     })
 }
 
-/// The stop the user asked of the run before its agent session exists (klf, I-20): the
-/// run's request file, or a signal.
+/// A stop the user asked before the agent session exists: the run's request file, or a signal.
 fn pending_stop(ctx: &Ctx<'_>) -> Option<StopRequest> {
     let from_file = read_request(ctx.run_dir).ok().flatten();
     if ctx.user_stop.load(Ordering::SeqCst) {
@@ -625,9 +590,8 @@ pub(crate) fn branch_and_tip(project: &Path) -> Result<(Option<String>, String),
     Ok((branch, tip))
 }
 
-/// The `--from master` merge of a resume, in the new run's clone. Returns `true` when
-/// the user stopped the run during it and the run is already finalized (no agent
-/// session follows); `Err` when the merge failed (the run then ends `failed`).
+/// `true`: the user stopped the run during the merge and it is already finalized. `Err`: the merge
+/// failed and the run ends `failed`.
 fn resume_master(
     ctx: &Ctx<'_>,
     record: &mut RunRecord,
@@ -712,7 +676,6 @@ fn resume_master(
     }
 }
 
-/// The prompt of a resumed run (klf, C-10, I-21).
 fn resume_prompt(
     ctx: &Ctx<'_>,
     record: &RunRecord,
@@ -767,9 +730,7 @@ fn resume_prompt(
     })
 }
 
-/// The facts one sandboxed agent session runs with: a run's own session and a conflict
-/// resolver's share this one description, so they cannot drift apart (quick 261103-hx7,
-/// D-05, "the same launcher sandbox and the same `AgentRuntime` seam").
+/// Shared by a run's own session and a conflict resolver's, so they cannot drift apart.
 pub(crate) struct SessionSpec<'a> {
     pub runtime: AgentRuntime,
     /// Holds `stream.jsonl`, `launch.log`, the per-run config dir, the gitconfig and the
@@ -795,15 +756,14 @@ pub(crate) struct SessionSpec<'a> {
     pub user_stop: &'a AtomicBool,
     /// Create the operator's inbox (a run has one; a resolver does not).
     pub inbox: bool,
-    /// The directory a stop request file is read from (quick 261103-klf, I-09): the
-    /// run dir for a run, `<run-dir>/land/` for a resolver.
+    /// Where a stop request file is read from: the run dir for a run, `<run-dir>/land/` for a
+    /// resolver.
     pub control: Option<&'a Path>,
     /// The message injected when the user pauses (a run has one; a resolver is not
     /// asked to pause, its attempt just finishes within the grace).
     pub pause_message: Option<&'a str>,
 }
 
-/// What the session tells its caller while it runs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SessionEvent<'a> {
     /// A line about the sandbox for the operator. The caller decides where it goes: a
@@ -811,18 +771,16 @@ pub(crate) enum SessionEvent<'a> {
     Notice(&'a str),
     /// The scope unit the session runs in, before the spawn.
     ScopeUnit(Option<&'a str>),
-    /// The agent was spawned.
     Running,
     /// The soft cap or its hit time changed.
     SoftCap {
         usd: Option<f64>,
         hit_at: Option<&'a str>,
     },
-    /// A stop request was first seen, or came in stronger (klf, I-13).
+    /// A stop request was first seen, or came in stronger.
     Stop(&'a StopRecord),
 }
 
-/// How a sandboxed session ended.
 #[derive(Debug)]
 pub(crate) struct SessionRun {
     pub rc: Option<i32>,
@@ -830,20 +788,17 @@ pub(crate) struct SessionRun {
     pub warnings: Vec<String>,
     pub soft_cap_usd: Option<f64>,
     pub soft_cap_hit_at: Option<String>,
-    /// The session's spend in notional dollars, read from the whole stream after the
-    /// capture pump drained. The supervisor's last tick can miss the final lines, so its
-    /// figure counts only when the file gives none.
+    /// Notional dollars from the whole stream after the capture pump drained: the supervisor's last
+    /// tick can miss final lines, so its figure counts only when the file gives none.
     pub spend_usd: f64,
-    /// How the user stopped, killed or paused the session, completed (klf, C-07).
+    /// How the user stopped, killed or paused the session, completed.
     pub stop: Option<StopRecord>,
     /// Whether everything the session started is gone. As long as it is not, nothing is read
     /// from its clone.
     pub gone: Result<(), String>,
 }
 
-/// Run one agent session: config dir, snapshot, `$HOME` allowlist, seed, egress, the
-/// sandbox argv, env, `stream.jsonl`, the spawn, the supervised wait (stop, wall clock,
-/// soft cap), then the egress and capture finish. Errors are the caller's to record.
+/// Errors are the caller's to record.
 pub(crate) fn run_sandboxed_session(
     spec: &SessionSpec<'_>,
     on_event: &mut dyn FnMut(SessionEvent<'_>),
@@ -855,7 +810,6 @@ pub(crate) fn run_sandboxed_session(
     let binary = resolve_current_exe()
         .and_then(|exe| snapshot_exe(&exe, spec.project, &config_dir))
         .map_err(|e| io_error("locate or snapshot this binary", e))?;
-    // quick 261113-dck: the host's relocatable directories, once for this session.
     let host_dirs = HostDirs::from_host(spec.home);
     let home_setup = HomeSetup::for_host_with(&host_dirs, &binary, spec.overlay, session_dir)
         .map_err(|e| io_error("derive the sandbox's $HOME allowlist", e))?;
@@ -947,7 +901,7 @@ pub(crate) fn run_sandboxed_session(
     let env = child_env(std::env::vars_os(), &sets);
     drop(sets);
 
-    // C-11: the raw stream, appended through the redacting, line-bounded pump.
+    // The raw stream goes through the redacting, line-bounded pump.
     let stream_path = session_dir.join(STREAM_FILE);
     let out = fs::OpenOptions::new()
         .create(true)
@@ -960,9 +914,8 @@ pub(crate) fn run_sandboxed_session(
             detail: format!("the agent session: {e}"),
         })?;
     drop(env);
-    // C-05: the prompt is the first message on the agent's stdin.
-    // D-01: the agent's report file says it is done; the idle settle covers one that
-    // never writes it.
+    // The prompt is the first message on stdin. The report file says the agent is done; the idle
+    // settle covers one that never writes it.
     let mut supervisor = Supervisor::new(
         session_dir,
         &spec.report_dir.join(REPORT_FILE),
@@ -978,17 +931,17 @@ pub(crate) fn run_sandboxed_session(
     };
     on_event(SessionEvent::Running);
 
-    // I-17: the wall clock starts at the spawn.
+    // The wall clock starts at the spawn.
     let started = Instant::now();
     let cap = Duration::from_secs_f64(spec.cap_minutes * 60.0);
     let mut cancel = Cancel::new(stop_grace_from_env(), pause_grace_from_env());
-    // klf: the strongest stop the user asked for, and what `run.json` keeps of it.
+    // The strongest stop the user asked for, and what `run.json` keeps of it.
     let mut stop: Option<StopRequest> = None;
     let mut stop_record: Option<StopRecord> = None;
-    // mnr D-02: a pause only counts once the supervisor DELIVERED the message.
+    // A pause only counts once the supervisor DELIVERED the message.
     let mut pause_delivered = false;
     let (status, end) = loop {
-        // klf I-09, I-13: a request file, or a signal with or without one.
+        // A request file, or a signal with or without one.
         let mut wanted = None;
         if let Some(dir) = spec.control {
             wanted = read_request(dir).ok().flatten();
@@ -1060,9 +1013,9 @@ pub(crate) fn run_sandboxed_session(
                 let end = if cancel.cutting() {
                     end_of_cut(&cancel)
                 } else {
-                    // The agent ended by itself: a pause the request file still carries
-                    // and a clean exit is a paused run (C-06, I-13). A resolver is not
-                    // asked to pause, so it never ends `Paused`.
+                    // The agent ended by itself: a pause still in the request file plus a clean
+                    // exit is a paused run. A resolver is not asked to pause, so it never ends
+                    // `Paused`.
                     let late = spec
                         .control
                         .and_then(|dir| read_request(dir).ok().flatten());
@@ -1125,7 +1078,6 @@ pub(crate) fn run_sandboxed_session(
     })
 }
 
-/// The `HostEnd` of a session the daemon cut (klf, C-05, I-13).
 fn end_of_cut(cancel: &Cancel) -> HostEnd {
     match cancel.end() {
         Some(CutEnd::Terminated) | None => HostEnd::UserStop,
@@ -1134,8 +1086,7 @@ fn end_of_cut(cancel: &Cancel) -> HostEnd {
     }
 }
 
-/// Send `signal` to everything the session runs in: the scope by name, or the process
-/// group (klf, I-12). The caller reaps the child.
+/// To the scope by name, or the process group. The caller reaps the child.
 fn send_signal(containment: &Containment, signal: &str) {
     match containment {
         Containment::Scope { unit } => signal_scope(unit, signal),
@@ -1150,8 +1101,8 @@ fn send_signal(containment: &Containment, signal: &str) {
     }
 }
 
-/// The host-side end of a run (C-13, C-14): the outcome, the re-validated report or
-/// a synthesized one, and the commit range read from the clone with hardened git.
+/// Outcome, re-validated or synthesized report, and the commit range read from the clone with
+/// hardened git.
 fn finalize(
     ctx: &Ctx<'_>,
     record: &mut RunRecord,
@@ -1181,8 +1132,6 @@ fn finalize(
     record.outcome = Some(outcome);
     record.exit_code = rc;
 
-    // The note about findings, the work facts and the tracked branch (shared with crash
-    // recovery).
     settle_work(
         ctx.project,
         ctx.run_dir,
@@ -1207,16 +1156,15 @@ struct Work {
     at_tip: bool,
 }
 
-/// Read what the run made in its clone `work`: its branch `branch_ref`, since `base`. `None`
-/// when git says that there is no such branch. Everything or an error: a git that fails, runs
-/// out of time or gives half an answer leaves nothing known.
+/// `None` when git says there is no such branch. Everything or an error: a failed, timed-out or
+/// half answer leaves nothing known.
 fn read_work(work: &Path, branch_ref: &str, base: Option<&str>) -> Result<Option<Work>, String> {
     let git = |args: &[&str]| push::git_in_clone(work, args, READ_BUDGET);
     let ask = |args: &[&str]| {
         may_ask_git(args[0])?;
         Ok::<_, String>(git(args))
     };
-    // I-9: only the tip of the work branch is recorded and landed.
+    // Only the tip of the work branch is recorded and landed.
     let Some(head) = ref_commits_with(&git, &[branch_ref])?.remove(0) else {
         return Ok(None);
     };
@@ -1294,18 +1242,10 @@ fn warn_instead(record: &mut RunRecord, run_id: &str, now: Vec<String>) {
     record.warnings.extend(now);
 }
 
-/// Derive the work facts of a run from its clone and track its branch in the project. What the
-/// planted-file check finds becomes a note in the record and stops nothing. The tip, the
-/// commit count, the changed files and the SUMMARY path are read with hardened git, and
-/// `track_branch` runs for a run with commits; neither starts what the clone names. A tracking
-/// failure is a `tracking_note`, never an error.
-///
-/// The facts are written all or not at all. When a scope that wrote in the clone is not proved
-/// gone, git does not run there; then, and when it gives no answer to one of the reads,
-/// `unsettled` says why, and the scan calls this again for the same record.
-///
-/// Used by `finalize`, by crash recovery and by the scan (quick 261103-o2r, D-B); the caller
-/// sets `status` and `ended_at`.
+/// Starts nothing the clone names; findings are a note, a tracking failure a `tracking_note`.
+/// All facts or none: git does not run there while a scope that wrote in the clone is not proved
+/// gone; then, or when a read gives no answer, `unsettled` says why and the scan calls this again.
+/// The caller sets `status` and `ended_at`.
 pub(crate) fn settle_work(
     project: &Path,
     run_dir: &Path,
@@ -1324,7 +1264,6 @@ pub(crate) fn settle_work(
             let why = clean_text(&push::redact_urls(&why), 300);
             record.unsettled = Some(why);
             record.tracking_note = record.unknown_work().map(asked_again);
-            // Nobody knows that any more.
             let gone = branch_gone(run_id);
             record.warnings.retain(|line| *line != gone);
             return;
@@ -1361,8 +1300,7 @@ pub(crate) fn settle_work(
         .collect();
     record.commits = found.commits;
     record.head = Some(found.head.clone());
-    // C-05, C-06: the branch is tracked in the project only for a run with commits.
-    // A tracking failure is never a run failure.
+    // The branch is tracked only for a run with commits; a tracking failure is never a run failure.
     record.tracking_note = match record.commits {
         None => Some(
             "no base is recorded: the run's commits were not counted; no branch tracked".to_owned(),
@@ -1407,8 +1345,8 @@ pub fn daemon_argv(opts: &OneoffOptions, run_id: &str, config: Option<&Path>) ->
     argv.push(opts.project.as_os_str().to_owned());
     argv.extend(["--run-id", run_id, "--mode", opts.mode.as_str()].map(OsString::from));
     match (&opts.resume, &opts.task) {
-        // klf I-24: a resume carries the old run's id instead of its task; the daemon
-        // reads the task from the old record.
+        // A resume carries the old run's id instead of its task; the daemon reads the task from the
+        // old record.
         (Some(resume), _) => {
             argv.push("--resume-from".into());
             argv.push(resume.from_run.clone().into());
@@ -1423,8 +1361,8 @@ pub fn daemon_argv(opts: &OneoffOptions, run_id: &str, config: Option<&Path>) ->
             argv.push("--text".into());
             argv.push(text.into());
         }
-        // 261103-ubn: only the number travels; the daemon reads the entry from the
-        // checkout again, as a todo's title is.
+        // Only the number travels; the daemon reads the entry from the checkout again, as a todo's
+        // title is.
         (None, TaskSpec::Backlog { number, .. }) => {
             argv.push("--backlog".into());
             argv.push(number.into());
@@ -1454,7 +1392,7 @@ pub fn run_detached(opts: &OneoffOptions, config: Option<&Path>) -> Result<Start
     runtime.credential(Utc::now())?;
     runtime.decide_posture(&detect(), opts.unsandboxed)?;
     let (project, project_dir) = project_dirs(&opts.project)?;
-    // C-03: no per-project lock and no cap; every launch claims its own run dir.
+    // No per-project lock and no cap: every launch claims its own run dir.
     let config = config
         .map(std::path::absolute)
         .transpose()
@@ -1549,37 +1487,53 @@ pub fn run_detached(opts: &OneoffOptions, config: Option<&Path>) -> Result<Start
     }
 }
 
-/// What `stop` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopOutcome {
     /// The daemon was asked and the lock went free.
-    Stopped { run_id: String, pid: u32 },
+    Stopped {
+        run_id: String,
+        pid: u32,
+    },
     /// The daemon was signalled but still holds the lock.
-    StillRunning { run_id: String, pid: u32 },
-    /// A pause was asked, the launcher delivered it to the agent (its
-    /// `injections.jsonl` says so) and the run is still winding down; the launcher cuts
-    /// it after the pause grace (quick 261103-klf, I-14; mnr D-02).
-    PauseDelivered { run_id: String, pid: u32 },
-    /// The launcher refused the pause (for example the session was already ending after
-    /// the agent reported). It is withdrawn: nothing cuts the run for it. `ended` says
-    /// the run's lock was free by the time we looked (mnr, D-02).
+    StillRunning {
+        run_id: String,
+        pid: u32,
+    },
+    /// The launcher delivered the pause (`injections.jsonl` says so) and the run is still winding
+    /// down; it is cut after the pause grace.
+    PauseDelivered {
+        run_id: String,
+        pid: u32,
+    },
+    /// The launcher refused the pause and it is withdrawn: nothing cuts the run for it. `ended`:
+    /// the run's lock was free when looked at.
     PauseRefused {
         run_id: String,
         reason: String,
         ended: bool,
     },
     /// The pause was requested but the launcher's answer did not appear within the wait.
-    PauseUnconfirmed { run_id: String, pid: u32 },
+    PauseUnconfirmed {
+        run_id: String,
+        pid: u32,
+    },
     /// No daemon; the recorded scope was stopped by name.
-    OrphanScopeStopped { unit: String },
-    /// Nothing is running.
+    OrphanScopeStopped {
+        unit: String,
+    },
     NotRunning,
-    /// The run's landing (its conflict resolver) was asked to `kind` and has ended
-    /// without landing anything new (klf, C-13).
-    LandingStopped { run_id: String, kind: StopKind },
+    /// The run's landing (its conflict resolver) was asked to `kind` and has ended without landing
+    /// anything new.
+    LandingStopped {
+        run_id: String,
+        kind: StopKind,
+    },
     /// The landing was asked to `kind` and is still running; it acts on the request
     /// itself. It may be past its last check, so this says nothing about the result.
-    LandingRequested { run_id: String, kind: StopKind },
+    LandingRequested {
+        run_id: String,
+        kind: StopKind,
+    },
     /// The landing put the run's work on `branch` before the request took effect.
     LandingFinished {
         run_id: String,
@@ -1598,7 +1552,6 @@ impl StopOutcome {
         )
     }
 
-    /// The outcome as one line.
     pub fn message(&self) -> String {
         match self {
             StopOutcome::Stopped { run_id, .. } => format!("{run_id} stopped"),
@@ -1656,7 +1609,6 @@ impl StopOutcome {
     }
 }
 
-/// What the user calls a request of this kind.
 fn request_word(kind: StopKind) -> &'static str {
     match kind {
         StopKind::Hard => "stop",
@@ -1674,7 +1626,6 @@ fn plausible_scope(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-/// Whom a stop is aimed at (klf, C-02, I-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopTarget {
     /// The run's agent session.
@@ -1685,18 +1636,10 @@ pub enum StopTarget {
     Auto,
 }
 
-/// Stop, kill or pause a one-off of `project`, waiting up to `wait` for the targeted
-/// lock to go free.
-///
-/// `run_id` names the run; without it the run is picked like every other verb does
-/// ([`resolve_run`] with `refuse_several_live`): the only live run, or a refusal that
-/// lists the live ids when several may be live (quick 261103-hx7, I-03).
-///
-/// A request is written only while the target's lock is held (`run.lock` for the run,
-/// `land.lock` for a landing); the run's daemon is signalled (TERM, for hard and kill)
-/// only through its run lock's holder, and a landing's lock holder is NEVER signalled:
-/// it may be this very process (the TUI), so the landing polls its request file
-/// instead (klf, I-10, T-klf-04).
+/// Without `run_id`, [`resolve_run`] with `refuse_several_live` picks. A request is written only
+/// while the target's lock is held.
+/// Only the run lock's holder is signalled, never a landing's: it may be this very process (the
+/// TUI), so the landing polls its request file.
 pub fn stop(
     project: &Path,
     run_id: Option<&str>,
@@ -1769,8 +1712,8 @@ pub fn stop(
                 }
             }
             let deadline = Instant::now() + wait;
-            // mnr D-02: a pause is confirmed by the launcher's own record of it, never
-            // assumed. A merged request stronger than a pause waits like a hard stop.
+            // A pause is confirmed by the launcher's own record, never assumed. A merged request
+            // stronger than a pause waits like a hard stop.
             let pause_since = written
                 .as_ref()
                 .filter(|r| r.kind == StopKind::Pause)
@@ -1877,9 +1820,8 @@ fn landed_since(run_dir: &Path, seen: usize) -> Option<String> {
         .map(|l| l.detail.clone())
 }
 
-/// Ask the run's in-progress landing to stop, be killed or pause (klf, C-13, C-14). The
-/// landing may be past its last check, so the record decides what is reported: a landing
-/// that was not in `view` yet has finished.
+/// The landing may be past its last check, so the record decides what is reported: a landing not
+/// yet in `view` has finished.
 fn stop_landing(
     view: &super::store::OneoffView,
     kind: StopKind,
@@ -1903,8 +1845,8 @@ fn stop_landing(
     }
     write_request(&run_dir.join(LAND_DIR), request_now(kind, by))
         .map_err(|e| io_error("could not write the landing's stop request", e))?;
-    // X on a resolver kills its scope directly (C-13). The unit name is rebuilt from the
-    // run id, the attempt number and the project hash, and checked for its shape.
+    // A kill stops the resolver's scope directly; the unit name is rebuilt from run id, attempt
+    // number and project hash and checked for its shape.
     if kind == StopKind::Kill {
         if let Some(n) = view.land_attempts.last() {
             let name = format!(

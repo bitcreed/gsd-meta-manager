@@ -1,19 +1,9 @@
-//! The UAT row parser and `categorize_item`, ported from gsd-core 1.26.0's
-//! `uat.cjs` (`parseUatItemsWithStats`, `categorizeItem`).
-//!
-//! Rows are column-0 `### N.` headings found fence-aware (through
-//! [`markdown::tokenize_headings`]), with inline and block-scalar `result:`,
-//! `reason:`, `blocked_by:` and `expected:` fields, the parse-gap tallies (fence
-//! shortfall, unowned indented rows, unterminated fence, rows without a result), the
-//! `## Gaps` bullets and tables, and the resolved-issue skip.
-//!
-//! JavaScript's character classes are reproduced where they decide an outcome:
-//! `\w` is ASCII, `\s` is [`js_space`], and `.` excludes four line terminators.
+//! Port of gsd-core 1.26.0's `uat.cjs` row parser and `categorizeItem`. JavaScript's classes are
+//! reproduced where they matter: `\w` is ASCII, `.` excludes four line terminators.
 
 use super::{leading_status_keyword, markdown, AuditItem, Category, Origin};
 use crate::state_reader::phase_identity::depad;
 
-/// What one parse of a UAT body produced.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct UatParse {
     pub items: Vec<AuditItem>,
@@ -144,9 +134,7 @@ pub(super) fn categorize_item(
     }
 }
 
-/// `isTestRowHeadingText` plus `parseTestRowHeadingText`: `(number, name)` of a
-/// heading text such as `3. Login` (`^\d+\.(?!\d)`, then `^(\d+)\.\s*(.*)$`). The name
-/// falls back to the whole text when empty.
+/// `^\d+\.(?!\d)`, then `^(\d+)\.\s*(.*)$`; an empty name falls back to the whole text.
 fn parse_row_text(text: &str) -> Option<(String, String)> {
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
@@ -173,10 +161,8 @@ fn is_delimiter_shaped(line: &str, indented: bool) -> bool {
     ["```", "~~~"].iter().any(|run| rest.starts_with(run))
 }
 
-/// Port of `blankIndentedFenceDelimiters`: the lines with the two delimiter lines of
-/// every wholly indented fenced block (and any delimiter-shaped line between them)
-/// overwritten by spaces. Column 0 is structure and indentation is content, so only
-/// delimiters are blanked, never a block's body.
+/// Blanks only the delimiter lines of wholly indented fences: column 0 is structure, indentation is
+/// content.
 fn blank_indented_fence_delimiters(lines: &[&str]) -> Vec<String> {
     let mut blank = std::collections::BTreeSet::new();
     for block in markdown::scan_fenced_blocks(lines) {
@@ -483,10 +469,6 @@ fn count_unattributed_indented_rows(lines: &[&str]) -> usize {
     count
 }
 
-// ---------------------------------------------------------------------------
-// `## Gaps`
-// ---------------------------------------------------------------------------
-
 /// `HYPHEN_BULLET_MARKERS.open` (`^(\s*)(-)\s`): the indent of a hyphen list opener.
 fn list_opener_indent(line: &str) -> Option<usize> {
     let body = line.trim_start_matches(js_space);
@@ -650,7 +632,6 @@ fn gap_test_number(value: Option<&str>) -> Option<String> {
     Some(depad(value).to_owned())
 }
 
-/// The body of the first level-2 `Gaps` section.
 fn gaps_section_body(lines: &[&str]) -> Option<String> {
     markdown::collect_section(
         lines,
@@ -660,8 +641,6 @@ fn gaps_section_body(lines: &[&str]) -> Option<String> {
     .map(|section| section.body)
 }
 
-/// One GFM table of a section body: its header row, if a delimiter row followed it,
-/// and its data rows.
 pub(super) struct GapsTable {
     pub(super) header: Option<Vec<String>>,
     pub(super) rows: Vec<Vec<String>>,
@@ -705,7 +684,6 @@ pub(super) fn collect_table_rows(body: &str) -> Vec<GapsTable> {
     tables
 }
 
-/// Column positions by canonical Gaps field (`GAPS_COLUMN_ALIASES`).
 #[derive(Default)]
 struct GapsColumns {
     truth: Option<usize>,
@@ -752,7 +730,6 @@ fn map_gaps_header(header: &[String]) -> Option<GapsColumns> {
     columns.any.then_some(columns)
 }
 
-/// `parseGapsTableItems`: one item per data row of the section's tables.
 fn parse_gaps_table_items(body: &str) -> Vec<AuditItem> {
     let mut items = Vec::new();
     for table in collect_table_rows(body) {
@@ -821,7 +798,6 @@ struct GapsReading {
     resolved_tests: std::collections::BTreeSet<String>,
 }
 
-/// `parseGapsItems` plus `isTestIssueResolvedInGaps`'s data.
 fn read_gaps(lines: &[&str]) -> GapsReading {
     let mut reading = GapsReading {
         items: Vec::new(),
@@ -859,12 +835,8 @@ fn read_gaps(lines: &[&str]) -> GapsReading {
     reading
 }
 
-/// Parse the `### N.` rows and the `## Gaps` entries of a UAT body.
-///
-/// A row is a column-0 level-3 heading outside every fence whose text starts with
-/// `N.`; its block runs to the next column-0 heading of any level. Delimiters of
-/// wholly indented fences are neutralized first so an indented fence inside an
-/// `expected: |` value cannot hide a later column-0 row.
+/// A row is a column-0 `### N.` heading outside every fence. Indented fence delimiters are blanked
+/// first, so one cannot hide a later row.
 pub(super) fn parse_uat_items_with_stats(text: &str) -> UatParse {
     let text = normalize_line_endings(text);
     let lines: Vec<&str> = text.split('\n').collect();

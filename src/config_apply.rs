@@ -1,12 +1,6 @@
-//! Apply one GSD config value, or its unset state, to a project.
-//!
-//! `gsd-meta-manager config set|unset` and the key `a` on the Config tab both end in one
-//! [`apply_to_project`] call per project. It never writes a GSD file itself: the change
-//! is a `gsd-tools config-set` run by the function that the Config tab's save uses, and it
-//! counts as done only after the file was read again and holds the value.
-//!
-//! Everything a [`Report`] or a refusal carries is escaped for a terminal, and a secret
-//! value is masked in it.
+//! Applies one GSD config value or its unset to a project. It never writes a GSD file itself:
+//! `gsd-tools config-set` does, and it counts only once the file is read back with the value.
+//! Reports are terminal-escaped and mask secrets.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,10 +91,8 @@ impl ConfigEdit {
         Self::checked(key.to_owned(), None)
     }
 
-    /// What the row `key` of the Config tab shows of `config`: `shown` is its value as
-    /// drawn, `modelled` is false for a row this build has no field for. The value comes
-    /// from `config`, never from the drawn text. The error says why the row cannot be
-    /// applied elsewhere.
+    /// The value comes from `config`, never from the drawn `shown` text; `modelled` is false for a
+    /// row this build has no field for.
     pub fn from_row(
         config: &GsdConfig,
         key: &str,
@@ -143,13 +135,9 @@ impl ConfigEdit {
         Self::checked(path, value)
     }
 
-    /// The guards of a Config-tab save, and more for the value:
-    ///
-    /// - it must have the type that this build reads at `key`. gsd-tools stores nearly
-    ///   anything, and one wrong value makes a project's whole config unreadable for this
-    ///   app;
-    /// - it must not have a member with a secret name. gsd-tools may quote the value in a
-    ///   message, and only a whole value can be cut out of that.
+    /// The guards of a Config-tab save, plus: the value must have the type read at `key` (else the
+    /// whole config is unreadable here) and no secret-named member (only a whole value can be cut
+    /// out of a message).
     fn checked(key: String, value: Option<Value>) -> Result<Self, String> {
         plan_value(&key, value.as_ref()).map_err(refusal_text)?;
         if let Some(value) = &value {
@@ -188,9 +176,8 @@ impl ConfigEdit {
         self.value.is_none()
     }
 
-    /// Whether this build has a field for the key, so that its name is right. Asked of the
-    /// config types: a null at the key vanishes in a field, and stays among the names
-    /// nobody knows. False for a key they cannot tell.
+    /// Asked of the config types: a null at the key vanishes in a field and stays among unknown
+    /// names. False when they cannot tell.
     fn has_a_field(&self) -> bool {
         parse_gsd_config(&document_of(&self.key, Value::Null))
             .is_some_and(|config| value_or_null_at(&config, &self.key).is_none())
@@ -223,14 +210,9 @@ impl ConfigEdit {
         nulls
     }
 
-    /// The gsd-tools calls that bring `config` to this edit. None when it is there; a key
-    /// is unset only when the file holds no null for it either.
-    ///
-    /// One key is one call, with two exceptions. gsd-tools takes `parallelization` only as
-    /// a whole, so a change of one member sends the others along; and it takes
-    /// `agent_skills` only per agent type. Any other object goes out as it is, and what
-    /// gsd-tools does not take is its refusal to give: one call per member would let
-    /// `config unset workflow` delete every workflow setting.
+    /// One key is one call, except `parallelization` (taken only whole) and `agent_skills` (only
+    /// per agent type). Other objects go out as is: a call per member would let `config unset
+    /// workflow` delete every workflow setting.
     fn plan(&self, config: &GsdConfig) -> Result<Vec<ConfigSetCall>, String> {
         // Only the key's own part is compared, so nothing else in the file adds a call.
         let mut before = GsdConfig::default();
@@ -563,9 +545,8 @@ fn attempt(
     Ok(Outcome::Changed)
 }
 
-/// The project's config, or which of the four things is wrong: no folder, no file, a file
-/// that cannot be read, or one that cannot be understood. gsd-tools would create a missing
-/// file, so none of them may reach it.
+/// The project's config, or what is wrong. gsd-tools would create a missing file, so a failed read
+/// must never reach it.
 fn read_config(root: &Path) -> Result<GsdConfig, String> {
     match std::fs::metadata(root) {
         Ok(found) if found.is_dir() => {}

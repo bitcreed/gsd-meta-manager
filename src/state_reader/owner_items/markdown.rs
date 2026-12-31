@@ -1,13 +1,6 @@
-//! A line-indexed port of gsd-core 1.21.0's `markdown-sectionizer.cjs` and
-//! `markdown-table.cjs`: the fence grammar, ATX heading tokens, sections and table
-//! rows the audit parsers share.
-//!
-//! Upstream works on UTF-16 string offsets; Rust byte offsets differ from those on
-//! any non-ASCII text, while line indices are identical. Everything here therefore
-//! takes `&[&str]` lines (split on `\n`, a trailing `\r` tolerated) and returns line
-//! indices. Every pass is linear in the line count, with no recursion and no regex.
-//!
-//! The helpers are shared by the UAT, VERIFICATION and deferred-items parsers.
+//! Port of gsd-core 1.21.0's `markdown-sectionizer.cjs` and `markdown-table.cjs`, by line index:
+//! upstream's UTF-16 offsets differ from byte offsets. Every pass is linear, without recursion or
+//! regex.
 
 use super::uat::{js_space, js_trim, line_terminator};
 
@@ -23,13 +16,11 @@ pub(super) struct FenceDelimiter<'a> {
 }
 
 impl FenceDelimiter<'_> {
-    /// Whether this delimiter closes a fence opened with `opener`.
     pub fn closes(&self, opener: &Opener) -> bool {
         self.ch == opener.ch && self.len >= opener.len && self.trailing.chars().all(js_space)
     }
 }
 
-/// An open fence: its character and the length of its opening run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Opener {
     pub ch: char,
@@ -100,7 +91,6 @@ pub(super) fn strip_fenced_code<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool) {
     (kept, open.is_some())
 }
 
-/// One fenced block, by line index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FencedBlock {
     pub ch: char,
@@ -237,7 +227,6 @@ pub(super) fn tokenize_headings(lines: &[&str]) -> Vec<Heading> {
     tokens
 }
 
-/// A section found by [`collect_section`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Section {
     pub heading: Heading,
@@ -263,9 +252,7 @@ pub(super) fn collect_section(
     Some(section_of(lines, &headings[target], end))
 }
 
-/// `collectSection` with `stopAtLevel`: the section ends at the next heading whose
-/// level is at most `stop_at_level`, whatever the opener's level. No parser needs
-/// the option yet; it stays for the port's test.
+/// `collectSection` with `stopAtLevel`; no parser needs it yet, it stays for the port's test.
 #[cfg(test)]
 pub(super) fn collect_section_stopping_at(
     lines: &[&str],

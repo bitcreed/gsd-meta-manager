@@ -1,72 +1,10 @@
-//! `DIRECTION.md` file primitives: the tool-owned frontmatter splice and the
-//! shared body write (D-12, D-13, D-20, D-23).
-//!
-//! `DIRECTION.md` has two authors. The **body** (`## Direction`, `## Items`) is
-//! the human's, and the human edits it with whatever editor they like, saving at
-//! any instant. The leading `---` **frontmatter** block carrying
-//! `generated_by: driverctl` is the tool's, regenerated as the run progresses.
-//! The facts below are each a way the obvious version silently loses a human's
-//! save.
-//!
-//! 1. **Only a marked leading block is the tool's (D-12).** [`split_frontmatter`]
-//!    treats a leading `---` block as the tool's only when it contains
-//!    [`FM_MARKER`] before its closing `---` line. A human's own unmarked `---`
-//!    block is *body*: it is preserved byte-for-byte and the tool block is
-//!    prepended above it. Both `---\n` and `---\r\n` openings are recognised, so a
-//!    CRLF tool block is *replaced* by one LF block rather than a second block
-//!    being stacked on top (D-23).
-//! 2. **Read-then-rename loses edits (D-12).** An editor that saves by rename
-//!    between the tool's read and its rename is silently reverted. The splice
-//!    therefore uses `renameat2(RENAME_EXCHANGE)`: it puts the tool's file in
-//!    place **and hands back the inode it displaced**, then compares the
-//!    displaced file's *body bytes* with the body it built on. A mismatch means a
-//!    human save landed in the window; the tool exchanges **back**, which restores
-//!    the human's inode (including an in-place write still in flight into it),
-//!    and retries from a fresh read. A human's bytes are never unlinked unseen.
-//!    There is no fallback to a plain rename: an `EINVAL`/`ENOSYS` from the
-//!    exchange is a typed error, because the fallback is exactly the bug.
-//! 3. **Newest human save wins (D-12).** If, after exchanging back, the file now
-//!    at the temp name is *not* the tool's own stale bytes, a newer rename-save
-//!    replaced ours in the meantime; it is put in place before the retry by
-//!    **exchange**, never a plain rename, which would revert a still newer save
-//!    landing at that instant (fact 2). The exchange repeats while what comes
-//!    back is not, unchanged, the older file it displaced (quick 261023-v1s).
-//!    A give-back that finds `DIRECTION.md` absent (an unlink-then-create save,
-//!    a git checkout) restores the newer file by a no-replace rename
-//!    (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS), which cannot
-//!    overwrite a file created in between; if one was created, the exchange
-//!    runs again (30-REVIEW WR-10, quick 261028-n0z). The exchange back that
-//!    follows a mismatch (fact 2) handles an absent `DIRECTION.md` the same way,
-//!    then retries from a fresh read of the restored save, and both sites share
-//!    one helper (30-REVIEW WR-12, 31-REVIEW WR-03, quick 261028-t3e).
-//!    A displaced file that cannot be put back is renamed, without replacing
-//!    anything, to `DIRECTION.md.saved.<pid>.<n>` in the run dir. No sweep removes
-//!    that name, and the error names it.
-//! 4. **An insane body is never written back (D-12).** An in-place editor save
-//!    (truncate, then write) can be observed half done. A body missing either
-//!    `## Direction` or `## Items` is [`SpliceOutcome::SkippedInsaneBody`] and the
-//!    file's bytes are untouched. A run dir with no `DIRECTION.md` is
-//!    [`SpliceOutcome::NoDirection`] and nothing is created.
-//! 5. **One flock serialises gsd-mm's own writers (D-13, D-20).**
-//!    [`direction_lock`] takes `<run-dir>/DIRECTION.lock` with a ~2 s bounded
-//!    retry. [`write_body`] is the primitive every gsd-mm edit of the body (Phase
-//!    30's steering) must use; it shares the splice's exchange-verify loop, so the
-//!    two never race. A *sandboxed* process can hold the lock (flock works on a
-//!    read-only descriptor), so on timeout the splice proceeds without it and
-//!    reports [`SpliceReport::lock_timed_out`]; the exchange-verify alone prevents
-//!    rename-save loss.
-//! 6. **The temp is durable and keeps the mode (D-23).** The temp file is
-//!    `.DIRECTION.md.fm.<pid>.<n>`, created `O_EXCL`, given the original file's
-//!    mode bits and `fsync`ed **before** the exchange, so a power loss between the
-//!    write and the exchange cannot surface an empty `DIRECTION.md`.
-//!    [`sweep_stale_temps`] removes only such temps older than a threshold. A
-//!    human's file must therefore not stay at a temp name: see the set-aside name in
-//!    fact 3.
-//!
-//! The exchange functions are Linux and macOS only (`renameat2` on Linux, the
-//! `renameatx_np` swap rustix maps `RENAME_EXCHANGE` to on macOS); on other
-//! targets they return [`DirectionError::UnsupportedPlatform`]. The pure
-//! helpers compile everywhere.
+//! `DIRECTION.md` writes. The body is the human's, saved by any editor at any instant; only a
+//! leading `---` block with [`FM_MARKER`] is the tool's.
+//! A plain rename would revert a save made after the read, so the tool swaps with
+//! `renameat2(RENAME_EXCHANGE)` (no fallback), checks the displaced body and swaps back on a
+//! mismatch; the newest save wins, and one that cannot be put back is kept as
+//! `DIRECTION.md.saved.<pid>.<n>`.
+//! A half-saved body is never written back. Linux and macOS only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -87,23 +25,17 @@ pub const FM_MARKER: &str = "generated_by: driverctl";
 pub const DIRECTION_FILE: &str = "DIRECTION.md";
 /// The advisory lock shared by every gsd-mm writer of `DIRECTION.md`.
 pub const DIRECTION_LOCK_FILE: &str = "DIRECTION.lock";
-/// The temp-file name prefix the splice uses (D-23).
 pub const TEMP_PREFIX: &str = ".DIRECTION.md.fm.";
 /// The name prefix of a human save that could not be put back at `DIRECTION.md`.
 /// Nothing deletes such a file.
 pub const SAVED_PREFIX: &str = "DIRECTION.md.saved.";
-/// How long [`direction_lock`] retries before giving up (D-13).
+/// How long [`direction_lock`] retries before giving up.
 pub const DIRECTION_LOCK_BUDGET: Duration = Duration::from_secs(2);
 /// How many exchange-verify attempts one splice makes.
 pub const SPLICE_TRIES: u32 = 5;
 
-/// Split `text` into the tool's leading frontmatter block and the body.
-///
-/// Returns `(Some(block), body)` only when `text` starts with `---\n` or
-/// `---\r\n`, a closing line that is exactly `---` (terminated by `\n` or
-/// `\r\n`) follows, and [`FM_MARKER`] occurs inside the block. The block slice
-/// includes its closing delimiter line; the body is everything after it,
-/// byte-exact. Anything else is `(None, text)`: an unmarked human block is body.
+/// `Some` block only for a leading `---` line, a closing `---` line and [`FM_MARKER`] inside; an
+/// unmarked human block is body. The body is byte-exact.
 pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     let open_len = if text.starts_with("---\n") {
         4
@@ -135,10 +67,8 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
-/// Whether `body` still has both section headers.
-///
-/// An in-place (truncate-then-write) editor save can be observed half done; a
-/// body without `## Direction` and `## Items` is never written back.
+/// An in-place editor save can be seen half done, so a body without `## Direction` and `## Items`
+/// is never written back.
 pub fn body_sane(body: &str) -> bool {
     body.contains("## Direction") && body.contains("## Items")
 }
@@ -161,9 +91,8 @@ pub struct DirectionInfo {
     pub items: Vec<DirectionItem>,
 }
 
-/// The `- control: <word>` matcher. `pub(crate)` because [`parse_direction`] is not
-/// its only caller: `driver::steer` reads the same line, and a second regex would let
-/// the two disagree about which line is the human's control (WR-01).
+/// `pub(crate)` because `driver::steer` reads the same line: a second regex could disagree about
+/// which line is the human's control.
 pub(crate) fn control_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     // Deliberately looser than the lint's `- control: <word>`: the human's pause is a
@@ -177,11 +106,8 @@ pub(crate) fn control_re() -> &'static Regex {
 /// them.
 pub const CONTROL_WORDS: [&str; 3] = ["run", "pause", "stop"];
 
-/// The hold a `control` word asks for: `Some("pause")` or `Some("stop")` for those
-/// words in any letter case and with surrounding whitespace, else `None`.
-///
-/// The one matcher for the human's pause/stop (D-18, D-19): the store's `dispatched`
-/// refusal and the launcher gate both call it, so neither fails open on `Pause`.
+/// `Some` for `pause` or `stop` in any case and spacing. The one matcher for the store's
+/// `dispatched` refusal and the launcher gate, so neither fails open on `Pause`.
 pub fn control_hold(word: &str) -> Option<&'static str> {
     match word.trim().to_ascii_lowercase().as_str() {
         "pause" => Some("pause"),
@@ -190,8 +116,7 @@ pub fn control_hold(word: &str) -> Option<&'static str> {
     }
 }
 
-/// The `### I-NN` item-heading matcher. `pub(crate)` for the same reason as
-/// [`control_re`]: `driver::steer` is the second caller of the one reader (WR-01).
+/// `pub(crate)` for the same reason as [`control_re`]: `driver::steer` is the second caller.
 pub(crate) fn item_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?m)^### (I-\d+)\b").expect("item regex"))
@@ -202,12 +127,8 @@ fn budget_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?m)^- budget:\s*(.+)$").expect("budget regex"))
 }
 
-/// `text` with every `<!-- ... -->` span replaced by spaces, newlines kept, so the
-/// result has the same length, the same line structure and the same char
-/// boundaries as `text`. An unterminated comment runs to the end.
-///
-/// The one comment reader: [`parse_direction`] (the store) and the `driver check`
-/// lint both call it, so a commented-out line is invisible to both.
+/// Comments become spaces, newlines kept, so offsets and lines match `text`; an unterminated one
+/// runs to the end. Shared with the `driver check` lint.
 pub fn blank_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -233,17 +154,13 @@ pub fn blank_comments(text: &str) -> String {
 pub enum Section {
     /// Before the first `## ` heading.
     Preamble,
-    /// Under `## Direction`.
     Direction,
-    /// Under `## Items`.
     Items,
     /// Under any other `## ` heading.
     Other,
 }
 
-/// The section a `## ` heading line opens, or `None` when `line` is not one.
-///
-/// The one section reader: the store's parser and the lint both use it.
+/// `None` when `line` is not a `## ` heading. Shared by the parser and the lint.
 pub fn section_heading(line: &str) -> Option<Section> {
     let line = line.trim_end();
     if !(line.starts_with("## ") || line == "##") {
@@ -256,18 +173,12 @@ pub fn section_heading(line: &str) -> Option<Section> {
     })
 }
 
-/// Parse the control word and per-item budgets out of a DIRECTION body.
-///
-/// A port of the spike's `parse_direction` that never fails: an unreadable field
-/// is simply absent. It reads the body the way the `driver check` lint does
-/// (WR-01): HTML comments are blanked first, and `### I-n` items count only under
-/// `## Items`, so a commented-out or misplaced item is not an item to either
-/// reader.
+/// Never fails: an unreadable field is absent. As the `driver check` lint, it blanks HTML comments
+/// and counts `### I-n` items only under `## Items`.
 pub fn parse_direction(body: &str) -> DirectionInfo {
     let blanked = blank_comments(body);
-    // The control word, lower-cased. With more than one `- control:` line (the lint
-    // flags that) a `pause` or `stop` on any of them wins over an earlier `run`: an
-    // ambiguous file holds the run rather than spending on.
+    // With several `- control:` lines a `pause` or `stop` wins over `run`: an ambiguous file holds
+    // the run rather than spending on.
     let mut control: Option<String> = None;
     for caps in control_re().captures_iter(&blanked) {
         let word = caps[1].to_ascii_lowercase();
@@ -319,16 +230,12 @@ pub fn parse_direction(body: &str) -> DirectionInfo {
     DirectionInfo { control, items }
 }
 
-/// Where a run directory's `DIRECTION.lock` lives (D-13).
 pub fn direction_lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join(DIRECTION_LOCK_FILE)
 }
 
-/// Take `<run-dir>/DIRECTION.lock`, retrying for [`DIRECTION_LOCK_BUDGET`] (D-13).
-///
-/// Every gsd-mm writer of `DIRECTION.md` — driverctl's splice and Phase 30's
-/// steering edits — goes through this one lock. The returned guard releases it
-/// on drop.
+/// Every gsd-mm writer of `DIRECTION.md` takes this lock, retried for [`DIRECTION_LOCK_BUDGET`];
+/// dropping the guard releases it.
 #[cfg(unix)]
 pub fn direction_lock(run_dir: &Path) -> Result<RunLock, LockError> {
     acquire_at_with_retry(
@@ -364,10 +271,9 @@ impl SpliceOutcome {
     }
 }
 
-/// An outcome plus whether `DIRECTION.lock` could be taken (D-20).
+/// An outcome plus whether `DIRECTION.lock` could be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpliceReport {
-    /// How the operation ended.
     pub outcome: SpliceOutcome,
     /// `true` when the lock budget elapsed and the operation proceeded without
     /// it; the store logs `direction-lock-timeout`.
@@ -378,22 +284,13 @@ pub struct SpliceReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectionError {
     /// A filesystem or lock fault.
-    Io {
-        /// What failed.
-        detail: String,
-    },
+    Io { detail: String },
     /// The frontmatter block handed to [`splice_frontmatter`] is not a tool block.
-    InvalidBlock {
-        /// Why it was refused.
-        detail: String,
-    },
+    InvalidBlock { detail: String },
     /// [`write_body`]'s edit produced a body without both section headers.
     InsaneNewBody,
     /// `renameat2(RENAME_EXCHANGE)` is not available on this target.
-    UnsupportedPlatform {
-        /// What is missing.
-        detail: String,
-    },
+    UnsupportedPlatform { detail: String },
 }
 
 impl fmt::Display for DirectionError {
@@ -416,10 +313,8 @@ impl fmt::Display for DirectionError {
 
 impl std::error::Error for DirectionError {}
 
-/// Replace only the leading tool block of `<run_dir>/DIRECTION.md` with `fm`.
-///
-/// `fm` must start with `---\n`, end with `\n---\n` and contain [`FM_MARKER`].
-/// See the module header for the exchange-verify protocol.
+/// Replaces only the leading tool block. `fm` must start with `---\n`, end with `\n---\n` and
+/// contain [`FM_MARKER`].
 pub fn splice_frontmatter(run_dir: &Path, fm: &str) -> Result<SpliceReport, DirectionError> {
     if !(fm.starts_with("---\n") && fm.ends_with("\n---\n") && fm.contains(FM_MARKER)) {
         return Err(DirectionError::InvalidBlock {
@@ -439,16 +334,8 @@ pub fn splice_frontmatter(run_dir: &Path, fm: &str) -> Result<SpliceReport, Dire
     }
 }
 
-/// Edit only the body of `<run_dir>/DIRECTION.md`, keeping the tool block verbatim.
-///
-/// The D-13 primitive: gsd-mm's own DIRECTION writes (Phase 30's steering edits)
-/// must go through this so they share `DIRECTION.lock` and the exchange-verify
-/// loop with driverctl's splice. `edit` receives the current body and returns the
-/// new one; it may be called again on a fresh body when a human save raced the
-/// write. A new body missing either section header is [`DirectionError::InsaneNewBody`]
-/// and nothing is written. A new body equal to the one `edit` was given is not written
-/// either: the outcome is [`SpliceOutcome::Ok`] and the file keeps its inode and
-/// mtime (no temp, no exchange, no watcher event).
+/// Every gsd-mm edit of the body goes through this, to share the lock and exchange-verify loop with
+/// the splice. `edit` may run again after a racing save; an unchanged body is not written.
 pub fn write_body<F: FnMut(&str) -> String>(
     run_dir: &Path,
     edit: F,
@@ -471,11 +358,8 @@ fn unsupported() -> DirectionError {
     }
 }
 
-/// Remove splice temps older than `older_than` from `run_dir` (D-23).
-///
-/// Only entries whose name starts with [`TEMP_PREFIX`] are touched.
-/// `[inferred — audit]`: the caller picks a threshold long enough that a
-/// concurrent Phase 30 [`write_body`] temp in flight is never swept.
+/// Only [`TEMP_PREFIX`] entries. Pick `older_than` long enough that a concurrent [`write_body`]
+/// temp in flight is never swept.
 pub fn sweep_stale_temps(run_dir: &Path, older_than: Duration) -> std::io::Result<usize> {
     let cutoff = SystemTime::now().checked_sub(older_than);
     let mut removed = 0;
@@ -514,10 +398,7 @@ mod imp {
     use crate::error::LockError;
     use crate::state_reader::driver_frontmatter::{read_run_file_capped, DIRECTION_READ_MAX_BYTES};
 
-    /// Test-only seam: a per-thread callback fired at the instants of the
-    /// exchange-verify loop where a human save can race the splice, so a unit
-    /// test can land a save there deterministically. Compiled out of every
-    /// non-test build.
+    /// Test-only seam: fires where a human save can race the exchange-verify loop.
     #[cfg(test)]
     pub(super) mod race_hook {
         use std::cell::RefCell;
@@ -549,7 +430,6 @@ mod imp {
             HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
         }
 
-        /// Remove the calling thread's hook.
         pub(crate) fn clear() {
             HOOK.with(|h| *h.borrow_mut() = None);
         }
@@ -566,16 +446,12 @@ mod imp {
     /// Process-wide counter that makes every temp name unique within a process.
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// How many exchanges one give-back makes while ever newer saves keep
-    /// arriving before it gives up and reports the file left at the temp name.
-    /// It also bounds the restore retries in `exchange_or_restore`.
+    /// Exchanges one give-back makes while newer saves keep arriving before it gives up; also
+    /// bounds the retries in `exchange_or_restore`.
     const GIVE_BACK_ROUNDS: u32 = 8;
 
-    /// One file as seen at a temp name: its inode and its bytes (`None` when
-    /// unreadable or over the 1 MiB cap, so such a file is compared by inode
-    /// alone, which still gives back correctly). Only this process renames to or from a temp name, so two
-    /// equal `Seen`s are the same file, unchanged (an in-place write into a
-    /// displaced inode changes its bytes, so it never compares equal).
+    /// Inode and bytes (`None` when unreadable or over 1 MiB). Only this process renames to or from
+    /// a temp name, so equal values are the same unchanged file.
     #[derive(PartialEq, Eq)]
     struct Seen {
         dev: u64,
@@ -598,9 +474,7 @@ mod imp {
         Skip,
         /// The full new file content.
         Write(String),
-        /// The edit left the body as it was: write nothing, exchange nothing. The
-        /// file keeps its inode and mtime and the watcher sees no event (WR-03).
-        /// Only [`write_body`] yields it; a splice always has a block to place.
+        /// Body unchanged: write nothing, so inode and mtime stay and the watcher sees no event.
         Keep,
     }
 
@@ -629,7 +503,6 @@ mod imp {
         locked(run_dir, || {
             run_loop(run_dir, |block, body| {
                 let new_body = edit(body);
-                // An unchanged body is not rewritten (WR-03): no temp, no exchange.
                 if new_body == body {
                     return Ok(Plan::Keep);
                 }
@@ -644,7 +517,7 @@ mod imp {
         })
     }
 
-    /// Run `body` holding `DIRECTION.lock` when it can be had (D-20).
+    /// Runs `body` holding `DIRECTION.lock` when it can be had.
     fn locked(
         run_dir: &Path,
         body: impl FnOnce() -> Result<SpliceOutcome, DirectionError>,
@@ -658,7 +531,7 @@ mod imp {
         }
         let (guard, lock_timed_out) = match direction_lock(run_dir) {
             Ok(guard) => (Some(guard), false),
-            // A sandboxed process may be holding it (T-27-02): proceed without.
+            // A sandboxed process may be holding it: proceed without.
             Err(LockError::HeldBy { .. } | LockError::HeldByUnknownRun) => (None, true),
             Err(other) => return Err(io_err("DIRECTION.lock", other)),
         };
@@ -674,10 +547,8 @@ mod imp {
         renameat_with(dir, a, dir, b, RenameFlags::EXCHANGE)
     }
 
-    /// The errno text of a failed exchange, with a hint for the two errnos a
-    /// filesystem that cannot swap two names in one step reports (`NOTSUP` and
-    /// `INVAL`; 30-REVIEW IN-06). The label is portable on purpose: the syscall
-    /// behind it is `renameat2` on Linux and `renameatx_np` on macOS.
+    /// Adds a hint for `NOTSUP` and `INVAL` (the filesystem cannot swap names). The label is
+    /// portable on purpose: Linux uses `renameat2`, macOS `renameatx_np`.
     fn exchange_failure_detail(errno: rustix::io::Errno) -> String {
         if errno == rustix::io::Errno::NOTSUP || errno == rustix::io::Errno::INVAL {
             format!("{errno} (this filesystem does not support an atomic rename exchange)")
@@ -709,7 +580,7 @@ mod imp {
         }
     }
 
-    /// Create the temp `O_EXCL`, write `content`, copy `mode`, fsync (D-23).
+    /// Fsynced before the exchange, so a power loss cannot surface an empty file.
     fn write_temp(path: &Path, content: &str, mode: u32) -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -721,10 +592,8 @@ mod imp {
         file.sync_all()
     }
 
-    /// Move the displaced file at `temp_name`, which could not be put back, to a name
-    /// that no sweep removes, and return the sentence for the error. The rename never
-    /// replaces a file. It can fail for the same reason as the put-back; the file then
-    /// stays at the temp name and the sentence says that it will be deleted there.
+    /// Moves the file to a name no sweep removes, never replacing one, and returns the sentence for
+    /// the error. If that fails too, the sentence says it will be deleted at the temp name.
     pub(super) fn set_aside(dir: &File, temp_name: &str, temp_path: &Path) -> String {
         let saved_name = temp_name.replacen(TEMP_PREFIX, SAVED_PREFIX, 1);
         match renameat_with(dir, temp_name, dir, &saved_name, RenameFlags::NOREPLACE) {
@@ -751,17 +620,8 @@ mod imp {
         Restored,
     }
 
-    /// The one shared put-back step: exchange the file at `temp_name` with
-    /// `DIRECTION.md`. When `DIRECTION.md` is absent (an unlink-then-create
-    /// save, a git checkout or stash), restore the file by a NO-REPLACE rename
-    /// (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS): it cannot overwrite
-    /// a file created in the meantime, so on `EEXIST` the exchange runs again
-    /// with that file (bounded by [`GIVE_BACK_ROUNDS`]). There is no plain-rename
-    /// fallback (module fact 2) and the temp is never unlinked: it holds a
-    /// human's bytes, and giving up sets it aside ([`set_aside`]). `failed` is the
-    /// caller's context phrase for errors. Both `give_back_newest` and `run_loop`'s exchange back call this, so the two
-    /// sites cannot drift (30-REVIEW WR-12, 31-REVIEW WR-03, quick 261028-t3e;
-    /// the `EEXIST` loop living here is [inferred — cleanup 2026-10-28]).
+    /// Exchanges the temp file with `DIRECTION.md`, or restores it by a no-replace rename when that
+    /// is absent. Never a plain rename or unlink: the temp holds a human's bytes.
     fn exchange_or_restore(
         dir: &File,
         temp_name: &str,
@@ -828,12 +688,9 @@ mod imp {
         )
     }
 
-    /// Put the newer file at `temp_name` in place by exchange, then check that
-    /// what came back is, unchanged, the file `expect` believed to be at
-    /// `DIRECTION.md`; that one is older, so it is dropped. Anything else that
-    /// comes back landed in the meantime and is newer still, so it goes in
-    /// place the same way. A human's file is never unlinked unless a newer one
-    /// is in place, and never renamed over anything.
+    /// Exchanges the newer file into place. If what comes back is not `expect` unchanged, it is
+    /// newer still and goes in the same way. Nothing is unlinked without a newer one in place, or
+    /// renamed over.
     fn give_back_newest(
         dir: &File,
         temp_name: &str,
@@ -848,9 +705,8 @@ mod imp {
             match exchange_or_restore(dir, temp_name, temp_path, "could not put a newer save back")?
             {
                 PutBack::Exchanged => {}
-                // DIRECTION.md was absent and the newer file was restored by a
-                // no-replace rename. The older displaced file was unlinked by
-                // whoever removed DIRECTION.md; it is not ours to restore.
+                // `DIRECTION.md` was absent: whoever removed it unlinked the older file, which is
+                // not ours to restore.
                 PutBack::Restored => return Ok(()),
             }
             let back = seen(temp_path)
@@ -892,8 +748,7 @@ mod imp {
                 }
                 Err(e) => return Err(io_err(target.display(), e)),
             };
-            // A non-UTF-8 read is most likely an in-place save observed half
-            // done; retry rather than guess at bytes (the file is untouched).
+            // Non-UTF-8 is most likely a half-done in-place save: retry.
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
@@ -903,13 +758,9 @@ mod imp {
                 Plan::Keep => return Ok(SpliceOutcome::Ok),
                 Plan::Write(content) => content,
             };
-            // Refuse to place a file over the read cap, before any temp exists
-            // [inferred — cleanup 2026-10-28]. Required, not optional: an over-cap
-            // file of the tool's own would come back from the exchange-back as
-            // `bytes: None`, the own-file check below would miss it, and
-            // `give_back_newest` would put the tool's stale file in place as if it
-            // were a human save. It would also be a DIRECTION.md the tab's reader
-            // refuses to display (30-REVIEW WR-09).
+            // Refuse an over-cap file before any temp exists: exchanged back it reads as `bytes:
+            // None`, misses the own-file check, and `give_back_newest` would install it as a human
+            // save.
             if new_content.len() as u64 > DIRECTION_READ_MAX_BYTES {
                 return Err(io_err(
                     target.display(),
@@ -942,8 +793,8 @@ mod imp {
             #[cfg(test)]
             race_hook::fire(race_hook::Point::BeforeExchange);
 
-            // Our file goes in place AND the displaced inode comes back to the
-            // temp name. No fallback to a plain rename (module fact 2).
+            // Our file goes in and the displaced inode comes back to the temp name. No fallback to
+            // a plain rename.
             match exchange(&dir, &temp_name, DIRECTION_FILE) {
                 Ok(()) => {}
                 Err(errno) if errno == rustix::io::Errno::NOENT => {
@@ -962,8 +813,8 @@ mod imp {
             #[cfg(test)]
             race_hook::fire(race_hook::Point::AfterExchange);
 
-            // D-23: compare BODY BYTES, not inode identity. An unreadable or
-            // non-UTF-8 displaced file is a mismatch: give it back.
+            // Compare body bytes, not inode identity; an unreadable or non-UTF-8 displaced file is
+            // a mismatch.
             let displaced = seen(&temp_path).ok();
             let displaced_matches = displaced
                 .as_ref()
@@ -975,19 +826,15 @@ mod imp {
                 return Ok(SpliceOutcome::Ok);
             }
 
-            // A human save raced us: give their inode back. After this the
-            // temp name holds whatever was at DIRECTION.md just before.
+            // A human save raced us: give that inode back. The temp name then holds what was at
+            // `DIRECTION.md` just before.
             match exchange_or_restore(&dir, &temp_name, &temp_path, "could not exchange back")? {
                 PutBack::Exchanged => {
                     #[cfg(test)]
                     race_hook::fire(race_hook::Point::AfterExchangeBack);
                 }
-                // DIRECTION.md was absent: the human's save is back at
-                // DIRECTION.md (30-REVIEW WR-12, 31-REVIEW WR-03), the tool's own
-                // file was unlinked by whoever removed it, and the temp name is
-                // free. That is the state the own-stale-file branch below leaves,
-                // so retry from a fresh read of the save rather than give up
-                // [inferred — cleanup 2026-10-28].
+                // The human's save is back at `DIRECTION.md` and the temp name is free: retry from
+                // a fresh read.
                 PutBack::Restored => continue,
             }
             let back = seen(&temp_path)
@@ -997,11 +844,8 @@ mod imp {
                 let _ = std::fs::remove_file(&temp_path);
                 continue;
             }
-            // An even newer rename-save replaced ours in the meantime and now
-            // sits at the temp name, while the older displaced file is at
-            // DIRECTION.md. The newest human bytes win (fact 3), put back by
-            // EXCHANGE, never by a plain rename: a still newer save landing
-            // right now would be reverted by one (fact 2, quick 261023-v1s).
+            // A newer save sits at the temp name: put it back by exchange, never a plain rename,
+            // which would revert a still newer one.
             give_back_newest(&dir, &temp_name, &temp_path, displaced, back)?;
         }
         Ok(SpliceOutcome::GaveUp)
@@ -1376,7 +1220,7 @@ mod tests {
             }
         }
 
-        /// WR-09: a DIRECTION.md one byte over the cap is refused and left alone.
+        /// A `DIRECTION.md` one byte over the cap is refused and left alone.
         #[test]
         fn an_over_cap_direction_md_is_refused_and_left_alone() {
             use crate::state_reader::driver_frontmatter::DIRECTION_READ_MAX_BYTES;
@@ -1394,8 +1238,8 @@ mod tests {
             assert!(no_temps_left(&dir));
         }
 
-        /// WR-09: a file AT the cap still reads, and a splice that would push it
-        /// past the cap is refused before any temp is created.
+        /// A file at the cap still reads; a splice pushing it past is refused before any temp
+        /// exists.
         #[test]
         fn a_write_that_would_pass_the_cap_is_refused_before_any_temp() {
             use crate::state_reader::driver_frontmatter::DIRECTION_READ_MAX_BYTES;
@@ -1412,8 +1256,8 @@ mod tests {
             assert!(no_temps_left(&dir));
         }
 
-        /// WR-10: the give-back exchange finds DIRECTION.md unlinked. The newest
-        /// save (2) must be restored at DIRECTION.md, not stranded at a temp.
+        /// The give-back exchange finds `DIRECTION.md` unlinked: save 2 must be restored there, not
+        /// stranded at a temp.
         #[test]
         fn a_give_back_that_finds_direction_md_unlinked_restores_the_newest_save() {
             use super::super::imp::race_hook::Point;
@@ -1433,8 +1277,8 @@ mod tests {
             assert!(no_temps_left(&dir), "the restored temp is gone");
         }
 
-        /// WR-10: a file created after the ENOENT, before the no-replace rename,
-        /// is never overwritten; the loop exchanges with it and it wins.
+        /// A file created before the no-replace rename is never overwritten: the loop exchanges
+        /// with it and it wins.
         #[test]
         fn a_file_created_before_the_no_replace_restore_is_kept_and_wins() {
             use super::super::imp::race_hook::Point;
@@ -1455,9 +1299,8 @@ mod tests {
             assert!(no_temps_left(&dir));
         }
 
-        /// 30-REVIEW WR-12 / 31-REVIEW WR-03: the exchange back after a body
-        /// mismatch finds DIRECTION.md unlinked. The human's save (1) is restored
-        /// at DIRECTION.md by a no-replace rename and the splice retries on it.
+        /// The exchange back finds `DIRECTION.md` unlinked: save 1 is restored there and the splice
+        /// retries on it.
         #[test]
         fn exchange_back_enoent_restores_the_human_save_and_retries() {
             use super::super::imp::race_hook::Point;
@@ -1476,9 +1319,8 @@ mod tests {
             assert!(no_temps_left(&dir), "the restored temp is gone");
         }
 
-        /// 30-REVIEW WR-12 / 31-REVIEW WR-03: a file created after the ENOENT,
-        /// before the no-replace restore, is never overwritten; the helper
-        /// exchanges with it and the newest save (2) wins.
+        /// A file created before the no-replace restore is never overwritten: the helper exchanges
+        /// with it and save 2 wins.
         #[test]
         fn exchange_back_enoent_keeps_a_file_created_before_the_restore() {
             use super::super::imp::race_hook::Point;
@@ -1498,13 +1340,8 @@ mod tests {
             assert!(no_temps_left(&dir));
         }
 
-        /// Quick 261023-v1s, the lost rename-save. Save 1 lands between the
-        /// tool's read and its exchange, so the verify mismatches. Save 2 lands
-        /// before the exchange back, so save 2 comes back to the temp name and
-        /// the older save 1 to `DIRECTION.md`. Save 3 lands right after the
-        /// exchange back. Putting save 2 in place with a plain rename then
-        /// reverts save 3: a read-then-rename loss (module fact 2). The newest
-        /// save must stand, and the retry splices onto it.
+        /// Saves land before the exchange, before the exchange back and right after it: a plain
+        /// rename of save 2 would revert save 3, the newest, which must stand.
         #[test]
         fn a_save_landing_right_after_the_exchange_back_is_not_reverted() {
             use super::super::imp::race_hook::Point;
@@ -1639,8 +1476,7 @@ mod tests {
             );
         }
 
-        /// Module fact 3's single newer save: save 2 lands before the exchange
-        /// back and is put in place, then the retry builds on it.
+        /// Save 2 lands before the exchange back and is put in place, then the retry builds on it.
         #[test]
         fn a_newer_save_found_at_the_exchange_back_is_put_in_place() {
             use super::super::imp::race_hook::Point;
@@ -1656,8 +1492,8 @@ mod tests {
             assert!(no_temps_left(&dir));
         }
 
-        /// Module fact 2's plain mismatch: save 1 lands between the read and the
-        /// exchange, is given back, and the retry builds on it.
+        /// Save 1 lands between the read and the exchange, is given back, and the retry builds on
+        /// it.
         #[test]
         fn a_save_landing_before_the_exchange_is_given_back_and_built_on() {
             use super::super::imp::race_hook::Point;

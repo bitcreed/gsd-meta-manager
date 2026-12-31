@@ -1,29 +1,7 @@
-//! Whether the git data of a checkout or a clone is its own.
-//!
-//! git follows several entries out of a repository: a `.git` file, `commondir`, alternates,
-//! links, symbolic refs, the table names of a reftable and `core.worktree`. What it then reads
-//! or writes belongs to another repository. Each such entry is a [`Lead`]. [`leads_of`] lists
-//! them, and [`own_git_data`] refuses every lead that nobody accepted.
-//!
-//! What was there before an agent worked there is accepted: for the user's checkout the
-//! project's record says what that is ([`super::planted::across_runs::accepted_in`]), for an
-//! agent's clone the record beside it ([`super::agent_clone::own_clone_data`]). So a linked
-//! worktree or a clone made with `--reference` is served. An agent can write in a project from
-//! outside too, when it works in a project around it: one whose folder has this one in it, or
-//! its git directory, or a link on the way there ([`folders_leading_to`]). The record of such a
-//! project is asked as well, and its whole folder counts as a place an agent writes in.
-//!
-//! New files, hooks, configuration and repositories are no leads, and neither is what git writes
-//! for a submodule or a worktree.
-//!
-//! git searches when it does not take a `.git` for a git directory: in the folder itself, and
-//! above it. So the check also asks that git takes this one, and it returns the git directory
-//! for a read to name as its source, with an `upload-pack` that does not search
-//! ([`UPLOAD_PACK_OF_PROJECT`]).
-//!
-//! This module reads files only and starts no process. What cannot be read is an error, never
-//! an answer. It cannot see where a symbolic ref in a reftable ends; the lookup of a pushed
-//! branch asks git for that.
+//! Refuses every [`Lead`] out of a repository's git data that was not there before an agent worked
+//! there; a surrounding project's record and folder count too.
+//! It also checks that git takes this `.git` (else git searches above), reads files only, and
+//! treats what it cannot read as an error. Symbolic refs in a reftable are not followed.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -41,16 +19,9 @@ use super::planted::{
 };
 use crate::text::render_for_terminal;
 
-/// The option of an `ls-remote`, `fetch` or `clone` whose source is the user's checkout.
-///
-/// `--strict` serves exactly the git directory that is named: git does not look for another one
-/// in it or beside it. A multi-pack-index may name a pack by a path, so the git that serves
-/// does not use one. It reads no grafts
-/// ([`COMMITS_AS_THEY_ARE`](super::COMMITS_AS_THEY_ARE)) and no commit-graph
-/// ([`NO_COMMIT_GRAPH`](super::NO_COMMIT_GRAPH)); this is in the option because git takes such
-/// variables and settings out of the environment of the git it starts there.
-/// Replace refs never count in `upload-pack`. git 2.45 and later fetches no object that a partial
-/// clone lacks while it serves.
+/// `--strict` serves exactly the named git directory. No multi-pack-index (it may name a pack by
+/// path), grafts or commit-graph; set in this option because git strips such variables from the git
+/// it starts. git 2.45+ fetches no missing object while serving.
 pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
     "--upload-pack=GIT_GRAFT_FILE= git -c core.multiPackIndex=false -c core.commitGraph=false \
      upload-pack --strict";
@@ -58,12 +29,10 @@ pub(crate) const UPLOAD_PACK_OF_PROJECT: &str =
 /// How much of a file is read to see whether it is a symbolic ref.
 const REF_BYTES: u64 = 8 * 1024;
 
-/// How an entry leads elsewhere. In the order in which a refusal names them.
+/// In the order in which a refusal names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum LeadKind {
-    /// `.git` is a file that names the git directory.
     GitFile,
-    /// A `commondir` file.
     CommonDir,
     /// A line of `objects/info/alternates`, or an `http-alternates` file.
     Alternate,
@@ -77,30 +46,25 @@ pub(crate) enum LeadKind {
     WorkTree,
 }
 
-/// One entry by which git goes on from a repository's own git data to a place elsewhere.
+/// An entry by which git leaves a repository's own git data.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Lead {
     pub kind: LeadKind,
-    /// The entry, as [`path_key`] writes its path from the root, or its whole path when it
-    /// lies outside.
+    /// As [`path_key`] writes it from the root; the whole path when outside.
     pub entry: String,
     /// The canonical place it leads to, or what the entry says when nothing is there.
     pub to: String,
 }
 
-/// The leads of one repository.
 pub(crate) type Leads = BTreeSet<Lead>;
 
-/// What a repository may have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Accepted {
     /// No agent ever worked there.
     Everything,
-    /// Only these leads.
     Only(Leads),
 }
 
-/// Whose repository it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Whose {
     /// The user's checkout.
@@ -109,35 +73,27 @@ pub(crate) enum Whose {
     Clone,
 }
 
-/// A repository whose git data is its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnGitData {
     /// The folder with the working tree, canonical.
     pub root: PathBuf,
     /// The git directory, canonical: what a read names as its source.
     pub git_dir: PathBuf,
-    /// The directory with the refs and objects, canonical. Only a linked worktree has another
-    /// one than [`git_dir`](Self::git_dir).
+    /// Differs from [`git_dir`](Self::git_dir) only in a linked worktree.
     pub common_dir: PathBuf,
-    /// Whether git is known to write nowhere but in these two directories: every link in them
-    /// was looked at, and none leads out of both. A link of the owner that does is accepted, and
-    /// git has to write behind it.
+    /// Whether git writes only inside these two directories: every link was checked. An accepted
+    /// owner's link that leads out makes this false.
     pub is_contained: bool,
 }
 
-/// Every lead in the git data of the repository at `root`. Without a `.git` there are none.
-///
-/// Both the git directory and the common directory are walked, wherever they are. Where a link
-/// or an alternate leads into one of them or into `root`, that place is walked too, because an
-/// agent can write there. Other places are not looked at: only their owner changes them, or the
-/// runs of a project that is not around this one.
+/// Every lead of the repository at `root` (none without `.git`), also following links and
+/// alternates back into it or its git directories, since an agent can write there.
 pub(crate) fn leads_of(root: &Path, whose: Whose) -> Result<Leads, String> {
     leads_with(root, whose, &[])
 }
 
-/// [`leads_of`] a repository with these projects `around` it, whose runs can write in their
-/// folders. Such a folder counts as `root` does, and each link in it that is on the way to a
-/// place a lead names is a lead too: a run can put it there without a change to the entry.
+/// [`leads_of`] with projects `around` it: their folders count like `root`, and links a run could
+/// plant on the way to a lead's place are leads too.
 pub(crate) fn leads_with(root: &Path, whose: Whose, around: &[PathBuf]) -> Result<Leads, String> {
     let root = canonical(root, whose)?;
     let mut walk = Walk::new(&root, whose);
@@ -166,11 +122,9 @@ pub(crate) fn leads_with(root: &Path, whose: Whose, around: &[PathBuf]) -> Resul
     Ok(walk.leads)
 }
 
-/// The folders that a run could work in and change where the git data of the project at `root`,
-/// a canonical path, is: all those above the project, its git directory and its common
-/// directory, and above every link on the way to these. Not `root` itself.
-///
-/// When the git data cannot be read these are the folders found up to there.
+/// Folders from which a run could change where the git data of `root` (canonical) is: all above the
+/// project, its git directories and the links to them; not `root`. Partial when the git data cannot
+/// be read.
 pub(super) fn folders_leading_to(root: &Path) -> BTreeSet<PathBuf> {
     let mut folders = BTreeSet::new();
     for place in places_of(root) {
@@ -180,10 +134,8 @@ pub(super) fn folders_leading_to(root: &Path) -> BTreeSet<PathBuf> {
     folders
 }
 
-/// Where the project at `root`, a canonical path, is: this folder, its git directory and its
-/// common directory when they are elsewhere, and every link on the way to these.
-///
-/// When the git data cannot be read these are the places found up to there.
+/// `root` (canonical), its git directories and the links on the way; partial when the git data
+/// cannot be read.
 pub(super) fn places_of(root: &Path) -> BTreeSet<PathBuf> {
     let mut walk = Walk::new(root, Whose::Project);
     // Without a lead both directories are in `root`.
@@ -193,11 +145,8 @@ pub(super) fn places_of(root: &Path) -> BTreeSet<PathBuf> {
     places.chain([root.to_path_buf()]).collect()
 }
 
-/// The repository at `root`, when every lead in it is `accepted` and git takes its `.git` for a
-/// git directory. The error names the entry that is not, and the way out.
-///
-/// With [`Accepted::Everything`] only the git directory is looked up. `around` are the folders of
-/// the projects around it, see [`leads_with`].
+/// The repository at `root` when every lead is `accepted` and git takes its `.git`; the error names
+/// the entry and the way out. [`Accepted::Everything`] only looks up the git directory.
 pub(crate) fn own_git_data(
     root: &Path,
     whose: Whose,
@@ -242,16 +191,16 @@ pub(crate) fn own_git_data(
     })
 }
 
-/// Whether the place `to` of a [`Lead`] is `folder`, a key of a canonical path, or below it. A
-/// place that is not there is only what the link says, so one with a `..` is nowhere known.
+/// `folder` is a canonical path's key. A missing `to` is only the link's text, so one with `..` is
+/// nowhere known.
 fn is_in_folder(to: &str, folder: &str) -> bool {
     let below = to.strip_prefix(folder);
     below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         && to.split('/').all(|part| part != "..")
 }
 
-/// [`own_git_data`] for the user's checkout, with what its record accepts and those of the
-/// projects around it.
+/// [`own_git_data`] for the user's checkout, accepting what its record and the surrounding
+/// projects' records accept.
 pub(crate) fn own_project_data(driver_root: &Path, project: &Path) -> Result<OwnGitData, String> {
     let project = canonical(project, Whose::Project)?;
     let around = across_runs::around(driver_root, &project);
@@ -259,14 +208,8 @@ pub(crate) fn own_project_data(driver_root: &Path, project: &Path) -> Result<Own
     own_git_data(&project, Whose::Project, &accepted, &around)
 }
 
-/// The leads by which the `.git` file of `root` names a git directory outside it that leads back
-/// to this folder: what `git worktree add` or `git submodule` wrote. Otherwise none.
-///
-/// That of a linked worktree lies in the `worktrees` folder of the repository to which its
-/// `commondir` leads, and its `gitdir` names this `.git` file. That of a submodule has no
-/// `commondir`, and the `core.worktree` in its `config` names this folder.
-///
-/// Only for a git directory outside `root`, where nothing that works in `root` writes.
+/// Leads of a `.git` file naming an outside git directory that leads back to `root`, as `git
+/// worktree add` or `git submodule` writes it; nothing working in `root` can write there.
 pub(super) fn leads_that_come_back(root: &Path) -> Leads {
     let mut walk = Walk::new(root, Whose::Project);
     let Ok(Some((git_dir, common))) = walk.git_dirs() else {
@@ -411,19 +354,16 @@ fn not_own(entry: &str, is: &str, way_out: &str, whose: Whose) -> String {
     )
 }
 
-/// What a folder is for git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
     /// A repository's git directory, or its common directory.
     GitDir,
-    /// The git directory of a linked worktree.
     WorktreeDir,
     Refs,
     Objects,
     Reftable,
-    /// The folder of the linked worktrees.
     Worktrees,
-    /// Below `modules`. git serves nothing from a submodule, so only a link counts there.
+    /// git serves nothing from a submodule, so only links count below `modules`.
     Modules,
     /// Any other folder in which a link counts.
     Links,
@@ -434,8 +374,7 @@ impl Role {
         matches!(self, Role::GitDir | Role::WorktreeDir)
     }
 
-    /// What the folder `name` in one with this role is, or `None` when git resolves no name and
-    /// writes no file through it.
+    /// `None` when git neither resolves a name nor writes a file through it.
     fn of_folder(self, name: &OsStr) -> Option<Role> {
         let is = |known: &str| name.eq_ignore_ascii_case(known);
         match self {
@@ -456,8 +395,7 @@ impl Role {
     }
 }
 
-/// The files directly in a git directory whose type is checked: git reads them, and one that is
-/// a pipe would keep it waiting.
+/// Type-checked because git reads them, and a pipe would keep it waiting.
 const READ_BY_GIT: &[&str] = &[
     "config",
     "config.worktree",
@@ -466,8 +404,8 @@ const READ_BY_GIT: &[&str] = &[
     "shallow",
 ];
 
-/// The names, apart from those that end in `_HEAD`, that are a ref for git directly in a git
-/// directory. Other files there are text, which may start like a symbolic ref.
+/// Besides `*_HEAD`, the names git takes as refs in a git directory; other files there are text
+/// that may look like a symbolic ref.
 const OTHER_ROOT_REFS: &[&str] = &[
     "AUTO_MERGE",
     "BISECT_EXPECTED_REV",
@@ -520,8 +458,7 @@ impl<'a> Walk<'a> {
         self.leads.insert(Lead { kind, entry, to });
     }
 
-    /// Add a lead to the absolute path `to`, and return its canonical place when something is
-    /// there.
+    /// Adds a lead to absolute `to`; returns its canonical place if something is there.
     fn add_place(&mut self, kind: LeadKind, entry: &Path, to: &Path) -> Option<PathBuf> {
         let mut way = way_to(to);
         way.pop();
@@ -536,7 +473,7 @@ impl<'a> Walk<'a> {
         self.inside.iter().any(|folder| place.starts_with(folder))
     }
 
-    /// Walk `folder`, a canonical path, unless it was walked in this role.
+    /// `folder` is canonical; each is walked once per role.
     fn later(&mut self, folder: &Path, role: Role) {
         if self.seen.insert((folder.to_path_buf(), role)) {
             self.to_walk.push((folder.to_path_buf(), role));
@@ -569,8 +506,7 @@ impl<'a> Walk<'a> {
         Ok(bytes)
     }
 
-    /// The git directory and the common directory, canonical, with the leads on the way there.
-    /// `None` when there is no `.git`.
+    /// Canonical, with the leads on the way; `None` without a `.git`.
     fn git_dirs(&mut self) -> Result<Option<(PathBuf, PathBuf)>, String> {
         let dot_git = self.root.join(".git");
         let is_link = match fs::symlink_metadata(&dot_git) {
@@ -607,14 +543,12 @@ impl<'a> Walk<'a> {
         Ok(Some((git_dir, common)))
     }
 
-    /// Where the `commondir` of `git_dir` leads, when there is one.
     fn common_dir_of(&self, git_dir: &Path) -> Result<Option<PathBuf>, String> {
         let text = self.whole(&git_dir.join("commondir"))?;
         Ok(text.map(|text| git_dir.join(path_of(without_line_end(&text)))))
     }
 
-    /// Of a project: whether the `core.worktree` in `config` names another folder than the
-    /// root. git in a clone is told its working tree and does not read this.
+    /// Projects only: git in a clone is told its working tree and ignores `core.worktree`.
     fn work_tree(&mut self, config: &Path, git_dir: &Path) -> Result<(), String> {
         let Some(text) = self.whole(config)? else {
             return Ok(());
@@ -631,7 +565,6 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Look at everything in `folder`. `common` is the common directory of the repository.
     fn folder(&mut self, folder: &Path, role: Role, common: &Path) -> Result<(), String> {
         let entries = match fs::read_dir(folder) {
             Ok(entries) => entries,
@@ -739,8 +672,7 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// The place `name` below `folder` for a look into it, when no link leads it out of what an
-    /// agent may write. The link itself is a lead.
+    /// Whether no link leads it out of what an agent may write; the link itself is a lead.
     fn is_reached_inside(&self, folder: &Path, name: &str) -> bool {
         fs::canonicalize(folder.join(name)).map_or(true, |place| self.is_inside(&place))
     }
@@ -784,8 +716,7 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// An error unless git takes `git_dir` for a git directory: otherwise it would look for
-    /// another one.
+    /// Errors when git would look for another git directory instead.
     fn is_taken_by_git(&self, git_dir: &Path, common: &Path) -> Result<(), String> {
         let head = git_dir.join("HEAD");
         let is_a_link_to_a_ref =
@@ -820,7 +751,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The target of a symbolic ref, as git takes it from the text of a ref file.
 fn target_of(text: &[u8]) -> Option<&[u8]> {
     text.strip_prefix(b"ref:").map(<[u8]>::trim_ascii)
 }
@@ -840,8 +770,7 @@ fn path_of(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes.to_vec()))
 }
 
-/// Text that is no path of this machine, as it stands. Text that is not UTF-8 stays distinct
-/// from every other, as [`path_key`] writes it.
+/// Non-UTF-8 text stays distinct, as [`path_key`] writes it.
 fn text_of(bytes: &[u8]) -> String {
     let text = std::str::from_utf8(bytes).map(str::to_owned);
     text.unwrap_or_else(|_| path_key(&path_of(bytes)))

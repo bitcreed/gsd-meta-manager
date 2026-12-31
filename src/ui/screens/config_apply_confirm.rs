@@ -1,9 +1,6 @@
-//! `a` on the Config tab: the selected value, or its unset state, for every registered
-//! project.
-//!
-//! [`open`] looks at every project in the background and then asks. Yes applies the edit
-//! in the background too. Both go through [`crate::config_apply`], which the `config`
-//! command shares.
+//! `a` on the Config tab: apply the selected value, or its unset state, to every registered
+//! project. Looks first, then asks; both run in the background through [`crate::config_apply`],
+//! shared with the `config` command.
 
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
 use super::{file_views, AppContext, Screen, ScreenAction};
@@ -27,8 +24,8 @@ const VALUE_CELLS: usize = 60;
 const ALIAS_CELLS: usize = 30;
 const ALIASES_NAMED: usize = 3;
 
-/// The key: look what `edit` would do in every registered project, then ask, or say why
-/// there is nothing to ask. `alias` is the project whose tab is open.
+/// Dry run everywhere, then ask or say why there is nothing to ask. `alias` is the project whose
+/// tab is open.
 pub(super) fn open(ctx: &mut AppContext, alias: &str, edit: ConfigEdit) -> ScreenAction {
     if let Some(refusal) = edit.refusal_for_many() {
         return ScreenAction::SetStatusMessage(refusal);
@@ -59,7 +56,6 @@ pub(super) fn open(ctx: &mut AppContext, alias: &str, edit: ConfigEdit) -> Scree
     })
 }
 
-/// The edit, the counts, every failing project and the reason of the first.
 fn summary(edit: &ConfigEdit, reports: &[Report]) -> String {
     let counts = Counts::of(reports);
     let mut text = format!(
@@ -96,7 +92,6 @@ pub struct ConfigApplyScreen {
     edit: ConfigEdit,
     targets: Vec<Target>,
     counts: Counts,
-    /// The projects that cannot be changed, as shown.
     failing: Vec<String>,
     popup: ConfirmPopup,
 }
@@ -160,8 +155,8 @@ impl ConfigApplyScreen {
         body
     }
 
-    /// Apply the edit to every project, also to those that failed or had it when the popup
-    /// opened: what is on disk now counts.
+    /// Applies to every project, also those that failed or already had it when the popup opened:
+    /// what is on disk now counts.
     fn apply(&self, ctx: &mut AppContext) {
         ctx.status_message = Some((
             format!(
@@ -262,8 +257,7 @@ mod tests {
     use std::path::PathBuf;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    /// A gsd-tools that notes its arguments in `argv.log`, runs `first`, and stores
-    /// `after.json`, all in its working directory.
+    /// Fake gsd-tools: notes its arguments in `argv.log`, runs `first`, stores `after.json`.
     fn fake(first: &str) -> GsdToolsCmd {
         GsdToolsCmd {
             program: "sh".to_owned(),
@@ -315,7 +309,6 @@ mod tests {
             }
         }
 
-        /// What gsd-tools will leave in the project.
         fn will_store(&self, alias: &str, config: &str) {
             std::fs::write(self.root.join(alias).join("after.json"), config).unwrap();
         }
@@ -364,7 +357,6 @@ mod tests {
             std::fs::read_to_string(self.root.join(alias).join(".planning/config.json")).unwrap()
         }
 
-        /// The gsd-tools calls in all projects.
         fn calls(&self) -> Vec<String> {
             let mut projects: Vec<_> = self.ctx.config.projects.keys().collect();
             projects.sort();
@@ -447,7 +439,6 @@ mod tests {
         );
     }
 
-    /// The tab of a changed project shows what is on disk now.
     #[test]
     fn a_config_tab_that_was_open_before_is_read_again() {
         let mut fixture = three();

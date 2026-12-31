@@ -13,20 +13,15 @@ pub struct QueuedAction {
     pub command: String,
 }
 
-/// A resolved way to invoke GSD's `gsd-tools` launcher.
-///
-/// Mirrors GSD's own launcher resolution: the `.cjs` shim is run through
-/// `node`, while a `gsd-tools` binary found on `PATH` is invoked directly.
+/// `.cjs` shims run through `node`, a `gsd-tools` on `PATH` directly, as GSD's launcher does.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GsdToolsCmd {
-    /// Program to spawn (`node` for `.cjs` shims, else `gsd-tools`).
     pub(crate) program: String,
     /// Leading args (the `.cjs` path when running through `node`, else empty).
     pub(crate) prefix_args: Vec<String>,
 }
 
 impl GsdToolsCmd {
-    /// Build a `std::process::Command` for `<launcher> <args...>`.
     fn command(&self, extra: &[&str]) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix_args);
@@ -35,12 +30,7 @@ impl GsdToolsCmd {
     }
 }
 
-/// Shape of GSD `smart-entry --json` output.
-///
-/// See gsd-core `tests/smart-entry.unit.test.cjs`:
-/// `{ situation, actions: [ { command: "/gsd-...", recommended: bool }, ... ] }`
-/// with exactly one `recommended: true`. gsd-core 1.17.0 (e288f4ab2) spells the
-/// actions via `formatGsdSlash`, i.e. in the registered hyphen form.
+/// Shape of `smart-entry --json`: exactly one action is `recommended`.
 #[derive(Debug, Deserialize)]
 struct SmartEntryOutput {
     #[serde(default)]
@@ -54,12 +44,7 @@ struct SmartEntryAction {
     recommended: bool,
 }
 
-/// Parse `gsd-tools smart-entry --json` output into an ordered command list.
-///
-/// Maps `actions[].command` to a `Vec<String>` with the `recommended: true`
-/// command placed FIRST and the remaining commands following in their original
-/// order. Returns `None` for malformed/empty JSON or when `actions` is
-/// missing/empty. Pure — never spawns a process, never panics.
+/// The recommended command first, the rest in order; `None` for malformed or empty input.
 fn parse_smart_entry_json(raw: &str) -> Option<Vec<String>> {
     let parsed: SmartEntryOutput = serde_json::from_str(raw).ok()?;
     if parsed.actions.is_empty() {
@@ -78,31 +63,10 @@ fn parse_smart_entry_json(raw: &str) -> Option<Vec<String>> {
     Some(recommended)
 }
 
-/// Relative path of GSD's launcher shim inside a `gsd-core` directory.
 const GSD_TOOLS_SHIM: &str = "bin/gsd-tools.cjs";
 
-/// Ordered `gsd-tools.cjs` candidates for `project_root`. Pure: the home
-/// directory and the runtime-home overrides arrive in `roots`, never read from
-/// the process.
-///
-/// **A projection of [`install_candidates`]** (quick 260926-j0a, inferred
-/// I-4): each candidate `gsd-core` directory mapped onto its
-/// [`GSD_TOOLS_SHIM`], so the launcher resolver and the installed-version
-/// detector read ONE list and cannot drift apart. The order mirrors gsd-core
-/// 1.16.0 `gsd-core/references/gsd-run-resolver.md` (as reworked by #4834 in
-/// 1.15.0; 1.16.0 only extends and reorders the non-Claude home list, which
-/// keeps `CLAUDE_CONFIG_DIR` first and still puts it ahead of `CODEX_HOME`):
-///   1. `<root>/gsd-core/bin/gsd-tools.cjs`
-///   2. `<root>/.claude/gsd-core/bin/gsd-tools.cjs`
-///   3. `<root>/.codex/gsd-core/bin/gsd-tools.cjs`
-///   4. `${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core/bin/gsd-tools.cjs`
-///   5. `${CODEX_HOME:-~/.codex}/gsd-core/bin/gsd-tools.cjs`
-///
-/// An override counts only when it is non-blank (the installer's
-/// `hasNonBlankOverride`) and absolute after `~` expansion, so an empty,
-/// whitespace-only or relative value falls back to the home default; a leading
-/// `~` is expanded against home. With neither a
-/// home nor an override, only the three project-local candidates are returned.
+/// Same list as [`install_candidates`], so launcher and version detector cannot drift. An override
+/// counts only when non-blank and absolute after `~` expansion.
 fn gsd_tools_candidates(project_root: &Path, roots: &InstallRoots) -> Vec<PathBuf> {
     install_candidates(Some(project_root), roots)
         .into_iter()
@@ -110,49 +74,14 @@ fn gsd_tools_candidates(project_root: &Path, roots: &InstallRoots) -> Vec<PathBu
         .collect()
 }
 
-/// Resolve a runnable `gsd-tools` launcher for `project_root`.
-///
-/// Thin wrapper over [`resolve_gsd_tools_from`] that supplies
-/// [`InstallRoots::from_env`] (home, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`). This is
-/// the ONLY place the resolver reads process state for those, so tests never
-/// have to mutate the environment.
+/// The only place the resolver reads process state, so tests never mutate the environment.
 pub(crate) fn resolve_gsd_tools(project_root: &Path) -> Option<GsdToolsCmd> {
     resolve_gsd_tools_from(project_root, &InstallRoots::from_env())
 }
 
-/// Resolve a runnable `gsd-tools` launcher with injected [`InstallRoots`].
-///
-/// Walks [`gsd_tools_candidates`] in order and runs the first existing
-/// `.cjs` shim through `node`; failing that, falls back to a `gsd-tools`
-/// executable on `PATH` (invoked directly). Returns `None` when none resolve.
-///
-/// Follows upstream gsd-core 1.16.0 `gsd-core/references/gsd-run-resolver.md`
-/// (#4834). Since #4667 a Codex install is self-contained under
-/// `${CODEX_HOME:-~/.codex}/gsd-core`, so a Codex-only machine has no
-/// `~/.claude/gsd-core`; the Codex candidates keep such a user on GSD's own
-/// `smart-entry` rather than the keyword heuristic. On a dual install the
-/// `.claude` home candidate is earlier and still wins.
-///
-/// `CLAUDE_CONFIG_DIR` is honoured for the Claude home candidate, as
-/// upstream's `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` does (quick 260926-j0a).
-///
-/// Known, deliberate differences from upstream:
-///   - upstream's other runtime homes (Gemini, OpenCode, ...) are not probed;
-///   - the PATH arm is not gated on `gsd-tools runtime-identity`;
-///   - a relative `CLAUDE_CONFIG_DIR` / `CODEX_HOME` counts as unset, whereas
-///     upstream's resolver uses it as-is, relative to its own cwd (see
-///     [`InstallRoots`]; [inferred 261113-dcl I-1/I-2]).
-///
-/// The `smart-entry` call pins `GSD_RUNTIME=claude` (see [`smart_entry_command`]):
-/// since 1.17.0 (e288f4ab2, #4859) smart-entry spells each action through
-/// `resolveRuntime(cwd)` (`GSD_RUNTIME` > project `config.json` `runtime` >
-/// install marker), so a Codex-resolved install would answer `$gsd-...`. The pin
-/// makes suggestions arrive in the canonical `/gsd-...` spelling, with the same
-/// reasoning as `tests/driver_router_conformance.rs` `query_command`. Pre-1.17
-/// installs still answer in the colon form. (The in-process executor's
-/// `claude_command` / `codex_command` used to repair that at dispatch; both went
-/// with it in Phase 31.)
-/// [inferred 261016-dx4 I-3]
+/// First existing shim, else `gsd-tools` on `PATH`, following gsd-core's `gsd-run-resolver.md`.
+/// Unlike upstream: other runtime homes are not probed, the PATH arm skips `runtime-identity`, and
+/// a relative home override counts as unset.
 fn resolve_gsd_tools_from(project_root: &Path, roots: &InstallRoots) -> Option<GsdToolsCmd> {
     for candidate in gsd_tools_candidates(project_root, roots) {
         if candidate.is_file() {
@@ -171,18 +100,8 @@ fn resolve_gsd_tools_from(project_root: &Path, roots: &InstallRoots) -> Option<G
     None
 }
 
-/// Resolve the `gsd-tools` launcher for a **write** the owner confirmed (the
-/// acknowledge child), from the user's own installs only.
-///
-/// Unlike [`resolve_gsd_tools`] this never looks inside a registered project: a
-/// cloned repository that ships `.claude/gsd-core/bin/gsd-tools.cjs` would
-/// otherwise get its code run, with the TUI's full environment, once the owner
-/// presses `A` and `y` (Phase 37 review WR-05). The order is
-/// `${CLAUDE_CONFIG_DIR:-~/.claude}`, then `${CODEX_HOME:-~/.codex}`, then an
-/// executable `gsd-tools` found through an absolute `PATH` entry. The Config
-/// tab's `config-set` saves resolve through here too (quick 261116-kft).
-///
-/// Unit tests never call it (they force a launcher instead, I-kft-11).
+/// For a confirmed **write**: never looks inside a registered project, or a cloned repository
+/// shipping its own `gsd-tools.cjs` would run with the TUI's environment.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn resolve_user_gsd_tools() -> Option<GsdToolsCmd> {
     resolve_user_gsd_tools_from(
@@ -191,11 +110,8 @@ pub(crate) fn resolve_user_gsd_tools() -> Option<GsdToolsCmd> {
     )
 }
 
-/// [`resolve_user_gsd_tools`] with the install roots and `PATH` injected.
-///
-/// The `PATH` arm skips relative entries (`.`, `bin`, empty) and returns the
-/// full path of what it found, because the child runs with the project as its
-/// working directory and a bare `gsd-tools` would be looked up there.
+/// Skips relative `PATH` entries and returns the full path: the child runs in the project, where a
+/// bare `gsd-tools` would be looked up.
 fn resolve_user_gsd_tools_from(
     roots: &InstallRoots,
     path: Option<&std::ffi::OsStr>,
@@ -219,7 +135,6 @@ fn resolve_user_gsd_tools_from(
     })
 }
 
-/// Return true if a `gsd-tools` executable is resolvable on `PATH`.
 fn gsd_tools_on_path() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
@@ -230,9 +145,8 @@ fn gsd_tools_on_path() -> bool {
     })
 }
 
-/// The `smart-entry --json` child for `project_root`, pinned to
-/// `GSD_RUNTIME=claude` with `Command::env` (that child only; the process
-/// environment is never mutated). [inferred 261016-dx4 I-3]
+/// Pins `GSD_RUNTIME=claude` for this child only, so actions come back as `/gsd-...`, not Codex's
+/// `$gsd-...`.
 fn smart_entry_command(launcher: &GsdToolsCmd, project_root: &Path) -> Command {
     let mut cmd = launcher.command(&["smart-entry", "--json"]);
     cmd.current_dir(project_root).env("GSD_RUNTIME", "claude");
@@ -243,11 +157,8 @@ fn smart_entry_command(launcher: &GsdToolsCmd, project_root: &Path) -> Command {
 /// the keyword heuristic answers.
 const SMART_ENTRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Run `gsd-tools smart-entry --json` in `project_root` and parse its output.
-///
-/// Returns `None` on launcher-resolution failure, spawn failure, non-zero
-/// exit, no answer within [`SMART_ENTRY_LIMIT`], or parse failure. Never panics — every failure degrades to `None`
-/// so the caller can fall back to the keyword heuristic.
+/// `None` on any failure, including no answer within [`SMART_ENTRY_LIMIT`], so the caller falls
+/// back to the heuristic.
 fn smart_entry_commands(project_root: &Path) -> Option<Vec<String>> {
     let launcher = resolve_gsd_tools(project_root)?;
     let output = crate::bounded_output::stdout_within(
@@ -261,9 +172,7 @@ fn smart_entry_commands(project_root: &Path) -> Option<Vec<String>> {
     parse_smart_entry_json(&stdout)
 }
 
-/// Parse QUEUE.md content into a list of queued actions.
-/// Skips empty lines and comment/header lines starting with `#`.
-/// Strips leading `- ` prefix from list items.
+/// Skips blank and `#` lines; strips a leading `- `.
 pub fn parse_queue_md(content: &str) -> Vec<QueuedAction> {
     content
         .lines()
@@ -276,7 +185,6 @@ pub fn parse_queue_md(content: &str) -> Vec<QueuedAction> {
         .collect()
 }
 
-/// Serialize queued actions into QUEUE.md format.
 pub fn write_queue_md(actions: &[QueuedAction]) -> String {
     let mut output = String::from("# Queue\n\n");
     for action in actions {
@@ -285,32 +193,16 @@ pub fn write_queue_md(actions: &[QueuedAction]) -> String {
     output
 }
 
-/// Return the canonical and legacy queue file paths for a `.planning/` dir.
-///
-/// Returns `(canonical, legacy)` where:
-///   - canonical = `.planning/meta-manager/QUEUE.md`
-///   - legacy    = `.planning/QUEUE.md`
-///
-/// The queue lives in an app-namespaced subdirectory (`meta-manager/`) rather
-/// than at the `.planning/` root to satisfy GSD 1.8.0's `/gsd-health` W019
-/// check. That check flags any non-canonical `*.md` FILE at the `.planning/`
-/// root (hardcoded allowlist in gsd-core `src/artifacts.cts`, with no user
-/// allowlist) but skips subdirectories entirely (`if (!entry.isFile())
-/// continue` in gsd-core `src/verify.cts`). Placing the queue under a subdir
-/// therefore produces zero health findings.
+/// `(canonical, legacy)`. The queue sits in `meta-manager/` because `/gsd-health` flags unknown
+/// `*.md` files at the `.planning/` root but skips subdirectories.
 fn queue_paths(planning_dir: &Path) -> (PathBuf, PathBuf) {
     let canonical = planning_dir.join("meta-manager").join("QUEUE.md");
     let legacy = planning_dir.join("QUEUE.md");
     (canonical, legacy)
 }
 
-/// Read queued actions from a project's queue file.
-///
-/// Reads the canonical `.planning/meta-manager/QUEUE.md` first; if it is absent, the
-/// legacy `.planning/QUEUE.md`, so existing installs keep working with no user action.
-/// Neither gives an empty vec. Only an absent file falls back: any other error is
-/// returned, because the entries of that file are unknown and not gone. Whoever writes
-/// the list back must read it with this function.
+/// Only an absent file falls back to the legacy path; any other error is returned, as the entries
+/// are unknown, not gone. Writers must read through this.
 pub fn try_load_queue(planning_dir: &Path) -> std::io::Result<Vec<QueuedAction>> {
     let (canonical, legacy) = queue_paths(planning_dir);
     for path in [canonical, legacy] {
@@ -332,16 +224,9 @@ pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
     })
 }
 
-/// Save queued actions to `.planning/meta-manager/QUEUE.md`.
-///
-/// The file is replaced as a whole and keeps its permission bits; a new one has those of
-/// any new file. The `meta-manager/` subdir is created if needed.
-/// After a successful write a lingering legacy root `.planning/QUEUE.md` is removed
-/// (one-shot migration on first write). An empty queue has no file: both are removed,
-/// and one that cannot be is an error.
-///
-/// Nothing outside the project's own folder is changed: a `.planning` or `meta-manager`
-/// that is a link is an error, for a save as for a removal.
+/// Replaces the file whole, keeping its permissions, and removes the legacy one; an empty queue
+/// removes both. A linked `.planning` or `meta-manager` is an error: nothing outside the project
+/// changes.
 pub fn save_queue(planning_dir: &Path, actions: &[QueuedAction]) -> anyhow::Result<()> {
     if !planning_dir.is_dir() {
         anyhow::bail!("Run GSD in this project first to enable queue");
@@ -361,8 +246,6 @@ pub fn save_queue(planning_dir: &Path, actions: &[QueuedAction]) -> anyhow::Resu
     }
     std::fs::create_dir_all(meta_dir)?;
     write_atomic_keeping_mode(&canonical, write_queue_md(actions).as_bytes())?;
-    // One-shot migration: remove the legacy root queue now that the canonical
-    // location holds the current queue.
     let _ = std::fs::remove_file(&legacy);
     Ok(())
 }
@@ -390,18 +273,8 @@ fn remove_if_present(path: &Path, name: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Suggest GSD commands based on current project state.
-///
-/// Prefers GSD 1.8.0's `gsd-tools smart-entry`, which understands situations
-/// the keyword heuristic cannot (idle-stranded, external-job-waiting, milestone
-/// boundaries) and always returns exactly one recommended `/gsd-*` action. When
-/// the project has a resolvable launcher and smart-entry yields a non-empty
-/// list, that list is used; otherwise it falls back to the keyword heuristic.
-///
-/// Any failure falls back to the keyword heuristic.
-///
-/// The answer is a closure, because `smart-entry` is a child process: `state` is read
-/// here, the closure runs in the background.
+/// Prefers `gsd-tools smart-entry`, falls back to the keyword heuristic on any failure. `state` is
+/// read here; the returned closure runs in the background.
 pub fn suggest_next_commands(
     state: &super::ProjectState,
 ) -> impl FnOnce() -> Vec<String> + Send + 'static {
@@ -426,12 +299,8 @@ fn status_key(status: &str) -> String {
         .to_lowercase()
 }
 
-/// True for the milestone-level terminal statuses gsd-core v1.26.0 reads as
-/// `completed` (#6176): `awaiting next milestone`, `milestone complete`,
-/// `all phases complete` and `<one token> milestone complete`. Anchored on the
-/// whole key, as upstream's `STATUS_EXACT_TOKENS` / `STATUS_ANCHORED_PATTERNS`
-/// are; phase-level completion and bare `done` are not milestone-terminal
-/// (upstream excludes bare `done` as `BARE_DONE_KEY`).
+/// gsd-core v1.26.0's milestone-terminal statuses, matched on the whole key; phase-level completion
+/// and bare `done` are not among them.
 fn is_milestone_terminal_key(key: &str) -> bool {
     if matches!(
         key,
@@ -443,10 +312,7 @@ fn is_milestone_terminal_key(key: &str) -> bool {
         .is_some_and(|version| !version.is_empty() && !version.contains(' '))
 }
 
-/// True for a phase that has its plans and has not started: gsd-core v1.26.0's
-/// `planned` token (#7130), which is `planned` itself and `ready to execute`.
-/// Matched on the whole key, as upstream's `STATUS_EXACT_TOKENS` is, so prose such
-/// as `Phase planned` is not one.
+/// gsd-core's `planned` token (#7130), matched on the whole key, so `Phase planned` is not one.
 fn is_planned_key(key: &str) -> bool {
     matches!(key, "planned" | "ready to execute")
 }
@@ -460,13 +326,8 @@ const MILESTONE_TERMINAL_SUGGESTIONS: [&str; 4] = [
     "/gsd-progress",
 ];
 
-/// Keyword-heuristic suggestions derived from the project's status string.
-///
-/// The original `suggest_next_commands` body, kept as the fallback path when
-/// smart-entry is unavailable, plus two statuses that gsd-core v1.26.0 matches as a
-/// whole: a finished milestone (#6176, `Awaiting next milestone`) gets
-/// `/gsd-new-milestone` first, and a planned phase (#7130) gets the execute command.
-/// A planned phase has nothing to verify yet, so no verify command is offered.
+/// The fallback without smart-entry. A finished milestone gets `/gsd-new-milestone` first; a
+/// planned phase gets execute and no verify.
 fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
     let key = status_key(&state.status);
     if is_milestone_terminal_key(&key) {
@@ -476,17 +337,8 @@ fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
             .collect();
     }
     let status_lower = state.status.to_lowercase();
-    // The phase these commands should target is the one that is actually next
-    // on disk, not the one the roadmap's completion count implies — see
-    // `ProjectState::active_phase_number`. Suggesting `/gsd-plan-phase 3` for a
-    // project already executing phase 4 is worse than suggesting nothing.
-    //
-    // The phase token is spelled the way gsd-core accepts it (D-12, D-13): a
-    // numeric id verbatim (byte-identical to the old `active_phase_number()`
-    // text), a custom or bracket id through `command_spelling`. An id with no
-    // spelling (an unsafe custom id, a sentinel) gets no phase-bearing
-    // suggestion: these are launchable, so the generic ones stay and nothing
-    // names a phase the command line cannot carry [inferred, D-12].
+    // Targets the phase active on disk, not the roadmap count's next. These are launchable, so an
+    // id with no safe command spelling names no phase.
     let active_id = state.active_phase_id();
     let next_phase = if super::phase_num::PhaseNum::parse(&active_id).is_some() {
         Some(active_id)
@@ -513,13 +365,11 @@ fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
     } else if status_lower.contains("complete") || status_lower.contains("done") {
         suggestions.push("/gsd-progress".to_string());
     } else if let Some(next_phase) = &next_phase {
-        // Default fallback
         suggestions.push(format!("/gsd-discuss-phase {}", next_phase));
         suggestions.push(format!("/gsd-plan-phase {}", next_phase));
         suggestions.push(format!("/gsd-execute-phase {}", next_phase));
     }
 
-    // Always include /gsd-quick as a generic suggestion
     suggestions.push("/gsd-quick".to_string());
 
     suggestions
@@ -786,9 +636,7 @@ mod tests {
         assert_eq!(suggestions[0], "/gsd-progress");
     }
 
-    /// #6176 (gsd-core v1.25.0): the keyword fallback answers a milestone-level
-    /// terminal status with smart-entry's `complete` actions, in its order, and
-    /// names no phase.
+    /// A terminal status gets smart-entry's `complete` actions and names no phase.
     #[test]
     fn keyword_milestone_terminal_status_gets_the_complete_actions() {
         let want = [
@@ -819,9 +667,7 @@ mod tests {
         }
     }
 
-    /// The milestone-terminal branch is anchored like upstream's vocabulary:
-    /// prose around the key, phase-level completion and bare `done` stay on
-    /// the existing `/gsd-progress` branch.
+    /// Prose around the key, phase completion and bare `done` stay on the `/gsd-progress` branch.
     #[test]
     fn keyword_milestone_terminal_branch_does_not_widen() {
         for status in [
@@ -858,8 +704,7 @@ mod tests {
         })
     }
 
-    /// #7130 (gsd-core v1.26.0): a planned phase is executed next, not discussed or
-    /// planned again.
+    /// A planned phase is executed next, not discussed or planned again.
     #[test]
     fn keyword_planned_status_gets_the_execute_command() {
         for status in [
@@ -991,7 +836,6 @@ mod tests {
         }]
     }
 
-    /// The names in `dir`, sorted.
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
@@ -1151,8 +995,6 @@ mod tests {
         assert!(suggestions[0].contains("discuss-phase 2"));
     }
 
-    // --- gsd-tools resolver order (gsd-core 1.16.0 gsd-run-resolver.md) ---
-
     const SHIM: &str = "gsd-core/bin/gsd-tools.cjs";
 
     /// Plant a stub `gsd-tools.cjs` under `base/<rel>/gsd-core/bin/`.
@@ -1185,9 +1027,7 @@ mod tests {
         }
     }
 
-    /// quick 260926-j0a (inferred I-4): the resolver honours
-    /// `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` as `gsd-run-resolver.md` does —
-    /// the override REPLACES `~/.claude`, and a blank one falls back.
+    /// `CLAUDE_CONFIG_DIR` replaces `~/.claude`; a blank one falls back.
     #[test]
     fn gsd_tools_candidates_honour_claude_config_dir() {
         let root = Path::new("/p");
@@ -1333,8 +1173,7 @@ mod tests {
         );
     }
 
-    /// WR-05: the acknowledge writer resolves the user's install, and the
-    /// signature takes no project, so a project-shipped launcher cannot win.
+    /// The write resolver takes no project, so a project-shipped launcher cannot win.
     #[test]
     fn the_user_resolver_picks_the_user_install() {
         let home = tempfile::tempdir().unwrap();

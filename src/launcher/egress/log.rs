@@ -1,22 +1,15 @@
-//! The header-free `egress.log` (28.1-01, D-05).
-//!
-//! One line per request: when, which kind, method (or `CONNECT host:port`), path
-//! without query, status and a verdict phrase. Nothing else is ever written: no
-//! header value, no token, no body, no resolved address. A refusal names the
-//! address CLASS (`loopback`), never the address.
+//! The header-free `egress.log`: one line per request, never a header value, token, body or
+//! resolved address (a refusal names the address class).
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// What a request turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A `/v1/messages`-family request.
     Inference,
-    /// A `CONNECT`.
     Connect,
-    /// A request refused before it was classified further (unknown target, a
-    /// head that never completed).
+    /// Refused before further classification (unknown target, incomplete head).
     Refused,
 }
 
@@ -30,12 +23,10 @@ impl Kind {
     }
 }
 
-/// The longest any one logged field may be.
 const FIELD_MAX_CHARS: usize = 200;
 
-/// A request-derived value made safe to write as one field of one line: control
-/// characters, `\n`, `\r` and the field separator `|` become spaces, the result
-/// is trimmed and cut at 200 characters (the `store::header_safe` idiom).
+/// Control characters and `|` become spaces, trimmed and cut at 200 characters, so a request value
+/// cannot forge a field or line.
 pub fn clean(text: &str) -> String {
     let cleaned: String = text
         .chars()
@@ -45,8 +36,7 @@ pub fn clean(text: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-/// One log line: `timestamp|kind|subject|path|status|verdict\n`, every
-/// request-derived field passed through [`clean`].
+/// `timestamp|kind|subject|path|status|verdict\n`, request fields passed through [`clean`].
 pub fn line(
     timestamp: &str,
     kind: Kind,
@@ -66,39 +56,30 @@ pub fn line(
     )
 }
 
-/// The most one `egress.log` file may grow to (8 MiB `[inferred — audit]`). The driver
-/// controls the request rate and the file sits on the host outside the cgroup, so an
-/// unbounded log is a disk-fill channel (WR-03). At the cap the file is rotated once to
-/// `egress.log.1`, so the log never exceeds twice this and always holds the most recent
-/// records (WR-10).
+/// 8 MiB. The driver controls the request rate and the file is outside the cgroup, so it is capped
+/// against disk fill: rotated once to `egress.log.1`.
 pub const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-/// A refused or aborted request may take at most `cap / REFUSAL_SHARE` bytes of one log
-/// file; later ones are counted, not written (WR-10). The driver can make a refusal at
-/// will with junk requests, so refusals must not be able to fill the file and push out
-/// the records that matter (an allowed `CONNECT`, a forwarded inference call).
+/// Refusals may take `cap / REFUSAL_SHARE` of a file, the rest are counted: junk requests must not
+/// push out the records that matter.
 const REFUSAL_SHARE: u64 = 4;
 
-/// The verdict of the line that opens a rotated file.
 const ROTATED_VERDICT: &str = "log rotated: egress.log reached its size cap";
 
-/// True for the verdicts [`EgressServer`](super::EgressServer) gives a request it did
-/// not carry out: `denied: ...` and `aborted: ...`. Written by the launcher, never by
-/// the driver, so the driver cannot make a forwarded request look like a refusal or the
-/// other way round.
+/// `denied:` or `aborted:`. The launcher writes verdicts, so the driver cannot disguise a forwarded
+/// request as a refusal or the reverse.
 fn is_refusal(verdict: &str) -> bool {
     verdict.starts_with("denied") || verdict.starts_with("aborted")
 }
 
-/// The name of the rotated file: `<path>.1`.
+/// `<path>.1`.
 fn rotated_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".1");
     PathBuf::from(name)
 }
 
-/// What the log's mutex guards: the file and the cap bookkeeping, so the cap check,
-/// the write and the byte count are one critical section.
+/// One lock, so cap check, write and byte count are one critical section.
 struct Sink {
     file: tokio::fs::File,
     /// Bytes in the file: its length at open plus everything written since.
@@ -120,7 +101,7 @@ pub struct EgressLog {
     cap: u64,
 }
 
-/// Open `path` for appending, 0600, off the async threads.
+/// 0600, off the async threads.
 async fn open_append(path: &Path) -> io::Result<tokio::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = path.to_owned();
@@ -137,15 +118,12 @@ async fn open_append(path: &Path) -> io::Result<tokio::fs::File> {
 }
 
 impl EgressLog {
-    /// Open (creating it 0600 if need be) `path` for appending, capped at
-    /// [`LOG_MAX_BYTES`] per file. Synchronous, so it runs before the server's runtime
-    /// exists and no `async fn` blocks.
+    /// Synchronous, so it runs before the server's runtime exists and no `async fn` blocks.
     pub fn open(path: &Path) -> io::Result<EgressLog> {
         EgressLog::open_capped(path, LOG_MAX_BYTES)
     }
 
-    /// [`EgressLog::open`] with an explicit cap (the test seam). A file already at
-    /// or past `cap` is rotated by the first record written to it.
+    /// A file already at or past `cap` is rotated by the first record written to it.
     pub fn open_capped(path: &Path, cap: u64) -> io::Result<EgressLog> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = std::fs::OpenOptions::new()
@@ -169,9 +147,7 @@ impl EgressLog {
         })
     }
 
-    /// Move the full file to `<path>.1` (replacing an older one) and start a new file
-    /// whose first line says so. The one place a record can be lost, and only the
-    /// oldest ones: the previous file stays on disk as the audit of what came before.
+    /// The only place records are lost, and only the oldest: the previous file stays.
     async fn rotate(&self, sink: &mut Sink, timestamp: &str) -> io::Result<()> {
         use tokio::io::AsyncWriteExt;
         let _ = sink.file.flush().await;
@@ -194,14 +170,8 @@ impl EgressLog {
         Ok(())
     }
 
-    /// Append one line. A write failure is dropped: the log never stops traffic.
-    ///
-    /// At the cap the file is rotated (see [`EgressLog::rotate`]), so the log keeps
-    /// the most recent records instead of going silent. Refusals have a smaller share
-    /// ([`REFUSAL_SHARE`]) of each file: past it they are counted, and the count is
-    /// written before the next record that was carried out. The cap check, the write
-    /// and the byte counts all happen under the one lock, so concurrent records cannot
-    /// push a file past the cap plus its marker lines.
+    /// A write failure is dropped: the log never stops traffic. Refusals past their share are
+    /// counted, and the count is written before the next carried-out record.
     pub async fn record(&self, kind: Kind, subject: &str, path: &str, status: u16, verdict: &str) {
         use tokio::io::AsyncWriteExt;
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -295,8 +265,6 @@ mod tests {
         assert_eq!(hostile.trim_end().split('|').count(), 6, "{hostile:?}");
     }
 
-    // -------------------------------------------------------------- the cap
-
     async fn record_n(log: &EgressLog, n: usize) {
         for _ in 0..n {
             log.record(Kind::Inference, "POST", "/v1/messages", 200, "forwarded")
@@ -317,8 +285,7 @@ mod tests {
         }
     }
 
-    /// A marker or notice line is at most this long: six fields, the longest being
-    /// the verdict, plus a count.
+    /// Upper bound on a marker or notice line.
     const MARKER_ROOM: u64 = 200;
 
     fn assert_whole_lines(text: &str) {
@@ -372,8 +339,8 @@ mod tests {
 
     #[tokio::test]
     async fn junk_refusals_cannot_push_out_the_records_that_matter() {
-        // WR-10: the driver chooses its request rate, so a flood of refusals must
-        // neither silence the log nor hide a request that was carried out.
+        // The driver chooses its request rate: a flood of refusals must neither silence the log nor
+        // hide a carried-out request.
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("egress.log");
         let log = EgressLog::open_capped(&path, 2000).expect("open");

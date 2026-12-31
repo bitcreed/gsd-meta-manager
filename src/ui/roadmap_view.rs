@@ -1,25 +1,7 @@
-//! The Roadmap tab's master/detail widget (phase 24: D-A01, D-A02, D-A09, D-A13).
-//!
-//! [`RoadmapView`] draws a [`RoadmapModel`] from `ui::roadmap_graph` as a phase
-//! list with a narrow git-log lane column, plus a detail pane for the row under
-//! the cursor. The detail pane sits beside the list at
-//! [`ROADMAP_SIDE_BY_SIDE_MIN_COLS`] columns and above, and stacks under it
-//! below that. Nothing scrolls horizontally: the name column absorbs the width.
-//!
-//! **Contract.**
-//!
-//! * **Only the model's stored text and this file's static literals are drawn.**
-//!   `roadmap_graph` escapes every third-party string (id, name, goal, badge,
-//!   band label) through `crate::text::render_for_terminal` before storing it.
-//!   The model's keys (`PhaseFacts::key`, `BandKey::Named`) are raw-derived
-//!   and used here for matching only. They are never drawn.
-//! * **Measured in cells.** Every width is `Span::width` of the stored text,
-//!   and every cut is marked with `…` and falls between two characters, so a
-//!   wide name neither pushes a column off the row nor panics the render. Lane
-//!   text alone goes by character: each of its glyphs is one cell.
-//! * **Clipped to its `Rect`.** The area is intersected with the buffer, and
-//!   every cell is written through a `Block` or `Paragraph` rendered into a
-//!   sub-rect of it.
+//! [`RoadmapView`]: a phase list with a git-log lane column and a detail pane, beside it from
+//! [`ROADMAP_SIDE_BY_SIDE_MIN_COLS`] columns, else below.
+//! Draws only the model's escaped text and literals; model keys are raw-derived and never drawn.
+//! Widths are measured in cells and everything is clipped to its `Rect`.
 
 use crate::ui::roadmap_graph::{
     BandFacts, BandKey, CursorTarget, LaneLink, ListRow, PhaseFacts, PhaseStatus, RoadmapModel,
@@ -35,122 +17,81 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph, StatefulWidget, Widget, Wrap};
 
-/// At this Roadmap area width and above, the detail pane sits beside the list
-/// (D-A09). Below it, the pane stacks under the list.
+/// Below this width the detail pane stacks under the list.
 pub const ROADMAP_SIDE_BY_SIDE_MIN_COLS: u16 = 100;
-/// Lanes shown below [`ROADMAP_SIDE_BY_SIDE_MIN_COLS`] before the rest collapse
-/// into one [`LANE_OVERFLOW`] column.
+/// Further lanes collapse into one [`LANE_OVERFLOW`] column.
 pub const LANE_CAP_NARROW: usize = 4;
-/// Lanes shown at [`ROADMAP_SIDE_BY_SIDE_MIN_COLS`] and above.
 pub const LANE_CAP_WIDE: usize = 6;
-/// The one column that stands for every lane past the cap (`┆`).
 pub const LANE_OVERFLOW: &str = "\u{2506}";
 
-/// Side-by-side detail pane width bounds.
 const DETAIL_MIN_COLS: u16 = 40;
 const DETAIL_MAX_COLS: u16 = 56;
-/// Stacked detail pane height, borders included (Mockup C).
+/// Borders included.
 const DETAIL_STACKED_ROWS: u16 = 9;
-/// The least the stacked detail pane shrinks to for a list that needs the
-/// rows: its head, one goal row, Needs and Parallel inside the borders.
+/// Head, one goal row, Needs and Parallel inside the borders.
 const DETAIL_STACKED_MIN_ROWS: u16 = 6;
-/// The narrowest lane column.
 const MIN_LANE_CELLS: usize = 8;
-/// The marker column (` ► `).
 const MARK_CELLS: usize = 3;
-/// The plans column (`  0/3`, right-aligned).
 const PLANS_CELLS: usize = 5;
-/// The wave column (`W4`).
 const WAVE_CELLS: usize = 4;
-/// The gap between list columns.
 const GAP: &str = "  ";
-/// The detail pane's section label column (`Needs     `).
 const LABEL_CELLS: usize = 10;
-/// Footer hint of the side-by-side phase detail pane.
 const HINT_WIDE: &str = "\u{23CE} open in Phases   h/l follow edge";
-/// Footer hint of the stacked phase detail pane (Mockup C).
 const HINT_STACKED: &str = "\u{23CE} open in Phases   h/l follow edge   j/k move";
-/// Footer hint of a band's detail pane.
 const HINT_BAND: &str = "Space fold/unfold";
-/// Footer hint of the shipped summary's detail pane.
 const HINT_SHIPPED: &str = "\u{23CE} open milestones   Space fold/unfold";
-/// Appended to a stacked pane's hint.
 const HINT_MOVE: &str = "   j/k move";
-/// The hanging indent under a section label.
 const INDENT: &str = "          ";
-/// What an empty model draws.
 const EMPTY: &str = "No roadmap data available";
-/// Marks the cut in truncated text.
 const ELLIPSIS: char = '\u{2026}';
-/// The plans column when the count is unknown.
 const NO_PLANS: &str = "\u{2014}";
-/// What an empty workstream band says where a phase count would be.
 const NO_PHASES: &str = "no phases on roadmap yet";
-/// Separator inside a detail line.
 const DOT: &str = " \u{00B7} ";
 
-/// The Roadmap tab's list + detail widget. `cursor` is resolved through
-/// [`RoadmapModel::resolve_cursor`], so `None` selects the active phase.
+/// `cursor` `None` selects the active phase.
 pub struct RoadmapView<'a> {
     pub model: &'a RoadmapModel,
     pub cursor: Option<&'a CursorTarget>,
-    /// Drawn right below the last listed row. It is no row: the cursor, the page size and
-    /// the mouse do not know it, and a list with room for one row only is drawn without it.
+    /// Not a row: cursor, page size and mouse ignore it; dropped when the list has room for one row
+    /// only.
     pub line_below: Option<Line<'static>>,
 }
 
-/// Scroll state of the list pane.
-///
-/// Not `Copy` since quick 260926-kes: `fold_marks` is a `Vec`.
 #[derive(Debug, Default, Clone)]
 pub struct RoadmapViewState {
     /// In/out: the first visible model row.
     pub offset: usize,
     /// Out: how many model rows the list pane shows (for PageUp/PageDown).
     pub list_rows: u16,
-    /// Out: the rect of the scrolling model rows only — below the Start-now
-    /// and header lines, above the Notes line; its first row draws model row
-    /// `offset` (quick 260926-kes, D-01). Empty when nothing is listed.
+    /// Out: the scrolling model rows only; the first draws row `offset`. Empty when nothing is
+    /// listed.
     pub list_body: Rect,
-    /// Out: one entry per VISIBLE band or shipped-summary row — its model row
-    /// index and the rect of the two-cell `"{glyph} "` span it drew, measured
-    /// from the spans `row_line` built rather than re-derived ([inferred I-3]).
+    /// Out: per visible band or summary row, its model row and the rect of the `"{glyph} "` span it
+    /// drew.
     pub fold_marks: Vec<(usize, Rect)>,
     /// Out: whether [`RoadmapView::line_below`] was drawn.
     pub scan_line_drawn: bool,
 }
 
-/// Per-render lane styling context (quick 261006-ujx): the phase under the
-/// cursor, whose need/unblock lanes draw BOLD while every other lane draws
-/// DIM (`None` on a band or shipped-summary cursor: no weighting, I-7), and
-/// whether lanes take palette hues at all (see [`lane_palette_enabled`]).
+/// The selected phase's lanes draw BOLD, all others DIM; `None` (band cursor) means no weighting.
 #[derive(Clone, Copy)]
 struct LaneCtx {
     selected: Option<usize>,
     palette: bool,
 }
 
-/// False when `NO_COLOR` is set to a non-empty value (no-color.org). Scoped
-/// deliberately to the Roadmap lane palette only: status glyph colours, the
-/// `↑`/`↓` markers and every BOLD/DIM/REVERSED weight are unaffected, and no
-/// other screen reads it (quick 261006-ujx, I-5).
+/// False when `NO_COLOR` is non-empty (no-color.org). Affects only the Roadmap lane hues.
 fn lane_palette_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-/// The (list, detail) rects for `area`: side by side at
-/// [`ROADMAP_SIDE_BY_SIDE_MIN_COLS`] and above, stacked below that. A
-/// zero-size area yields two zero-size rects.
+/// Returns (list, detail).
 pub fn panes(area: Rect) -> (Rect, Rect) {
     panes_for(area, 0)
 }
 
-/// [`panes`] for a list that wants `list_rows` rows, borders included. Only
-/// the stacked form reads it: the detail pane gives up rows it would take
-/// (down to [`DETAIL_STACKED_MIN_ROWS`], never below [`panes`]' own share at
-/// a tiny height) so the list is not scrolled while the terminal still has
-/// the rows to show it whole — at 80×24 that is what keeps a milestone's band
-/// row on screen with its last phase selected. `0` is exactly [`panes`].
+/// Stacked only: the detail pane gives up rows (down to [`DETAIL_STACKED_MIN_ROWS`]) so the list
+/// need not scroll; at 80x24 that keeps the band row on screen. `0` is [`panes`].
 pub fn panes_for(area: Rect, list_rows: u16) -> (Rect, Rect) {
     if area.is_empty() {
         let zero = Rect::new(area.x, area.y, 0, 0);
@@ -178,7 +119,6 @@ pub fn panes_for(area: Rect, list_rows: u16) -> (Rect, Rect) {
     }
 }
 
-/// `word` or `words` for `n`.
 fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         word.to_string()
@@ -187,10 +127,7 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-/// The first visible row that keeps `row` inside a window of `visible` rows:
-/// `offset` itself when `row` is already inside it, else the nearest offset
-/// that shows `row` (at the top when scrolling up, at the bottom when
-/// scrolling down). A zero-row window counts as one row.
+/// The offset nearest `offset` that shows `row`; a zero-row window counts as one.
 pub fn keep_visible(offset: usize, row: usize, visible: usize) -> usize {
     let visible = visible.max(1);
     if row < offset {
@@ -202,16 +139,11 @@ pub fn keep_visible(offset: usize, row: usize, visible: usize) -> usize {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Text helpers, measured in terminal cells
-// ---------------------------------------------------------------------------
-
 /// Width of already-escaped text.
 fn cells(text: &str) -> usize {
     Span::raw(text).width()
 }
 
-/// The summed cell width of `spans`.
 fn spans_cells(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| cells(&s.content)).sum()
 }
@@ -260,8 +192,6 @@ fn fit(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
     Line::from(out)
 }
 
-/// A bordered pane with one cell of inner padding left and right (the
-/// mockups' ` Start now:` / ` Checkout & payments`).
 fn pane_block() -> Block<'static> {
     Block::bordered().padding(Padding::horizontal(1))
 }
@@ -274,9 +204,7 @@ fn bold() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
 }
 
-/// The status glyph's style (D-A04). Blocked is Red, not bold, since quick
-/// 261006-ujx (I-3) — superseding D-A04's default style — so status reads by
-/// colour as well as shape now that lanes carry palette hues.
+/// Blocked is Red, so status reads by color as well as shape beside the colored lanes.
 fn glyph_style(status: PhaseStatus) -> Style {
     match status {
         PhaseStatus::Done => dim(),
@@ -285,23 +213,13 @@ fn glyph_style(status: PhaseStatus) -> Style {
             .add_modifier(Modifier::BOLD),
         PhaseStatus::Ready => Style::default().fg(Color::Green),
         PhaseStatus::Blocked => Style::default().fg(Color::Red),
-        // Cyan and never dim: finished work still waiting on a merge is a
-        // pending action, not history (quick 260929-szq).
+        // Never dim: finished work awaiting a merge is a pending action.
         PhaseStatus::Unmerged => Style::default().fg(Color::Cyan),
     }
 }
 
-/// A lane char's style (quick 261006-ujx, git-graph look): lane index `lane`
-/// is the char's column (`char_index / 2`), never derived from its edge.
-///
-/// * The hue is `LANE_PALETTE[lane % len]` when `palette`, else no fg
-///   (`NO_COLOR`).
-/// * `on_chain` (an edge of the selected phase): the hue — kept even when
-///   `owner_done` — plus BOLD.
-/// * Else `owner_done` (the lane's upstream phase is Done): DarkGray, or DIM
-///   without a palette.
-/// * Else the hue.
-/// * Then `dimmed && !on_chain` adds DIM.
+/// Hue by column (`lane`), none without `palette`; BOLD on the selected chain; else a Done owner's
+/// lane is DarkGray (DIM without a palette); `dimmed` adds DIM off the chain.
 fn lane_style(lane: usize, owner_done: bool, on_chain: bool, dimmed: bool, palette: bool) -> Style {
     let hue = palette.then(|| LANE_PALETTE[lane % LANE_PALETTE.len()]);
     let mut style = Style::default();
@@ -345,12 +263,7 @@ fn lanes_of(row: &ListRow) -> &str {
     }
 }
 
-/// The lane cell as spans in `width` cells, one char at a time (quick
-/// 261006-ujx): the char at `glyph_at` (the phase's own node) is drawn in
-/// `glyph`, a blank plain, the [`LANE_OVERFLOW`] column DarkGray, and every
-/// other char in `lane(i, link)`, where
-/// `link` is `links.get(i)` — a short or empty `links` degrades to `None`,
-/// never a panic (T-ujx-02). Adjacent chars of one style share a span.
+/// The node char at `glyph_at` takes `glyph`; a short `links` degrades to `None`, never a panic.
 fn lane_spans(
     lanes: &str,
     links: &[Option<LaneLink>],
@@ -390,10 +303,7 @@ fn lane_spans(
     spans
 }
 
-/// `lanes` with every lane past `cap` collapsed into one [`LANE_OVERFLOW`]
-/// cell (T-24-14), and where the node glyph at `glyph_at` now sits. A node
-/// whose own lane is past the cap takes the overflow cell itself, so its
-/// status glyph stays visible.
+/// A node past the cap takes the overflow cell itself, so its status glyph stays visible.
 fn cap_lanes(lanes: &str, glyph_at: Option<usize>, cap: usize) -> (String, Option<usize>) {
     let keep = cap.saturating_mul(2);
     let chars: Vec<char> = lanes.chars().collect();
@@ -417,21 +327,14 @@ fn cap_lanes(lanes: &str, glyph_at: Option<usize>, cap: usize) -> (String, Optio
     }
 }
 
-// ---------------------------------------------------------------------------
-// Detail pane items
-// ---------------------------------------------------------------------------
-
-/// One piece of a detail pane, drawn top to bottom.
 enum Item {
-    /// One row.
     Line(Line<'static>),
-    /// Text wrapped by `Paragraph::wrap`, with an optional hanging label.
     Wrapped {
         label: &'static str,
         text: String,
         style: Style,
     },
-    /// The key hint: the first thing dropped when the pane is too short.
+    /// Dropped first when the pane is short.
     Hint(Line<'static>),
 }
 
@@ -444,7 +347,6 @@ impl Item {
         matches!(self, Item::Line(line) if line.spans.iter().all(|s| s.content.trim().is_empty()))
     }
 
-    /// Rows this item takes in `width` columns, at most `max`.
     fn height(&self, width: u16, max: u16) -> u16 {
         match self {
             Item::Line(_) | Item::Hint(_) => 1,
@@ -455,8 +357,7 @@ impl Item {
         }
     }
 
-    /// Draw into `area`; `clipped` says wrapped text lost rows to the pane's
-    /// height, so its last drawn row ends in `…`.
+    /// `clipped`: wrapped text lost rows, so its last drawn row ends in `…`.
     fn render(self, area: Rect, buf: &mut Buffer, clipped: bool) {
         match self {
             Item::Line(line) | Item::Hint(line) => Paragraph::new(line).render(area, buf),
@@ -479,8 +380,7 @@ impl Item {
     }
 }
 
-/// Rows `text` takes when `Paragraph::wrap` lays it out in `width` columns,
-/// measured by rendering into a scratch buffer of at most `max` rows.
+/// Measured by rendering into a scratch buffer.
 fn wrapped_height(text: &str, width: u16, max: u16) -> u16 {
     if width == 0 || max == 0 {
         return 0;
@@ -496,9 +396,8 @@ fn wrapped_height(text: &str, width: u16, max: u16) -> u16 {
         .map_or(1, |y| y + 1)
 }
 
-/// End the last row of wrapped text cut short in `body` with `…`: right
-/// after its last drawn character, or over it when the row is full. A wide
-/// character is drawn from its first cell, so the mark goes past its second.
+/// `…` goes after the last drawn character, over it when the row is full, and past a wide
+/// character's second cell.
 fn mark_cut(body: Rect, buf: &mut Buffer, style: Style) {
     let y = body.bottom() - 1;
     let last = (body.x..body.right()).rev().find_map(|x| {
@@ -517,11 +416,8 @@ fn mark_cut(body: Rect, buf: &mut Buffer, style: Style) {
     }
 }
 
-/// Draw `items` top to bottom into `area`. When they do not fit, the hint is
-/// dropped first (with the blank rows before it), then wrapped text (the goal)
-/// is shortened — to one row at the least, its cut marked `…` — so the Needs,
-/// Unblocks and Parallel lines keep their rows, and only then are rows cut
-/// from the bottom.
+/// When too tall: drop the hint, then shorten wrapped text (one row at least) so Needs, Unblocks
+/// and Parallel keep their rows, then cut from the bottom.
 fn draw_items(mut items: Vec<Item>, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
@@ -568,17 +464,14 @@ fn draw_items(mut items: Vec<Item>, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// One phase entry of a Needs / Unblocks / Parallel section.
 struct Entry {
     node: usize,
     tail: String,
-    /// A continuation row under the entry (`(implied via 21)`).
+    /// A continuation row (`(implied via 21)`).
     note: Option<String>,
     dimmed: bool,
 }
 
-/// Prefix each row of a section with its label (first row) or the label's
-/// indent (later rows), fitted to `w`.
 fn section(label: &str, rows: Vec<Vec<Span<'static>>>, w: usize) -> Vec<Item> {
     rows.into_iter()
         .enumerate()
@@ -595,11 +488,6 @@ fn section(label: &str, rows: Vec<Vec<Span<'static>>>, w: usize) -> Vec<Item> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// The widget
-// ---------------------------------------------------------------------------
-
-/// The list pane's column widths.
 struct Cols {
     lane: usize,
     id: usize,
@@ -613,10 +501,7 @@ impl RoadmapView<'_> {
         self.model.phases.get(node)
     }
 
-    /// The style of lane char `i` drawing edge `link` (the [`lane_spans`]
-    /// callback): its column's hue, DarkGray when the lane's owner is Done
-    /// (I-6); BOLD on an edge of `ctx.selected`, DIM on every other lane
-    /// while a phase is selected.
+    /// [`lane_spans`] callback for lane char `i`.
     fn lane_cell_style(&self, ctx: LaneCtx, i: usize, link: Option<LaneLink>) -> Style {
         let owner_done = link
             .and_then(|k| self.phase(k.owner))
@@ -626,8 +511,7 @@ impl RoadmapView<'_> {
         lane_style(i / 2, owner_done, on_chain, dimmed, ctx.palette)
     }
 
-    /// Whether `link` is a reduced edge of the selected phase (I-8): out of
-    /// it to a phase it unblocks, or into it from a phase it needs.
+    /// Whether `link` is an edge into or out of the selected phase.
     fn on_chain(&self, selected: Option<usize>, link: Option<LaneLink>) -> bool {
         let (Some(s), Some(k)) = (selected, link) else {
             return false;
@@ -676,8 +560,6 @@ impl RoadmapView<'_> {
         }
     }
 
-    // --- list pane --------------------------------------------------------
-
     fn render_list(
         &self,
         area: Rect,
@@ -716,7 +598,7 @@ impl RoadmapView<'_> {
         let line_below = self.line_below.as_ref().filter(|_| body > 1);
         let body = body - usize::from(line_below.is_some());
         state.list_rows = u16::try_from(body).unwrap_or(u16::MAX);
-        // The `clamp_scroll` idiom: never past the tail, then the cursor row.
+        // Never past the tail, then keep the cursor row.
         let mut offset = state.offset.min(self.model.rows.len().saturating_sub(body));
         if let Some(row) = selected_row {
             offset = keep_visible(offset, row, body);
@@ -741,10 +623,7 @@ impl RoadmapView<'_> {
             inner.height - u16::from(note.is_some()),
         );
 
-        // The mouse's rects (quick 260926-kes): the body rows the loop below
-        // draws, and each band row's fold glyph at the column its spans put
-        // it — so a click maps onto what is drawn, never onto a constant.
-        // With a line below them it ends at the last row drawn.
+        // Mouse rects come from what is drawn, never from constants.
         let body_rows = match line_below {
             Some(_) => body.min(self.model.rows.len() - offset),
             None => body,
@@ -774,7 +653,7 @@ impl RoadmapView<'_> {
         Paragraph::new(lines).render(list_area, buf);
     }
 
-    /// `Start now: ◉10 Slot picker UI (active) ║ ◦11 Calendar sync` (D-A06).
+    /// `Start now: ◉10 Slot picker UI (active) ║ ◦11 Calendar sync`
     fn start_now_line(&self, w: usize) -> Line<'static> {
         let mut spans = vec![Span::styled("Start now: ", bold())];
         let now: Vec<&PhaseFacts> = self
@@ -791,9 +670,7 @@ impl RoadmapView<'_> {
                 spans.push(Span::styled(format!(" {PARALLEL_SEP} "), dim()));
             }
             spans.push(Span::styled(p.status.glyph(), glyph_style(p.status)));
-            // A workstream's phase names its workstream (`ws v0.14 P26 …`, a
-            // custom id `ws v1.0 AUTH …`): a bare `26` could be any roadmap's,
-            // and two roadmaps can both be working a Phase 16.
+            // A workstream's phase names its workstream: a bare `26` could be any roadmap's.
             let mut text = match &p.scope {
                 Some(scope) => {
                     let prefix = if p.numbered { "P" } else { "" };
@@ -822,10 +699,8 @@ impl RoadmapView<'_> {
         fit(vec![Span::styled(text, dim())], w)
     }
 
-    /// One list row, and — on a band or shipped-summary row — the cell
-    /// column its fold glyph was drawn at (quick 260926-kes, [inferred I-3]):
-    /// the summed widths of the spans pushed before the glyph span, confirmed
-    /// against the fitted line, so a glyph `fit` cut away records nothing.
+    /// Also returns the fold glyph's column on band rows, confirmed against the fitted line: a
+    /// glyph `fit` cut away records nothing.
     fn row_line(
         &self,
         row: &ListRow,
@@ -844,7 +719,7 @@ impl RoadmapView<'_> {
                 lanes,
                 links,
             } => self.phase_spans(*node, *lane, (lanes, links), selected, ctx, cols),
-            // `{lanes}{▾|▸} {label}  {done}/{total} ━━━…` (D-A07).
+            // `{lanes}{▾|▸} {label}  {done}/{total} ━━━…`
             ListRow::Band {
                 band,
                 label,
@@ -858,8 +733,7 @@ impl RoadmapView<'_> {
                 let (lanes, _) = cap_lanes(lanes, None, cols.cap);
                 let mut spans = lane_spans(&lanes, links, None, plain, &lane, cols.lane);
                 let glyph = if *folded { BAND_FOLDED } else { BAND_OPEN };
-                // A workstream whose roadmap lists no phases carries no
-                // `0/0`: the count says nothing, its placeholder row does.
+                // A phaseless workstream shows no `0/0`; its placeholder row says it.
                 let tail = if self
                     .model
                     .bands
@@ -896,7 +770,7 @@ impl RoadmapView<'_> {
                     plural(*milestones, "milestone"),
                     plural(usize::try_from(*phases).unwrap_or(usize::MAX), "phase"),
                 );
-                // Unpadded, as before: `width` is the lanes' own width.
+                // Unpadded: `width` is the lanes' own width.
                 let mut spans = lane_spans(&lanes, links, None, plain, &lane, cells(&lanes));
                 glyph_col = Some(spans_cells(&spans));
                 spans.push(Span::styled(format!("{glyph} "), bold()));
@@ -910,8 +784,7 @@ impl RoadmapView<'_> {
                 let (lanes, _) = cap_lanes(lanes, None, cols.cap);
                 lane_spans(&lanes, links, None, plain, &lane, cols.lane)
             }
-            // `{lanes}   no phases on roadmap yet · planning`, all dim; no
-            // fold glyph, so the row records no fold mark.
+            // `{lanes}   no phases on roadmap yet · planning`, all dim; no fold mark.
             ListRow::NoPhases { band, lanes, links } => {
                 let (lanes, _) = cap_lanes(lanes, None, cols.cap);
                 let mut spans = lane_spans(&lanes, links, None, plain, &lane, cols.lane);
@@ -952,7 +825,6 @@ impl RoadmapView<'_> {
         (line, glyph_col)
     }
 
-    /// The marker cell of `node` relative to the selected phase (D-A05).
     fn mark_for(&self, node: usize, selected: bool, sel: Option<usize>) -> (&'static str, Style) {
         if selected {
             return (MARK_SELECTED, bold());
@@ -971,8 +843,7 @@ impl RoadmapView<'_> {
         }
     }
 
-    /// `{lanes}{marker}{id}  {name}{plans}  {W<wave>}` (D-A01). The
-    /// third argument is the row's `(lanes, links)`.
+    /// `{lanes}{marker}{id}  {name}{plans}  {W<wave>}`
     fn phase_spans(
         &self,
         node: usize,
@@ -990,8 +861,7 @@ impl RoadmapView<'_> {
         } else {
             Style::default()
         };
-        // `base` dims a Done row's text only, never its lane cell: each lane
-        // char takes its own edge's style (quick 261006-ujx, S-08).
+        // `base` dims only a Done row's text, never its lane cell.
         let (lanes, glyph_at) = cap_lanes(lanes, lane.checked_mul(2), cols.cap);
         let style = |i: usize, link: Option<LaneLink>| self.lane_cell_style(ctx, i, link);
         let mut spans = lane_spans(
@@ -1020,10 +890,6 @@ impl RoadmapView<'_> {
         spans
     }
 
-    // --- detail pane ------------------------------------------------------
-
-    /// The detail pane for whatever the cursor rests on: a phase (side-by-side
-    /// or stacked form), a band, or the shipped summary (D-A02, D-A07).
     fn render_detail(
         &self,
         area: Rect,
@@ -1060,10 +926,7 @@ impl RoadmapView<'_> {
         draw_items(items, inner, buf);
     }
 
-    /// The line that names the parallel workstream a phase or band belongs to
-    /// — `workstream v0-14-voice-assistant`, the directory `--ws` takes — or
-    /// nothing for the project's own. The marker and milestone are already in
-    /// the place line (the band's label leads with them).
+    /// The directory `--ws` takes; nothing for the project's own.
     fn scope_item(scope: Option<&ScopeFacts>, w: usize) -> Option<Item> {
         scope.map(|scope| {
             Item::Line(fit(
@@ -1073,9 +936,7 @@ impl RoadmapView<'_> {
         })
     }
 
-    /// What an empty workstream band says in place of a phase count: `no
-    /// phases on roadmap yet`, then the workstream's own status when it has
-    /// one. `scope.status` is escaped already (T-05l-01).
+    /// `scope.status` is escaped already.
     fn no_phases_text(b: &BandFacts) -> String {
         let mut text = String::from(NO_PHASES);
         if let Some(scope) = b.scope.as_ref().filter(|s| !s.status.is_empty()) {
@@ -1085,7 +946,6 @@ impl RoadmapView<'_> {
         text
     }
 
-    /// A band under the cursor: its label, progress and the fold key.
     fn band_items(b: &BandFacts, w: usize, stacked: bool) -> Vec<Item> {
         let mut progress = if b.is_empty_workstream() {
             Self::no_phases_text(b)
@@ -1114,8 +974,6 @@ impl RoadmapView<'_> {
         items
     }
 
-    /// The shipped summary under the cursor: every shipped milestone with the
-    /// phase count it declares.
     fn shipped_items(&self, w: usize, stacked: bool) -> Vec<Item> {
         let mut items = Vec::new();
         if let Some(ListRow::ShippedSummary {
@@ -1165,8 +1023,7 @@ impl RoadmapView<'_> {
         items
     }
 
-    /// `{glyph} {word} · {d}/{t} plans  {badge} · planned (not a GSD phase)`.
-    /// A planned phase says so instead of its plan count: it has no GSD plans.
+    /// A planned phase says so instead of a plan count.
     fn status_spans(p: &PhaseFacts) -> Vec<Span<'static>> {
         let mut spans = vec![
             Span::styled(p.status.glyph(), glyph_style(p.status)),
@@ -1177,8 +1034,7 @@ impl RoadmapView<'_> {
             None if !p.planned => spans.push(Span::raw(format!("{DOT}plans TBD"))),
             None => {}
         }
-        // `∆k`: plans of this phase finished on a worktree, not yet merged
-        // (quick 260929-szq, I-11); detail status line only.
+        // `∆k`: plans finished on a worktree, unmerged; detail status line only.
         if p.unmerged > 0 {
             spans.push(Span::styled(
                 format!(" {GLYPH_UNMERGED}{}", p.unmerged),
@@ -1200,16 +1056,13 @@ impl RoadmapView<'_> {
         spans
     }
 
-    /// The short id of the band `node` sits in.
     fn band_short(&self, band: Option<usize>) -> Option<&str> {
         band.and_then(|b| self.model.bands.get(b))
             .map(|b| b.short.as_str())
     }
 
-    /// `id` fitted to `cols` cells: a custom or bracket id is cut from the front
-    /// ([`tail_cells`]), which keeps its distinguishing end (`…02] 05.03`) where
-    /// a cut at the end would draw every phase of a milestone as the same
-    /// prefix; a numeric id is cut at its end.
+    /// A custom or bracket id is cut from the front, keeping its distinguishing end; a numeric one
+    /// at the end.
     fn fit_id(&self, id: &str, cols: usize) -> String {
         if self.model.wide_ids {
             tail_cells(id, cols)
@@ -1264,8 +1117,7 @@ impl RoadmapView<'_> {
             .map_or_else(String::new, |(d, t)| format!("{d}/{t}"))
     }
 
-    /// Needs: reduced deps, implied deps (`(implied via N)`), external deps,
-    /// or `nothing declared`.
+    /// Reduced, implied (`(implied via N)`) and external deps, or `nothing declared`.
     fn needs_rows(&self, p: &PhaseFacts, avail: usize) -> Vec<Vec<Span<'static>>> {
         if p.no_deps {
             return vec![vec![Span::styled("nothing declared", dim())]];
@@ -1295,7 +1147,7 @@ impl RoadmapView<'_> {
         rows
     }
 
-    /// Unblocks, with the other band's short id when it differs.
+    /// Adds the other band's short id when it differs.
     fn unblocks_rows(&self, p: &PhaseFacts, avail: usize) -> Vec<Vec<Span<'static>>> {
         if p.unblocks.is_empty() {
             let text = match self.band_short(p.band) {
@@ -1324,7 +1176,6 @@ impl RoadmapView<'_> {
         self.entry_rows(&entries, avail)
     }
 
-    /// The no-deps explanation (D-A14, Mockup C wording).
     fn no_deps_note(p: &PhaseFacts) -> Option<&'static str> {
         match (p.no_deps, p.no_edges) {
             (true, true) => Some("(no edge either way; can run any time)"),
@@ -1333,7 +1184,6 @@ impl RoadmapView<'_> {
         }
     }
 
-    /// Parallel: the other phases of the same wave (D-A02).
     fn parallel_rows(&self, p: &PhaseFacts, avail: usize) -> Vec<Vec<Span<'static>>> {
         if p.parallel.is_empty() {
             vec![vec![Span::styled(
@@ -1361,7 +1211,6 @@ impl RoadmapView<'_> {
         }
     }
 
-    /// The side-by-side phase detail pane (Mockups A and B).
     fn phase_items(&self, p: &PhaseFacts, w: usize) -> Vec<Item> {
         let mut where_line = String::new();
         if let Some(band) = p.band.and_then(|b| self.model.bands.get(b)) {
@@ -1394,9 +1243,8 @@ impl RoadmapView<'_> {
         items.extend(section("Unblocks", self.unblocks_rows(p, avail), w));
         items.extend(section("Parallel", self.parallel_rows(p, avail), w));
         if let Some(note) = Self::no_deps_note(p) {
-            // Under the Parallel label when it fits there whole; otherwise
-            // from the pane's left edge, so the phrase is not broken
-            // mid-sentence at the 40-56 column pane widths.
+            // Indented under the label only when it fits whole, so narrow panes do not break the
+            // phrase.
             let indented = cells(note) + LABEL_CELLS <= w;
             items.push(Item::Wrapped {
                 label: if indented { INDENT } else { "" },
@@ -1409,7 +1257,6 @@ impl RoadmapView<'_> {
         items
     }
 
-    /// `{glyph} {id}{tail}` for the compact (stacked) form.
     fn compact_entry(&self, node: usize, tail: &str) -> Vec<Span<'static>> {
         let Some(q) = self.phase(node) else {
             return Vec::new();
@@ -1420,7 +1267,6 @@ impl RoadmapView<'_> {
         ]
     }
 
-    /// Entries two cells apart.
     fn join_compact(groups: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
         let mut out = Vec::new();
         for (i, group) in groups.into_iter().filter(|g| !g.is_empty()).enumerate() {
@@ -1436,13 +1282,11 @@ impl RoadmapView<'_> {
         Span::styled(pad_right(text, LABEL_CELLS), bold())
     }
 
-    /// The stacked phase detail pane (Mockup C): one head line, the goal with
-    /// a hanging indent, Needs and Unblocks (one line when both fit),
-    /// Parallel, and the hint.
+    /// Stacked: head, goal, Needs and Unblocks (one line when both fit), Parallel, hint.
     fn stacked_items(&self, p: &PhaseFacts, w: usize) -> Vec<Item> {
         let mut place = String::from("   ");
-        // A workstream's phase is placed by its `ws v0.14` tag, which names the
-        // milestone too; the project's own by its band's short id.
+        // The `ws v0.14` tag already names the milestone; the project's own phases use the band's
+        // short id.
         if let Some(scope) = &p.scope {
             place.push_str(&scope.tag);
             place.push_str(DOT);
@@ -1614,7 +1458,6 @@ mod tests {
 
     /// `(id, name, deps, marker, band)`.
     type Row<'a> = (&'a str, &'a str, &'a [&'a str], PhaseMarker, Option<usize>);
-    /// A list spec.
     type Spec<'a> = &'a [Row<'a>];
     /// `(label, shipped, declared phases)`.
     type Bands<'a> = &'a [(&'a str, bool, u32)];
@@ -1694,7 +1537,6 @@ mod tests {
         render_above(None, model, cursor, w, h, state)
     }
 
-    /// [`render`] with `line_below` under the rows.
     fn render_above(
         line_below: Option<&str>,
         model: &RoadmapModel,
@@ -1714,7 +1556,6 @@ mod tests {
         buf
     }
 
-    /// The text of `rect` in `buf`, one string per row.
     fn rect_text(buf: &Buffer, rect: Rect) -> Vec<String> {
         (rect.y..rect.bottom())
             .map(|y| {
@@ -1725,8 +1566,7 @@ mod tests {
             .collect()
     }
 
-    /// The rows of `lines` from the one starting with `from` (after the
-    /// border) up to, not including, the one starting with `to`.
+    /// Excludes `to`.
     fn between(lines: &[String], from: &str, to: &str) -> String {
         let body: Vec<String> = lines
             .iter()
@@ -1743,7 +1583,7 @@ mod tests {
         body[start..end].join("\n")
     }
 
-    /// The list rows naming `name` (the Start-now line excluded).
+    /// The Start-now line is excluded.
     fn rows_naming<'l>(lines: &'l [String], name: &str) -> Vec<&'l String> {
         let rows: Vec<&String> = lines
             .iter()
@@ -1808,7 +1648,6 @@ mod tests {
         assert_eq!(tail_cells(wide, 0), "");
     }
 
-    /// Mockup A's invented `bookly` roadmap (24-02's `lanes_mockup_a_with_bands`).
     const BOOKLY: Spec<'static> = &[
         ("8", "Booking data model", &[], D, Some(0)),
         ("9", "Availability API", &["8"], D, Some(0)),
@@ -1905,11 +1744,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Task 2: stacked layout, bands, lane cap, scrolling, empty states
-    // -----------------------------------------------------------------------
-
-    /// sentriq (Mockup C): the synthetic `v0.12` band and a shipped `v0.11`.
     const SENTRIQ: Spec<'static> = &[
         ("9", "Routine Event Logging (Schema v18)", &[], C, Some(1)),
         (
@@ -1939,7 +1773,7 @@ mod tests {
         "On real hardware, both trucks work from one phone with separately scoped data, and a first real F350 drive produces a logged session and a completed DTC scan.",
     )];
 
-    /// daily-vow v1.5 (Mockup B): five shipped milestones listing no phases.
+    /// Five shipped milestones listing no phases.
     const DAILY_VOW: Spec<'static> = &[
         ("18", "Calibration Foundation", &["17"], D, Some(5)),
         ("19", "Effective Profile Resolution", &["18"], D, Some(5)),
@@ -2033,10 +1867,7 @@ mod tests {
         assert_eq!(panes_for(wide, 40), panes(wide), "side by side ignores it");
     }
 
-    /// WR-01 in the widget (ported from the removed legacy layout's
-    /// `roadmap_graph_wr01_footer_never_takes_the_whole_body`): the cycle note
-    /// takes the list pane's last row only, and not at all when the pane has
-    /// no row to spare for it.
+    /// The cycle note takes the list pane's last row only, and only if one is spare.
     #[test]
     fn the_cycle_note_takes_one_list_row_and_never_the_list() {
         let model = build(
@@ -2067,8 +1898,7 @@ mod tests {
             assert!(lines.iter().any(|l| l.contains(name)), "{name}: {lines:#?}");
         }
 
-        // A list pane of at most two inner rows (Start now and the header)
-        // has no row for the note: at 80 columns that is every height to 9.
+        // At most two inner rows leave none for the note: at 80 columns every height up to 9.
         for h in 1..=9u16 {
             let mut state = RoadmapViewState::default();
             let buf = render(&model, None, 80, h, &mut state);
@@ -2195,13 +2025,10 @@ mod tests {
         assert!(summary.contains(BAND_OPEN), "{summary}");
     }
 
-    /// Quick 260926-kes (D-01, I-3, T-kes-05): the list body and the fold
-    /// glyph cells the mouse hit-tests are what the render drew.
+    /// The mouse hit-tests what the render drew.
     #[test]
     fn mouse_roadmap_view_records_the_list_body_and_fold_glyph_cells() {
         let unfolded = daily_vow(std::iter::once(BandKey::Shipped).collect());
-        // Quick 260927-gi9 (D-05): the compact folded gutter and the wide
-        // unfolded one.
         let models = [
             daily_vow(HashSet::new()),
             unfolded,
@@ -2340,8 +2167,7 @@ mod tests {
             let cursor = phase(cursor);
             render_above(Some(SCAN_LINE), &model, Some(&cursor), w, h, state)
         };
-        // The last height is just enough for the stacked list, its line and the smallest
-        // detail pane.
+        // The last height just fits the stacked list, its line and the smallest detail pane.
         for (w, h) in [(120, 40), (80, 40), (80, rows + 6 + 6)] {
             let mut state = RoadmapViewState::default();
             let buf = below("2", w, h, &mut state);
@@ -2403,8 +2229,7 @@ mod tests {
         assert!(rect_text(&buf, state.list_body)[0].contains("Two"));
     }
 
-    /// Quick 260927-gi9 (I-7): the reported shape. Shipped v1 lists no
-    /// phases; shipped v2's six independent phases all feed v3's 14.
+    /// Shipped v1 lists no phases; shipped v2's six independent phases all feed v3's 14.
     const CROSS_FOLD: Spec<'static> = &[
         ("8", "Booking model", &[], D, Some(1)),
         ("9", "Availability", &[], D, Some(1)),
@@ -2445,9 +2270,7 @@ mod tests {
         )
     }
 
-    /// Quick 260927-gi9 (D-01, D-05): with v1 … v2 folded, the lane column
-    /// is the minimum width, so the ids and the v3 fold mark sit right after
-    /// it. Columns are measured from the recorded list body.
+    /// Folded, the lane column is minimal, so ids and the v3 fold mark follow it directly.
     #[test]
     fn folded_milestones_do_not_widen_the_lane_column() {
         let model = cross_fold(HashSet::new());
@@ -2458,7 +2281,6 @@ mod tests {
             let rows = rect_text(&buf, body);
             let dump = || rows.join("\n");
 
-            // (a) The phase id column starts right after lanes and marker.
             let row = rows
                 .iter()
                 .find(|r| r.contains("Supervised first live booking"))
@@ -2470,7 +2292,6 @@ mod tests {
                 .collect();
             assert_eq!(id, "14", "{w}x{h}:\n{}", dump());
 
-            // (b) The v3 fold mark sits right after the minimum lane column.
             let v3 = state
                 .fold_marks
                 .iter()
@@ -2483,7 +2304,6 @@ mod tests {
                 dump()
             );
 
-            // (c) No lane is drawn past the minimum lane column.
             for r in &rows {
                 let past: String = r.chars().skip(MIN_LANE_CELLS).take(MARK_CELLS).collect();
                 assert!(
@@ -2495,8 +2315,7 @@ mod tests {
             }
         }
 
-        // Unfolded, v2's lanes really are drawn on the v3 row, so the gutter
-        // widens and the fold mark moves right with the drawn glyph.
+        // Unfolded, the gutter widens and the fold mark moves with the drawn glyph.
         let open = cross_fold(std::iter::once(BandKey::Shipped).collect());
         let mut state = RoadmapViewState::default();
         render(&open, Some(&phase("14")), 120, 40, &mut state);
@@ -2738,11 +2557,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Task 3: escaping, tiny sizes, no bleed, multibyte truncation
-    // -----------------------------------------------------------------------
-
-    /// Every cell's symbol, row by row.
     fn buffer_text(buf: &Buffer) -> String {
         rect_text(buf, buf.area).join("\n")
     }
@@ -2797,7 +2611,6 @@ mod tests {
                 assert!(text.contains(&escaped(HOSTILE_LABEL)), "{w}:\n{text}");
             }
         }
-        // The side-by-side phase pane shows the escaped id, goal and badge.
         let mut state = RoadmapViewState::default();
         let buf = render(&model, Some(&on_phase), 120, 28, &mut state);
         let text = buffer_text(&buf);
@@ -2894,8 +2707,6 @@ mod tests {
         }
     }
 
-    // ── quick 260929-szq: the unmerged phase status ───────────────────────
-
     #[test]
     fn the_unmerged_status_is_cyan_undimmed_and_shares_the_glyph() {
         assert_eq!(PhaseStatus::Unmerged.glyph(), GLYPH_UNMERGED);
@@ -2934,8 +2745,6 @@ mod tests {
             spans_of(&model)
         );
     }
-
-    // ── quick 261006-ujx: git-graph lane styling ──────────────────────────
 
     /// Six phases in one band: `1` and `2` done, `3` active and forking to
     /// `4` and `5`, and the unrelated `2 -> 6` lane crossing the fork.
@@ -2984,7 +2793,6 @@ mod tests {
         buf.cell((x, y)).expect("in the buffer")
     }
 
-    /// CHAIN at 120x30 with `cursor`.
     fn chain_buf(model: &RoadmapModel, cursor: &CursorTarget) -> Buffer {
         let mut state = RoadmapViewState::default();
         render(model, Some(cursor), 120, 30, &mut state)
@@ -3032,7 +2840,7 @@ mod tests {
         ] {
             assert_eq!(cell(k, i).fg, Color::DarkGray, "row {k} char {i}");
         }
-        // The node glyph keeps its status style, never a lane hue (S-04).
+        // The node glyph keeps its status style, never a lane hue.
         let node = cell(CHAIN_ROW_3, 0);
         assert_eq!(node.symbol(), PhaseStatus::Active.glyph());
         assert_eq!(node.fg, Color::Yellow);
@@ -3055,7 +2863,6 @@ mod tests {
         let buf = chain_buf(&model, &cursor);
         let lane = lane_cell(&buf, 120, 30, 2, 0);
         assert_eq!(lane.fg, LANE_PALETTE[0], "owned by the active 1");
-        // The row's text is still dimmed.
         let (list, _) = panes(Rect::new(0, 0, 120, 30));
         let inner = pane_block().inner(list);
         let y = inner.y + 2 + 2;
@@ -3166,7 +2973,6 @@ mod tests {
             bold(CHAIN_FORK, i);
         }
         bold(CHAIN_ROW_4, 4);
-        // The unrelated 2 -> 6 lane.
         dimmed(CHAIN_FORK, 2);
         dimmed(CHAIN_ROW_4, 2);
         dimmed(CHAIN_ROW_5, 2);
@@ -3215,7 +3021,6 @@ mod tests {
         }
     }
 
-    /// `(char, style)` for each cell of `line`.
     fn line_cells(line: &Line<'_>) -> Vec<(char, Style)> {
         line.spans
             .iter()
@@ -3300,8 +3105,6 @@ mod tests {
         assert!(seen > 0, "{:#?}", rect_text(&buf, list));
     }
 
-    // ----- quick 261023-05l: a workstream whose roadmap lists no phases -------
-
     /// An empty workstream band (`ws-e`, status `status`) above a populated
     /// one (`ws-b`, a single done phase).
     fn empty_workstream_model(status: &str) -> RoadmapModel {
@@ -3348,8 +3151,7 @@ mod tests {
         layout_list(&input, &HashSet::new())
     }
 
-    /// quick 261201-nhc: a workstream's Start-now entry draws a phase number
-    /// behind `P` (`P26`) and a custom id bare (`AUTH`).
+    /// A workstream's Start-now entry draws a phase number behind `P` and a custom id bare.
     #[test]
     fn a_workstream_start_now_entry_draws_a_custom_id_bare() {
         let scope = roadmap_graph::Scope {
@@ -3440,8 +3242,6 @@ mod tests {
         }
     }
 
-    /// The status is omitted together with its separator when the workstream
-    /// states none.
     #[test]
     fn an_empty_workstream_placeholder_without_a_status_has_no_separator() {
         let model = empty_workstream_model("");

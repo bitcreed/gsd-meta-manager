@@ -1,49 +1,9 @@
-//! The Claude Code enrichment adapter (D-A04): what Claude Code's own session
-//! files say about the agents running in a project's worktrees.
-//!
-//! **The format is undocumented.** Everything here was measured against Claude
-//! Code 2.1.283 (25-RESEARCH.md § Pattern 4), and any release may change it. So
-//! every read is tolerant, and every failure is "no data for this row this
-//! scan" (D-A03): a missing config root, a missing project directory, a meta
-//! file that is garbage, truncated mid-rewrite, oversized or of an unexpected
-//! shape each cost only the row or field concerned, and the row falls back to
-//! what the git core already knows.
-//!
-//! **What this module reads — exactly two kinds of thing:**
-//!
-//! * the contents of `*.meta.json` files, through [`read_meta_capped`] only,
-//!   capped at [`META_READ_CAP`] bytes, and refused for any other file name;
-//! * file and directory metadata (existence, type, mtime).
-//!
-//! **It never reads a transcript's contents** (D-C09). A subagent's
-//! `agent-<id>.jsonl` holds the user's conversation; liveness needs its mtime
-//! and nothing more, so the transcript is statted and never opened.
-//!
-//! **It never parses the lock-reason pid** (D-A05). Claude Code writes
-//! `claude agent agent-<id> (pid N start T)` as the worktree lock reason, but
-//! that pid is the top-level session every agent of that session shares: it is
-//! alive for as long as the user's terminal is, whatever the agent is doing.
-//! The only lock fact reported is whether the worktree is locked at all.
-//! (Quick 260926-06g: the core's `processes` module does read that pid, but
-//! solely as a DEATH signal — a gone owner means `Ended` — never as liveness,
-//! so a live owner never upgrades a row and D-A05 holds. This adapter still
-//! parses nothing of it.)
-//!
-//! **Where the files are.** Two config roots are scanned: `$CLAUDE_CONFIG_DIR`
-//! when set, non-empty and absolute, and `<home>/.claude`
-//! ([`resolve_config_roots`], built from [`resolve_config_root`]). A
-//! claude-profile setup points `CLAUDE_CONFIG_DIR` at a profile directory with
-//! its own `projects/`, while the main account keeps `<home>/.claude`, so one
-//! process sees only one of them in its environment and would miss the other
-//! account's agents. Sessions live under `<root>/projects/<encoded project path>/<session>/`, with
-//! every subagent of that session, at any spawn depth, in its `subagents/`
-//! directory as `agent-<id>.meta.json` beside `agent-<id>.jsonl`. The agents of a
-//! workflow are one level deeper, in `subagents/workflows/<run>/` ([`agent_dirs`]).
-//! The directory name is Claude Code's lossy encoding of the project path
-//! ([`encode_project_dir`]); it is only ever computed forwards, never decoded.
-//!
-//! **Only the user's own config roots are read**, never a `.claude/` directory
-//! inside a project: a cloned repository can ship any files it likes there.
+//! Claude Code enrichment adapter. Its session format is undocumented (measured on 2.1.283), so
+//! every failure is just no data for that row.
+//! Reads only `*.meta.json` contents (capped) and file metadata, never a transcript's contents. The
+//! lock-reason pid is not parsed: it is the session all agents share, alive whatever an agent does.
+//! Only the user's own config roots are read, never a project's `.claude/`: a cloned repo can ship
+//! any files.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -56,65 +16,45 @@ use crate::agents::worktrees::{valid_agent_id, CoreWorktree};
 use crate::agents::{LIVE_SECS, MAX_AGENT_AGE_SECS};
 use crate::text::Untrusted;
 
-/// The most bytes of one `*.meta.json` that are read. Measured metas are a few
-/// hundred bytes; anything past this is not a meta this adapter understands,
-/// and is no data rather than a large allocation (T-25-09).
+/// Measured metas are a few hundred bytes; a larger one is no data, not a large allocation.
 pub const META_READ_CAP: u64 = 64 * 1024;
 
-/// Claude Code's cap on an encoded project-directory name, in UTF-16 units
-/// (`Kne` in the 2.1.283 binary). Longer encodings are cut here and suffixed
-/// with a hash.
+/// Claude Code's cap on an encoded directory name, in UTF-16 units; longer ones are cut and
+/// suffixed with a hash.
 const ENCODED_NAME_LIMIT: usize = 200;
 
-/// The file-name suffix [`read_meta_capped`] insists on.
 const META_SUFFIX: &str = ".meta.json";
 
 /// Enriches agent worktrees from Claude Code's session metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeCodeAdapter {
-    /// The Claude config roots to scan: the `CLAUDE_CONFIG_DIR` root first,
-    /// then `<home>/.claude`, at most two. Empty when neither the environment
-    /// nor a home directory names one, in which case every scan reports
-    /// nothing.
+    /// `CLAUDE_CONFIG_DIR` first, then `<home>/.claude`; empty means every scan reports nothing.
     config_roots: Vec<PathBuf>,
 }
 
 impl ClaudeCodeAdapter {
-    /// An adapter rooted at the single `config_root`. Tests use this, with a
-    /// tempdir, so no test ever reads the real home directory (D-C17).
+    /// Single root; tests pass a tempdir so none reads the real home.
     pub fn new(config_root: PathBuf) -> Self {
         Self {
             config_roots: vec![config_root],
         }
     }
 
-    /// An adapter over both roots Claude Code may file sessions under, from an
-    /// injected environment: the `CLAUDE_CONFIG_DIR` value and the home
-    /// directory ([`resolve_config_roots`]). Resolves paths only; reads no
-    /// file. Tests use this, with tempdir paths, so none touches the process
-    /// environment or the real home directory.
+    /// Both roots from an injected environment; reads no file.
     pub fn with_env(claude_config_dir: Option<OsString>, home: Option<PathBuf>) -> Self {
         Self {
             config_roots: resolve_config_roots(claude_config_dir, home),
         }
     }
 
-    /// An adapter over both roots where Claude Code itself looks:
-    /// `$CLAUDE_CONFIG_DIR` and `<home>/.claude`. The module's only read of the
-    /// process environment.
+    /// Both roots from the process environment; the module's only read of it.
     pub fn from_env() -> Self {
         Self::with_env(std::env::var_os("CLAUDE_CONFIG_DIR"), dirs::home_dir())
     }
 }
 
-/// The Claude config root (D-B03, D-C05).
-///
-/// `env_value` — the value of `CLAUDE_CONFIG_DIR` — wins when it is non-empty
-/// and absolute. Claude Code itself refuses a relative one ("the configuration
-/// home (CLAUDE_CONFIG_DIR) is not an absolute path"), so a relative or empty
-/// value is ignored rather than resolved against whatever this process's cwd
-/// happens to be (T-25-12). Otherwise `<home>/.claude`; `None` when there is no
-/// home either.
+/// `env_value` (`CLAUDE_CONFIG_DIR`) wins when non-empty and absolute, as Claude Code refuses a
+/// relative one; else `<home>/.claude`.
 pub fn resolve_config_root(env_value: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(value) = env_value {
         let path = PathBuf::from(value);
@@ -125,16 +65,8 @@ pub fn resolve_config_root(env_value: Option<OsString>, home: Option<PathBuf>) -
     home.map(|home| home.join(".claude"))
 }
 
-/// Every Claude config root to scan: the [`resolve_config_root`] result for
-/// `env_value`, then `<home>/.claude` when that is a different path.
-///
-/// A claude-profile setup points `CLAUDE_CONFIG_DIR` at a profile directory
-/// with its own `projects/`, while the main account keeps `<home>/.claude`; a
-/// process sees only one of them in its environment, so both are scanned. At
-/// most two roots. A blank, whitespace-only or relative `env_value` is ignored
-/// by [`resolve_config_root`], leaving only the home root (T-25-12). Pure path
-/// resolution: nothing is canonicalized or statted here, so two spellings of
-/// one directory stay two entries until [`project_dirs_across`] collapses them.
+/// Both the env root and `<home>/.claude`: a profile has its own `projects/` and a process sees
+/// only one. Nothing is canonicalized here; [`project_dirs_across`] dedupes.
 pub fn resolve_config_roots(env_value: Option<OsString>, home: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = resolve_config_root(env_value, home.clone())
         .into_iter()
@@ -147,17 +79,9 @@ pub fn resolve_config_roots(env_value: Option<OsString>, home: Option<PathBuf>) 
     roots
 }
 
-/// Claude Code's directory name for a project path (D-C05), byte for byte.
-///
-/// The algorithm extracted from the 2.1.283 binary (25-RESEARCH.md § Pattern 4)
-/// works on JavaScript strings, so on UTF-16 code units: every unit that is not
-/// ASCII alphanumeric becomes `-`, which means a character outside the Basic
-/// Multilingual Plane (two units) becomes TWO dashes. An encoding longer than
-/// 200 units is cut to 200, then `-` and the base-36 absolute value of a 32-bit
-/// string hash of the ORIGINAL path are appended. The result is pure ASCII, so
-/// its byte length equals its UTF-16 length.
-///
-/// The encoding is lossy; nothing here ever decodes it.
+/// Claude Code's directory name for a project path (from the 2.1.283 binary): each UTF-16 unit that
+/// is not ASCII alphanumeric becomes `-`; over 200 units it is cut, then `-` and a base-36 hash of
+/// the original path. Lossy; never decoded.
 pub fn encode_project_dir(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
@@ -193,11 +117,7 @@ fn to_base36(mut n: u64) -> String {
     reversed.iter().rev().map(|&b| char::from(b)).collect()
 }
 
-/// The fields of one `agent-<id>.meta.json` this adapter uses.
-///
-/// Built field by field from a `serde_json::Value`, never derived: a field of an
-/// unexpected type loses only itself, and unknown fields — `spawnDepth`,
-/// `requestShape`, whatever a later release adds — are simply never looked at.
+/// Read field by field from a `Value`, so a field of unexpected type loses only itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Meta {
     agent_type: Option<String>,
@@ -210,7 +130,7 @@ struct Meta {
 }
 
 impl Meta {
-    /// Build from parsed JSON; `None` unless the top level is an object.
+    /// `None` unless the top level is an object.
     fn from_value(value: &serde_json::Value) -> Option<Self> {
         let object = value.as_object()?;
         let text = |key: &str| object.get(key)?.as_str().map(str::to_string);
@@ -233,21 +153,14 @@ impl Meta {
         })
     }
 
-    /// Whether Claude Code recorded the agent as over (D-C08).
+    /// Whether Claude Code recorded the agent as over.
     fn ended(&self) -> bool {
         self.worktree_cleanly_removed == Some(true) || self.stopped_by_user == Some(true)
     }
 }
 
-/// Read one meta file — the ONLY content read in this module.
-///
-/// `None` (no data this scan) unless: the file name ends in `.meta.json` (so a
-/// transcript can never be opened through here, whatever it contains —
-/// T-25-08); the path is a regular file and not a symlink (a FIFO would block
-/// the scan, a symlink could point anywhere); at most [`META_READ_CAP`] bytes
-/// are present; and those bytes parse as a JSON object. A meta that Claude Code
-/// is rewriting at this instant typically fails the parse, and the next scan
-/// reads it again.
+/// The only content read here. Refuses any name but `*.meta.json` (so no transcript), symlinks and
+/// non-regular files (a FIFO would block) and more than [`META_READ_CAP`] bytes.
 fn read_meta_capped(path: &Path) -> Option<Meta> {
     let name = path.file_name()?.to_str()?;
     if !name.ends_with(META_SUFFIX) {
@@ -269,14 +182,11 @@ fn read_meta_capped(path: &Path) -> Option<Meta> {
     Meta::from_value(&value)
 }
 
-/// A file's mtime, or `None` when it cannot be statted. Metadata only.
 fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Whether two spellings name the same path: equal as given, or equal once
-/// both are canonicalized (a symlinked parent, `/home` vs `/var/home` —
-/// RESEARCH Pitfall 7). A path that cannot be canonicalized matches only raw.
+/// Equal as given or once canonicalized (`/home` vs `/var/home`).
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -287,7 +197,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The names of the entries of `dir`, or none when it cannot be listed.
 fn entry_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -298,25 +207,8 @@ fn entry_names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// This project's directories under `<root>/projects/`, deduplicated.
-///
-/// Candidates, in order: the registered path, its canonical form, the main
-/// worktree path git reported, and the path of every linked worktree with its
-/// canonical form. Claude Code files sessions under the canonical working-copy root,
-/// which the registered spelling may not be, and a session started inside a linked
-/// worktree is filed under that worktree. Each is kept when its exact encoded
-/// directory exists, and only then.
-///
-/// **No prefix fallback (WR-05).** An encoding over 200 units used to fall
-/// back, when its exact directory was absent, to the single entry sharing its
-/// 200-unit prefix. Two projects under one long parent share that prefix, so a
-/// project with no Claude directory yet adopted its sibling's, and the
-/// sibling's live subagents were reported as this project's worktree-less
-/// agents — switching its Status cell on. The candidate spellings are
-/// already hashed exactly as Claude Code hashes them ([`encode_project_dir`],
-/// pinned against the extracted algorithm), so the fallback only ever rescued a
-/// hash drift, at the price of a wrong project [inferred: dropped rather than
-/// kept for enrichment only, per the review's first option].
+/// This project's directories under `<root>/projects/`, by exact encoded name only: a 200-unit
+/// prefix fallback would adopt a sibling project's agents.
 fn project_dirs(root: &Path, snap: &CoreSnapshot<'_>) -> Vec<PathBuf> {
     let projects = root.join("projects");
     let mut encodings: Vec<String> = Vec::new();
@@ -350,17 +242,8 @@ fn project_dirs(root: &Path, snap: &CoreSnapshot<'_>) -> Vec<PathBuf> {
     dirs
 }
 
-/// This project's directories across every config root, in root order.
-///
-/// Each root is looked up with [`project_dirs`]. A directory that is the
-/// [`same_path`] as one already kept, raw or canonical, is skipped, and the
-/// first spelling seen (the `CLAUDE_CONFIG_DIR` root's) is kept. This is the
-/// one dedupe point: it collapses a `CLAUDE_CONFIG_DIR` that is a symlink to
-/// `<home>/.claude` and also a profile whose `projects/` is symlinked to the
-/// main account's, so each project directory is scanned once [inferred].
-///
-/// A symlinked config root or `projects/` directory is still followed, as it
-/// always was for a single root: it is the user's own configuration.
+/// The one dedupe point across roots. A symlinked config root or `projects/` is followed, as it is
+/// the user's own configuration.
 fn project_dirs_across(roots: &[PathBuf], snap: &CoreSnapshot<'_>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for root in roots {
@@ -373,8 +256,7 @@ fn project_dirs_across(roots: &[PathBuf], snap: &CoreSnapshot<'_>) -> Vec<PathBu
     dirs
 }
 
-/// Every directory directly in `parents`, sorted so a scan does not depend on
-/// directory iteration order. Symlinked entries are skipped.
+/// Sorted; symlinked entries are skipped.
 fn real_subdirs(parents: &[PathBuf]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = parents
         .iter()
@@ -387,9 +269,7 @@ fn real_subdirs(parents: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-/// The directories that hold agent files, per session in order: `subagents/`, then
-/// every directory of `subagents/workflows/` by name. A symlinked `workflows` or
-/// workflow directory is skipped, as a symlinked session is.
+/// Per session `subagents/`, then each `subagents/workflows/<run>/`; symlinks are skipped.
 fn agent_dirs(sessions: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for session in sessions {
@@ -403,7 +283,6 @@ fn agent_dirs(sessions: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
-/// The facts one accepted meta contributes to its worktree's row.
 fn worktree_enrichment(
     meta: &Meta,
     last_activity: Option<SystemTime>,
@@ -420,32 +299,22 @@ fn worktree_enrichment(
             .map(Untrusted::from_untrusted_source),
         last_activity,
         ended: meta.ended(),
-        // Claude Code releases the lock when the agent finishes (RESEARCH
-        // Pitfall 4). The reason text — and the pid in it — is never read.
+        // Claude Code releases the lock when the agent finishes; the reason text is never read.
         lock_released: Some(worktree.locked.is_none()),
         children: Vec::new(),
     }
 }
 
-/// Whether `meta` may enrich `worktree`: its `worktreePath` names that
-/// worktree, or it carries no `worktreePath` at all (D-C06 fallback — the
-/// `agent-<id>` file stem already matched, and a meta rewritten after
-/// `worktreeCleanlyRemoved` drops the path).
+/// `worktreePath` names this worktree, or is absent (a meta rewritten after
+/// `worktreeCleanlyRemoved` drops it).
 fn meta_joins(meta: &Meta, worktree: &CoreWorktree) -> bool {
     meta.worktree_path
         .as_deref()
         .is_none_or(|path| same_path(path, &worktree.path))
 }
 
-/// Pass one: each worktree's own agent, looked up by its id (unbounded — a
-/// worktree agent is found however old its session is).
-///
-/// For each worktree whose `agent_id` passes [`valid_agent_id`] — re-checked
-/// here, because the id becomes part of a file name (T-25-10) — the
-/// `agent-<id>.meta.json` of every agent directory ([`agent_dirs`]) is statted. Among
-/// the directories that have one, the one whose transcript is newest is taken; its
-/// meta is read, and
-/// accepted per [`meta_joins`]. Returns the ids that were accepted.
+/// Each worktree's own agent by id, however old its session; the id is re-validated as it becomes a
+/// file name. The newest transcript wins. Returns the accepted ids.
 fn enrich_by_id(
     snap: &CoreSnapshot<'_>,
     agent_dirs: &[PathBuf],
@@ -487,8 +356,7 @@ fn age_secs(then: SystemTime, now: SystemTime) -> u64 {
     now.duration_since(then).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// The index of the snapshot worktree at `path`: a raw match across every
-/// worktree first, then a canonical one (RESEARCH Pitfall 7).
+/// Raw match across every worktree first, then canonical.
 fn worktree_at(snap: &CoreSnapshot<'_>, path: &Path) -> Option<usize> {
     snap.worktrees
         .iter()
@@ -500,7 +368,6 @@ fn worktree_at(snap: &CoreSnapshot<'_>, path: &Path) -> Option<usize> {
         })
 }
 
-/// A meta as a sub-agent.
 fn child_agent(meta: &Meta, last_activity: SystemTime) -> ChildAgent {
     ChildAgent {
         agent_type: meta
@@ -517,9 +384,7 @@ fn child_agent(meta: &Meta, last_activity: SystemTime) -> ChildAgent {
     }
 }
 
-/// The per-worktree results of both passes. `primary[i]` records that worktree
-/// `i` carries its OWN agent's facts, as opposed to an enrichment created only
-/// to hold children.
+/// `primary[i]`: worktree `i` carries its own agent's facts, not only children.
 struct Placement<'s, 'a> {
     snap: &'s CoreSnapshot<'a>,
     per_worktree: Vec<Option<Enrichment>>,
@@ -527,8 +392,6 @@ struct Placement<'s, 'a> {
 }
 
 impl Placement<'_, '_> {
-    /// Attach `child` under worktree `index`, creating an enrichment that
-    /// carries only the child when the worktree has none.
     fn attach_child(&mut self, index: usize, child: ChildAgent) {
         self.per_worktree[index]
             .get_or_insert_with(Enrichment::default)
@@ -536,8 +399,7 @@ impl Placement<'_, '_> {
             .push(child);
     }
 
-    /// Make `meta` worktree `index`'s own agent, keeping any children already
-    /// attached there.
+    /// Keeps the children already attached.
     fn set_primary(&mut self, index: usize, meta: &Meta, last_activity: SystemTime) {
         let children = self.per_worktree[index]
             .take()
@@ -549,14 +411,8 @@ impl Placement<'_, '_> {
         self.primary[index] = true;
     }
 
-    /// Place one live meta the id pass did not match; `Some(child)` when it
-    /// joins no worktree at all.
-    ///
-    /// In order: its `worktreePath` names a worktree with no agent of its own →
-    /// it becomes that worktree's agent (a worktree whose path carries no id);
-    /// names a worktree that already has one → a child there [inferred];
-    /// otherwise its `inheritedWorktreePath` names a worktree, or its
-    /// `parentAgentId` equals a worktree's agent id → a child there (D-C06).
+    /// A `worktreePath` naming a free worktree makes it that worktree's agent, a taken one a child;
+    /// else `inheritedWorktreePath` or `parentAgentId` make it a child. `Some` when it joins none.
     fn place(&mut self, meta: &Meta, last_activity: SystemTime) -> Option<ChildAgent> {
         if let Some(index) = meta
             .worktree_path
@@ -592,32 +448,9 @@ impl Placement<'_, '_> {
     }
 }
 
-/// Pass two: live subagents the id pass did not match — worktrees whose path
-/// carries no agent id, nested agents, and agents with no worktree at all.
-///
-/// Each agent directory ([`agent_dirs`]) is listed and every `agent-<id>.jsonl`
-/// whose id passes [`valid_agent_id`] and was not matched is statted. Only a
-/// transcript at most [`LIVE_SECS`] old (a future mtime is age 0) gets its meta read,
-/// so the metas of the thousands of finished agents in a long history are never
-/// opened. Each id is placed once, in sorted directory-then-id order; a copy with a
-/// stale transcript or an unreadable meta does not use the id up. Returns
-/// the live metas that joined no worktree — the worktree-less group (D-C07),
-/// `agentType` verbatim, with no `gsd-*` filter.
-///
-/// **The cost bound (D-C09, amended by RESEARCH Pitfall 2).** D-C09 proposed
-/// skipping sessions whose `subagents/` mtime is older than [`LIVE_SECS`]. That
-/// mtime is a SPAWN clock, not an activity clock: it moves when an agent is
-/// created in the directory, never while one works, so that prefilter would
-/// hide every agent running longer than two minutes. Every transcript is
-/// statted instead (hundreds in ~10 ms, measured), and the only bound is
-/// coarse: an agent directory that has seen no spawn for [`MAX_AGENT_AGE_SECS`] (a
-/// day) is skipped by this pass, each by its own mtime, because a spawn in a workflow
-/// directory does not move its parent's. The consequence
-/// (RESEARCH Assumption A5): an agent running for more than a day in a directory
-/// with no newer spawn is hidden from the worktree-less group, and is not
-/// attached as a child or path-joined either [inferred — the bound covers the
-/// whole pass, or it bounds nothing]. A worktree agent's own row is
-/// unaffected: the id pass ([`enrich_by_id`]) is not bounded.
+/// Live subagents the id pass missed; only a transcript at most [`LIVE_SECS`] old gets its meta
+/// read. No `subagents/` mtime prefilter: it moves on spawn, not activity. Directories with no
+/// spawn for [`MAX_AGENT_AGE_SECS`] are skipped, hiding an agent that runs longer.
 fn place_live_subagents(
     placement: &mut Placement<'_, '_>,
     agent_dirs: &[PathBuf],
@@ -691,10 +524,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-// Tempdir fixtures only: a hand-built `CoreSnapshot` over tempdir paths, no git
-// and no process of any kind (this directory is not on the spawn allowlist,
-// test code included). Every adapter here is `ClaudeCodeAdapter::new(<tmp>)` or
-// `ClaudeCodeAdapter::with_env(<tmp paths>)`: never the process environment.
+// Tempdir fixtures only: no git or process (this directory is not on the spawn allowlist), never
+// the real environment.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,24 +682,8 @@ mod tests {
         value.as_ref().map(Untrusted::as_raw_for_logic_only)
     }
 
-    // -----------------------------------------------------------------------
-    // Encoding (D-C05)
-    //
-    // Every expected string below was printed by Claude Code 2.1.283's own
-    // functions (`k`, `qx`, `Le`, `KJ`, quoted in 25-RESEARCH.md § Pattern 4)
-    // under node, NOT by this implementation:
-    //
-    //   node -e 'function k(e){return e.replace(/[^a-zA-Z0-9]/g,"-")};function KJ(t){let e=0;for(let n=0;n<t.length;n++)e=(e<<5)-e+t.charCodeAt(n)|0;return e};function Le(e){return Math.abs(KJ(e)).toString(36)};function qx(e){let n=k(e);if(n.length<=200)return n;return`${n.slice(0,200)}-${Le(e)}`};for(const p of ["/home/blk/.local/state","/srv/media/My.Show - S01E02 [1080p]","/tmp/a\u{1F600}b","/tmp/café","/"+"a".repeat(249),"/"+"b".repeat(249)])console.log(qx(p), KJ(p));console.log(Math.abs(-2147483648).toString(36))'
-    //
-    // printed (the 200-unit bodies abbreviated here as `-` + 199 × the letter):
-    //   -home-blk--local-state                 456616014
-    //   -srv-media-My-Show---S01E02--1080p-    1327698200
-    //   -tmp-a--b                              -1782071675
-    //   -tmp-caf-                              ...
-    //   -aaa…a-wkpu26                          -1969715310  (negative accumulator)
-    //   -bbb…b-3d6hoz                          203536403    (positive accumulator)
-    //   zik0zk                                 (abs(i32::MIN) in base 36)
-    // -----------------------------------------------------------------------
+    // Expected strings were printed by Claude Code 2.1.283's own encoder under node, not by this
+    // implementation.
 
     #[test]
     fn encoding_matches_claude_code_for_ascii_dots_and_spaces() {
@@ -974,10 +789,6 @@ mod tests {
         assert!(resolve_config_roots(Some("relative".into()), None).is_empty());
         assert!(resolve_config_roots(None, None).is_empty());
     }
-
-    // -----------------------------------------------------------------------
-    // Two config roots (quick 261113-dcj)
-    // -----------------------------------------------------------------------
 
     #[cfg(unix)]
     #[test]
@@ -1100,8 +911,7 @@ mod tests {
         write_meta_bytes_in(&sub, "aoversize00000", &padded);
         transcript_in(&sub, "aoversize00000", now, 5);
 
-        // A worktree agent that has only a transcript, whose bytes look like
-        // a valid meta: transcripts are statted, never opened.
+        // A transcript that looks like a valid meta: transcripts are statted, never opened.
         let worktrees = [env.worktree("onlytranscript", Some("atranscript0000"))];
         let transcript = sub.join("agent-atranscript0000.jsonl");
         std::fs::write(&transcript, serde_json::to_vec(&valid).expect("json")).expect("write");
@@ -1119,10 +929,6 @@ mod tests {
         assert_eq!(types, vec![Some("control")], "{:?}", report.worktreeless);
         assert!(report.per_worktree.is_empty(), "{:?}", report.per_worktree);
     }
-
-    // -----------------------------------------------------------------------
-    // Tolerance and caps (D-A03, T-25-08, T-25-09, T-25-10)
-    // -----------------------------------------------------------------------
 
     #[test]
     fn garbage_truncated_and_mistyped_metas_degrade_field_by_field() {
@@ -1247,10 +1053,6 @@ mod tests {
         assert!(report.per_worktree.is_empty(), "{:?}", report.per_worktree);
         assert!(report.worktreeless.is_empty(), "{:?}", report.worktreeless);
     }
-
-    // -----------------------------------------------------------------------
-    // Joins and children (D-C06, RESEARCH Pitfall 7)
-    // -----------------------------------------------------------------------
 
     #[cfg(unix)]
     #[test]

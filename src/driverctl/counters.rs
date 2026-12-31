@@ -1,8 +1,5 @@
-//! The tool-observed counting rules: gap rounds (this file's first half) and,
-//! below it, outstanding-dispatch accounting and exit classification.
-//!
-//! Ported line-for-line from the spike-003 Python tools so the numbers the 26.1
-//! re-run measured stay the numbers Rust enforces (D-08, D-09, D-17).
+//! Gap rounds, outstanding dispatches and exit classification, ported from the spike-003 Python
+//! tools so the measured numbers hold.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -16,12 +13,8 @@ use crate::state_reader::disk_status::strip_project_code_prefix;
 use crate::state_reader::phase_identity::{legacy_dir_token, split_canonical, IdentityContext};
 use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 
-/// Two `gaps_found` writes of one phase less than this many seconds apart are
-/// one gap round. Strict `<`, float seconds, no rounding or truncation.
-///
-/// `[inferred - audit]` measured verifier re-write gap 6.5 s (transcript) / 8 s
-/// (LOG); shortest legitimate gap between two gap rounds 534 s (26.1-RESEARCH
-/// A1). 45 s sits well inside that interval on both sides.
+/// `gaps_found` writes of one phase less than this apart (strict `<`) are one round. Measured:
+/// verifier re-writes 6.5 to 8 s; shortest real gap between rounds 534 s.
 pub const COALESCE_S: f64 = 45.0;
 
 /// One digest the counter has already observed (the `caps.gap_rounds.seen` value).
@@ -32,10 +25,7 @@ pub struct SeenWrite {
     pub file: Option<String>,
 }
 
-/// The exact `caps.gap_rounds` shape of a run's `state.json`.
-///
-/// Every field defaults so the spike-002 shape (only `limit`, `per_phase` and
-/// `seen`) still loads; a relaunch that reloads the state keeps the window.
+/// The `caps.gap_rounds` shape of `state.json`. Fields default, so the older shape still loads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GapRoundsState {
     #[serde(default)]
@@ -50,7 +40,6 @@ pub struct GapRoundsState {
     pub coalesced: BTreeMap<String, u32>,
 }
 
-/// What one observation did to the counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapKind {
     /// A digest already seen: moves neither the count nor the anchor.
@@ -71,8 +60,7 @@ impl GapKind {
     }
 }
 
-/// Observe one `gaps_found` VERIFICATION.md write; returns the kind and the
-/// phase's round count after it (port of `GapCounter.observe`).
+/// Returns the kind and the phase's round count after it.
 pub fn observe_gap(
     state: &mut GapRoundsState,
     phase: &str,
@@ -81,11 +69,8 @@ pub fn observe_gap(
     file: Option<&str>,
 ) -> (GapKind, u32) {
     let count = state.per_phase.get(phase).copied().unwrap_or(0);
-    // WR-07 `[inferred - audit]`: a digest is "seen" per phase. Two phases whose
-    // VERIFICATION.md bytes are identical (a stub, a template) hash identically, and
-    // keying by digest alone counted only the first phase's round. Keys are
-    // `<phase>:<digest>`; a spike-layout key (the bare digest) still counts as seen
-    // for the phase it records, so an older `state.json` is not double counted.
+    // A digest is seen per phase: identical stubs in two phases must both count. A bare-digest key
+    // from an older `state.json` still counts for its phase.
     let key = format!("{phase}:{digest}");
     if state.seen.contains_key(&key) || state.seen.get(digest).is_some_and(|w| w.phase == phase) {
         return (GapKind::Duplicate, count);
@@ -113,9 +98,8 @@ pub fn observe_gap(
     (GapKind::New, count + 1)
 }
 
-/// The phase with the most gap rounds, ties to the most recent `last_write`
-/// `[inferred - audit]` (the Python relied on dict insertion order); remaining
-/// ties go to the first phase key in sorted order. `(None, 0)` when empty.
+/// Ties go to the most recent `last_write`, then the first key in sorted order. `(None, 0)` when
+/// empty.
 pub fn worst_phase(state: &GapRoundsState) -> (Option<String>, u32) {
     let mut best: Option<(&String, u32, f64)> = None;
     for (phase, &count) in &state.per_phase {
@@ -141,12 +125,8 @@ pub fn worst_phase(state: &GapRoundsState) -> (Option<String>, u32) {
 static STATUS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)^status:\s*["']?([A-Za-z_]+)"#).expect("static regex"));
 
-/// The one status definition (D-27): the `status:` value in the leading
-/// frontmatter of a VERIFICATION.md, or `None`.
-///
-/// The frontmatter is the text before the first `\n---`, and only when the text
-/// starts with `---`; a `status:` line in the body does not count, the value
-/// may be quoted, the decode is lossy, and a BOM-prefixed file yields none.
+/// `status:` from the leading frontmatter only (before the first `\n---`); quotes allowed, lossy
+/// decode, a BOM-prefixed file yields none.
 pub fn fm_status(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     if !text.starts_with("---") {
@@ -156,13 +136,8 @@ pub fn fm_status(raw: &[u8]) -> Option<String> {
     STATUS_RE.captures(fm).map(|c| c[1].to_owned())
 }
 
-/// The phase key of a phase directory name: its whole leading phase token
-/// ([`legacy_dir_token`]) without the leading zeros of the first number
-/// (`01-slugify` -> `1`, `26.1-x` -> `26.1`, `7.1.2-x` -> `7.1.2`, `12A-x` -> `12A`,
-/// `notes` -> `None`).
-///
-/// Numeric only: a project that reads another identity convention (milestone
-/// prefixed, bracket or custom) keys its directories with [`phase_key_with`].
+/// The leading phase token without leading zeros (`01-slugify` is `1`, `12A-x` is `12A`, `notes` is
+/// `None`). Numeric only; other conventions use [`phase_key_with`].
 pub fn phase_key(dir_name: &str) -> Option<String> {
     let token = legacy_dir_token(dir_name)?;
     let digits = token.bytes().take_while(u8::is_ascii_digit).count();
@@ -171,23 +146,8 @@ pub fn phase_key(dir_name: &str) -> Option<String> {
     Some(token[zeros.min(digits - 1)..].to_owned())
 }
 
-/// The gap-round key of a phase directory under the project's identity (D-15,
-/// PID-04). The key is the string a `/gsd-plan-phase <key> --gaps` dispatch
-/// spells, because `launcher::gate::mentions_phase` matches it against the
-/// dispatch prompt:
-///
-/// - **Legacy** (and every directory the identity layer does not read):
-///   [`phase_key`] of the name without its project code (`CK-01-foundation` is `1`,
-///   `CK-12A-x` is `12A`);
-/// - **milestone-prefixed**: the whole `M-NN` token as [`PhaseNum`] spells it
-///   (`03-01-x` is `3-01`, no longer the major `3`);
-/// - **custom**: the owning id verbatim (`CCM-AUTH-login` is `AUTH`); a numeric
-///   id keys as its [`PhaseNum`] (`3`, `26.1`); a directory no id owns is read
-///   numerically;
-/// - **bracket**: the bare de-padded phase token (`GSD.02-05-real-work` is `5`,
-///   `GSD.02-05.03-sub` is `5.03`), because gsd-core spells the command bare.
-///   [inferred] Two milestones' `05` share one key, which only makes the cap
-///   stricter (fail-closed). A malformed bracket name (`GSD.2-07-bad`) is `None`.
+/// The key a `/gsd-plan-phase <key> --gaps` dispatch spells (`launcher::gate::mentions_phase`
+/// matches it). Bracket uses the bare token, so milestones share a key: fail-closed.
 pub fn phase_key_with(dir_name: &str, identity: &IdentityContext) -> Option<String> {
     if identity.is_bracket() {
         let id = identity.dir_phase_id(dir_name)?;
@@ -224,7 +184,6 @@ pub fn digest16(raw: &[u8]) -> String {
     hasher.update(raw);
     let mut out = String::with_capacity(16);
     for byte in hasher.finalize().iter().take(8) {
-        // `write!` to a String is infallible.
         let _ = write!(out, "{byte:02x}");
     }
     out
@@ -233,20 +192,12 @@ pub fn digest16(raw: &[u8]) -> String {
 /// Item states that close a dispatch (exitclass.py `DONE_STATES`).
 pub const DONE_STATES: [&str; 3] = ["done", "parked", "failed"];
 
-/// The latest open dispatch as `(item, event index)`, or `None` (D-06, WR-01).
-///
-/// Every item-level `dispatched` opens an entry, and a `report`, `recovered` or
-/// terminal `status` (see [`DONE_STATES`]) closes all open entries of that
-/// item. A `RUN | dispatch-denied` cancels exactly one entry: the most recent
-/// open one, and only when no item-level event (any event whose item is not
-/// `RUN`) lies between that dispatch and the denial. RUN-level launcher lines
-/// (`gap-observed`, `connect`, `launch`, ...) never count as "between", so they
-/// cannot shield a denied attempt; a denial cannot hide a different, genuinely
-/// unreported dispatch.
+/// `report`, `recovered` or a terminal `status` closes all of an item's entries. `dispatch-denied`
+/// cancels only the latest, with no item event in between, so it cannot hide another unreported
+/// dispatch.
 pub fn outstanding_dispatch(events: &[LogEvent]) -> Option<(String, usize)> {
     // (event index, item) in dispatch order.
     let mut open: Vec<(usize, &str)> = Vec::new();
-    // Index of the latest item-level event seen so far.
     let mut last_item_event: Option<usize> = None;
     for (n, e) in events.iter().enumerate() {
         if e.item != "RUN" {
@@ -271,7 +222,6 @@ pub fn outstanding_dispatch(events: &[LogEvent]) -> Option<(String, usize)> {
 pub enum ExitClass {
     /// The process exited cleanly with a worker still outstanding.
     Stalled,
-    /// Anything else.
     Crashed,
 }
 
@@ -284,13 +234,8 @@ impl ExitClass {
     }
 }
 
-/// `None` keeps the existing status; otherwise the class and its reason (D-17).
-///
-/// A tripped cap or a driver-logged `RUN end` takes precedence. Otherwise a
-/// clean exit (`rc == 0`) whose stream ended in `result success` with a
-/// dispatch still outstanding is [`ExitClass::Stalled`] (never collapsed into
-/// crashed: the process did not die, the driver ended its turn early); anything
-/// else is [`ExitClass::Crashed`].
+/// `None` keeps the status (tripped cap or `RUN end`). A clean exit with result success and a
+/// dispatch outstanding is [`ExitClass::Stalled`], not crashed; else [`ExitClass::Crashed`].
 pub fn classify_exit(
     rc: i32,
     tripped: bool,
@@ -327,8 +272,6 @@ mod tests {
         observe_gap(st, phase, ts, digest, None)
     }
 
-    // -- the gapcount selftest value table, one test per case family --------------
-
     #[test]
     fn rounds_534_seconds_apart_stay_separate_and_drive_the_s2_predicates() {
         let mut st = GapRoundsState::default();
@@ -341,7 +284,7 @@ mod tests {
             got,
             [(GapKind::New, 1), (GapKind::New, 2), (GapKind::New, 3)]
         );
-        // S2 predicates: deny when n >= gl + 1, trip when n > gl + 1.
+        // Deny when n >= gl + 1, trip when n > gl + 1.
         let gl = 2;
         let preds: Vec<_> = got.iter().map(|&(_, n)| (n > gl, n > gl + 1)).collect();
         assert_eq!(preds, [(false, false), (false, false), (true, false)]);
@@ -463,8 +406,6 @@ mod tests {
         obs(&mut st, "3", T + 900.0, "c");
         assert_eq!(worst_phase(&st), (Some("3".to_owned()), 1));
     }
-
-    // -- the one status / phase-key / digest definitions ----------------------------
 
     #[test]
     fn fm_status_is_quote_tolerant_and_frontmatter_only() {
@@ -602,8 +543,6 @@ mod tests {
         assert_eq!(digest16(b"abc"), "ba7816bf8f01cfea");
     }
 
-    // -- replays over committed copies of the spike-003 evidence ---------------------
-
     const RUN1_LOG: &str = include_str!("../../tests/fixtures/driverctl/spike003/run1/LOG.md");
     const R261A_STATE: &str =
         include_str!("../../tests/fixtures/driverctl/spike003/r261a/state.json");
@@ -706,8 +645,6 @@ mod tests {
         let again: GapRoundsState = serde_json::from_value(back).unwrap();
         assert_eq!(again, st);
     }
-
-    // -- outstanding_dispatch: the exitclass.py WR-01 cases ---------------------------
 
     fn ev(item: &str, event: &str, kv: &[(&str, &str)]) -> LogEvent {
         LogEvent {
@@ -830,8 +767,6 @@ mod tests {
         );
     }
 
-    // -- classify_exit ----------------------------------------------------------------
-
     #[test]
     fn classify_exit_matrix() {
         let class = |r: Option<(ExitClass, String)>| r.map(|(c, _)| c);
@@ -870,8 +805,6 @@ mod tests {
         assert_eq!(ExitClass::Stalled.as_str(), "stalled");
         assert_eq!(ExitClass::Crashed.as_str(), "crashed");
     }
-
-    // -- the five exitclass replays over the committed spike-003 results ---------------
 
     const RUN1B_LOG: &str = include_str!("../../tests/fixtures/driverctl/spike003/run1b/LOG.md");
     const RUN1B_RES: &str =

@@ -1,25 +1,9 @@
-//! How the TUI starts: a first frame from the registry alone, then everything
-//! else in the background (quick 261222-ih3).
-//!
-//! `src/main.rs` calls these in order:
-//!
-//! 1. `App::new` reads `config.json`, [`App::resolve_launch`] finds the launch
-//!    target.
-//! 2. [`App::prepare_first_frame`] opens it. Then the first frame is drawn. No
-//!    project file was read so far (D-01).
-//! 3. [`App::start_loader`] asks for a watch of every project and then queues them
-//!    for the loader ([`crate::loader`]), the launch target first in both. A change
-//!    made while a project is read is therefore reported.
-//! 4. [`App::start_housekeeping`] starts the work that is not about a project's
-//!    state, on detached threads (D-05): stale worktree entries, the installed
-//!    gsd-core, running sessions, and the first scan of the worktrees, the launch
-//!    target first. That scan can answer before a project's state is there; see
-//!    [`App::settle_first_load`].
-//!
-//! Each step answers with an `Action`; `App::update` delegates those here.
-//! Detached std threads rather than tokio blocking tasks, because the runtime
-//! waits on exit for every blocking task that has started and `q` must be
-//! instant.
+//! Startup: a first frame from the registry alone, then everything else in the background.
+//! `main` calls [`App::resolve_launch`], [`App::prepare_first_frame`] (no project file is read
+//! before the first frame), [`App::start_loader`] (watch first, then load, so no change is missed)
+//! and [`App::start_housekeeping`].
+//! Detached std threads, not tokio blocking tasks: the runtime waits for those on exit, and `q`
+//! must be instant.
 
 use crate::action::Action;
 use crate::app::App;
@@ -37,17 +21,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 impl App {
-    /// Resolve the command line's project target to a registered alias,
-    /// registering an unregistered GSD project folder on the way.
-    ///
-    /// The outer error is a registry that cannot be read or written, the inner
-    /// one a target that names no project.
-    ///
-    /// Stale git-worktree entries are pruned in the background after the first
-    /// frame. Only when one could change this answer is that done here first: the
-    /// target resolved to such an entry, or registering the folder was refused
-    /// (a stale entry may hold its alias). On the normal way only the one resolved
-    /// path is probed [inferred].
+    /// Resolve the project target to an alias, registering an unregistered GSD folder. Outer error:
+    /// registry unreadable or unwritable; inner: unknown target. Stale worktree entries are pruned
+    /// first only if one could change the answer.
     pub fn resolve_launch(
         &mut self,
         target: &str,
@@ -78,9 +54,8 @@ impl App {
             answer => return Ok(answer),
         };
         let (target, path) = refused;
-        // Applied to `config.json` as it is on disk now (quick 261125-kfc), not
-        // written from the copy `App::new` loaded. The result goes straight into
-        // `ctx.config`, not through `adopt_config`: nothing per project exists yet.
+        // Applied to `config.json` as it is on disk now, not written from the copy `App::new`
+        // loaded. No `adopt_config`: nothing per project exists yet.
         let (fresh, Ok(registered)) = config::update_config(&self.ctx.config_path, |config| {
             Ok::<_, Infallible>(launch_target::auto_register(config, &path))
         })?;
@@ -88,11 +63,7 @@ impl App {
         Ok(registered.ok_or(LaunchTargetError::Unregistered { target, path }))
     }
 
-    /// Everything the first frame needs, from the registry alone: every project
-    /// is marked as loading and the launch target's view is open.
-    ///
-    /// The view opens through the overview's own Enter path, so Esc behaves as if
-    /// the user had drilled in (quick 260930-vvk, D-05).
+    /// Opens through the overview's Enter path, so Esc behaves as if the user had drilled in.
     pub fn prepare_first_frame(&mut self, launch: Option<&str>) {
         self.ctx.loads.pending = self.ctx.config.projects.keys().cloned().collect();
         self.ctx.loads.unranked = self.ctx.loads.pending.clone();
@@ -109,9 +80,7 @@ impl App {
             Some((format!("Could not open project '{shown}'"), Instant::now()));
     }
 
-    /// Watch every project, then queue it for its first load, the launch target in
-    /// front. One submission, so no worker takes another project before the
-    /// promotion.
+    /// One submission, so no worker takes another project before the launch target is promoted.
     pub fn start_loader(&mut self, launch: Option<&str>) {
         let stale_days = self.ctx.config.preferences.owner_stale_days();
         let projects = self.ctx.projects_with_first(launch);
@@ -130,9 +99,8 @@ impl App {
         });
     }
 
-    /// Create the file watcher and ask it for every project's `.planning/`. The
-    /// requests return at once; the watcher's own thread sets the watches up, and
-    /// reports what was written since the request.
+    /// Requests return at once; the watcher thread sets up the watches and reports writes made
+    /// since the request.
     fn watch_projects(&mut self, projects: &[(String, PathBuf)]) {
         let Some(tx) = self.ctx.event_tx.clone() else {
             return;
@@ -181,13 +149,8 @@ impl App {
         self.start_agents_scan();
     }
 
-    /// `InitialStateLoaded`: store a project's first state, silently, and ask for
-    /// its owner digest.
-    ///
-    /// The answers for one alias arrive in the order they were read, so this state is
-    /// never older than the one that is here. One can be here all the same: an alias
-    /// that was removed and registered again while its first load ran gets that load's
-    /// answer, and then its own.
+    /// Answers for an alias arrive in read order, so this is never older than the held state, even
+    /// if the alias was re-registered during its first load.
     pub(crate) fn on_initial_state(&mut self, alias: &str, state: ProjectState) {
         if !self.ctx.is_registered_at(alias, &state.project_root) {
             return;
@@ -200,7 +163,7 @@ impl App {
         self.ctx.project_states.insert(alias.to_string(), state);
         self.settle_first_load(alias);
         if self.ctx.owner_state_unavailable(alias) {
-            // No digest will come for a folder that is gone (WR-01).
+            // No digest will come for a folder that is gone.
             self.ctx.loads.unranked.remove(alias);
         } else {
             self.ctx.schedule_owner_digest(alias, &root);
@@ -210,9 +173,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// A first state for `alias` arrived, by whichever route: it is neither
-    /// loading nor failed any more, and an answer of the agents scan that came before the
-    /// state is shown with it.
+    /// First state, by whichever route; an earlier agents scan answer is shown with it.
     pub(crate) fn settle_first_load(&mut self, alias: &str) {
         self.ctx.loads.pending.remove(alias);
         self.ctx.loads.failed.remove(alias);
@@ -223,8 +184,7 @@ impl App {
         crate::ui::screens::detail::open_docs_when_loaded(alias, &mut self.ctx);
     }
 
-    /// `ProjectSummaryLoaded`: early values for a row that has none. One that comes
-    /// after the full state is stale and is dropped.
+    /// One that arrives after the full state is stale and dropped.
     pub(crate) fn on_summary(&mut self, alias: &str, summary: ProjectSummary) {
         if !self.ctx.is_registered_at(alias, &summary.project_root)
             || self.ctx.project_states.contains_key(alias)
@@ -236,8 +196,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// `ProjectLoadFailed`: the parse panicked. An earlier state stays on screen;
-    /// without one the project reads `load failed` until a later parse succeeds.
+    /// The parse panicked: an earlier state stays on screen, else the row reads `load failed` until
+    /// a parse succeeds.
     pub(crate) fn on_load_failed(&mut self, alias: &str, root: &Path) {
         if !self.ctx.is_registered_at(alias, root) || self.ctx.project_states.contains_key(alias) {
             return;
@@ -251,9 +211,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// `WorktreesPruned`: remove the probed entries from the registry, as it is on
-    /// disk when the write lane gets there. An alias that points elsewhere by then is
-    /// kept. If the file cannot be written they still leave the registry in memory.
+    /// Removed from the registry as on disk when the write lane gets there; an alias repointed
+    /// meanwhile is kept. If the write fails they still leave memory.
     pub(crate) fn on_worktrees_pruned(&mut self, entries: Vec<(String, PathBuf)>) {
         const PRUNE: Job = Job::write("prune worktree entries");
         if entries.is_empty() {
@@ -282,10 +241,8 @@ impl App {
         self.process_screen_action(action);
     }
 
-    /// Post the startup line about the installed gsd-core once the global install
-    /// is known and the startup batch has drained: project-local installs come
-    /// from the loaded states. It waits for a visible message to expire rather
-    /// than replace it [inferred].
+    /// Waits for the startup batch (project-local installs come from loaded states) and for a
+    /// visible message to expire.
     pub(crate) fn announce_install_when_due(&mut self) {
         if !self.ctx.loads.pending.is_empty() || self.ctx.status_message.is_some() {
             return;
@@ -295,7 +252,6 @@ impl App {
         }
     }
 
-    /// `InstallDetected`.
     pub(crate) fn on_install_detected(&mut self, global: GsdInstallStatus) {
         self.ctx.loads.install = Some(global);
         self.announce_install_when_due();
@@ -303,8 +259,7 @@ impl App {
 }
 
 impl AppContext {
-    /// Every registered `(alias, root)`, that of `first` in front, the others in
-    /// the dashboard's alphabetical order.
+    /// `first` in front, the others in the dashboard's alphabetical order.
     pub(crate) fn projects_with_first(&self, first: Option<&str>) -> Vec<(String, PathBuf)> {
         let mut projects: Vec<(String, PathBuf)> = self
             .config
@@ -317,11 +272,8 @@ impl AppContext {
         projects
     }
 
-    /// Whether a background result read from `root` still describes `alias`: the
-    /// alias is registered, at that path (T-ih3-05).
-    ///
-    /// An empty root claims no place. The parser never produces one; a
-    /// hand-built `ProjectState::default()` has it.
+    /// Whether a result read from `root` still describes `alias`. An empty root claims no place:
+    /// only a hand-built `ProjectState::default()` has one.
     pub(crate) fn is_registered_at(&self, alias: &str, root: &Path) -> bool {
         self.config
             .projects
@@ -384,8 +336,7 @@ mod tests {
         .unwrap();
     }
 
-    /// An app on a scratch registry holding `aliases`, each a real project. It has no
-    /// event channel yet.
+    /// Scratch registry of real projects, no event channel yet.
     fn app_with(root: &Path, aliases: &[&str]) -> App {
         let mut config = Config::new();
         for alias in aliases {
@@ -446,7 +397,7 @@ mod tests {
             .trim_matches(|c| c == '\u{2502}' || c == ' ')
     }
 
-    /// D-04: a row that is only not loaded yet claims nothing.
+    /// A row that is not loaded yet claims nothing.
     fn assert_row_is_loading(screen: &str, alias: &str) {
         let row = row(screen, alias);
         assert!(row.contains("loading"), "{row}");
@@ -455,8 +406,7 @@ mod tests {
         }
     }
 
-    /// D-04 for the project view: a tab whose content comes from the project's state
-    /// says that it is loading, and no tab says that something is missing.
+    /// A tab fed by the project state says loading; no tab says something is missing.
     fn assert_no_tab_claims_anything(app: &mut App) {
         for (digit, from_state) in [
             ('1', true),
@@ -535,9 +485,8 @@ mod tests {
         assert_eq!(app.session_poll_counter, 0, "no tick was needed");
     }
 
-    /// D-01, D-02, D-04, D-07: with every worker blocked the first frame is drawn
-    /// and the keys work, and the job the worker blocks on is the launch target's
-    /// full parse.
+    /// With every worker blocked the first frame is drawn and keys work; the blocking job is the
+    /// launch target's full parse.
     #[test]
     fn first_frame_renders_and_keys_work_while_nothing_has_loaded() {
         let dir = tempfile::tempdir().unwrap();
@@ -548,8 +497,7 @@ mod tests {
         let gate = Mutex::new(gate);
         let reader: Reader = Arc::new(move |job: &Job| {
             jobs_tx.send(job.clone()).unwrap();
-            // Blocks until the test releases; afterwards the sender is gone and
-            // every receive returns at once.
+            // After release the sender is gone and every receive returns at once.
             let _ = gate.lock().unwrap().recv();
             crate::loader::read_job(job)
         });
@@ -617,8 +565,7 @@ mod tests {
         assert!(row(&loaded, "zebra").contains("Core"), "{loaded}");
     }
 
-    /// The real reader, held back after a first full parse: it reports the parse and
-    /// keeps the answer until it gets one message (or the end) of the returned sender.
+    /// Parses for real, then holds the answer until the returned sender sends or drops.
     fn held_reader() -> (Reader, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (parsed_tx, parsed) = mpsc::channel();
         let (release, gate) = mpsc::channel::<()>();
@@ -646,9 +593,8 @@ mod tests {
 
     const LONG: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// The watch is asked for before the project is read, at startup and for a project
-    /// that is registered later. So a change made after the first read has read the file
-    /// shows up by itself, and only that change is announced.
+    /// The watch is asked for before the read, so a later change shows up by itself, and only it is
+    /// announced.
     #[test]
     fn an_edit_during_the_first_read_shows_up_without_another_edit() {
         for registered_later in [false, true] {
@@ -697,9 +643,8 @@ mod tests {
         }
     }
 
-    /// A project that leaves the registry while it is read does not come back with the
-    /// answer, and registered again at the same place it ends with its own answer, not
-    /// with that of the earlier read.
+    /// A project unregistered while being read does not come back; re-registered at the same path
+    /// it ends with its own answer.
     #[test]
     fn a_project_removed_while_it_is_read_does_not_come_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -744,9 +689,8 @@ mod tests {
         }
     }
 
-    /// A key that needs the state of a project that has none says so. The queue can be
-    /// filled all the same, but not in a project without `.planning/`, which nobody
-    /// knows about yet.
+    /// A key needing a state that is not loaded says so; queueing works, except in a project
+    /// without `.planning/`.
     #[test]
     fn keys_on_a_project_that_is_not_loaded_say_so() {
         let dir = tempfile::tempdir().unwrap();
@@ -780,8 +724,8 @@ mod tests {
         }
     }
 
-    /// The aliases a worker takes, in order, as `S`ummary, `F`ull and `D`igest jobs.
-    /// Every job waits for one message (or for the end) of the returned sender.
+    /// Records the aliases taken as `S`ummary, `F`ull and `D`igest jobs; each waits for the
+    /// returned sender.
     fn stepped_reader() -> (Reader, mpsc::Receiver<String>, mpsc::Sender<()>) {
         let (jobs_tx, jobs) = mpsc::channel();
         let (step, gate) = mpsc::channel::<()>();
@@ -799,8 +743,8 @@ mod tests {
         (reader, jobs, step)
     }
 
-    /// D-02: without a launch target every row gets its summary before any project
-    /// is parsed, and the project the cursor is on is loaded next.
+    /// Without a launch target every row gets its summary before any parse, and the cursor's
+    /// project loads next.
     #[test]
     fn summaries_come_first_and_the_selected_project_jumps_the_queue() {
         let dir = tempfile::tempdir().unwrap();
@@ -869,8 +813,8 @@ mod tests {
         assert_eq!(next(), "F proj-c");
     }
 
-    /// D-04: results that arrive one after the other never reorder the rows; the
-    /// attention order is applied once, and the selection follows its project.
+    /// Results arriving one by one never reorder rows; the attention order is applied once and the
+    /// selection follows.
     #[test]
     fn attention_order_is_applied_once_when_the_batch_is_ranked() {
         let dir = tempfile::tempdir().unwrap();
@@ -920,8 +864,7 @@ mod tests {
         assert_eq!(app.ctx.selected_alias().as_deref(), Some("a"));
     }
 
-    /// The Docs tab opens on the active phase's directory, which only the state
-    /// knows: opened early, it fills in when the state lands.
+    /// The Docs tab opens on the active phase's directory, which only the state knows.
     #[test]
     fn a_docs_tab_opened_early_fills_in_when_the_state_lands() {
         let dir = tempfile::tempdir().unwrap();
@@ -944,16 +887,13 @@ mod tests {
         assert!(!loaded.contains("Loading..."), "{loaded}");
     }
 
-    /// T-ih3-02: a parse that panics is `load failed`, not loading forever, the
-    /// next project still loads, and a later parse clears the mark.
+    /// A panicking parse reads `load failed`; others still load and a later parse clears it.
     #[test]
     fn a_panicking_parse_reads_as_failed_and_the_next_project_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(dir.path(), &["bad", "good"]);
         app.prepare_first_frame(None);
-        // Every full parse of `bad` panics until the file change below: the
-        // watcher can report the fixture's own writes and turn the first parse
-        // into a later one.
+        // Panic until the file change: the watcher may report the fixture's own writes first.
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let reader_broken = broken.clone();
         let reader: Reader = Arc::new(move |job: &Job| {
@@ -986,8 +926,8 @@ mod tests {
         assert!(app.ctx.status_message.is_none(), "a first state is silent");
     }
 
-    /// A result read from a path the alias no longer points to is dropped, and so are
-    /// early values that come after the state.
+    /// A result read from a path other than the alias's is dropped, as are early values after the
+    /// state.
     #[test]
     fn late_and_misplaced_results_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -1045,8 +985,8 @@ mod tests {
         assert_eq!(app.ctx.load_phase("a"), LoadPhase::Settled);
     }
 
-    /// T-ih3-01: `App::new` probes and writes nothing; the background result then
-    /// removes exactly the entry it probed, on the registry as it is on disk.
+    /// `App::new` probes and writes nothing; the background result removes exactly the probed entry
+    /// from the registry on disk.
     #[test]
     fn worktree_entries_are_pruned_after_startup_and_only_where_probed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1099,9 +1039,8 @@ mod tests {
         assert_eq!(app.ctx.config.projects.keys().collect::<Vec<_>>(), ["a"]);
     }
 
-    /// The launch target is resolved as before: a target that is itself a stale
-    /// worktree entry resolves to the project behind it, and an alias held by one
-    /// does not block registering a folder of that name.
+    /// A launch target that is a stale worktree entry resolves to its project, and a stale entry's
+    /// alias does not block registering a folder of that name.
     #[test]
     fn a_launch_target_that_hits_a_stale_entry_is_resolved_after_a_prune() {
         let dir = tempfile::tempdir().unwrap();

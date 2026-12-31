@@ -266,7 +266,7 @@ v1.24.0 and v1.25.0 (`cmp` identical). 98 declared verbs; `global.flags` 7 (`cwd
 `smart-entry` and `init.manager`. The five CLI commits named for this sync touch
 nothing this repository sends: #6712 (9cb027145, PR #7078; `--pick` prints compact
 JSON: no `--pick` use under `src/`, `tests/` or `scripts/`, only a doc comment at
-`src/state_reader/config_set.rs:30`), #6713 (2e4c0ac2c, PR #6817; `review-lane plan`
+`src/state_reader/config_set.rs:10`), #6713 (2e4c0ac2c, PR #6817; `review-lane plan`
 without `--json`: `tests/config_set_roundtrip.rs` sends none), #6542 (b544dd25b,
 PR #7002; `state prune --keep-recent`), #6278 (085af5413, PR #6289; a dotted
 `frontmatter set` field whose prefix is a map is refused) and the commit verbs
@@ -275,12 +275,12 @@ invocation this repository makes, run against the installed 1.25.0:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:234` | `smart-entry --json` (`GSD_RUNTIME=claude`); undeclared verb | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; `Awaiting next milestone` -> `complete` / `new-milestone` |
-| `src/state_reader/config_set.rs:87-98` | `config-set <key> <value>`, `config-set <key> null` | exit 0, `{updated, key, value}` (`unset` and `previousValue` for `null`); one positional, no preview flag |
-| `src/state_reader/config_set.rs:87-98` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 with `Error: Invalid profile` |
-| `src/ui/screens/owner_actions.rs:456` (`ACK_VERB`), argv from `:683` | `audit-open acknowledge --category … --milestone … [--slug|--phase|--file|--archived-milestone|--ws]` | exit 1 with `Error: …` on a bad category or a missing phase directory; the accepted shape is `tests/owner_acknowledge_roundtrip.rs` (4 passed). The v1.24.0 table missed this row |
+| `src/state_reader/queue_md.rs:150` | `smart-entry --json` (`GSD_RUNTIME=claude`); undeclared verb | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; `Awaiting next milestone` -> `complete` / `new-milestone` |
+| `src/state_reader/config_set.rs:50-58` | `config-set <key> <value>`, `config-set <key> null` | exit 0, `{updated, key, value}` (`unset` and `previousValue` for `null`); one positional, no preview flag |
+| `src/state_reader/config_set.rs:50-58` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 with `Error: Invalid profile` |
+| `src/ui/screens/owner_actions.rs:389` (`ACK_VERB`), argv from `:585` | `audit-open acknowledge --category … --milestone … [--slug|--phase|--file|--archived-milestone|--ws]` | exit 1 with `Error: …` on a bad category or a missing phase directory; the accepted shape is `tests/owner_acknowledge_roundtrip.rs` (4 passed). The v1.24.0 table missed this row |
 | `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.25.0"}` |
-| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at `:56`), `scripts/install-conformance-oracle.sh:247` (`ORACLE_VERB` at `:109`) | `query init.manager`; undeclared verb | exit 0, JSON with `recommended_actions` |
+| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at `:56`), `scripts/install-conformance-oracle.sh:162` (`ORACLE_VERB` at `:50`) | `query init.manager`; undeclared verb | exit 0, JSON with `recommended_actions` |
 | `tests/owner_audit_conformance.rs:117` (`ORACLE_VERB` at `:44`), `tests/owner_settle_oracle.rs:515` | `query audit-uat [--raw]` | exit 0 on a project with phases; exit 1 `No phases directory found` otherwise. The v1.24.0 table missed this row |
 | `tests/owner_open_conformance.rs:116` (`ORACLE_VERB` at `:46`) | `query audit-open` | exit 0, text report. The v1.24.0 table missed this row |
 | `tests/owner_settle_oracle.rs:336` | `query init.verify-work <phase> [--ws=<name>]` | exit 0, JSON with `phase_found`, `phase_number`. The v1.24.0 table missed this row |
@@ -583,12 +583,12 @@ this project makes, run against the installed 1.24.0:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:234` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` (`signals.paused` is now per session: false here) |
-| `tests/driver_router_conformance.rs:187` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:247` (`ORACLE_VERB` at :109) | `query init.manager`; undeclared verb | exit 0 |
+| `src/state_reader/queue_md.rs:150` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` (`signals.paused` is now per session: false here) |
+| `tests/driver_router_conformance.rs:187` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:162` (`ORACLE_VERB` at :109) | `query init.manager`; undeclared verb | exit 0 |
 | `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.24.0"}` |
 | `tests/driver_router_conformance.rs:137` | PATH probe `gsd-tools --version` | rejected verb (exit 1), unchanged; the probe only checks that a binary spawns |
-| `src/state_reader/config_set.rs:83` / `:86` | `config-set <key> <value\|null>` | exit 0 for `workflow.advisor_prefilter true`, `serply_search <key>` and `serply_search null`; one positional, no preview flag, so #5403 refuses nothing it sends |
-| `src/state_reader/config_set.rs:89` | `config-set-model-profile <profile>` | exit 0; one positional, no preview flag |
+| `src/state_reader/config_set.rs:50` / `:50` | `config-set <key> <value\|null>` | exit 0 for `workflow.advisor_prefilter true`, `serply_search <key>` and `serply_search null`; one positional, no preview flag, so #5403 refuses nothing it sends |
+| `src/state_reader/config_set.rs:50` | `config-set-model-profile <profile>` | exit 0; one positional, no preview flag |
 | `tests/launcher_config_dir.rs:299` | `query init` inside a hook-command string fixture | never executed |
 
 The v1.23.0 table omitted the two `config-set` rows (the Project-scope save path
@@ -748,8 +748,8 @@ run against the installed 1.23.0:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:186` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` (and `signals.paused`) |
-| `tests/driver_router_conformance.rs:187` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:242` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
+| `src/state_reader/queue_md.rs:105` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` (and `signals.paused`) |
+| `tests/driver_router_conformance.rs:187` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:158` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
 | `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.23.0"}` |
 | `tests/driver_router_conformance.rs:137` | PATH probe `gsd-tools --version` | rejected verb, unchanged; the probe only checks that a binary spawns |
 | `tests/launcher_config_dir.rs:299` | `query init` inside a hook-command string fixture | never executed |
@@ -872,8 +872,8 @@ this project makes, run against the installed 1.22.0:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:186` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` |
-| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:242` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
+| `src/state_reader/queue_md.rs:105` | `smart-entry --json`; undeclared verb | exit 0, valid JSON with `actions` |
+| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:158` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
 | `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.22.0"}` |
 | `tests/driver_router_conformance.rs:137` | PATH probe `gsd-tools --version` | rejected, but the rejection predates v1.21.0 and the probe only checks that a binary spawns |
 | `tests/launcher_config_dir.rs:299` | `query init` inside a hook-command string fixture | never executed |
@@ -953,8 +953,8 @@ invocation this project makes, run against the installed 1.21.0:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:186` | `smart-entry --json` (TUI next-command suggestions); undeclared verb | exit 0, valid JSON |
-| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:242` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
+| `src/state_reader/queue_md.rs:105` | `smart-entry --json` (TUI next-command suggestions); undeclared verb | exit 0, valid JSON |
+| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at :56), `scripts/install-conformance-oracle.sh:158` (`ORACLE_VERB` at :104) | `query init.manager`; undeclared verb | exit 0 |
 | `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw`; declared verb, `--raw` is a global boolean | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.21.0"}` |
 | `tests/driver_router_conformance.rs:137` | PATH probe `gsd-tools --version` | rejected (exit 1), but the rejection predates v1.21.0 and the probe only checks that the binary spawns |
 | `tests/launcher_config_dir.rs:299` | `query init` inside a hook-command string fixture | never executed |

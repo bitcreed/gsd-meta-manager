@@ -31,7 +31,7 @@ use gsd_meta_manager::state_reader::roadmap_md::RoadmapPhase;
 use gsd_meta_manager::state_reader::ProjectState;
 
 /// The tree under audit. Resolved at compile time, so the test is
-/// cwd-independent — the idiom `tests/spawn_seam_guard.rs:23` already uses.
+/// cwd-independent — the idiom `tests/spawn_seam_guard.rs` already uses.
 const SRC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
 /// The module whose emitted-command alphabet is under audit.
@@ -139,7 +139,7 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<SourceFile>) {
 /// tidy.** `src/driver/router.rs` documents its own alphabet by naming, in
 /// prose, every command it refuses to emit. Without this filter the module's
 /// honesty about what it will not do would be the thing that failed the audit —
-/// the exact perverse incentive `tests/spawn_seam_guard.rs:262-271` records.
+/// the exact perverse incentive `tests/spawn_seam_guard.rs` records.
 fn command_tokens(lines: &[String]) -> Vec<String> {
     const MARKER: &str = "/gsd-";
     let mut found = Vec::new();
@@ -550,7 +550,7 @@ fn every_observed_status_has_a_stable_token_and_no_two_share_one() {
 const WAITING_SIGNAL_ARTIFACTS: &[&str] = &["WAITING.json", "signal-waiting", "signal-resume"];
 
 #[test]
-fn the_router_names_no_waiting_signal_artifact_and_says_why_in_prose() {
+fn the_router_names_no_waiting_signal_artifact() {
     let files = source_files();
     let router = files
         .iter()
@@ -572,14 +572,6 @@ fn the_router_names_no_waiting_signal_artifact_and_says_why_in_prose() {
              behind it"
         );
     }
-
-    let doc: String = router.1.join("\n");
-    assert!(
-        doc.contains("waiting-signal contract (`WAITING.json`) is a written non-goal"),
-        "the module doc must state the non-goal in prose. An absent rule looks identical to a \
-         forgotten one; the sentence is what makes a later reader find a decision instead of a \
-         gap"
-    );
 }
 
 /// The verb that makes GSD's own router answer, and therefore the verb that

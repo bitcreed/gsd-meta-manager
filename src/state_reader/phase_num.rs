@@ -1,45 +1,12 @@
-//! A GSD phase number that can be compared and ordered, decimals included.
-//!
-//! GSD numbers inserted phases with a decimal (`7.1` sits between `7` and `8`)
-//! and writes the same phase with and without zero padding depending on where
-//! it appears: ROADMAP's checklist says `Phase 7.1`, its `### Phase 07.1:`
-//! heading and the directory `07.1-slug` pad it. Every comparison in this crate
-//! used to be `parse::<u32>()`, which made a decimal phase unrepresentable —
-//! STATE.md's `current_phase: "7.1"` and a disk frontier on `7.1` both
-//! abstained, and the active phase fell through to `completed_phases + 1`, a
-//! count taken from ROADMAP's `## Progress` table that says nothing about which
-//! phase is actually under way (ttbook drew `*` on its `[Complete]` phase 5).
-//!
-//! A [`PhaseNum`] is the dot-separated numeric segments, each parsed as an
-//! integer, so `07.1`, `7.1` and `7.01` are one value, and ordering is
-//! segment-wise: `7 < 7.1 < 7.2 < 8`.
-//!
-//! **Milestone-prefixed ids.** gsd-core's `milestone-prefixed` convention
-//! names a phase `M-NN` (`3-01`, directory `03-01-alpha`): milestone 3, phase
-//! 1 of it. One optional dash segment after the leading integer parses, so
-//! `3-01`, `03-01` and `3-1` are one value that sorts after its milestone's
-//! bare id and decimals (`3 < 3.1 < 3-01 < 3-01.1 < 3-02 < 4`). Identity is
-//! convention-free, as upstream `comparePhaseNum`, `normalizePhaseName` and
-//! `phaseKeyFromToken` are; only the *scanners* (which text counts as an id)
-//! are gated on [`PhaseIdConvention`].
-//!
-//! **Otherwise pure numeric.** A letter-prefixed id (`M-2`, `AB-29`) or one
-//! with a trailing letter (`4a`) does not parse — it has no defined place in a
-//! numeric order, and every caller already treats "no number" as "abstain",
-//! never as 0. Identity is wider than order: [`phase_key`] gives the spellings
-//! of one letter id (`4A`, `04A`, `04a`) one key.
+//! A GSD phase number: `07.1`, `7.1` and `7.01` are one value, and `M-NN` (`3-01`) sorts after its
+//! milestone's decimals. A letter id (`M-2`, `4a`) does not parse: callers abstain, never read 0.
 
 use std::fmt;
 
 use super::phase_identity::depad;
 
-/// Which text a ROADMAP / directory scanner reads as a phase id. It decides
-/// what counts as an id, never identity: [`PhaseNum`] is convention-free.
-///
-/// Read from `.planning/config.json` `phase_id_convention`; only the exact
-/// strings `milestone-prefixed` and `bracket` opt in (upstream compares
-/// `convention === 'milestone-prefixed'` / `=== 'bracket'`, case-sensitive and
-/// unvalidated).
+/// What a scanner counts as an id, never identity. Only the exact strings `milestone-prefixed` and
+/// `bracket` opt in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhaseIdConvention {
     /// Integer ids with decimals (`3`, `07.1`), letter-prefixed project codes.
@@ -47,18 +14,12 @@ pub enum PhaseIdConvention {
     Legacy,
     /// gsd-core's `M-NN` ids (`3-01`, directory `03-01-alpha`).
     MilestonePrefixed,
-    /// gsd-core's ADR-612 bracket ids (`### [GSD.02] 05: Real work`, directory
-    /// `GSD.02-05-real-work`). A bracket phase is not a [`PhaseNum`]: its
-    /// identity is the qualified key `GSD.02-05`, read and compared by
-    /// `phase_identity`. A legacy numeric id (`### Phase 09:`) still reads under
-    /// it (the migration window), exactly as under [`Self::Legacy`].
+    /// gsd-core's bracket ids (`### [GSD.02] 05:`, directory `GSD.02-05-real-work`), identified by
+    /// the qualified key, not [`PhaseNum`].
     Bracket,
 }
 
 impl PhaseIdConvention {
-    /// Absent, empty, `sequential`, differently-cased (`Bracket`, `BRACKET`) and
-    /// unknown values are all [`Self::Legacy`]; only the exact
-    /// `milestone-prefixed` and `bracket` select their variants.
     pub fn from_config_value(value: Option<&str>) -> Self {
         match value {
             Some("milestone-prefixed") => Self::MilestonePrefixed,
@@ -68,11 +29,7 @@ impl PhaseIdConvention {
     }
 }
 
-/// A parsed, pad-insensitive, orderable phase number. See the module docs.
-///
-/// Field order is the sort order: legacy values have `sub == None`, so every
-/// legacy comparison is unchanged, and an `M-NN` id sorts after its
-/// milestone's bare id and decimals.
+/// Field order is the sort order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PhaseNum {
     major: u32,
@@ -88,11 +45,8 @@ fn digits(seg: &str) -> Option<u32> {
 }
 
 impl PhaseNum {
-    /// Parse `7`, `07`, `7.1`, `07.1`, `0.3`, and the milestone-prefixed
-    /// `3-01`, `03-01`, `3-01.1`. Surrounding whitespace is ignored. Returns
-    /// `None` for anything else — empty segments (`7.`, `.1`, `7..1`, `3-`),
-    /// signs, prefixes, suffixes, a second dash (`3-01-02`) or a dash after a
-    /// decimal (`3.1-01`).
+    /// Accepts `7`, `07.1`, `03-01`, `3-01.1`; `None` for anything else, `3-01-02` and `3.1-01`
+    /// included.
     pub fn parse(text: &str) -> Option<PhaseNum> {
         let text = text.trim();
         if text.is_empty() {
@@ -121,7 +75,6 @@ impl PhaseNum {
         self.major
     }
 
-    /// Whether this is a milestone-prefixed `M-NN` id.
     pub fn has_milestone_segment(&self) -> bool {
         self.sub.is_some()
     }
@@ -175,10 +128,8 @@ impl fmt::Display for PhaseNum {
     }
 }
 
-/// The one key of a letter-suffixed phase id: digits, one letter, then decimals.
-/// Leading zeros are dropped and the letter is upper case (`04a` → `4A`); the
-/// decimals stay as written, because gsd-core does not match `04A.01` to `4A.1`.
-/// `None` for any other text. Scans bytes: [`phase_key`] runs on the render path.
+/// Leading zeros dropped and the letter upper-cased; decimals stay as written, as gsd-core does not
+/// match `04A.01` to `4A.1`.
 pub(crate) fn letter_phase_key(id: &str) -> Option<String> {
     let id = id.trim();
     let digits_end = id.bytes().take_while(u8::is_ascii_digit).count();
@@ -201,10 +152,8 @@ pub(crate) fn letter_phase_key(id: &str) -> Option<String> {
     })
 }
 
-/// The identity key two spellings of one phase share: the canonical
-/// [`PhaseNum`] spelling when the id is numeric (`07.1` → `7.1`, `05` → `5`),
-/// [`letter_phase_key`] when it has a letter suffix (`04a` → `4A`), the raw
-/// trimmed text otherwise (`M-2` stays `M-2`). The key of a key is itself.
+/// Numeric (`07.1` -> `7.1`), letter (`04a` -> `4A`), else the trimmed text; the key of a key is
+/// itself.
 pub fn phase_key(id: &str) -> String {
     match PhaseNum::parse(id) {
         Some(n) => n.to_string(),

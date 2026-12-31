@@ -1,21 +1,5 @@
-//! The pending-todo count and the age of the oldest one (Phase 35, D-08, OWN-10).
-//!
-//! Todos have no upstream audit reader, so this is native and fixture-tested. The
-//! enumeration is [`crate::oneoff::todos::pending_paths`], the same one the todo
-//! listing uses, so both see the same files (regular ones with a valid name).
-//!
-//! # Numbered facts
-//!
-//! 1. **Age.** Whole days, floored, between the todo's frontmatter `created:` (an
-//!    RFC 3339 instant, quoted or not, or a bare date read as midnight UTC) and the
-//!    caller's `now`; a todo without a readable `created:` ages by its file time.
-//!    A `created:` in the future is age 0. The oldest is the maximum.
-//! 2. **Fail-safe.** When the pending folder cannot be listed (it is a regular file,
-//!    unreadable, ...) the count is 0 and `unreadable` is true, so a failure is never
-//!    reported as a clean list (34-REVIEW IN-05).
-//! 3. **Bounded reads.** At most the first 200 files by name are counted and read, each
-//!    for its first 8 KiB. Names start with a date, so these are the oldest; the listing
-//!    keeps the newest 200 instead.
+//! Pending-todo count and oldest age (`created:`, else file time). An unlistable folder is
+//! `unreadable`, never a clean list. At most the first 200 files by name, 8 KiB each.
 
 use std::io::Read;
 use std::path::Path;
@@ -33,7 +17,6 @@ pub(super) struct TodoStats {
     pub unreadable: bool,
 }
 
-/// The moment a todo was created: its `created:` value, else its file time.
 fn created_at(path: &Path) -> Option<DateTime<Utc>> {
     let mut prefix = Vec::new();
     if let Ok(file) = std::fs::File::open(path) {
@@ -51,7 +34,6 @@ fn created_at(path: &Path) -> Option<DateTime<Utc>> {
         })
 }
 
-/// The pending todos of the project at `project_root` as of `now`.
 pub(super) fn todo_stats(project_root: &Path, now: DateTime<Utc>) -> TodoStats {
     let Ok(mut paths) = pending_paths(project_root) else {
         return TodoStats {

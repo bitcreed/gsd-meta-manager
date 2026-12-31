@@ -1,159 +1,64 @@
-//! The subscription quota signal: classifying one retained `rate_limit_event`.
-//!
-//! **This module performs no I/O of its own and reads no clock**, in the same
-//! register and for the same reason as [`super::router`]:
-//! the caller retains the payload off the stream and hands in the instant to
-//! judge a reset time against (D-11). That is what makes the sanity bound below
-//! testable one second either side without waiting thirty days, and what lets a
-//! committed capture's fixed timestamp be judged against a `now` chosen to sit
-//! beside it — a bound measured against the wall clock would turn every fixture
-//! assertion into a test that passes today and fails next month.
-//!
-//! **The payload is untrusted input.** It arrives from a process that itself
-//! consumed untrusted repository content, so everything here is tolerant
-//! parsing: no strict unknown-field rejection (forbidden everywhere under this
-//! source tree, and grepped for), no panicking accessor, and no `unwrap` on a
-//! wire field. `status` and `rateLimitType` are matched as `&str` with an
-//! explicit fallback arm that carries the observed value: this CLI shipped
-//! **three** new `rateLimitType` values on one version line (`seven_day_opus`,
-//! `seven_day_sonnet`, `seven_day_overage_included`), and a typed parse pinned at the version this repository's captures were taken from
-//! would have lost all three while a string match with a fallback loses none.
-//!
-//! **A rate limit is read from the structured transport and never from the
-//! agent's prose** (D-10), and **no dollar figure is ever presented as what a run
-//! cost** (D-16): under subscription auth the CLI's `total_cost_usd` is a
-//! notional API-equivalent price rather than a charge, and the quota — not a
-//! budget — is the constraint the user is deciding about.
+//! Classifies one retained `rate_limit_event`; no I/O, no clock. The payload is untrusted: tolerant
+//! parsing, string matches with a fallback (the CLI adds values on patch releases).
+//! Never read from the agent's prose, and never show `total_cost_usd` as a cost: under subscription
+//! auth it is notional.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
-/// The stream event's own field carrying the quota object.
-///
-/// Named here rather than at the call site so every piece of wire knowledge
-/// about this event lives in one module; the driver retains the event verbatim
-/// and asks no questions of it.
+/// The stream event's field carrying the quota object.
 pub const RATE_LIMIT_INFO_FIELD: &str = "rate_limit_info";
 
-/// The quota object's status field.
 pub const STATUS_FIELD: &str = "status";
 
-/// The quota object's window-type field.
 pub const RATE_LIMIT_TYPE_FIELD: &str = "rateLimitType";
 
-/// The quota object's reset-time field, in unix epoch **seconds**.
+/// Unix epoch seconds.
 pub const RESETS_AT_FIELD: &str = "resetsAt";
 
-/// The one `status` value that parks a run.
-///
-/// **`allowed` and `allowed_warning` deliberately have no constants of their
-/// own**, because nothing here matches on them: every value that is not this one
-/// is not a park, and a list of non-parking values would be a second thing to
-/// keep in sync with a CLI that ships new enum members on a patch line.
+/// `allowed` and `allowed_warning` deliberately have no constants: every other value does not park,
+/// and a list would drift from the CLI.
 pub const STATUS_REJECTED: &str = "rejected";
 
-/// The five-hour window, verbatim from the 2.1.235 binary's string table.
+/// Verbatim from the 2.1.235 binary's string table.
 pub const WINDOW_FIVE_HOUR: &str = "five_hour";
-/// The plain seven-day window.
 pub const WINDOW_SEVEN_DAY: &str = "seven_day";
-/// The Opus-specific seven-day window.
 pub const WINDOW_SEVEN_DAY_OPUS: &str = "seven_day_opus";
-/// The Sonnet-specific seven-day window.
 pub const WINDOW_SEVEN_DAY_SONNET: &str = "seven_day_sonnet";
-/// The seven-day window with purchased overage folded in.
 pub const WINDOW_SEVEN_DAY_OVERAGE_INCLUDED: &str = "seven_day_overage_included";
 
-/// What a window or a reset time is called when it could not be established.
-///
-/// One spelling, used for both, so a reader greps once. It is deliberately a
-/// word rather than an omission: a park record that simply left the window out
-/// would be indistinguishable from one written by a version that never recorded
-/// it.
+/// A word rather than an omission, so a record without a window is distinct from one that never
+/// recorded it.
 pub const UNKNOWN: &str = "unknown";
 
-/// How far from `now` a reset time may sit and still be reported.
-///
-/// **Roughly thirty days, and it is a validation rather than a preference.** The
-/// research document's assumption log records that no unit is stated anywhere in
-/// the binary's strings: two observed ten-digit values and a delta consistent
-/// with a seven-day window are the whole of the evidence that `resetsAt` is
-/// epoch *seconds*. Were it milliseconds, the same value would render a reset
-/// roughly fifty-six thousand years out — as fact, to a human deciding when to
-/// come back. The bound is that assumption's stated mitigation, and it doubles
-/// as the bound on a corrupted or hostile value.
-///
-/// Both windows this event describes are at most seven days, so a legitimate
-/// reset can never approach thirty; the margin exists so ordinary clock skew and
-/// a queued overage window cannot suppress a true value.
-///
-/// **It bounds the FUTURE direction only.** See
-/// [`RESET_MAX_SKEW_BEHIND_SECS`] for the other side and why the two differ.
+/// About 30 days ahead. That `resetsAt` is seconds is only inferred; were it milliseconds, a reset
+/// would read some 56,000 years out. Both windows are at most seven days.
 pub const RESET_SANITY_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// How far *behind* `now` a reset time may sit and still be reported.
-///
-/// **Five minutes, and the asymmetry with [`RESET_SANITY_WINDOW_SECS`] is the
-/// whole point.** A quota window that "resets" before now is nonsense by
-/// construction: there is nothing to wait for, and rendering it into
-/// `park_detail` as `resets_at=<a past instant>` tells a human to come back at a
-/// time that has already been and gone. The bound existed to reject exactly this
-/// class of corrupted, stale or hostile value, and a symmetric bound — which is
-/// what `saturating_abs` produced — was the one shape it let through: a reset
-/// thirty days in the past passed validation and was reported as fact (WR-03).
-///
-/// Five minutes is a clock-skew allowance rather than a window: the driver's
-/// clock and the API's may disagree by seconds, and a reset that has *just*
-/// passed is a true statement about a window that is reopening. Anything further
-/// behind is not a reset time.
+/// Clock skew only: a reset further in the past is corrupted or stale, and would name a time
+/// already gone.
 pub const RESET_MAX_SKEW_BEHIND_SECS: i64 = 5 * 60;
 
-/// The longest observed window string that reaches the journal.
-///
-/// The window string is untrusted wire content and the journal lands in
-/// `.planning/`, a directory users commit (SAFE-04, T-17-05, T-20-27). The
-/// **type** carries the observed value verbatim, which is what
-/// "never mapped, never dropped" requires; this bound applies only where the
-/// value is rendered into a record, alongside control-character removal, so an
-/// unbounded or line-breaking value cannot be written through a record whose
-/// one-line-per-entry shape every reader depends on.
+/// The window string is untrusted and the journal lands in `.planning/`, which users commit: bound
+/// it where rendered; the type keeps it verbatim.
 pub const MAX_OBSERVED_WINDOW_CHARS: usize = 64;
 
-/// The substring that makes a CLI terminal reason a rate-limit condition.
-///
-/// See [`terminal_reason_names_a_rate_limit`] for why this and not the broader
-/// `api_error` prefix.
+/// See [`terminal_reason_names_a_rate_limit`] for why not the broader `api_error` prefix.
 pub const RATE_LIMIT_TERMINAL_MARKER: &str = "rate_limit";
 
-/// Which quota window a payload named.
-///
-/// The four seven-day members of the wire enum collapse into one arm on purpose:
-/// what a human deciding when to resume needs is *which budget* is exhausted and
-/// therefore how long the wait is, and `seven_day_opus` and `seven_day_sonnet`
-/// answer that identically. The five-hour window is the one genuinely different
-/// answer, and the requirement is exactly to distinguish it from the seven-day
-/// family.
+/// The seven-day variants share one arm: the user needs how long the wait is, and only five-hour
+/// differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaWindow {
-    /// `five_hour`.
     FiveHour,
     /// `seven_day` and its three model- and overage-specific siblings.
     SevenDay,
-    /// A value outside the known set, carried **verbatim**, or no value at all.
-    ///
-    /// `Some` is a string the wire supplied that this build does not recognise —
-    /// which on a CLI that ships new members on a patch line is an ordinary
-    /// forward-compatibility event, not a fault. `None` is an absent, non-object
-    /// or type-less payload: the difference matters, because a build that
-    /// flattened both into an empty string could not tell "the CLI named a
-    /// window we have not seen" from "there was no window to name".
+    /// An unrecognized value, verbatim; `None` is an absent, non-object or type-less payload.
     Unknown(Option<String>),
 }
 
 impl QuotaWindow {
-    /// How this window is written into a journal record.
-    ///
-    /// Bounded and control-character-free; see [`MAX_OBSERVED_WINDOW_CHARS`] for
-    /// why the rendering and the carried value differ.
+    /// Bounded and control-character-free; see [`MAX_OBSERVED_WINDOW_CHARS`].
     pub fn detail(&self) -> String {
         match self {
             QuotaWindow::FiveHour => WINDOW_FIVE_HOUR.to_string(),
@@ -169,19 +74,11 @@ impl QuotaWindow {
 /// What [`classify`] answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaVerdict {
-    /// Nothing here parks a run.
-    ///
-    /// **This is the answer for `allowed`, for `allowed_warning`, and for every
-    /// malformed payload**, and the breadth is the point. A committed capture of
-    /// a completely successful run carries `status: "allowed"`
-    /// (`tests/fixtures/transcripts/01-success-textonly.ndjson`), and
-    /// `allowed_warning` is informational — so a rule keyed on the mere
-    /// *presence* of a `rate_limit_event` would park every healthy run. That is
-    /// the mistake this classifier exists to not make.
+    /// Also the answer for `allowed_warning` and malformed payloads: successful runs carry these
+    /// events, so keying on presence would park healthy runs.
     Allowed,
     /// The transport reported `rejected`. The run parks.
     Rejected {
-        /// Which window blocked it.
         window: QuotaWindow,
         /// When it resets, when that could be established and trusted.
         resets_at: Option<DateTime<Utc>>,
@@ -195,7 +92,6 @@ fn info(event: Option<&Value>) -> Option<&Value> {
         .filter(|info| info.is_object())
 }
 
-/// Strip control characters and bound the length of an observed wire string.
 fn sanitize_observed(observed: &str) -> String {
     let mut rendered: String = observed
         .chars()
@@ -208,11 +104,7 @@ fn sanitize_observed(observed: &str) -> String {
     rendered
 }
 
-/// Which window `event` named.
-///
-/// Every path yields a value and none panics: an absent event, a payload that is
-/// not an object, a missing `rateLimitType` and a `rateLimitType` that is not a
-/// string all yield [`QuotaWindow::Unknown`] rather than a guess.
+/// Never panics: an absent or malformed event is [`QuotaWindow::Unknown`], not a guess.
 pub fn window(event: Option<&Value>) -> QuotaWindow {
     let Some(info) = info(event) else {
         return QuotaWindow::Unknown(None);
@@ -231,51 +123,22 @@ pub fn window(event: Option<&Value>) -> QuotaWindow {
     }
 }
 
-/// When `event` says the window resets, if that can be established and trusted.
-///
-/// **Read through an integer accessor, with no floating-point path anywhere.**
-/// `serde_json`'s `as_i64` yields `None` for a float, for a string and for an
-/// absent field, so a value that is not an integer produces no reset time rather
-/// than a truncated or rounded one.
-///
-/// Then bounded, and **the bound is asymmetric**: the full window forwards
-/// ([`RESET_SANITY_WINDOW_SECS`]) and clock skew only backwards
-/// ([`RESET_MAX_SKEW_BEHIND_SECS`]). A reset meaningfully in the past is not a
-/// reset time — it is the corrupted or stale value the bound exists to catch,
-/// and a symmetric bound was the one shape that let it through (WR-03).
-///
-/// Nothing in this crate schedules anything against the result — it is displayed
-/// and never acted on — so a value inside the bound is still only a report.
+/// Integers only. Bounded asymmetrically: [`RESET_SANITY_WINDOW_SECS`] ahead, clock skew
+/// ([`RESET_MAX_SKEW_BEHIND_SECS`]) behind. Display only.
 pub fn reset_time(event: Option<&Value>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let secs = info(event)?.get(RESETS_AT_FIELD)?.as_i64()?;
-    // `from_timestamp` returns `None` rather than panicking or wrapping for a
-    // value outside the representable range, which is the whole reason the
-    // construction happens before the bound instead of after it: a value the
-    // constructor refuses must be reported as unknown, not compared.
+    // Construct before bounding: a value `from_timestamp` refuses is unknown, not compared.
     let resets_at = DateTime::from_timestamp(secs, 0)?;
-    // `saturating_sub` because the constructor admits instants hundreds of
-    // thousands of years out, and the difference of two i64 timestamps is only
-    // *nearly* always in range.
+    // `saturating_sub`: the constructor admits instants far enough out that the difference may not
+    // fit.
     let ahead = resets_at.timestamp().saturating_sub(now.timestamp());
     (-RESET_MAX_SKEW_BEHIND_SECS..=RESET_SANITY_WINDOW_SECS)
         .contains(&ahead)
         .then_some(resets_at)
 }
 
-/// Whether this payload carries the one `status` that parks a run.
-///
-/// **The predicate half of [`classify`], split out so the drain loop can LATCH a
-/// rejection without reading a clock.** The loop retains one payload and
-/// classifies it once, at the end of the iteration; retaining simply the *latest*
-/// event meant a `rejected` on the five-hour window followed by an `allowed` on
-/// the seven-day one — one event per window, or one per turn on a steered run —
-/// left the driver holding the `allowed` payload and continuing (WR-02). The
-/// retained value is still uninspected *by the driver*: every question about it
-/// is asked here, which is the one place a wire field is interpreted and the one
-/// place its malformed shapes are tested.
-///
-/// Every malformed shape answers `false`, exactly as [`classify`] answers
-/// [`QuotaVerdict::Allowed`] for them: only the observed word parks.
+/// Split from [`classify`] so the drain loop can latch a rejection without a clock: keeping only
+/// the latest event would let another window's `allowed` hide it.
 pub fn is_rejection(event: Option<&Value>) -> bool {
     info(event)
         .and_then(|payload| payload.get(STATUS_FIELD))
@@ -283,16 +146,7 @@ pub fn is_rejection(event: Option<&Value>) -> bool {
         == Some(STATUS_REJECTED)
 }
 
-/// Whether this retained payload parks the run, and under which window.
-///
-/// **Only `status: "rejected"` parks.** See [`QuotaVerdict::Allowed`] for why
-/// keying on the event's presence — or on `allowed_warning`, or on a utilization
-/// threshold — would halt healthy runs, with the committed capture that proves
-/// it named there.
-///
-/// `now` is supplied by the caller rather than read here, which is what keeps
-/// this module free of a clock and the sanity bound testable at one-second
-/// resolution.
+/// Only `rejected` parks (see [`QuotaVerdict::Allowed`]). `now` comes from the caller.
 pub fn classify(event: Option<&Value>, now: DateTime<Utc>) -> QuotaVerdict {
     if !is_rejection(event) {
         return QuotaVerdict::Allowed;
@@ -304,35 +158,14 @@ pub fn classify(event: Option<&Value>, now: DateTime<Utc>) -> QuotaVerdict {
     }
 }
 
-/// Whether a failed run's own terminal reason names a rate-limit condition.
-///
-/// **The second detector**, and it exists because no capture of a `rejected`
-/// `rate_limit_event` can be produced without burning quota: the research
-/// document's assumption A2 records that the emission path for one on a `-p`
-/// stream is evidenced by the binary's strings rather than observed, and
-/// recommends covering the case where the rejection arrives only on the failure
-/// envelope. It reads a field the driver already holds, so nothing about the
-/// one outcome-derivation entry point changes.
-///
-/// **`contains("rate_limit")` rather than `starts_with("api_error")`.** The
-/// research document suggested the prefix; the prefix is wrong, because it
-/// reports *every* API error — an overloaded upstream, a 500, a refused
-/// request — as a quota exhaustion. That names the wrong cause and tells the
-/// user to wait for a reset that would not have fixed anything, which is
-/// precisely the misinformation CTRL-07's transparency prohibition is about. No
-/// terminal reason in the observed vocabulary contains this substring for any
-/// other cause.
+/// For a rejection that arrives only on the failure envelope. `contains("rate_limit")`, not the
+/// `api_error` prefix, which would report an overload or a 500 as quota exhaustion.
 pub fn terminal_reason_names_a_rate_limit(terminal_reason: Option<&str>) -> bool {
     terminal_reason.is_some_and(|reason| reason.contains(RATE_LIMIT_TERMINAL_MARKER))
 }
 
-/// The detail a quota park records beside its reason.
-///
-/// Two facts and no third: which window blocked the run, and when it resets or
-/// that this is unknown. **No dollar figure appears here and none may** (D-16) —
-/// under subscription auth the CLI's `total_cost_usd` is a notional
-/// API-equivalent price rather than a charge, and presenting it as what the run
-/// cost misinforms the one decision the user is making.
+/// The window and reset time; never a dollar figure, which under subscription auth is not what the
+/// run cost.
 pub fn park_detail(window: &QuotaWindow, resets_at: Option<DateTime<Utc>>) -> String {
     let resets = match resets_at {
         Some(at) => at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -346,20 +179,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The committed capture carrying `status: "allowed"` on a fully successful
-    /// run — the fixture that makes a presence-keyed rule unshippable.
+    /// A real capture with `status: "allowed"` on a successful run.
     const T01: &str = include_str!("../../tests/fixtures/transcripts/01-success-textonly.ndjson");
     /// The committed capture carrying `status: "allowed_warning"` at 25%
     /// utilization on a `seven_day` window.
     const T08: &str =
         include_str!("../../tests/fixtures/transcripts/08-tooluse-queued-two-turns.ndjson");
-    /// The synthesised capture carrying a `status: "rejected"` event on a
-    /// `seven_day` window — the one status no real capture exists for, because
-    /// capturing it would burn the quota it describes.
+    /// Synthesized: capturing a real `rejected` event would burn the quota it describes.
     const T09: &str =
         include_str!("../../tests/fixtures/transcripts/09-rate-limit-rejected.ndjson");
 
-    /// Whether `line` is the transcript's rate-limit event.
     fn is_rate_limit_line(line: &str) -> bool {
         line.contains(r#""type":"rate_limit_event""#)
     }
@@ -385,7 +214,6 @@ mod tests {
         found.remove(0)
     }
 
-    /// An instant, from epoch seconds.
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("the test's own instants are representable")
     }
@@ -394,10 +222,6 @@ mod tests {
     fn event(info: Value) -> Value {
         json!({ "rate_limit_info": info })
     }
-
-    // -----------------------------------------------------------------------
-    // Only `rejected` parks — proven from the committed captures
-    // -----------------------------------------------------------------------
 
     #[test]
     fn the_allowed_status_on_a_fully_successful_capture_is_not_a_park() {
@@ -460,11 +284,8 @@ mod tests {
 
     #[test]
     fn the_overage_status_field_is_not_mistaken_for_the_status_field() {
-        // Fixture 01 carries `overageStatus: "rejected"` beside
-        // `status: "allowed"`. A classifier that searched the object for the
-        // word rather than reading the named field would park every run that
-        // ever carried this capture's shape — which is all seven of the
-        // committed ones.
+        // Fixture 01 carries `overageStatus: "rejected"` beside `status: "allowed"`: searching the
+        // object for the word would park a healthy run.
         let observed = only_event(T01);
         assert_eq!(
             observed[RATE_LIMIT_INFO_FIELD]["overageStatus"],
@@ -473,10 +294,6 @@ mod tests {
         );
         assert_eq!(classify(Some(&observed), at(0)), QuotaVerdict::Allowed);
     }
-
-    // -----------------------------------------------------------------------
-    // The window
-    // -----------------------------------------------------------------------
 
     #[test]
     fn the_five_hour_value_maps_to_the_five_hour_window() {
@@ -569,10 +386,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // The reset time
-    // -----------------------------------------------------------------------
-
     #[test]
     fn a_reset_time_is_read_as_an_integer_and_never_as_a_float_or_a_string() {
         let now = at(1_785_327_000);
@@ -622,7 +435,6 @@ mod tests {
     fn the_sanity_bound_is_asymmetric_a_full_window_ahead_and_clock_skew_only_behind() {
         let now = at(1_785_327_000);
 
-        // ---- Ahead: the full window, one second either side of the edge ----
         for (offset, expected) in [
             (RESET_SANITY_WINDOW_SECS - 1, true),
             (RESET_SANITY_WINDOW_SECS, true),
@@ -639,15 +451,7 @@ mod tests {
             );
         }
 
-        // ---- Behind: clock skew ONLY, and this is WR-03 --------------------
-        //
-        // The bound used to be symmetric — `saturating_abs` over the delta — so
-        // a reset up to thirty days IN THE PAST passed validation and was
-        // rendered into `park_detail` as when the quota resets. A window that
-        // reset before now is nonsense by construction: there is nothing to wait
-        // for, and the user is told to come back at a time that has been and
-        // gone. That is precisely the corrupted-or-stale value the bound exists
-        // to catch, and it was the one shape it let through.
+        // Behind: clock skew only; a reset further past is corrupted or stale.
         for (offset, expected) in [
             (RESET_MAX_SKEW_BEHIND_SECS - 1, true),
             (RESET_MAX_SKEW_BEHIND_SECS, true),
@@ -666,20 +470,13 @@ mod tests {
             );
         }
 
-        // The two loops above ARE the asymmetry: the same offset — one second
-        // short of the forward window — is accepted ahead and refused behind, so
-        // the property is proved by a pair of observed answers rather than by
-        // comparing the two constants to each other. A constant-to-constant
-        // assertion would pass whatever `reset_time` actually did with them,
-        // which is the shape CR-01's guard test failed in.
+        // The same offset accepted ahead and refused behind proves the asymmetry through
+        // `reset_time`, not by comparing constants.
     }
 
     #[test]
     fn an_accepted_reset_time_round_trips_to_the_instant_its_epoch_seconds_denote() {
-        // The committed capture's own value, judged against a `now` sitting one
-        // hour before it — so this assertion is as true in ten years as today.
-        // A bound measured against the wall clock would make every fixture
-        // assertion a test that passes this month and fails the next.
+        // The capture's own value with a `now` one hour before it, so the test does not expire.
         const CAPTURED: i64 = 1_785_327_000;
         let now = at(CAPTURED - 3_600);
 
@@ -698,10 +495,6 @@ mod tests {
             "and it renders as the instant a reader would check a clock against"
         );
     }
-
-    // -----------------------------------------------------------------------
-    // The record a park writes
-    // -----------------------------------------------------------------------
 
     #[test]
     fn the_park_detail_names_the_window_and_the_reset_and_never_a_dollar_figure() {
@@ -760,10 +553,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // The second detector
-    // -----------------------------------------------------------------------
-
     #[test]
     fn a_terminal_reason_naming_a_rate_limit_is_the_second_detector() {
         for reason in [
@@ -816,9 +605,7 @@ mod tests {
             .next()
             .expect("the fixture carries a rate_limit_event");
 
-        // Judged against a `now` one hour before the fixture's own reset value, so
-        // this assertion is as true in ten years as it is today. A `now` read from
-        // the wall clock would make it pass this month and fail the next.
+        // A `now` one hour before the fixture's reset value, so the test does not expire.
         let resets_at = payload[RATE_LIMIT_INFO_FIELD][RESETS_AT_FIELD]
             .as_i64()
             .expect("the fixture's resetsAt is an integer");
@@ -849,13 +636,6 @@ mod tests {
             ),
         }
     }
-
-    // ── The synthesised fixture, and the label that keeps it honest ─────────
-    //
-    // Moved here from the retired `tests/driver_rate_limit.rs` (Phase 31): those
-    // three tests never entered through `drive`; they pin the transcript
-    // directory this module's own fixtures come from, so they outlive the file
-    // that used to hold them.
 
     const TRANSCRIPT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/transcripts");
     const REJECTED_FIXTURE_PATH: &str = concat!(
@@ -930,9 +710,7 @@ mod tests {
              it for a capture"
         );
 
-        // The inventory, enforced in BOTH directions: a file the README does not
-        // describe is an undocumented fixture, and a file the README describes that
-        // is not on disk is a description of something that no longer exists.
+        // Both directions: no fixture the README omits, and no README entry without a file.
         let mut on_disk: Vec<String> = std::fs::read_dir(TRANSCRIPT_DIR)
             .expect("the transcript directory is readable")
             .map(|entry| entry.expect("a readable dir entry").file_name())

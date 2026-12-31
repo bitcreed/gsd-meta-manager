@@ -1,22 +1,6 @@
-//! Roadmap phases that exist only in a linked worktree (todo
-//! 2026-10-01-show-worktree-only-roadmap-phases-in-project-view).
-//!
-//! **Read-only, names only** — the same contract as [`super::unmerged`]. A
-//! phase is worktree-only when a non-main, non-prunable linked worktree's
-//! `.planning/phases/` holds a `<number>-<slug>/` directory whose number main
-//! holds in neither `.planning/phases/` nor `.planning/milestones/*-phases/`.
-//! No file content is opened and no git is run, so a worktree's ROADMAP.md is
-//! never parsed (a phase added to a worktree's ROADMAP but with no directory yet
-//! is not shown; the directory is what `discuss-phase` creates first).
-//!
-//! The stage is a ladder over entry names: a plan with its summary (executing),
-//! `PLAN.md` or `*-PLAN.md` (planned), `*-RESEARCH.md` (researched), `*-CONTEXT.md`
-//! (context), else started. Main stays authoritative: the renderer additionally
-//! drops any phase main's ROADMAP already lists. The directory slug is the name
-//! and stays [`Untrusted`].
-//!
-//! The same rules apply inside a workstream's planning directory
-//! ([`detect_in`] with `.planning/workstreams/<name>`).
+//! Roadmap phases that exist only in a linked worktree. Read-only, names only: no git runs and no
+//! file is opened, so a phase without a directory is not shown.
+//! The stage is a ladder over entry names. The slug stays [`Untrusted`].
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -53,12 +37,10 @@ impl WorktreeStage {
     }
 }
 
-/// One phase only a linked worktree holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreePhase {
-    /// The phase id as the directory spells it (`12`, `11.1`); under a custom
-    /// project the declared id that owns the directory (`AUTH`), under a bracket
-    /// project the qualified key (`GSD.02-05`).
+    /// The id as the directory spells it (`12`, `11.1`), a declared custom id (`AUTH`) or a
+    /// qualified bracket key (`GSD.02-05`).
     pub id: String,
     /// The directory slug (`intake-throttle-output-test`), untrusted.
     pub name: Untrusted,
@@ -72,11 +54,7 @@ pub struct WorktreePhase {
     pub state: UnmergedState,
 }
 
-/// Split `12-intake-throttle` into (`12`, `intake-throttle`); `None` when the
-/// directory does not start with a numeric phase id followed by `-`.
-///
-/// The numeric-only form, kept for its tests: the detectors read directories
-/// through [`split_dir_with`].
+/// `12-intake-throttle` into (`12`, `intake-throttle`); `None` without a numeric id and `-`.
 #[cfg(test)]
 pub(super) fn split_dir(name: &str) -> Option<(&str, &str)> {
     let (id, slug) = name.split_once('-')?;
@@ -84,16 +62,12 @@ pub(super) fn split_dir(name: &str) -> Option<(&str, &str)> {
     Some((id, slug))
 }
 
-/// [`split_dir`] under the project's phase identity (D-15): the id the
-/// identity layer reads from the directory name and the slug after it. `03-01-alpha`
-/// of a milestone-prefixed project is (`03-01`, `alpha`), `CCM-AUTH-login` of a
-/// custom one (`AUTH`, `login`), `GSD.02-05-real-work` of a bracket one
-/// (`GSD.02-05`, `real-work`); a numeric project answers exactly as
-/// [`split_dir`]. `None` when the name carries no phase id.
+/// [`split_dir`] under the project's phase identity: `03-01-alpha` (milestone-prefixed),
+/// `CCM-AUTH-login` (custom) and `GSD.02-05-real-work` (bracket) give `03-01`, `AUTH` and
+/// `GSD.02-05`.
 pub(super) fn split_dir_with(name: &str, identity: &IdentityContext) -> Option<(String, String)> {
     let id = identity.dir_phase_id(name)?;
-    // A numeric project reads only a parseable number (as `split_dir`); a
-    // custom or bracket id counts only when the layer vouches for it.
+    // A custom or bracket id counts only when the identity layer vouches for it.
     let readable = PhaseNum::parse(&id).is_some()
         || phase_identity::split_canonical(&id).is_some()
         || (identity.is_custom() && identity.dir_owner(name).as_deref() == Some(id.as_str()));
@@ -104,9 +78,8 @@ pub(super) fn split_dir_with(name: &str, identity: &IdentityContext) -> Option<(
     Some((id, slug))
 }
 
-/// [`split_dir_with`] for a directory whose own `.phase-id` marker is not in the
-/// context (a linked worktree's or an archived one): a custom marker is read
-/// from `dir` (lstat, size capped) and decides the owner first.
+/// For a linked or archived worktree's directory: its `.phase-id` marker is read from `dir` (lstat,
+/// size capped) and decides the owner first.
 pub(super) fn split_dir_marked(
     name: &str,
     dir: &Path,
@@ -133,8 +106,7 @@ fn main_keys_with(main_planning: &Path, identity: &IdentityContext) -> BTreeSet<
     dirs.map(|(key, _)| key).collect()
 }
 
-/// The phases that have a directory under `planning` (its `phases/` and every
-/// `milestones/*-phases/`): the key, compared through the identity key, and the slug.
+/// The phases with a directory under `phases/` or `milestones/*-phases/`: identity key and slug.
 pub(super) fn phase_dirs(
     planning: &Path,
     identity: &IdentityContext,
@@ -156,13 +128,8 @@ pub(super) fn phase_dirs(
     found
 }
 
-/// Classify a phase directory's entry names.
-///
-/// A plan is finished when a summary of the directory names it: by the plan it
-/// resolves to, by the same stem (a stem that carries no plan index), or as the bare
-/// `SUMMARY.md` of a bare `PLAN.md`. Plans are counted, not summaries, so a
-/// gap-closure, remediation or phase-level summary finishes nothing and the finished
-/// count never exceeds the total. Fix plans are not counted.
+/// A plan is finished when a summary names it (by plan, same stem, or bare `SUMMARY.md` for bare
+/// `PLAN.md`). Plans are counted, so other summaries finish nothing; fix plans are not counted.
 fn stage_of(entries: &[String], identity: &IdentityContext) -> (WorktreeStage, u32, u32) {
     let any = |suffix: &str| entries.iter().any(|n| n.ends_with(suffix));
     let plans: Vec<&str> = entries
@@ -197,13 +164,8 @@ fn stage_of(entries: &[String], identity: &IdentityContext) -> (WorktreeStage, u
     (stage, count(done), count(plans.len()))
 }
 
-/// Every worktree-only phase across a project's linked worktrees, one per
-/// phase key, sorted by phase number. Empty without reading main when no linked
-/// worktree exists.
-///
-/// Of several holders the most advanced copy is shown: the highest stage, then the
-/// most finished plans, then a worktree without the agent pattern, then the smallest
-/// path. The state is `InProgress` when any holder is.
+/// One per phase key, sorted; main is not read without a linked worktree. The most advanced copy
+/// wins: stage, finished plans, non-agent worktree, smallest path. `InProgress` when any holder is.
 pub fn detect(
     core: &worktrees::CoreScan,
     rows: &[AgentRow],
@@ -212,9 +174,7 @@ pub fn detect(
     detect_in(core, rows, project_root, std::path::Path::new(".planning"))
 }
 
-/// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the project's folder in the main root and in each worktree (`.planning` is
-/// the project, `.planning/workstreams/<name>` one workstream; quick 261023-05i).
+/// [`detect`] for one scope: `planning_rel` is `.planning` or `.planning/workstreams/<name>`.
 pub fn detect_in(
     core: &worktrees::CoreScan,
     rows: &[AgentRow],
@@ -231,8 +191,7 @@ pub fn detect_in(
         return Vec::new();
     }
     live.sort_by(|a, b| a.path.cmp(&b.path));
-    // One identity read per scan (T-40-11), the main project's: a worktree-only
-    // custom phase is owned through a declared id or its own marker.
+    // One identity read per scan, the main project's.
     let main_planning = core.in_checkout(main_root, planning_rel);
     let identity = IdentityContext::load(&main_planning);
     let main = main_keys_with(&main_planning, &identity);
@@ -283,11 +242,11 @@ pub fn detect_in(
         }
     }
     let mut found: Vec<WorktreePhase> = found.into_iter().map(|(phase, _)| phase).collect();
-    // Declared order for a custom project, (milestone, phase, subphase) for a
-    // bracket one, phase number otherwise (D-05).
+    // Order: declared for a custom project, (milestone, phase, subphase) for a bracket one, else
+    // phase number.
     found.sort_by(|a, b| identity.cmp(&a.id, &b.id));
     if !found.is_empty() {
-        // Counts only: never a branch, path or directory name (D-C13).
+        // Counts only: never a branch, path or directory name.
         tracing::debug!(phases = found.len(), "worktree-only phases detected");
     }
     found
@@ -387,7 +346,6 @@ mod tests {
         assert_eq!(split_dir("12"), None);
     }
 
-    /// A planning directory with `config` and `roadmap` under `root/.planning`.
     fn project(root: &Path, config: &str, roadmap: &str) {
         let planning = root.join(".planning");
         std::fs::create_dir_all(planning.join("phases")).unwrap();
@@ -409,7 +367,6 @@ mod tests {
 
     #[test]
     fn splitting_a_dir_reads_the_identity_layer_spelling() {
-        // Numeric: exactly `split_dir`.
         let (_t, legacy) = identity_of("{}", "");
         for name in [
             "11.1-hotfix",
@@ -424,7 +381,7 @@ mod tests {
                 "{name}"
             );
         }
-        // The M-NN misread: id `03-01`, slug `alpha`.
+        // Milestone-prefixed: id `03-01`, slug `alpha`.
         let (_t, mnn) = identity_of(r#"{"phase_id_convention":"milestone-prefixed"}"#, "");
         assert_eq!(
             split_dir_with("03-01-alpha", &mnn),

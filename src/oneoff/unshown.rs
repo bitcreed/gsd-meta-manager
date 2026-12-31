@@ -1,7 +1,5 @@
-//! What a run's clone holds that none of git's listings show, as the reason to keep it.
-//!
-//! [`super::removal`] asks these questions of a clone that it has set aside. Nothing here
-//! changes the clone, and no link in it is followed.
+//! What a set-aside clone holds that none of git's listings show, as the reason to keep it
+//! ([`super::removal`]). Nothing here changes the clone or follows a link in it.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -163,8 +161,6 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
     Ok(())
 }
 
-// ------------------------------------------------------------------------ LFS objects
-
 /// Whether `finding` is about a hook of the clone that the project has under the same name with
 /// the same bytes, as git-lfs writes its own into every repository it works in. Nothing is lost
 /// with such a file, and no git of the proof starts a hook.
@@ -184,7 +180,6 @@ pub(super) fn is_a_hook_of_the_project(project: &Path, clone: &Path, finding: &F
     is_file(&ours) && is_file(&theirs) && same_bytes(&ours, &theirs) == Ok(true)
 }
 
-/// Where the project keeps its LFS objects.
 fn lfs_store(project: &Path) -> Result<PathBuf, String> {
     Ok(common_dir(project)?.join("lfs/objects"))
 }
@@ -249,22 +244,15 @@ pub(super) fn object_of(text: &str) -> Option<String> {
     is_hex.then(|| format!("{}/{}/{id}", &id[..2], &id[2..4]))
 }
 
-// ---------------------------------------------------------- contents of tracked files
-
 /// The largest file that is read as an LFS pointer.
 pub(super) const MAX_POINTER: u64 = 1024;
 
-/// How many files one git call is asked about.
 const FILES_PER_CALL: usize = 200;
 
-/// Refuse tracked files of `tree` whose bytes the project cannot give back. git calls a file
-/// clean while its time and size are those in the index, or while it stores the same blob
-/// for it; neither says that the committed blob has the file's bytes. So the commit is
-/// written out once more, into a folder in `holder`, and compared. A file that differs
-/// passes when it is the blob itself, or the content of an LFS object the project has.
-///
-/// This comes last, when git has said that no tracked file was changed, or only that one holds
-/// the content of its LFS pointer ([`is_lfs_content`]).
+/// git calls a file clean by time, size or stored blob, none of which proves the committed bytes,
+/// so the commit is written out into `holder` and compared; the blob itself or a project LFS object
+/// passes.
+/// Comes last, after git found no tracked file changed beyond LFS content ([`is_lfs_content`]).
 pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Result<(), String> {
     let place = &tree.place;
     let mut tracked = index_of(tree)?;
@@ -361,11 +349,9 @@ pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Res
     ))
 }
 
-/// Whether the entry `line` of `git status --porcelain=v2` is a file of `tree` that holds the
-/// content of the LFS object its pointer in the index names, with nothing else changed. A clone
-/// made where git-lfs is set up has such files, and no filter runs for the git that looks at
-/// them here: it reads one again when its time or size is not what the index has, and calls it
-/// changed. Whether the project has the object is asked by [`refuse_contents`].
+/// A file holding the content of the LFS object its pointer names, nothing else changed: no filter
+/// runs here, so git calls it changed once time or size differ. [`refuse_contents`] asks whether
+/// the project has the object.
 pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
     let fields: Vec<&str> = line.splitn(9, ' ').collect();
     let ["1", ".M", "N...", _, mode, found, _, id, name] = fields[..] else {
@@ -391,7 +377,6 @@ pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
     Ok(object.ends_with(&sha256_of(&path).map_err(unreadable)?))
 }
 
-/// The sha256 of the bytes of `path`, in hex.
 fn sha256_of(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let (mut hash, mut block) = (Sha256::new(), vec![0; 64 * 1024]);
@@ -437,7 +422,6 @@ fn same_entry(written: &Path, file: &Path) -> Result<bool, String> {
     Ok(one.is_file() && other.is_file() && same_bytes(written, file)?)
 }
 
-/// Whether two regular files have the same bytes.
 fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
     const BLOCK: usize = 64 * 1024;
     let compare = || -> io::Result<bool> {
@@ -468,7 +452,6 @@ fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
     })
 }
 
-/// Whether the error says that nothing is there.
 pub(super) fn is_absent(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -617,7 +600,6 @@ mod tests {
         let said = land(&world);
         assert!(!work.exists(), "{said}");
     }
-    // -------------------------------------------------------------------- LFS objects
 
     #[test]
     fn an_lfs_object_the_landing_brought_lets_the_clone_go() {
@@ -737,8 +719,6 @@ mod tests {
             assert_eq!(said.contains(reason), kept, "{said}");
         }
     }
-
-    // -------------------------------------------------------- contents of tracked files
 
     #[test]
     fn a_tracked_file_whose_bytes_the_project_cannot_give_back_keeps_the_clone() {

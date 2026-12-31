@@ -75,7 +75,6 @@ enum Kind {
     ReadInOrder,
 }
 
-/// A kind of background work.
 #[derive(Debug, Clone, Copy)]
 pub struct Job {
     /// Fixed text, because it is written to the log. Also what an answer to a panic
@@ -149,12 +148,8 @@ impl Job {
 /// The name prefix of every detached thread the TUI starts.
 pub const BACKGROUND_THREAD_PREFIX: &str = "gsd-bg-";
 
-/// Start `task` on a thread that ends with the process, for work that only reads: the
-/// tokio runtime waits on exit for every blocking task that has started, and `q` must not
-/// wait for a disk or a scan.
-///
-/// `false` when no thread could be started. A flag that waits for an answer of the task
-/// must then not be set.
+/// For read-only work: the thread dies with the process, so `q` does not wait for it, as it would
+/// for a tokio blocking task. On `false` (no thread), set no flag that waits for the answer.
 #[must_use = "without a thread the task never answers"]
 pub fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) -> bool {
     let spawned = std::thread::Builder::new()
@@ -216,9 +211,7 @@ pub fn exit_after(limit: Duration, writes: &PendingWrites, exit: impl FnOnce()) 
     exit();
 }
 
-/// Where the user is: which screen is on top, what is selected on it, and whether a text
-/// field is open. It is only compared. It holds text of a project, so it has no `Debug` and
-/// is never logged.
+/// Only compared. It holds project text, so it has no `Debug` and is never logged.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Place {
     /// How many times a screen was opened or closed. A screen that was closed and opened
@@ -247,7 +240,6 @@ struct Request {
     place: Option<Place>,
 }
 
-/// The status line while an answer is awaited.
 fn waiting_line(waiting: &str) -> String {
     format!("{waiting}...")
 }
@@ -259,13 +251,11 @@ pub struct Background {
     /// In the order they were made.
     requests: Vec<Request>,
     last_request: u64,
-    /// Where the user is now.
     here: Option<Place>,
     /// The answer that is being applied is late.
     late: bool,
     lane: Option<mpsc::Sender<LaneJob>>,
     writes: PendingWrites,
-    /// Moves whenever a screen is opened or closed.
     screen_changes: u64,
 }
 
@@ -290,7 +280,6 @@ impl Background {
         self.running.contains_key(job.name)
     }
 
-    /// A screen was opened or closed.
     pub fn screens_changed(&mut self) {
         self.screen_changes += 1;
     }
@@ -384,15 +373,13 @@ impl std::fmt::Debug for Done {
 }
 
 impl Done {
-    /// The fixed name of the job.
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// Run the effect and return what the app still has to do. When the user is no longer
-    /// where he asked, the effect of a job that [answers in place](Job::answers_in_place)
-    /// does not run, and what another one returns is reduced to a status line: anything else
-    /// was meant for where he was.
+    /// Once the user has moved on, the effect of a job that [answers in
+    /// place](Job::answers_in_place) does not run, and what another one returns is reduced to a
+    /// status line.
     pub fn apply(self, ctx: &mut AppContext) -> ScreenAction {
         let background = &mut ctx.background;
         background.ended(self.name);
@@ -453,11 +440,9 @@ impl AppContext {
         }
     }
 
-    /// Do `work` off the UI thread and apply the effect it returns when it is done.
-    ///
-    /// The result is for the caller to return: normally [`ScreenAction::None`], the
-    /// job's own message when it is already running, and the effect's result when there
-    /// is no event channel (see the module text).
+    /// Runs `work` off the UI thread. The caller returns the result: normally
+    /// [`ScreenAction::None`], the busy message, or without an event channel the effect's result
+    /// (see the module text).
     #[must_use = "a refused job answers with a status, and without an event channel this is the result"]
     pub fn run_in_background(
         &mut self,

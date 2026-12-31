@@ -4,29 +4,10 @@ use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// A string that has been judged fit to be a registry key.
-///
-/// **Registration is closed at the ENTRY, not at the seam** (D-17-2). Before
-/// this type existed, `add_project` carried its own `is_empty` +
-/// `contains(char::is_whitespace)` pair — one more spelling of "is this a
-/// name?", beside `text::carries_visible_content` and
-/// `journal::is_plain_path_component`. Pass 6 measured what that cost:
-/// `add_project("demo")` and `add_project("demo\u{200b}")`
-/// both returned `Ok`, so two aliases that render identically named two
-/// different projects, two opt-ins and two envelope roots.
-///
-/// The private field plus a single fallible constructor makes an unjudged alias
-/// **unrepresentable** at the registration functions' signatures. The
-/// constructor judges nothing itself: every clause delegates, so there is no
-/// spelling of its own left to drift.
-///
-/// **The invariant, in one sentence: an `Alias` always satisfies
-/// [`crate::journal::is_plain_path_component`]**, so every alias this build
-/// admits into `config.json` can name its own envelope root. The final clause
-/// is what carries that invariant; the clauses above it exist to give the
-/// likely refusals their own honest message. As of D-19-2 the set is also
-/// bounded from the other direction — an `Alias` is drawn entirely from
-/// [`crate::text::is_identity_char`]'s finite alphabet.
+/// A string judged fit to be a registry key: a private field and one fallible constructor, which
+/// only delegates, make an unjudged alias unrepresentable.
+/// Invariant: an `Alias` always satisfies [`crate::journal::is_plain_path_component`], so it can
+/// name its own envelope root, and it is drawn from [`crate::text::is_identity_char`]'s alphabet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alias(String);
 
@@ -35,21 +16,14 @@ pub struct Alias(String);
 pub enum AliasRefusal {
     /// Nothing in it can be seen.
     NotVisible,
-    /// It carries a character that renders as nothing, so it is
-    /// indistinguishable on screen from an alias that does not.
+    /// It carries a character that renders as nothing: on screen it looks like an alias without it.
     InvisibleFormatting {
         /// The candidate, verbatim.
         alias: String,
     },
-    /// It carries whitespace.
     Whitespace,
-    /// It carries a character outside the identity alphabet `[A-Za-z0-9._-]`.
-    ///
-    /// **The only refusal in this enum that owes the user a product decision
-    /// rather than a defect report** (D-19-2). The others describe values that
-    /// were never legitimate; this one describes a value that an older build
-    /// accepted and this one will not, so its message carries the trade and the
-    /// route rather than only the rule.
+    /// Outside the identity alphabet `[A-Za-z0-9._-]`. A config may already hold such a value, so
+    /// the message carries the trade-off and the way out, not only the rule.
     OutsideIdentityAlphabet {
         /// The candidate, verbatim.
         alias: String,
@@ -61,13 +35,11 @@ pub enum AliasRefusal {
     },
 }
 
-/// Every variant that embeds the refused candidate escapes it through
-/// [`crate::text::display_identity`], so no caller has to. The `{:?}` around it only adds
-/// the quotes: what `str`'s own `Debug` escapes is up to the standard library.
+/// Each variant escapes the candidate through [`crate::text::display_identity`], so no caller has
+/// to; `{:?}` only adds the quotes, as what `str`'s `Debug` escapes is up to the standard library.
 impl std::fmt::Display for AliasRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Bound once, above the match, so a variant added tomorrow cannot embed
-        // the candidate without going through it.
+        // Bound once, above the match, so a new variant cannot embed the candidate unescaped.
         let escaped = |alias: &String| crate::text::display_identity(alias);
         match self {
             Self::NotVisible => write!(
@@ -123,12 +95,9 @@ impl std::fmt::Display for AliasRefusal {
     }
 }
 
-/// A registry key an older build accepted, on its way to being removed.
-///
-/// It judges nothing: removal is the way out for entries that [`Alias`] would refuse, so
-/// it must accept whatever is in the file. Accepting and echoing are separate accessors,
-/// and like [`crate::text::Untrusted`] the type has no `Display`, so a raw key cannot be
-/// printed by accident.
+/// A registry key on its way to removal. It judges nothing, so entries [`Alias`] would refuse can
+/// be removed. Like [`crate::text::Untrusted`] it has no `Display`: a raw key cannot be printed by
+/// accident.
 pub struct LegacyRegistryKey(crate::text::Untrusted);
 
 impl LegacyRegistryKey {
@@ -154,67 +123,40 @@ impl LegacyRegistryKey {
     }
 }
 
-/// **The ONE producer of the "project not found" sentence** (D-21-15, CR-01).
-///
-/// One producer beats three consumers, and beats a list of three consumers that
-/// will be four next round — the argument `impl Display for AliasRefusal` above
-/// makes, applied to the other sentence this module spells more than once.
-/// Before this, [`record_opt_in`], [`clear_opt_in`] and [`remove_project`] each
-/// wrote `bail!("Project not found: {}", alias)`, and round 8's escape landed on
-/// none of them.
-///
-/// **It takes the carrier, not a `&str`, and that is the mechanism rather than a
-/// style choice.** A `&str` parameter would let a caller hand it a value it had
-/// already mangled, or a value it should have escaped and did not; taking
-/// [`crate::text::Untrusted`] means the only way to reach this function is to
-/// have the raw bytes in a type that cannot be interpolated, so the escape
-/// happens here and only here.
+/// The ONE producer of the "project not found" sentence. It takes [`crate::text::Untrusted`], not a
+/// `&str`, so the escape happens here and only here.
 pub fn project_not_found(key: &crate::text::Untrusted) -> anyhow::Error {
     anyhow::anyhow!("Project not found: {}", key.shown())
 }
 
 impl Alias {
-    /// Judge a candidate alias, delegating every clause.
-    ///
-    /// **This function judges nothing itself, on purpose.** Four independent
-    /// spellings of "is this a name?" is how `add_project` came to accept a
-    /// value the envelope seam refuses. The order is chosen so the most
-    /// specific true statement is the one the user reads.
+    /// Judges nothing itself, every clause delegates. The order makes the most specific true
+    /// refusal the one the user reads.
     pub fn new(raw: &str) -> Result<Self, AliasRefusal> {
-        // 1. Emptiness, by the one production spelling of it.
         if !crate::text::carries_visible_content(raw) {
             return Err(AliasRefusal::NotVisible);
         }
-        // 2. Identity — a DIFFERENT question from 1, and the one that lost.
-        //    `"demo\u{200b}"` passes clause 1 by construction.
+        // Invisible formatting is a different question from emptiness: `"demo\u{200b}"` is not
+        // blank.
         if crate::text::carries_invisible_formatting(raw) {
             return Err(AliasRefusal::InvisibleFormatting {
                 alias: raw.to_string(),
             });
         }
-        // 3. The one rule kept from the deleted predicate, and it is kept
-        //    because it is STRICTER than the path-component question below:
-        //    `"my app"` is a perfectly good directory name and a bad alias to
-        //    type at a shell. This is a usability rule, not a blankness
-        //    judgment — clause 1 is the blankness judgment.
+        // A usability rule, stricter than the path-component check below: `"my app"` is a good
+        // directory name and a bad alias to type at a shell.
         if raw.contains(char::is_whitespace) {
             return Err(AliasRefusal::Whitespace);
         }
-        // 4. The identity ALPHABET — the finite direction (D-19-2). It sits
-        //    above the path-component clause so a non-ASCII alias reads the
-        //    message that carries the product trade and the recovery route,
-        //    rather than "not a single plain directory name", which would be
-        //    true and unhelpful. Like every other clause here it judges nothing
-        //    itself: `text::is_identity_char` is the one spelling.
+        // Above the path-component check, so a non-ASCII alias gets the message with the trade-off
+        // and the way out.
         if !raw.chars().all(crate::text::is_identity_char) {
             return Err(AliasRefusal::OutsideIdentityAlphabet {
                 alias: raw.to_string(),
             });
         }
-        // 5. The clause that carries the invariant: separators, `..`,
-        //    traversal tokens, embedded control characters. An alias that
-        //    cannot name an envelope root must not become a registry key —
-        //    that mismatch is WR-06's falsehood generator.
+        // Carries the invariant (separators, `..`, control characters): an alias that cannot name
+        // an envelope root must not become a registry key.
         if !crate::journal::is_plain_path_component(raw) {
             return Err(AliasRefusal::NotPlainComponent {
                 alias: raw.to_string(),
@@ -223,42 +165,17 @@ impl Alias {
         Ok(Self(raw.to_string()))
     }
 
-    /// The judged alias.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// `impl Display for Alias` is WITHDRAWN (D-21-2, CR-01).
-//
-// **What the withdrawal buys, and it is not the four sites it named.** With the
-// impl in place, `format!("{alias}")` compiles anywhere and renders the raw
-// bytes, so every render site is a site somebody has to REMEMBER. Without it,
-// the compiler names every interpolation and each one has to be resolved
-// deliberately: `as_str()` where the value is a lookup, a comparison, a path
-// segment or a tracing field, and `crate::text::display_identity` where a human
-// reads it. The point is not the four sites that existed — it is that the fifth,
-// added tomorrow, is a compile error rather than a bug nobody sees.
-//
-// The reach is small and saying so is the point: it does NOT catch
-// `Removed project '{}'` in `main.rs`, whose arm binds a raw argv `String` and
-// never an `Alias` (that is `LegacyRegistryKey`'s job), and it does not catch
-// the TUI, where no identity type reaches at all (that is the `Screen` census's
-// job). Three mechanisms, three measured reaches, none doing another's work.
+// Deliberately no `impl Display for Alias`: each interpolation has to choose `as_str()` (lookup,
+// path, log) or `crate::text::display_identity` (a human reads it).
 
-/// A registration refused because the path is a git LINKED worktree.
-///
-/// **Why a linked worktree is never a project root** (quick 260925-x0v): a
-/// linked worktree shares its main repository's history — including the
-/// checked-out `.planning/` — so registering it duplicates a project that is
-/// already (or should be) registered under its main worktree. For GSD executor
-/// worktrees at `<repo>/.claude/worktrees/agent-*` it is worse: the directory
-/// is deleted when the agent finishes, leaving a registry entry pointing at
-/// nothing.
-///
-/// Typed rather than a bare `bail!` so the CLI can `downcast_ref` it and name
-/// the main worktree to add instead. Hand-written `Display` + empty
-/// `std::error::Error`, per the `src/error.rs` convention (no `thiserror`).
+/// A linked worktree shares the main repository's history, `.planning/` included, so it would
+/// register a project twice; agent worktrees are also deleted later.
+/// Typed so the CLI can `downcast_ref` it and name the main worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedWorktreeRefusal {
     /// The path the caller tried to register.
@@ -293,15 +210,12 @@ enum WorktreeKind {
     Unknown,
 }
 
-/// The most bytes read from a gitfile or a `commondir` file. Both are one line
-/// in practice; the cap is what keeps a hostile multi-gigabyte file from
-/// stalling the session poll (T-x0v-01).
+/// Cap on a gitfile or `commondir` read (one line each), so a hostile multi-gigabyte file cannot
+/// stall the session poll.
 const GITFILE_READ_CAP: u64 = 4096;
 
-/// Read at most [`GITFILE_READ_CAP`] bytes of a REGULAR file.
-///
-/// Anything that is not a regular file (FIFO, socket, device) is never opened:
-/// opening a FIFO blocks until a writer appears, which would freeze the TUI.
+/// Anything but a regular file is never opened: opening a FIFO blocks until a writer appears, which
+/// would freeze the TUI.
 fn read_bounded_regular(path: &Path) -> Option<String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
@@ -314,8 +228,8 @@ fn read_bounded_regular(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Fold `.` and `..` components lexically, for a path that may no longer exist
-/// (an admin dir already removed by `git worktree prune`, a deleted worktree).
+/// Fold `.` and `..` lexically, for a path that may not exist (a pruned admin dir, a deleted
+/// worktree).
 fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -334,11 +248,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// The main worktree of the repository whose common git dir is `common_dir`.
-///
-/// `<main>/.git` -> `<main>`. Anything else — a bare repository, whose common
-/// dir IS the repository — is returned as-is [inferred: a bare repository has
-/// no main worktree, so the refusal names the repository itself].
+/// `<main>/.git` -> `<main>`. A bare repository's common dir is returned as is: it has no main
+/// worktree.
 fn main_of(common_dir: &Path) -> PathBuf {
     let normalized = common_dir
         .canonicalize()
@@ -351,7 +262,6 @@ fn main_of(common_dir: &Path) -> PathBuf {
     normalized
 }
 
-/// Resolve `value` against `base` when it is relative.
 fn resolve_against(base: &Path, value: &str) -> PathBuf {
     let p = Path::new(value);
     if p.is_absolute() {
@@ -361,13 +271,9 @@ fn resolve_against(base: &Path, value: &str) -> PathBuf {
     }
 }
 
-/// Classify `path` structurally, reading only the filesystem — no git binary.
-///
-/// Walks `path`'s ancestors (inclusive) to the first `.git`; a `.git`
-/// directory is a main worktree, a `.git` regular file is a gitfile whose
-/// `gitdir:` target's `commondir` (or `worktrees/` parent) identifies a linked
-/// worktree, and a submodule gitfile (`.../modules/...`) is not one. A git folder with
-/// `objects` of its own is a whole repository, whatever the folders above it are called.
+/// Filesystem only, no git binary: the first `.git` among the ancestors. A gitfile into a
+/// `worktrees/` or `commondir` admin dir is linked, a submodule (`.../modules/...`) is not; a git
+/// folder with its own `objects` is a whole repository.
 fn classify_worktree(path: &Path) -> WorktreeKind {
     // Absolutize so a relative input never resolves `.git` against the
     // process cwd's ancestors in a surprising way.
@@ -385,8 +291,8 @@ fn classify_worktree(path: &Path) -> WorktreeKind {
             return WorktreeKind::NotLinked;
         }
         if !meta.is_file() {
-            // FIFO, socket, device: git itself rejects a non-regular gitfile,
-            // and opening one could block (T-x0v-01).
+            // FIFO, socket, device: git itself rejects a non-regular gitfile, and opening one could
+            // block.
             return WorktreeKind::NotLinked;
         }
         let Some(contents) = read_bounded_regular(&dot_git) else {
@@ -434,15 +340,9 @@ fn classify_worktree(path: &Path) -> WorktreeKind {
     WorktreeKind::NotLinked
 }
 
-/// The main worktree of `path` when `path` is inside a git LINKED worktree,
-/// else `None`.
-///
-/// Structural first (filesystem reads only, so the ~5s session poll stays
-/// spawn-free for ordinary repositories: a `.git` directory or no `.git` at all
-/// never reaches git). Only a gitfile the structural read cannot classify falls
-/// back to [`crate::state_reader::git_ops::git_dir_pair`], which differs in
-/// its two answers exactly in a linked worktree. This file itself contains no
-/// process-spawn site (`tests/spawn_seam_guard.rs`).
+/// Structural first, so the ~5s session poll spawns nothing for ordinary repositories; only an
+/// unclassifiable gitfile falls back to [`crate::state_reader::git_ops::git_dir_pair`]. This file
+/// has no process-spawn site (`tests/spawn_seam_guard.rs`).
 pub fn linked_worktree_main(path: &Path) -> Option<PathBuf> {
     match classify_worktree(path) {
         WorktreeKind::Linked(main) => Some(main),
@@ -454,8 +354,6 @@ pub fn linked_worktree_main(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The refusal for `path`, as an `anyhow::Error` carrying the typed
-/// [`LinkedWorktreeRefusal`], when it is a linked worktree.
 fn refuse_linked_worktree(path: &Path) -> Result<()> {
     if let Some(main_worktree) = linked_worktree_main(path) {
         return Err(anyhow::Error::new(LinkedWorktreeRefusal {
@@ -489,15 +387,8 @@ pub(crate) fn refuse_registered_folder(config: &Config, path: &Path) -> Result<(
     Ok(())
 }
 
-/// Add a project to the registry with the given alias and path.
-/// Validates that:
-/// - alias is unique in the config (the alias itself was judged by
-///   [`Alias::new`] — this function no longer carries a predicate of its own)
-/// - path exists on disk
-/// - path is not a git linked worktree ([`LinkedWorktreeRefusal`], naming the
-///   main worktree to register instead)
-/// - the folder has no other alias yet, also when it is reached through a symlink
-/// - path contains a `.planning/` directory
+/// The alias must be unique; the path must exist, hold `.planning/`, not be a git linked worktree
+/// ([`LinkedWorktreeRefusal`]) and have no other alias, also through a symlink.
 pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()> {
     let alias = alias.as_str();
 
@@ -525,16 +416,9 @@ pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()
         RegisteredProject {
             path: path.to_path_buf(),
             added: now,
-            // Written out rather than defaulted: registering a project lets the
-            // dashboard read it, and driving it is a separate deliberate act.
-            // `auto_register_from_sessions` reaches this line, so this explicit
-            // `None` is what proves discovery can never enrol a project into
-            // being driven (D-14, D-15).
-            //
-            // Written out at the site rather than with a struct-update
-            // shorthand on purpose: `..Default::default()` would absorb the next
-            // field silently, and the compile error that forced this line to
-            // exist is the whole mechanism.
+            // Explicit `None`: driving is a separate deliberate act from registering, and
+            // `auto_register_from_sessions` reaches this line. No `..Default::default()`, so a new
+            // field breaks this line.
             driver_opt_in: None,
             // A fresh entry carries no unknown fields. Also explicit, for the
             // same reason.
@@ -545,10 +429,7 @@ pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()
     Ok(())
 }
 
-/// Add a project to the registry without checking for `.planning/` directory.
-/// Used for freshly created projects that don't yet have a `.planning/` folder.
-/// "Unchecked" refers to the `.planning/` directory only: the alias is judged by
-/// [`Alias::new`] before it can reach this signature, and a git linked worktree
+/// For freshly created projects: only the `.planning/` check is skipped. A git linked worktree
 /// ([`LinkedWorktreeRefusal`]) and a folder that has an alias are still refused.
 pub fn add_project_unchecked(config: &mut Config, alias: &Alias, path: &Path) -> Result<()> {
     let alias = alias.as_str();
@@ -566,7 +447,7 @@ pub fn add_project_unchecked(config: &mut Config, alias: &Alias, path: &Path) ->
         RegisteredProject {
             path: path.to_path_buf(),
             added: now,
-            // See `add_project`: never set by any registration path (D-14).
+            // See `add_project`: never set by any registration path.
             driver_opt_in: None,
             extra: Default::default(),
         },
@@ -575,35 +456,13 @@ pub fn add_project_unchecked(config: &mut Config, alias: &Alias, path: &Path) ->
     Ok(())
 }
 
-/// Record the user's deliberate opt-in for `alias`.
-///
-/// **This is the only function outside tests that constructs a [`DriverOptIn`],
-/// and that uniqueness is the point (D-14).** Because a record can come into
-/// existence in exactly one place, a `Some(record)` sitting in a `config.json` is
-/// proof of a deliberate user action rather than a bit that could have been
-/// flipped from anywhere. `tests/spawn_seam_guard.rs`-style greps can check
-/// "constructed once"; they cannot check "every branch remembered to ask".
-///
-/// The timestamp is
-/// `chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)` — the same
-/// call the legacy journal run's `finish` made, deliberately not this module's older bare
-/// `to_rfc3339()`, so an opt-in stamp and a run's `ended_at` compare directly
-/// without normalising.
-///
-/// **Does not persist.** The caller calls `save_config`, consistently with every
-/// other function in this module.
+/// The only constructor of [`DriverOptIn`] outside tests, so a record in `config.json` proves a
+/// deliberate user action. Timestamp format matches a run's `ended_at`.
+/// **Does not persist.** The caller calls `save_config`.
 pub fn record_opt_in(config: &mut Config, alias: &str) -> Result<()> {
     let Some(entry) = config.projects.get_mut(alias) else {
-        // The carrier is constructed HERE rather than being the parameter type,
-        // and the lever is smaller for it. This function has 13 callers across
-        // four plans' files, three of which `21-24` may not touch, so changing
-        // its signature would collide with a sibling plan's diff in the same
-        // wave (prohibition 2, D-21-14). **What that costs, stated rather than
-        // smuggled: this protects the MESSAGE, not the PARAMETER — a future
-        // caller that formats `alias` itself is not caught. Direction:
-        // under-protection, silent. What bounds it: every production path
-        // except the legacy rows has already passed `Alias::new`, and the
-        // legacy rows are what the escape is for.**
+        // The carrier protects the MESSAGE, not the PARAMETER: a caller that formats `alias` itself
+        // is not caught. Every production path except legacy rows has passed `Alias::new`.
         return Err(project_not_found(
             &crate::text::Untrusted::from_untrusted_source(alias.to_string()),
         ));
@@ -612,25 +471,15 @@ pub fn record_opt_in(config: &mut Config, alias: &str) -> Result<()> {
     let prompt_inputs = current_prompt_inputs(&entry.path);
     entry.driver_opt_in = Some(DriverOptIn {
         opted_in_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        // Deliberately `None`: this build does not write the legacy key. It is
-        // kept on the struct so an older binary that loads and re-saves this
-        // config still finds the field it expects, which is what makes the
-        // upgrade migration-free. `prompt_inputs` is where the real digest
-        // lives, and it covers `CLAUDE.md` along with everything else that
-        // reaches a prompt.
+        // Deliberately `None`: the legacy key stays on the struct so an older binary that re-saves
+        // the config finds it. `prompt_inputs` holds the real digest, `CLAUDE.md` included.
         claude_md_digest: None,
-        // Named explicitly rather than absorbed through `..Default::default()`,
-        // for the reason the comment below records: the next field added must
-        // break this line.
+        // Named explicitly, no `..Default::default()`: a new field must break this line.
         prompt_inputs,
         // A fresh record carries no fields this build does not model.
         extra: Default::default(),
-        // Every envelope field is named explicitly as `None` rather than
-        // reached for through `..Default::default()`, for the reason
-        // `config.rs:41-45` records about the opt-in field itself: the next
-        // field added must break this line, not be silently absorbed by it.
-        // `None` here means "the envelope's own defaults apply", resolved in
-        // the one place they are decided — `EnvelopePolicy::resolve` (D-30).
+        // Explicit `None` (the envelope's defaults, decided in `EnvelopePolicy::resolve`), so a new
+        // field breaks this line.
         branch_namespace: None,
         credential: None,
         pr_cap_per_24h: None,
@@ -640,63 +489,28 @@ pub fn record_opt_in(config: &mut Config, alias: &str) -> Result<()> {
     Ok(())
 }
 
-/// Which spawn profile reads a disclosed file.
-///
-/// **Historical (WR-01).** The digests this labels are recorded at opt-in, but
-/// nothing on the launcher path consults them and no popup shows them any more.
-///
-/// A **disclosure label** that tells a user which of the two spawns will read a
-/// file. (It was deliberately kept apart from the in-process executor's spawn
-/// profile type, which carried a JSON schema and shaped an argv; that type went
-/// in Phase 31.)
+/// Disclosure label: which of the two spawns reads a file. Nothing on the launcher path consults
+/// the recorded digests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptProfile {
     /// The bounded model seam: an empty tool set and a suppressed `CLAUDE.md`.
     /// Only the enumerated third-party *strings* from these files reach it, and
     /// only inside the labelled untrusted boundary — never the whole file.
     ModelSeam,
-    /// The spawn that actually runs a GSD command. It loads the target
-    /// repository's `CLAUDE.md` itself, and this phase does **not** change that.
+    /// The spawn that runs a GSD command; it loads the target repository's `CLAUDE.md` itself.
     Executor,
 }
 
-/// The templated entry standing for every per-session handoff the state reader
-/// reads. `<key>` is `<session_id>`, `latest.<role_id>` or
-/// `claimed.<role_id>.<session_id>` (gsd-core v1.24.0, ADR-4962). Its digest is
-/// [`family_digest`], taken over the reader's own bounded enumeration (quick
-/// task 261201-89h, I-89h-6).
+/// One templated entry for every per-session handoff the state reader reads: `<key>` is
+/// `<session_id>`, `latest.<role_id>` or `claimed.<role_id>.<session_id>` (gsd-core v1.24.0,
+/// ADR-4962). Digest: [`family_digest`].
 pub const KEYED_HANDOFF_FAMILY: &str = ".planning/HANDOFF.<key>.json";
 
-/// Every file whose bytes could reach a model prompt, and which profile reads it.
-///
-/// **Recorded, not consulted (WR-01).** The digests of these files are recorded
-/// at opt-in, but nothing on the launcher path consults them and no popup shows
-/// them any more; its only reader, the legacy executor gate, went in Phase 31
-/// (31-07).
-///
-/// **This list is the disclosure, and its membership is a correctness property.**
-/// The plan's own prohibition rates an under-broad list as exactly as dishonest
-/// as an over-broad one, and under-broad is the more dangerous direction: an
-/// over-broad list annoys, an under-broad one misleads a user about what reaches
-/// the model.
-///
-/// `HANDOFF` is here in **both** its spellings because `state_reader` reads
-/// either (`HANDOFF.json` first, then `HANDOFF.md`), and a list naming only one
-/// would be under-broad by exactly one file. The per-session family gsd-core
-/// v1.24.0 writes (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
-/// `HANDOFF.claimed.<role_id>.<session_id>.json`) is listed too, because
-/// `state_reader` reads it into the same `pause_context` (quick task
-/// 261201-89h): as ONE templated entry, [`KEYED_HANDOFF_FAMILY`], with an
-/// aggregate digest. One entry rather than one per file, because a later
-/// handoff under a new name must still be drift (a per-file list recorded at
-/// opt-in has no entry for it to be compared against) and the record keeps one
-/// entry per list entry. `ProjectState` is parsed from
-/// `STATE.md` *and* the `HANDOFF` file; `RoadmapPhase` from `ROADMAP.md` — see
-/// the state reader's `Untrusted` fields, which are authoritative for that.
-///
-/// Absent files are still listed. A file that does not exist at opt-in is
-/// recorded with a `None` digest rather than omitted, so that its later
-/// appearance is a mismatch — see [`crate::config::PromptInput::digest`].
+/// Every file whose bytes could reach a model prompt; recorded at opt-in, not consulted. An
+/// under-broad list misleads the user about what reaches the model.
+/// So both `HANDOFF` spellings and the per-session family ([`KEYED_HANDOFF_FAMILY`], one aggregate
+/// entry, so a new name is still drift) are listed.
+/// Absent files too, with a `None` digest, so their appearance is a mismatch.
 pub const DISCLOSED_PROMPT_INPUTS: &[(&str, PromptProfile)] = &[
     ("CLAUDE.md", PromptProfile::Executor),
     (".planning/STATE.md", PromptProfile::ModelSeam),
@@ -706,31 +520,16 @@ pub const DISCLOSED_PROMPT_INPUTS: &[(&str, PromptProfile)] = &[
     (KEYED_HANDOFF_FAMILY, PromptProfile::ModelSeam),
 ];
 
-/// A SHA-256 digest of one file under `project_root`, or `None` if it is absent
-/// or unreadable.
-///
-/// Absent and unreadable are ordinary states for a project, not failures — and
-/// they are **not** silently equivalent to "unchanged": `None` is recorded and
-/// compared like any other value, so a file appearing or vanishing after opt-in
-/// is drift.
+/// `None` if absent or unreadable; it is recorded and compared like any value, so a file appearing
+/// or vanishing after opt-in is drift.
 fn file_digest(project_root: &Path, relative: &str) -> Option<String> {
     let bytes = std::fs::read(project_root.join(relative)).ok()?;
     Some(crate::journal::sha256_digest(&bytes))
 }
 
-/// One SHA-256 over the per-session handoff family under `project_root`, or
-/// `None` when it has no member (an absent fixed file's digest, too).
-///
-/// The manifest is built from the state reader's OWN bounded enumeration
-/// ([`crate::state_reader::session_handoffs::keyed_handoff_names`], at most 64
-/// grammar-valid names in byte order) and bounded body read
-/// ([`crate::state_reader::session_handoffs::read_keyed_handoff_text`]): per
-/// name, the name, a NUL, the member's `sha256:` digest or the marker
-/// `refused`, and a newline. One enumeration serves both the read and the
-/// disclosure, so the disclosure is never narrower than the read: a member
-/// appearing, changing or vanishing moves the digest, a member the reader
-/// refuses still counts by name, and a name past the 64-name bound the reader
-/// never reads moves nothing (quick task 261201-89h, I-89h-6).
+/// Per name: name, NUL, `sha256:` digest or `refused`, newline; `None` without a member. Uses the
+/// reader's own enumeration ([`crate::state_reader::session_handoffs::keyed_handoff_names`], at
+/// most 64 names), so the disclosure is never narrower than the read.
 fn family_digest(project_root: &Path) -> Option<String> {
     use crate::state_reader::session_handoffs::{keyed_handoff_names, read_keyed_handoff_text};
     let planning = project_root.join(".planning");
@@ -754,8 +553,6 @@ fn family_digest(project_root: &Path) -> Option<String> {
     Some(crate::journal::sha256_digest(&manifest))
 }
 
-/// The digest of one disclosed entry: [`family_digest`] for the templated
-/// per-session handoff family, [`file_digest`] for every fixed path.
 fn input_digest(project_root: &Path, relative: &str) -> Option<String> {
     if relative == KEYED_HANDOFF_FAMILY {
         family_digest(project_root)
@@ -764,15 +561,8 @@ fn input_digest(project_root: &Path, relative: &str) -> Option<String> {
     }
 }
 
-/// The disclosed file set with each file's digest as it stands right now.
-///
-/// Used by `record_opt_in` to snapshot the digests at opt-in. Nothing on the
-/// launcher path compares that snapshot with the files later, and no popup shows
-/// it (WR-01).
-///
-/// Reads bytes rather than a `String` so a file that is not valid UTF-8 still
-/// digests instead of silently reading as absent — "unreadable" should mean the
-/// filesystem refused, not that the content surprised us.
+/// Snapshot for `record_opt_in`. Reads bytes, so a non-UTF-8 file still digests instead of reading
+/// as absent.
 pub fn current_prompt_inputs(project_root: &Path) -> Vec<PromptInput> {
     DISCLOSED_PROMPT_INPUTS
         .iter()
@@ -784,37 +574,24 @@ pub fn current_prompt_inputs(project_root: &Path) -> Vec<PromptInput> {
         .collect()
 }
 
-/// Why a recorded opt-in no longer covers what would reach a prompt.
-///
-/// Produced only by [`check_prompt_input_drift`], whose one caller has no
-/// production caller (WR-01): nothing on the launcher path consults it.
-///
-/// Every variant means the same thing to the gate — **re-confirm** — and the
-/// variants exist only so the reason can be shown to the user. A gate with one
-/// answer for every unclear state has no unclear state left to get wrong.
+/// Why a recorded opt-in does not cover what would reach a prompt. Every variant means re-confirm;
+/// they exist to show the reason. Nothing on the launcher path consults it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptInDrift {
-    /// The record predates the disclosure entirely (an empty `prompt_inputs`).
-    /// A record written before the field existed never showed the user a list,
-    /// so it cannot stand as an informed approval of what reaches a prompt.
+    /// The record has an empty `prompt_inputs`: no list was shown, so it is no informed approval.
     NothingDisclosed,
-    /// A recorded digest does not carry the `sha256:` prefix.
-    ///
-    /// Matched on "is not `sha256:`" rather than on "is `fnv1a64:`", which is
-    /// load-bearing: the pre-Phase-19 fixture in `config.rs` carries `fnv1a:`,
-    /// so an exact legacy-prefix match would sail past a real legacy value
-    /// already present in this tree.
+    /// A digest without `sha256:`. Matched on that, not on `fnv1a64:`: a fixture in `config.rs`
+    /// carries `fnv1a:`, which an exact legacy match would miss.
     LegacyDigest { path: String, digest: String },
-    /// A file this build would read has no entry in the record at all — the
-    /// user never saw it, so they never approved it.
+    /// A file this build would read has no entry in the record, so the user never approved it.
     Undisclosed { path: String },
     /// The bytes changed, appeared, or vanished since opt-in.
     Changed { path: String },
 }
 
 impl OptInDrift {
-    /// A single line naming the file and what happened, for the surface that
-    /// tells the user why they are being asked again.
+    /// One line naming the file and what happened, to tell the user why a new confirmation is
+    /// asked.
     pub fn describe(&self) -> String {
         match self {
             OptInDrift::NothingDisclosed => "this opt-in predates the prompt-input disclosure, \
@@ -834,25 +611,15 @@ impl OptInDrift {
     }
 }
 
-/// Whether `opt_in` still covers the bytes that would reach a prompt right now.
-///
-/// `None` means the recorded approval is still good. `Some(drift)` means
-/// re-confirm.
-///
-/// **It has no caller in this build (WR-01).** Its one caller was the legacy
-/// executor gate, which went in Phase 31 (31-07); nothing on the launcher path
-/// consults it. Were it consulted, it would have to
-/// be at the spawn gate rather than at render time, so that a confirmation
-/// screen left open while a `git pull` rewrites `CLAUDE.md` cannot approve
-/// bytes that changed underneath it.
+/// `Some` means re-confirm. No caller in this build; one would belong at the spawn gate, not at
+/// render time, so a screen left open during a `git pull` cannot approve changed bytes.
 pub fn check_prompt_input_drift(project_root: &Path, opt_in: &DriverOptIn) -> Option<OptInDrift> {
     if opt_in.prompt_inputs.is_empty() {
         return Some(OptInDrift::NothingDisclosed);
     }
 
-    // A legacy digest anywhere in the record is checked before any comparison,
-    // so a value from a hash family this binary does not compute can never
-    // reach the equality test and read as "matches".
+    // Legacy digests first, so a hash family this binary does not compute never reaches the
+    // equality test.
     for recorded in &opt_in.prompt_inputs {
         if let Some(digest) = &recorded.digest {
             if !digest.starts_with("sha256:") {
@@ -885,17 +652,11 @@ pub fn check_prompt_input_drift(project_root: &Path, opt_in: &DriverOptIn) -> Op
     None
 }
 
-/// Withdraw the opt-in for `alias`, removing the record entirely.
-///
-/// Setting the field back to `None` rather than storing a "revoked" marker: the
-/// gate asks one question — is there a record? — and a second representation of
-/// "no" is a second thing that can be got wrong. Like [`record_opt_in`], this
-/// does not persist.
+/// The record is removed, not marked "revoked": the gate only asks whether one exists. Does not
+/// persist.
 pub fn clear_opt_in(config: &mut Config, alias: &str) -> Result<()> {
     let Some(entry) = config.projects.get_mut(alias) else {
-        // Carrier constructed at the call rather than taken as the parameter,
-        // for the reason and with the disclosed cost written at
-        // [`record_opt_in`]'s matching site.
+        // Carrier built here, not taken as the parameter: see [`record_opt_in`]'s matching site.
         return Err(project_not_found(
             &crate::text::Untrusted::from_untrusted_source(alias.to_string()),
         ));
@@ -904,12 +665,8 @@ pub fn clear_opt_in(config: &mut Config, alias: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `alias` carries an opt-in record.
-///
-/// A cheap read for the UI (plan 17-07). **Not a gate**: no launch is gated on the
-/// record. It feeds only `launcher::push::policy_for` (PR caps and defaults), and a
-/// run starts through an explicit `driver launch` or a Driver-tab new run (CTRL-03
-/// superseded 2026-10-29, user decision). An unregistered alias answers `false`.
+/// **Not a gate**: no launch depends on the record, it feeds only `launcher::push::policy_for` (PR
+/// caps and defaults). An unregistered alias answers `false`.
 pub fn is_opted_in(config: &Config, alias: &str) -> bool {
     config
         .projects
@@ -917,14 +674,9 @@ pub fn is_opted_in(config: &Config, alias: &str) -> bool {
         .is_some_and(|entry| entry.driver_opt_in.is_some())
 }
 
-/// Remove a project from the registry by alias.
-///
-/// It touches no UI-side map, because this module has no access to `AppContext`:
-/// `ui::screens::delete_confirm::do_remove_project` and `App::prune_driver_maps` clean
-/// those.
-///
-/// The key is a [`LegacyRegistryKey`], so an entry of an older build can be named, and a
-/// message about it cannot print it raw.
+/// UI-side maps are cleaned by `ui::screens::delete_confirm::do_remove_project` and
+/// `App::prune_driver_maps`. The [`LegacyRegistryKey`] lets any entry in the file be named and
+/// never printed raw.
 pub fn remove_project(config: &mut Config, key: &LegacyRegistryKey) -> Result<()> {
     // RAW: this is the lookup and the removal. `config.projects` is keyed by
     // exactly these bytes.
@@ -946,9 +698,6 @@ pub fn list_projects(config: &Config) -> Vec<(&String, &RegisteredProject)> {
     projects
 }
 
-/// Canonicalize a path, falling back to the raw path if canonicalization fails
-/// (e.g. broken symlink, permission denied). Equivalent canonical paths are
-/// what we use to deduplicate against the registry.
 fn canon_or_raw(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
@@ -956,15 +705,9 @@ fn canon_or_raw(p: &Path) -> PathBuf {
 /// Files whose presence directly inside `.planning/` marks a GSD project root.
 pub const GSD_PLANNING_MARKERS: [&str; 4] = ["STATE.md", "ROADMAP.md", "PROJECT.md", "config.json"];
 
-/// `root/.planning` is a directory holding at least one
-/// [`GSD_PLANNING_MARKERS`] entry as a regular file.
-///
-/// The `.planning/` folder alone is not enough: gsd-meta-manager writes its own
-/// state under `.planning/meta-manager/` (driver direction files and the like),
-/// and test fixtures do the same, so a folder that holds only that is not a GSD
-/// project. Used by session auto-discovery and by launch-target registration.
-/// Manual [`add_project`] deliberately does not use it: the user named the
-/// folder and may be about to run `/gsd:new-project` in it (quick 261125-jx7).
+/// The `.planning/` folder alone is not enough: gsd-meta-manager writes `.planning/meta-manager/`
+/// itself. Manual [`add_project`] deliberately skips this: the user may be about to run
+/// `/gsd:new-project`.
 pub fn is_gsd_project_root(root: &Path) -> bool {
     let planning = root.join(".planning");
     planning.is_dir()
@@ -973,19 +716,15 @@ pub fn is_gsd_project_root(root: &Path) -> bool {
             .any(|marker| planning.join(marker).is_file())
 }
 
-/// Canonicalize a temp dir for the temp-dir guard, or `None` when the result
-/// cannot serve as a prefix: an empty or relative path, or the filesystem root
-/// (no parent). An empty path is a prefix of every path, and `/` would refuse
-/// every root, so a degenerate value disables the guard instead.
+/// `None` (guard disabled) for an empty or relative path or `/`: such a prefix would refuse every
+/// root.
 fn temp_guard_root(raw: &Path) -> Option<PathBuf> {
     let canon = canon_or_raw(raw);
     (canon.is_absolute() && canon.parent().is_some()).then_some(canon)
 }
 
-/// The canonical system temp dir (`std::env::temp_dir`, which respects
-/// `TMPDIR`), or `None` when it is degenerate. Canonicalization matters on
-/// macOS, where `/var` is a symlink to `/private/var` and session cwds arrive
-/// canonical.
+/// `TMPDIR` respected, `None` when degenerate. Canonicalized because macOS `/var` links to
+/// `/private/var` and session cwds arrive canonical.
 pub fn system_temp_root() -> Option<PathBuf> {
     temp_guard_root(&std::env::temp_dir())
 }
@@ -1000,13 +739,9 @@ fn is_under_temp_root(root: &Path, temp_root: Option<&Path>) -> bool {
 /// gsd-meta-manager creates for itself (`dirs::data_local_dir()/gsd-meta-manager`).
 const GSDMM_DATA_SUBDIR: &str = "gsd-meta-manager";
 
-/// The trees gsd-meta-manager creates under [`GSDMM_DATA_SUBDIR`]: one-off clones
-/// (`oneoff`), the driver's per-run state and push mirrors (`driver`) and the
-/// envelope ledgers (`envelope`). They mirror `oneoff::store::oneoff_root`,
-/// `launcher::config_dir::driver_root` and `envelope::envelope_root`, which are
-/// not callable from this portable module (the first two are linux/macos only);
-/// the unix-only test `the_guard_names_the_trees_the_run_locators_use` pins these
-/// names to those locators, so a rename breaks that test, not production.
+/// One-off clones, driver state and push mirrors, envelope ledgers. Mirrors
+/// `oneoff::store::oneoff_root`, `launcher::config_dir::driver_root` and `envelope::envelope_root`,
+/// not callable here; `the_guard_names_the_trees_the_run_locators_use` pins the names.
 const GSDMM_RUN_TREES: [&str; 3] = ["oneoff", "driver", "envelope"];
 
 /// The canonical real `dirs::data_local_dir()/gsd-meta-manager`, or `None`
@@ -1015,21 +750,9 @@ pub(crate) fn gsdmm_data_root() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| canon_or_raw(&d.join(GSDMM_DATA_SUBDIR)))
 }
 
-/// `root` lies inside gsd-meta-manager's own data dir: a one-off clone, a land
-/// attempt, a driver mirror or an envelope tree.
-///
-/// True when `root` has a `gsd-meta-manager` path component directly followed by
-/// one of [`GSDMM_RUN_TREES`], or when `data_root` is `Some` and `root` starts
-/// with it. Both halves compare whole components, so `gsd-meta-manager-x/oneoff`
-/// and a project merely named `gsd-meta-manager` do not match.
-///
-/// The structural half catches another gsd-meta-manager process's relocated data
-/// dir (the test harness's `target/tmp/hx7-mask` clone that leaked into the
-/// registry as `work`); the real-root half catches a symlinked app dir. It is not
-/// a parameter of the injectable entry point because its structural half reads
-/// no environment and the real data root never holds a test fixture [inferred].
-/// `GSD_MM_ENVELOPE_ROOT` is deliberately not consulted, so a stray override
-/// cannot make real projects unregistrable (quick 261125-kfc).
+/// A `gsd-meta-manager` component followed by one of [`GSDMM_RUN_TREES`] (catches a relocated data
+/// dir), or below `data_root` (catches a symlinked app dir). `GSD_MM_ENVELOPE_ROOT` is deliberately
+/// not consulted: a stray override must not make real projects unregistrable.
 pub(crate) fn is_in_gsdmm_data_dir(root: &Path, data_root: Option<&Path>) -> bool {
     use std::path::Component;
     let names: Vec<&std::ffi::OsStr> = root
@@ -1045,28 +768,9 @@ pub(crate) fn is_in_gsdmm_data_dir(root: &Path, data_root: Option<&Path>) -> boo
     structural || data_root.is_some_and(|data| root.starts_with(data))
 }
 
-/// Derive an alias from a path's file name (lowercased), SANITIZED to the
-/// identity alphabet. Falls back to `"project"`.
-///
-/// **Sanitizing rather than refusing is the right direction here, and the
-/// reason is that a folder name is not an identity** (D-19-2). [`Alias::new`]
-/// refuses a value outside the alphabet because the user TYPED it and can type
-/// another; this function is handed whatever the filesystem happens to hold, by
-/// auto-registration the user did not ask a question about. Refusing there would
-/// drop a real project on the floor.
-///
-/// So a disallowed character maps to `'-'`, repeats collapse, and the result is
-/// trimmed of leading/trailing separators. A name that sanitizes to nothing —
-/// every character outside the alphabet, e.g. an all-Cyrillic folder — falls
-/// back to `"project"` rather than to `""` or to a bare run of separators.
-/// Without that last step `unique_alias` would grow `"-"` into `"-2"`, `"-3"`,
-/// queueing every such folder under one meaningless prefix; `"project"` at least
-/// says what it is and collides into `project-2` like any other duplicate.
-/// Pinned by
-/// `a_folder_named_in_a_non_latin_script_derives_a_usable_alias_or_refuses_with_the_hint`.
-///
-/// The result still passes through [`Alias::new`] at the call site — this
-/// sanitizer is a convenience, not a second judgment.
+/// From the lowercased file name. A folder name was not typed by the user, so disallowed characters
+/// become `-` (collapsed, trimmed) instead of refusing a real project; an empty result is
+/// `"project"`. Still passes [`Alias::new`] at the call site.
 pub(crate) fn derive_alias(path: &Path) -> String {
     let sanitized = path
         .file_name()
@@ -1089,8 +793,7 @@ pub(crate) fn derive_alias(path: &Path) -> String {
     sanitized.unwrap_or_else(|| "project".to_string())
 }
 
-/// Pick an alias that doesn't collide with existing keys. If `base` is free,
-/// returns it as-is; otherwise tries `base-2`, `base-3`, … up to `base-999`.
+/// `base` if free, else `base-2` up to `base-999`.
 pub(crate) fn unique_alias(config: &Config, base: &str) -> String {
     if !config.projects.contains_key(base) {
         return base.to_string();
@@ -1101,27 +804,17 @@ pub(crate) fn unique_alias(config: &Config, base: &str) -> String {
             return candidate;
         }
     }
-    // Pathological fallback — should never happen in practice
     format!("{}-{}", base, chrono::Utc::now().timestamp())
 }
 
-/// The canonical project root a session cwd points at, or `None` to skip the
-/// session. Auto-discovery only (quick 260926-0u3); manual add never calls it.
-///
-/// `cwd` is already canonical. Resolution order:
-/// 1. Structural: `cwd` is inside a git linked worktree (the worktree root or
-///    any subdirectory — the classifier walks ancestors) -> its MAIN worktree
-///    (UD-1, UD-2).
-/// 2. Path heuristic: `cwd` carries a `.claude/worktrees/agent-*` segment that
-///    git does not (or no longer) recognise -> the prefix before the outermost
-///    such segment, but only when that prefix is NOT itself a linked worktree
-///    (UD-3; [inferred, per brief] no second-level resolution).
-/// 3. `cwd` under an already-registered project's `.claude/worktrees/` -> skip;
-///    the prefix is registered, so resolving would be a no-op (x0v's skip).
-/// 4. Otherwise `cwd` itself — today's direct rule. A plain subdirectory of a
-///    MAIN worktree is not walked up [inferred].
+/// Auto-discovery only; `cwd` is canonical, `None` skips the session. In order:
+/// 1. In a git linked worktree: its MAIN worktree.
+/// 2. A `.claude/worktrees/agent-*` segment git does not recognize: the prefix before the outermost
+///    one, unless that is itself a linked worktree.
+/// 3. Under a registered project's `.claude/worktrees/`: skip.
+/// 4. `cwd` itself; a subdirectory of a main worktree is not walked up.
 fn discovery_root(cwd: &Path, registered: &HashSet<PathBuf>) -> Option<PathBuf> {
-    // `debug`, not `warn`: the poll runs every ~5s [inferred].
+    // `debug`, not `warn`: the poll runs every ~5s.
     if let Some(main_worktree) = linked_worktree_main(cwd) {
         tracing::debug!(
             path = %cwd.display(),
@@ -1131,9 +824,8 @@ fn discovery_root(cwd: &Path, registered: &HashSet<PathBuf>) -> Option<PathBuf> 
         return Some(canon_or_raw(&main_worktree));
     }
     if let Some(prefix) = crate::agents::worktrees::claude_agent_worktree_prefix(cwd) {
-        // An empty prefix (a relative cwd that failed to canonicalize) names
-        // no project; skip rather than fall through to registering the
-        // agent-shaped cwd itself [inferred].
+        // An empty prefix (a relative cwd that failed to canonicalize) names no project; skip
+        // rather than register the agent-shaped cwd itself.
         if prefix.as_os_str().is_empty() {
             tracing::debug!(
                 path = %cwd.display(),
@@ -1165,30 +857,10 @@ fn discovery_root(cwd: &Path, registered: &HashSet<PathBuf>) -> Option<PathBuf> 
     Some(cwd.to_path_buf())
 }
 
-/// Scan active agent sessions (Claude or Codex) and auto-register the GSD
-/// project each session's `working_dir` points at.
-///
-/// Per session: a cwd exactly equal to a registered project's canonical path
-/// is skipped at once [inferred: keeps the ~5s poll as cheap as before]. Every
-/// other cwd is resolved by [`discovery_root`] — a git linked worktree (or any
-/// subdirectory of one) resolves to its MAIN worktree, a `.claude/worktrees/agent-*`
-/// path git does not recognise resolves to its prefix, anything else is the
-/// cwd itself (a plain subdirectory of a main worktree is not walked up
-/// [inferred]). The resolved root must be a GSD project root
-/// ([`is_gsd_project_root`]) outside the system temp dir
-/// ([`system_temp_root`]) and outside gsd-meta-manager's own data dir
-/// ([`is_in_gsdmm_data_dir`], quick 261125-kfc), and must not already be
-/// registered.
-///
-/// Returns the list of `(alias, root)` pairs that were newly added, where
-/// `root` is the canonical RESOLVED root — not the session cwd — and the alias
-/// is derived from the root's directory name. Callers are responsible for
-/// persisting the config and starting file watchers on the new entries.
-///
-/// Dedup is canonical-path based on the resolved root — paths that resolve to
-/// the same target (symlinked variants, trailing slashes, and every concurrent
-/// worktree session of one project) register at most once per call and won't
-/// double-register if already present in the config.
+/// Each Claude or Codex session's `working_dir` is resolved by [`discovery_root`]; the root must
+/// pass [`is_gsd_project_root`], be outside [`system_temp_root`] and [`is_in_gsdmm_data_dir`], and
+/// be unregistered.
+/// Returns the new `(alias, root)` pairs; the caller persists the config and starts watchers.
 pub fn auto_register_from_sessions(
     config: &mut Config,
     sessions: &[ClaudeSession],
@@ -1197,12 +869,8 @@ pub fn auto_register_from_sessions(
     auto_register_from_sessions_with_temp_root(config, sessions, temp_root.as_deref())
 }
 
-/// [`auto_register_from_sessions`] with the temp-dir guard's root as a
-/// parameter, so tests (whose fixtures live under the system temp dir) can pass
-/// `None` without mutating `TMPDIR`. `None` disables the temp-dir guard; the
-/// marker rule and the data-dir rule always apply. A resolved root under
-/// `temp_root` is never registered (quick 261125-jx7), and neither is one inside
-/// gsd-meta-manager's own data dir (quick 261125-kfc).
+/// Temp-dir guard root as a parameter, so tests (fixtures live under the temp dir) can pass `None`
+/// without mutating `TMPDIR`. The marker and data-dir rules always apply.
 pub fn auto_register_from_sessions_with_temp_root(
     config: &mut Config,
     sessions: &[ClaudeSession],
@@ -1225,11 +893,8 @@ pub fn auto_register_from_sessions_with_temp_root(
             continue;
         }
 
-        // A git linked worktree (e.g. a GSD executor's
-        // `.claude/worktrees/agent-*`) is never registered itself: it resolves
-        // to its main worktree, which registers instead. Quick 260926-0u3 —
-        // a user decision superseding 260925-x0v's [inferred] choice to skip
-        // the worktree even when its main was unregistered.
+        // A git linked worktree is never registered itself: it resolves to its main worktree, which
+        // registers instead.
         let Some(root) = discovery_root(&canonical, &registered) else {
             continue;
         };
@@ -1264,10 +929,8 @@ pub fn auto_register_from_sessions_with_temp_root(
         if registered.contains(&root) || !seen_this_pass.insert(root.clone()) {
             continue;
         }
-        // A resolved root passes the same worktree gate a direct cwd passed
-        // inside `discovery_root` (UD-1c). `add_project` would refuse a linked
-        // worktree anyway; this pre-check keeps an `add_project failed` warning
-        // off every ~5s poll.
+        // `add_project` would refuse a linked worktree anyway; this pre-check keeps an `add_project
+        // failed` warning off every ~5s poll.
         if root != canonical
             && (linked_worktree_main(&root).is_some()
                 || crate::agents::worktrees::has_claude_agent_worktree_segment(&root)
@@ -1285,11 +948,8 @@ pub fn auto_register_from_sessions_with_temp_root(
         let base = derive_alias(&root);
         let alias = unique_alias(config, &base);
 
-        // The derived alias goes through the same judgment as a typed one
-        // (D-17-2). A discovered folder whose NAME carries format characters —
-        // real for some scripts — is skipped here and registers only under an
-        // alias the user chooses explicitly; auto-registration must not be the
-        // one route that admits a key the envelope seam would refuse.
+        // Judged like a typed alias: a folder name with format characters (real for some scripts)
+        // is skipped and registers only under an alias the user chooses.
         let alias = match Alias::new(&alias) {
             Ok(alias) => alias,
             Err(refusal) => {
@@ -1304,11 +964,8 @@ pub fn auto_register_from_sessions_with_temp_root(
         };
 
         if let Err(e) = add_project(config, &alias, &root) {
-            // RAW (`as_str`). A log line is a machine record read by grep and by
-            // whoever is debugging a registration that did not happen, and it
-            // has to carry the bytes that were actually used as the key. It is
-            // not a terminal cell an operator reads a name off, which is the
-            // question `display_identity` answers.
+            // RAW (`as_str`): a log line is a machine record and has to carry the bytes used as the
+            // key.
             tracing::warn!(
                 alias = %alias.as_str(),
                 path = %root.display(),
@@ -1328,13 +985,9 @@ pub fn auto_register_from_sessions_with_temp_root(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PruneReason {
     /// The path exists and is a git linked worktree of `main_worktree`.
-    LinkedWorktree {
-        /// The main worktree the entry belonged to.
-        main_worktree: PathBuf,
-    },
-    /// The path no longer exists and is shaped like an agent worktree
-    /// (`.claude/worktrees/agent-*`, or under another registered project's
-    /// `.claude/worktrees/`).
+    LinkedWorktree { main_worktree: PathBuf },
+    /// The path is missing and shaped like an agent worktree (`.claude/worktrees/agent-*`, or under
+    /// another registered project's `.claude/worktrees/`).
     MissingAgentWorktree,
 }
 
@@ -1343,21 +996,12 @@ pub enum PruneReason {
 pub struct PrunedEntry {
     /// The registry key, raw.
     pub alias: String,
-    /// The registered path.
     pub path: PathBuf,
-    /// Why it was removed.
     pub reason: PruneReason,
 }
 
-/// Remove registry entries that are git linked worktrees, or missing paths
-/// shaped like `.claude/worktrees/<x>`, from `config`. Returns what was removed,
-/// alias-sorted. Does NOT save (quick 260925-x0v).
-///
-/// Every entry is judged against the ORIGINAL entry set before anything is
-/// removed, so no entry is judged against another that is itself being pruned
-/// in the same pass. A missing path that is not worktree-shaped is always kept
-/// — a temporarily unmounted project must survive — and an existing directory
-/// under `.claude/worktrees/` that is not a linked worktree is kept too.
+/// Returns the removed entries alias-sorted; does NOT save. Each is judged against the ORIGINAL
+/// set. Other missing paths are kept (a temporarily unmounted project must survive).
 pub fn prune_worktree_entries(config: &mut Config) -> Vec<PrunedEntry> {
     let originals = entries_with_canonical_paths(config);
     let mut pruned: Vec<PrunedEntry> = Vec::new();
@@ -1378,9 +1022,8 @@ pub fn prune_worktree_entries(config: &mut Config) -> Vec<PrunedEntry> {
     pruned
 }
 
-/// Whether [`prune_worktree_entries`] would remove `alias`, touching no other
-/// project's folder as long as this one exists (quick 261222-ih3: the launch
-/// target is probed before the first frame, the others after it).
+/// Whether [`prune_worktree_entries`] would remove `alias`, touching no other project's folder
+/// while this one exists (the launch target is probed before the first frame).
 pub fn is_prunable_worktree_entry(config: &Config, alias: &str) -> bool {
     config.projects.get(alias).is_some_and(|project| {
         prune_reason(alias, &project.path, || {
@@ -1417,23 +1060,9 @@ fn prune_reason(alias: &str, path: &Path, all: impl FnOnce() -> EntryPaths) -> O
         .then_some(PruneReason::MissingAgentWorktree)
 }
 
-/// [`crate::config::load_config`], then [`prune_worktree_entries`], saving the
-/// config exactly once when anything was pruned (quick 260925-x0v).
-///
-/// **Why this is a separate function and not inside `load_config`:**
-/// `load_config` is also called from the envelope `PreToolUse` hook path
-/// (`src/envelope/hooks.rs`) and from `src/envelope/cred.rs`, which must never
-/// write the config — a guard-path process must not rewrite `config.json` under
-/// a running TUI — and the `src/config.rs` fixtures rely on its purity. Only the
-/// CLI `add`/`list` arms call this, and the TUI launch when a stale entry could
-/// change which project it opens (`App::resolve_launch`); otherwise the TUI prunes
-/// after its first frame (`App::start_housekeeping`).
-///
-/// Each pruned entry is logged with `tracing::warn!`. A save failure is logged
-/// too, and the pruned in-memory config is still returned [inferred: a
-/// read-only config location must not block startup; the prune simply retries
-/// on the next launch]. A missing file yields `Config::new()` and is not
-/// created.
+/// Saves once if anything was pruned. Not inside `load_config`: envelope hook paths call that and
+/// must never write the config under a running TUI. A save failure is logged, not fatal: a
+/// read-only config must not block startup.
 pub fn load_config_pruning_worktrees(path: &Path) -> Result<(Config, Vec<PrunedEntry>)> {
     let mut config = crate::config::load_config(path)?;
     let pruned = prune_worktree_entries(&mut config);
@@ -1465,18 +1094,15 @@ pub fn load_config_pruning_worktrees(path: &Path) -> Result<(Config, Vec<PrunedE
     Ok((config, pruned))
 }
 
-/// A FAKE linked-worktree layout built with `std::fs` alone — no git binary, so
-/// it is usable from any in-source test module (none of which may spawn; see
-/// `tests/spawn_seam_guard.rs`). Quick 260925-x0v.
+/// A FAKE linked-worktree layout built with `std::fs` alone, for any in-source test module: none
+/// may spawn (`tests/spawn_seam_guard.rs`).
 #[cfg(test)]
 pub(crate) mod worktree_fixture {
     use std::path::{Path, PathBuf};
 
-    /// Under `root`: `main/.git/` (a directory) with admin dir
-    /// `main/.git/worktrees/agent-x/commondir` = `../..`, `main/.planning/`,
-    /// and the worktree `main/.claude/worktrees/agent-x/` whose `.git` is the
-    /// gitfile `gitdir: <abs main>/.git/worktrees/agent-x`, plus its own
-    /// `.planning/`. Returns canonical `(main, worktree)`.
+    /// `main/` (`.git/worktrees/agent-x/commondir` = `../..`, `.planning/`) and
+    /// `main/.claude/worktrees/agent-x/` (absolute gitfile, `.planning/`). Returns canonical
+    /// `(main, worktree)`.
     pub(crate) fn fake_linked_worktree(root: &Path) -> (PathBuf, PathBuf) {
         let root = root.canonicalize().expect("canonical root");
         let main = root.join("main");
@@ -1485,19 +1111,14 @@ pub(crate) mod worktree_fixture {
         (main, worktree)
     }
 
-    /// `dir/.planning/STATE.md`: a GSD marker, so the session auto-registration
-    /// marker rule (quick 261125-jx7) accepts `dir`.
+    /// `dir/.planning/STATE.md`: a GSD marker, so session auto-registration accepts `dir`.
     pub(crate) fn make_gsd_project(dir: &Path) {
         std::fs::create_dir_all(dir.join(".planning")).unwrap();
         std::fs::write(dir.join(".planning").join("STATE.md"), "state\n").unwrap();
     }
 
-    /// One more fake linked worktree of `main` (which must already hold a
-    /// `.git/` directory or will get one): admin dir
-    /// `main/.git/worktrees/<name>` with `commondir` = `../..`, and the
-    /// worktree `main/.claude/worktrees/<name>/` holding `.planning/` and the
-    /// absolute gitfile `gitdir: <admin>`. Returns the canonical worktree.
-    /// Quick 260926-0u3.
+    /// One more fake linked worktree `name` of `main`, with `.planning/` and an absolute gitfile.
+    /// Returns it canonical.
     pub(crate) fn add_fake_worktree(main: &Path, name: &str) -> PathBuf {
         let admin = main.join(".git").join("worktrees").join(name);
         std::fs::create_dir_all(&admin).unwrap();
@@ -1520,8 +1141,8 @@ mod linked_worktree_tests {
     use super::*;
     use tempfile::tempdir;
 
-    // Fixtures live under the system temp dir, which the public entry refuses
-    // by design (quick 261125-jx7), so these tests pass no temp root.
+    // Fixtures live under the system temp dir, which the public entry refuses, so these tests pass
+    // no temp root.
     fn discover(cfg: &mut Config, sessions: &[ClaudeSession]) -> Vec<(String, PathBuf)> {
         auto_register_from_sessions_with_temp_root(cfg, sessions, None)
     }
@@ -1666,7 +1287,7 @@ mod linked_worktree_tests {
                 );
                 assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), ["demo"]);
             }
-            // An alias from an older build may hold anything.
+            // A stored alias may hold anything.
             let mut cfg = Config::new();
             cfg.projects
                 .insert("de\u{1b}[31mmo".to_string(), entry(folder.clone()));
@@ -1698,8 +1319,7 @@ mod linked_worktree_tests {
         assert_eq!(added, vec![("plain".to_string(), plain)]);
     }
 
-    /// A FIFO `.git` is classified without being opened — opening it would
-    /// block this test forever (T-x0v-01).
+    /// A FIFO `.git` is classified without being opened: opening it would block this test forever.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fifo_dot_git_is_never_opened() {
@@ -1878,19 +1498,16 @@ mod linked_worktree_tests {
     }
 }
 
-/// Quick 260926-0u3: a session in a linked worktree (or a subdirectory of
-/// one) registers the worktree's MAIN, once, however many sessions are live;
-/// the worktree itself never registers. std::fs fixtures only — this file may
-/// not spawn (`tests/spawn_seam_guard.rs`); the real-git counterparts live in
-/// `tests/registry_worktree_guard.rs`.
+/// `std::fs` fixtures only, as this file may not spawn (`tests/spawn_seam_guard.rs`); the real-git
+/// counterparts are in `tests/registry_worktree_guard.rs`.
 #[cfg(test)]
 mod worktree_session_discovery_tests {
     use super::worktree_fixture::{add_fake_worktree, fake_linked_worktree, make_gsd_project};
     use super::*;
     use tempfile::tempdir;
 
-    // Fixtures live under the system temp dir, which the public entry refuses
-    // by design (quick 261125-jx7), so these tests pass no temp root.
+    // Fixtures live under the system temp dir, which the public entry refuses, so these tests pass
+    // no temp root.
     fn discover(cfg: &mut Config, sessions: &[ClaudeSession]) -> Vec<(String, PathBuf)> {
         auto_register_from_sessions_with_temp_root(cfg, sessions, None)
     }
@@ -1906,8 +1523,8 @@ mod worktree_session_discovery_tests {
         }
     }
 
-    /// UD-6: no entry is, or sits under, a `.claude/worktrees/` dir, and none
-    /// classifies as a git linked worktree.
+    /// No entry is, or sits under, a `.claude/worktrees/` dir, and none classifies as a git linked
+    /// worktree.
     fn assert_no_worktree_registered(cfg: &Config) {
         for (alias, entry) in &cfg.projects {
             let path = canon_or_raw(&entry.path);
@@ -2045,8 +1662,8 @@ mod worktree_session_discovery_tests {
         assert_no_worktree_registered(&cfg);
     }
 
-    /// [inferred, per brief] a heuristic prefix that is itself a linked
-    /// worktree registers nothing — no second-level resolution to its main.
+    /// A heuristic prefix that is itself a linked worktree registers nothing: no second-level
+    /// resolution to its main.
     #[test]
     fn a_heuristic_prefix_that_is_a_linked_worktree_registers_nothing() {
         let tmp = tempdir().unwrap();
@@ -2073,9 +1690,8 @@ mod worktree_session_discovery_tests {
     }
 }
 
-/// The GSD-root marker rule and the system-temp-dir guard of session
-/// auto-registration (quick 261125-jx7). `std::fs` only; no env mutation (tests
-/// run in parallel), which is why the temp root is a parameter.
+/// `std::fs` only and no env mutation (tests run in parallel), which is why the temp root is a
+/// parameter.
 #[cfg(test)]
 mod gsd_root_guard_tests {
     use super::worktree_fixture::make_gsd_project;
@@ -2093,8 +1709,7 @@ mod gsd_root_guard_tests {
         }
     }
 
-    /// The exact shape of the launcher test fixture that was auto-registered:
-    /// only gsd-meta-manager's own state under `.planning/meta-manager/`.
+    /// Only gsd-meta-manager's own state under `.planning/meta-manager/`.
     fn make_meta_manager_only_root(root: &Path) {
         let run = root.join(".planning/meta-manager/drivers/run-1");
         std::fs::create_dir_all(&run).unwrap();
@@ -2331,8 +1946,8 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
-    // Fixtures live under the system temp dir, which the public entry refuses
-    // by design (quick 261125-jx7), so these tests pass no temp root.
+    // Fixtures live under the system temp dir, which the public entry refuses, so these tests pass
+    // no temp root.
     fn discover(cfg: &mut Config, sessions: &[ClaudeSession]) -> Vec<(String, PathBuf)> {
         auto_register_from_sessions_with_temp_root(cfg, sessions, None)
     }
@@ -2357,20 +1972,9 @@ mod tests {
         Alias::new(raw).expect("a visible test alias")
     }
 
-    /// `display_identity` applied twice equals `display_identity` applied once.
-    ///
-    /// **This is what licensed removing the outer escape at `src/main.rs`'s
-    /// former `judged_alias_or_exit`** (D-21-3, 21-21; the function itself went
-    /// with the envelope re-entry arms in Phase 31). That site used to wrap
-    /// `refusal.to_string()` in a second `display_identity` call while
-    /// `Display for AliasRefusal` now escapes at the producer. Deleting the
-    /// outer call is only behaviour-preserving if the function is idempotent
-    /// over its own output — so that is ASSERTED here rather than assumed, over
-    /// the imported hostile fixtures rather than over a literal chosen to
-    /// agree with it.
-    ///
-    /// It also states the property that makes `shown()` safe to apply at a
-    /// render site whose input may already have passed through another one.
+    /// `display_identity` is idempotent: an outer escape over `Display for AliasRefusal`, which
+    /// escapes at the producer, changes nothing, so `shown()` is safe on input another render site
+    /// already escaped.
     #[test]
     fn escaping_an_already_escaped_identity_changes_nothing() {
         use crate::test_support::{DEGENERATE, LOOK_ALIKE_PAIRS};
@@ -2413,24 +2017,8 @@ mod tests {
         }
     }
 
-    /// `..` and `.` still reach [`AliasRefusal::NotPlainComponent`].
-    ///
-    /// **The pin certifies more than the message** (WR-04, D-21-5). `Alias::new`
-    /// places the identity-ALPHABET clause (clause 4, D-19-2) ABOVE the
-    /// structural path-component clause (clause 5). `.` and `-` and `_` are all
-    /// inside that alphabet, so `".."` and `"."` pass clause 4 and fall through
-    /// to clause 5 — which is what makes them the ONLY two values that still
-    /// reach this variant, and what makes this test the certificate that the
-    /// alphabet clause did NOT subsume the structural one. That non-subsumption
-    /// is 21-19 truth 3's load-bearing claim, and before this test it had zero
-    /// consumers: measured with
-    /// `rtk proxy grep -rn "NotPlainComponent" src/ tests/`, the
-    /// `AliasRefusal` variant had exactly three occurrences — its declaration,
-    /// its `Display` arm and its construction — all in this file, and none in a
-    /// test.
-    ///
-    /// Kept and pinned rather than retired: it is the only place the traversal
-    /// invariant is stated in a refusal a user can read.
+    /// `..` and `.` are the only values that pass the alphabet clause and fail the path-component
+    /// one, [`AliasRefusal::NotPlainComponent`]: the alphabet does not subsume it.
     #[test]
     fn the_two_values_that_still_reach_not_plain_component_still_reach_it() {
         for raw in ["..", "."] {
@@ -2454,10 +2042,8 @@ mod tests {
             );
         }
 
-        // The other direction, so "reaches it" is not mistaken for "reaches it
-        // for everything": a value outside the alphabet must be refused by
-        // clause 4, ABOVE this one, because that message carries the product
-        // trade and the recovery route.
+        // A value outside the alphabet is refused by the alphabet clause, above this one: its
+        // message carries the trade-off and the way out.
         let outside = Alias::new("d\u{e9}mo").expect_err("a non-ASCII alias is refused");
         assert!(
             matches!(outside, AliasRefusal::OutsideIdentityAlphabet { .. }),
@@ -2466,13 +2052,8 @@ mod tests {
         );
     }
 
-    /// The one producer escapes, so no consumer has to (D-21-3, CR-01).
-    ///
-    /// `src/main.rs`'s two remaining refusal echoes — `Commands::Add` and
-    /// `EnvelopeAction::Scan` — do nothing but `eprintln!("Error: {refusal}")`.
-    /// This is what makes that safe, and it is asserted against the type rather
-    /// than against those two call sites, which is the whole point: an echo
-    /// added tomorrow inherits it without being named here.
+    /// The one producer escapes, so printing `{refusal}` is safe; asserted against the type, so a
+    /// new echo inherits it.
     #[test]
     fn a_refusal_never_carries_an_invisible_character_into_its_own_message() {
         use crate::test_support::LOOK_ALIKE_PAIRS;
@@ -2507,29 +2088,16 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // ONE control over BOTH error types and BOTH halves of `remove` (`21-24`)
-    // -----------------------------------------------------------------------
-
-    /// Whether `c` is in the terminal-CONTROL class — **derived from the ONE
-    /// production spelling of that class, never restated.**
-    ///
-    /// [`crate::text::strip_terminal_controls`] is the only place `ESC` / C0 /
-    /// `DEL` / C1 is written down in this tree. A test that re-listed those
-    /// ranges would be a SECOND spelling of a class the project derives for
-    /// itself — the exact defect `registry.rs:88-101` recorded about
-    /// `core::char::is_printable`, committed in a test instead of in a library.
-    /// So the question is asked of the production function: a character is in
-    /// the class exactly when stripping changes it.
+    /// Derived from [`crate::text::strip_terminal_controls`], the only place the class is written
+    /// down: a character is in it exactly when stripping changes it.
     fn is_terminal_control_char(c: char) -> bool {
         let mut buf = [0u8; 4];
         let one: &str = c.encode_utf8(&mut buf);
         crate::text::strip_terminal_controls(one) != one
     }
 
-    /// A registry holding exactly `key`, built without going through
-    /// [`Alias::new`] — which is the point, because every value this control
-    /// cares about is one this build's alphabet refuses.
+    /// A registry holding exactly `key`, built without [`Alias::new`], whose alphabet refuses these
+    /// values.
     fn config_holding(key: &str) -> Config {
         let mut config = Config::new();
         config.projects.insert(
@@ -2549,9 +2117,7 @@ mod tests {
     fn messages_for(value: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
 
-        // The real `Remove` path, BOTH halves. The MISS is CR-01's own path —
-        // the one with no config prerequisite at all, reachable by any operator
-        // typing any argv.
+        // The real `Remove` path, BOTH halves. The MISS needs no config, so any argv reaches it.
         let key = LegacyRegistryKey::from_argv(value.to_string());
 
         let mut miss = Config::new();
@@ -2575,10 +2141,8 @@ mod tests {
             key.escaped_for_display().to_string(),
         ));
 
-        // The two functions whose SIGNATURES could not change in this wave and
-        // that therefore reach the producer at a smaller lever. They are in the
-        // subject list precisely because the lever is smaller: the message half
-        // is what this control can bound, and it does.
+        // The two functions that build the carrier themselves: this control bounds their message
+        // half.
         let mut absent = Config::new();
         out.push((
             "record_opt_in (miss)".to_string(),
@@ -2596,110 +2160,29 @@ mod tests {
         out
     }
 
-    /// **ONE control, so the next alias-carrying variant inherits the assertion
-    /// rather than the discipline** (`21-24`, T-21-24-06).
-    ///
-    /// Round 8 fixed `impl Display for AliasRefusal` and stopped; its two
-    /// sibling error types carried the same values on the same commands and
-    /// shipped raw. That is this phase's defining failure mode — closing a
-    /// defect class by enumerating one level down — and a per-type test would
-    /// have been the same mistake a third time. So there is one control, its
-    /// subjects are gated by a wildcard-free `match` over each enum, and both
-    /// halves of `remove` are driven through the REAL functions rather than
-    /// through a re-spelling of them.
-    ///
-    /// **Three assertions, in this order, and the order is the design.**
-    ///
-    /// 1. **Non-vacuity of the corpus, in BOTH classes separately.** At least
-    ///    one member must be changed by the invisible-formatting half and at
-    ///    least one by the control half. Without this, replacing the corpus with
-    ///    an all-ASCII one — or simply forgetting the `ESC` witness — would make
-    ///    every assertion below pass while proving nothing, which is exactly how
-    ///    six rounds of this phase's fixtures passed. **What it reports when the
-    ///    corpus IS replaced by an all-ASCII one was measured, not assumed** —
-    ///    the corpus was temporarily swapped for `[("demo","demo"),
-    ///    ("run","run")]` with both witnesses de-clawed, and this fired:
-    ///
-    ///    ```text
-    ///    no corpus member carries an invisible-formatting character, so
-    ///    assertion 3's first half is about a corpus that could not fail
-    ///    ```
-    /// 2. **Arrival.** Each clean member appears verbatim in each of its
-    ///    messages. A subject whose message stopped naming the value would
-    ///    otherwise satisfy assertion 3 by silence.
-    /// 3. **The property, BOTH classes.** For each hostile member: zero
-    ///    characters satisfying [`crate::text::is_invisible_formatting_char`],
-    ///    and zero in the terminal-control class as
-    ///    [`crate::text::strip_terminal_controls`] defines it. Neither class
-    ///    subsumes the other — `ESC` is `Cc` and in neither `Cf` nor
-    ///    `Default_Ignorable` — which is why a site applying one of them is open
-    ///    in the other direction (WR-01).
-    ///
-    /// # Observed RED against the pre-fix tree, verbatim
-    ///
-    /// The same control, with ONLY its construction adapted to the pre-retype
-    /// field types, was run against a throwaway copy of this tree at
-    /// `d712061` (created outside the repository, run, deleted):
-    ///
-    /// ```text
-    /// 58 of 88 subject/value pairs leaked a raw character (42 invisible-class, 16 control-class):
-    ///   [invisible] OptInError::UnknownAlias carried ['\u{202e}'] from "demo\u{202e}"
-    ///   [invisible] remove (miss) carried ['\u{202e}'] from "demo\u{202e}"
-    ///   [control]   OptInError::UnknownAlias carried ['\u{1b}'] from "ev\u{1b}[31mil"
-    ///   [control]   remove (hit) echo carried ['\u{1b}'] from "ev\u{1b}[31mil"
-    ///   [control]   remove (miss) carried ['\u{9b}'] from "a\u{9b}31mb"
-    /// ```
-    ///
-    /// Both classes, both error types, and both halves of `remove`. A second
-    /// red was then taken in the other direction against the FIXED tree, by
-    /// replacing exactly one `escaped(alias)` in `impl Display for OptInError`
-    /// with `alias.as_raw_for_logic_only()`:
-    ///
-    /// ```text
-    /// OptInError::UnknownAlias carried ['\u{200b}'] from "demo\u{200b}" into its own message.
-    /// ```
-    ///
-    /// # The residual, with its direction
-    ///
-    /// This covers the messages these two enums and the `remove` path PRODUCE.
-    /// It does **not** cover a caller that reads
-    /// `err.alias.as_raw_for_logic_only()` and formats the bytes itself. The
-    /// carrier makes that a deliberate, greppable act rather than an accident —
-    /// which is the property the type was built for — but this control does not
-    /// see it. **Direction: under-detection, silent. What bounds it:**
-    /// `as_raw_for_logic_only` is the only route to the bytes and it appears in
-    /// a diff.
-    ///
-    /// It also does not cover `record_opt_in`/`clear_opt_in`'s PARAMETER, only
-    /// their message: their signatures could not change in this wave, so a
-    /// future caller that formats the alias itself is not caught. **Direction:
-    /// under-protection, silent** — disclosed at both call sites in this file.
+    /// Alias error messages and `remove` output carry neither invisible-formatting nor control
+    /// characters; neither class subsumes the other (`ESC` is `Cc`).
     #[test]
     fn a_refusal_never_carries_a_raw_control_or_invisible_character() {
         use crate::test_support::LOOK_ALIKE_PAIRS;
         use crate::text::{is_invisible_formatting_char, render_for_terminal};
 
-        // Imported, never respelled (D-21-6) — plus two locally-built witnesses
-        // for the class `LOOK_ALIKE_PAIRS` does not carry, each spelled as a
-        // `\u{...}` escape because no raw control character appears in this
-        // tree's source.
+        // Imported, never respelled, plus two local witnesses for what `LOOK_ALIKE_PAIRS` lacks, as
+        // `\u{...}` escapes because no raw control character appears in the source.
         let corpus: Vec<(String, String)> = LOOK_ALIKE_PAIRS
             .iter()
             .map(|(clean, hostile)| ((*clean).to_string(), (*hostile).to_string()))
             .chain([
-                // ESC — the ANSI/OSC introducer. Measured at the built binary
-                // before this plan: `list` printed `ev^[[31mil` for this exact
-                // key, a live colour sequence from a row on disk.
+                // ESC, the ANSI/OSC introducer: printed raw it is a live color sequence from a row
+                // on disk.
                 ("ev[31mil".to_string(), "ev\u{1b}[31mil".to_string()),
-                // C1 — `U+009B` is the single-character CSI, a one-codepoint
-                // equivalent of `ESC [`. Stripping `ESC` alone leaves the same
-                // capability reachable by another spelling (WR-06).
+                // C1: `U+009B` is the single-character CSI, equal to `ESC [`, so stripping `ESC`
+                // alone leaves the capability.
                 ("a31mb".to_string(), "a\u{9b}31mb".to_string()),
             ])
             .collect();
 
-        // 1. NON-VACUITY, per class. An implication over a corpus that cannot
-        //    fail is vacuously true.
+        // NON-VACUITY, per class: an implication over a corpus that cannot fail is vacuously true.
         let invisible_witnesses = corpus
             .iter()
             .filter(|(_, hostile)| hostile.chars().any(is_invisible_formatting_char))
@@ -2732,8 +2215,8 @@ mod tests {
 
         let mut subjects_seen = 0_usize;
         for (clean, hostile) in &corpus {
-            // 2. ARRIVAL — before the property, so a subject that stopped
-            //    naming the value fails HERE rather than passing by silence.
+            // ARRIVAL before the property, so a subject that does not name the value fails HERE
+            // instead of passing by silence.
             for (subject, message) in messages_for(clean) {
                 assert!(
                     message.contains(clean),
@@ -2744,7 +2227,7 @@ mod tests {
                 );
             }
 
-            // 3. THE PROPERTY, both classes.
+            // THE PROPERTY, both classes.
             for (subject, message) in messages_for(hostile) {
                 subjects_seen += 1;
                 let invisible: Vec<char> = message
@@ -2784,13 +2267,8 @@ mod tests {
         );
     }
 
-    /// Two aliases that render identically cannot both name a project.
-    ///
-    /// **The pass-6 CR-01 registry half, which is the genuinely new surface.**
-    /// Measured against the unfixed tree: `add_project("demo")` → `Ok`,
-    /// `add_project("demo\u{200b}")` → `Ok`, two entries in `config.json`, two
-    /// driver opt-ins, two envelope roots, one rendering. The refusal now lands
-    /// at the constructor, so the second call cannot be made at all.
+    /// Two aliases that render identically cannot both name a project: the constructor refuses the
+    /// second.
     #[test]
     fn registering_a_look_alike_beside_its_visible_twin_is_refused() {
         let dir = tempdir().unwrap();
@@ -2847,20 +2325,9 @@ mod tests {
         }
     }
 
-    /// **The finite direction at the registration seam** (D-19-2).
-    ///
-    /// The look-alike sweep above refuses by DENY-list, and this phase spent six
-    /// rounds proving a deny-list can always be one code point short: pass 7
-    /// registered nine keys all rendering as `demo`. This pins the other
-    /// direction — a value outside `[A-Za-z0-9._-]` is refused because it is not
-    /// in the alphabet, not because someone remembered its code point.
-    ///
-    /// The Cyrillic case is the one the deny-list could NEVER have caught: it
-    /// carries nothing invisible at all. `"\u{434}\u{435}\u{43c}\u{43e}"` renders
-    /// as `демо`, which is not `demo` — but `carries_invisible_formatting` is
-    /// explicitly not a homoglyph defence (TR39 is carved out and stays carved
-    /// out), and the alphabet closes the identity half of that harm for free by
-    /// admitting no non-ASCII letter at all.
+    /// Outside `[A-Za-z0-9._-]` is refused for not being in the alphabet, as a deny-list can always
+    /// be one code point short. The Cyrillic case carries nothing invisible, and
+    /// `carries_invisible_formatting` is no homoglyph defense.
     #[test]
     fn an_alias_outside_the_identity_alphabet_is_refused_with_the_product_trade() {
         for outside in [
@@ -2884,9 +2351,8 @@ mod tests {
             );
         }
 
-        // The message carries the product trade and the recovery route — this is
-        // the one refusal in the enum that reports a CHOSEN narrowing rather
-        // than a value that was never legitimate, so the user is owed both.
+        // This refusal is a CHOSEN narrowing, not a never-legitimate value, so the message owes the
+        // trade-off and the way out.
         let refused = Alias::new("\u{434}\u{435}\u{43c}\u{43e}").unwrap_err();
         let message = refused.to_string();
         for owed in ["A-Z a-z 0-9 . _ -", "may be named anything", "remove"] {
@@ -2910,24 +2376,8 @@ mod tests {
         }
     }
 
-    /// **`derive_alias`'s residual, pinned rather than left to the sanitizer's
-    /// ordering.**
-    ///
-    /// Mapping disallowed characters INTO the alphabet is the right direction
-    /// for a DERIVED alias — a folder name is not an identity, and refusing
-    /// would drop a real project on the floor during auto-registration. But an
-    /// all-non-ASCII folder name has a failure the refusal path does not: it
-    /// sanitizes to a run of separators, so `"-"` registers as a legal-but-
-    /// meaningless alias and [`unique_alias`] then grows it into `"-2"`, `"-3"`,
-    /// queueing every such folder under one prefix. `""` would fall through the
-    /// emptiness filter instead.
-    ///
-    /// What this forbids is that silent third outcome. Either branch of the
-    /// contract is acceptable and the pin names whichever the sanitizer's
-    /// ordering produces.
-    ///
-    /// It lives in this module rather than in `tests/registry_test.rs` because
-    /// `derive_alias` is private.
+    /// An all-non-ASCII folder name must not derive a run of separators (`"-"`, which
+    /// [`unique_alias`] grows into `"-2"`) or `""`. Here because `derive_alias` is private.
     #[test]
     fn a_folder_named_in_a_non_latin_script_derives_a_usable_alias_or_refuses_with_the_hint() {
         for folder in [
@@ -2969,15 +2419,13 @@ mod tests {
             }
         }
 
-        // The ASCII path is unchanged, including the separator mapping that
-        // used to leave a space in and get refused as `Whitespace` downstream.
+        // The ASCII path, including the separator mapping: a space must not survive and be refused
+        // as `Whitespace` downstream.
         assert_eq!(derive_alias(Path::new("/tmp/MyApp")), "myapp");
         assert_eq!(derive_alias(Path::new("/tmp/my app")), "my-app");
     }
 
-    /// The invariant, asserted rather than documented: an `Alias` can always
-    /// name its own envelope root. A registration that admitted a value the
-    /// envelope seam refuses is WR-06's falsehood generator.
+    /// An `Alias` can always name its own envelope root.
     #[test]
     fn every_constructible_alias_can_name_its_own_envelope_root() {
         for legitimate in ["demo", "myproj-2", "a.b", "20", "RID"] {
@@ -3098,8 +2546,8 @@ mod tests {
             .as_ref()
             .expect("record_opt_in constructs the record");
 
-        // Second precision, RFC3339, `Z` — the shape the legacy journal run wrote,
-        // so an opt-in stamp and a run's `ended_at` compare without normalising.
+        // Second precision, RFC3339, `Z`, so an opt-in stamp and a run's `ended_at` compare without
+        // normalizing.
         assert!(
             record.opted_in_at.ends_with('Z'),
             "the stamp is UTC with a Z suffix, got: {}",
@@ -3117,12 +2565,8 @@ mod tests {
             record.opted_in_at
         );
 
-        // **Rewritten in the commit that falsified it** (the `dry_run.rs:78-83`
-        // precedent). This previously asserted `claude_md_digest` was `Some`
-        // with an `fnv1a64:` prefix. Phase 21 stopped writing that key — the
-        // digest moved to `prompt_inputs` and became SHA-256, because a
-        // re-confirmation prompt is a security affordance and FNV-1a says in
-        // its own documentation that it is not a security control (C-4).
+        // `claude_md_digest` is not written; the digest lives in `prompt_inputs` as SHA-256, since
+        // FNV-1a is documented as no security control.
         assert_eq!(
             record.claude_md_digest, None,
             "this build must not write the legacy key; it is kept on the struct \
@@ -3214,8 +2658,6 @@ mod tests {
         let canonical = dir.path().canonicalize().unwrap();
         assert_eq!(added[0].1, canonical);
     }
-
-    // --- quick-261201-89h: the per-session handoff family ------------------
 
     fn family_entry(root: &Path) -> crate::config::PromptInput {
         current_prompt_inputs(root)

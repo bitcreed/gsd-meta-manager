@@ -3,7 +3,7 @@ use crate::state_reader::owner_items::OwnerDigest;
 use crate::state_reader::ProjectState;
 use crossterm::event::KeyEvent;
 
-/// Why creating a new run produced no run directory (30-05, D-18).
+/// Why creating a new run produced no run directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewRunFailure {
     /// The run id (carried) already exists; nothing was written.
@@ -16,31 +16,19 @@ pub enum NewRunFailure {
 pub enum Action {
     Tick,
     RawKey(KeyEvent),
-    /// A mouse event that passed the reader filter (quick 260926-dyf).
-    ///
-    /// Only a left press and vertical wheel steps are ever sent:
-    /// `ui::mouse::routed` drops motion, drag, release, the other buttons and
-    /// horizontal scroll in the reader, before the input channel (I-5, T-dyf-01).
+    /// Only left press and vertical wheel steps: `ui::mouse::routed` drops the rest before the
+    /// input channel.
     Mouse(crossterm::event::MouseEvent),
     /// One pasted text, line breaks and all.
     Paste(String),
     Resize,
-    /// A watched path under a project's `.planning/` changed.
-    ///
-    /// Both fields are needed and neither is redundant (D-09):
-    ///
-    /// * `project_path` is the directory containing `.planning/`, and is what
-    ///   the alias lookup in `app.rs` keys on.
-    /// * `changed_path` is the individual path that changed, and is the input
-    ///   to `journal::classify_change`. Without it the handler cannot tell a
-    ///   driver journal append from a `STATE.md` write, and every append pays
-    ///   for a full `parse_project_state` (OBS-06).
+    /// A watched path under `.planning/` changed. `project_path` keys the alias lookup;
+    /// `changed_path` lets `journal::classify_change` spare a full parse per journal append.
     FileChanged {
         project_path: std::path::PathBuf,
         changed_path: std::path::PathBuf,
     },
-    /// The system refuses to watch a project's `.planning/`. The watcher checks it
-    /// every ten seconds instead. Sent once, not at every retry.
+    /// The system refuses to watch this `.planning/`; it is checked every 10 s instead. Sent once.
     WatchFailed {
         /// The directory containing `.planning/`.
         project_path: std::path::PathBuf,
@@ -58,70 +46,52 @@ pub enum Action {
         alias: String,
         // Boxed: ProjectState dwarfs every other variant (clippy::large_enum_variant)
         state: Box<ProjectState>,
-        /// The owner digest computed in the same loader job, right after the
-        /// parse (36 D-01). Boxed for the same reason as `state`. `None` when the
-        /// owner reader panicked: the state still arrives, the project holds no
-        /// digest (WR-04).
+        /// Computed right after the parse; `None` when the owner reader panicked (the state still
+        /// arrives). Boxed like `state`.
         digest: Option<Box<OwnerDigest>>,
     },
-    /// A project's first full parse (quick 261222-ih3): the startup batch, or a
-    /// project registered while the TUI runs. Silent. The owner digest follows on
-    /// its own as [`Action::OwnerDigestLoaded`].
+    /// A project's first full parse (startup or new registration). Silent; the digest follows as
+    /// [`Action::OwnerDigestLoaded`].
     InitialStateLoaded {
         alias: String,
         state: Box<ProjectState>,
     },
-    /// What a project's STATE.md and ROADMAP.md say on their own (quick
-    /// 261222-ih3): the dashboard row's first values. Dropped when the project has
-    /// a full state.
+    /// STATE.md and ROADMAP.md alone: the row's first values, dropped when a full state exists.
     ProjectSummaryLoaded {
         alias: String,
         summary: Box<crate::state_reader::summary::ProjectSummary>,
     },
-    /// The full parse of the project at `root` panicked (quick 261222-ih3). An
-    /// earlier state stays; without one the project reads `load failed` instead of
-    /// loading forever.
+    /// The full parse panicked; an earlier state stays, else the project reads `load failed`.
     ProjectLoadFailed {
         alias: String,
         root: std::path::PathBuf,
     },
-    /// The startup probe for stale git-worktree entries ended (quick 261222-ih3).
-    /// Nothing was written: the handler removes these `(alias, path)` entries from
-    /// the registry on disk, each only while it still has that path.
+    /// Stale git-worktree entries found at startup; the handler removes each `(alias, path)` from
+    /// the on-disk registry only while it still has that path.
     WorktreesPruned {
         entries: Vec<(String, std::path::PathBuf)>,
     },
-    /// The global gsd-core install was detected at startup (quick 261222-ih3).
     InstallDetected {
         global: crate::state_reader::gsd_install::GsdInstallStatus,
     },
     /// The Git tab's log arrived, or the reason it could not be read.
     GitLogLoaded {
         alias: String,
-        /// The project path the answer was read from. The handler refuses it when the alias
-        /// stands for another folder by then.
+        /// The path the answer was read from; refused if the alias stands for another folder by
+        /// then.
         root: std::path::PathBuf,
         log: Result<Vec<GitLogEntry>, crate::text::Untrusted>,
         planning_only: bool,
     },
-    /// The answer of the Config tab's gitignore probe for one project: is
-    /// `.planning` ignored by git there (quick task 261201-89j, gsd-core
-    /// #4071's commit_docs rung).
+    /// Whether `.planning` is ignored by git, for the Config tab (gsd-core #4071's commit_docs
+    /// rung).
     PlanningGitignoreProbed {
         alias: String,
         ignored: bool,
     },
-    /// One commit's message AND file stat, loaded together (260916-vr1), or why git could
-    /// not show the commit.
-    ///
-    /// **`hash` is the hash the load was ASKED for**, carried back so the
-    /// handler can drop a payload that arrived for a commit the user has since
-    /// scrolled off (QD-07). Without it, a slow `git show` re-opens the pane
-    /// for whatever row happens to be selected when it lands.
-    ///
-    /// One action rather than the two this replaced: the pane wants both halves
-    /// of the same commit, and two independent loads can arrive in either order
-    /// under two different selections.
+    /// One commit's message and file stat, loaded together so they cannot arrive under different
+    /// selections. `hash` is the one asked for, so a late answer for a row scrolled past is
+    /// dropped.
     GitCommitDetailLoaded {
         alias: String,
         /// As in [`Action::GitLogLoaded`].
@@ -132,9 +102,7 @@ pub enum Action {
     SessionsDetected {
         sessions: Vec<crate::session_detector::ClaudeSession>,
     },
-    /// Where each detected session lives in a terminal multiplexer. Computed on
-    /// a background thread from the `SessionsDetected` handler; replaces the
-    /// PID-keyed cache wholesale.
+    /// Each session's multiplexer location; replaces the PID-keyed cache wholesale.
     SessionLocationsResolved {
         locations: crate::multiplexer::ResolvedLocations,
     },
@@ -143,8 +111,7 @@ pub enum Action {
         /// As in [`Action::GitLogLoaded`].
         root: std::path::PathBuf,
         milestones: Vec<String>,
-        /// The release-map badge per milestone key (quick task 261201-89k);
-        /// a key with no entry has no map on disk.
+        /// Release-map badge per milestone key; no entry means no map on disk.
         release_maps: std::collections::HashMap<String, crate::archive::ReleaseMapBadge>,
     },
     ArchiveLoaded {
@@ -154,193 +121,115 @@ pub enum Action {
         milestone: String,
         data: crate::archive::MilestoneArchive,
     },
-    /// One launcher-marker scan completed (30-03, D-12, D-13; renamed in Phase 31).
-    ///
-    /// The payload is the **whole** result, not a delta, because the scan is
-    /// authoritative: a project whose launcher runs ended, or which was
-    /// unregistered between two scans, is expressed by its absence and by nothing
-    /// else. The handler replaces rather than merges for exactly that reason.
-    ///
-    /// Every field is plain data, so `Action` stays `Clone` and no file handle or
-    /// join handle leaks into a message type (D-20). The scan is read-only, so
-    /// there is no handle to leak in the first place (D-12).
+    /// The whole, authoritative scan: the handler replaces, so a project missing from it has no
+    /// launcher runs.
     LauncherMarkersRescanned {
-        /// Each registered project's launcher-run marker (30-03, D-12, D-13), keyed by
-        /// alias: the highest of crashed, parked, driven, stale and unknown across the
-        /// project's launcher runs, and whether any holds its run lock.
-        ///
-        /// Computed on a background thread on the 20-tick counter, so a launcher
-        /// killed with `SIGKILL` (no file event) turns into a crashed badge within one
-        /// slow tick. Replaced wholesale: a project absent from the map has no marker.
-        /// **Never sent with the experimental flag off**, since no launcher surface is
-        /// shown then.
+        /// Per alias: the highest of crashed, parked, driven, stale and unknown, and whether a run
+        /// lock is held. Rescanned every 20 ticks, as a SIGKILLed launcher emits no file event.
+        /// Never sent with the experimental flag off.
         launcher_markers:
             std::collections::HashMap<String, crate::ui::screens::driver_run::LauncherMarker>,
     },
-    /// The running-agents scan answered for one project; it goes on with the next one.
-    ///
-    /// The answer is authoritative for its own project and says nothing about any other:
-    /// a project whose agents all ended answers with nothing, and one the scan has not
-    /// reached keeps its entry in `AppContext.agent_views`.
-    ///
-    /// `root` is the folder that was scanned. The alias can have been removed or given
-    /// another path since.
-    ///
-    /// Every field of `ProjectAgents` is plain data (paths, counts, strings and times),
-    /// never a file handle, a child process or a join handle, so `Action` stays `Clone`.
-    /// Boxed, so that the enum stays small.
+    /// Authoritative for this project alone. `root` is the folder scanned; the alias may have moved
+    /// since. Plain data so `Action` stays `Clone`; boxed to keep the enum small.
     AgentsScanned {
         alias: String,
         root: std::path::PathBuf,
         agents: Box<crate::agents::ProjectAgents>,
     },
-    /// The running-agents scan has ended. It comes after the scan's last answer, always,
-    /// also after a panic: only this lets the next scan start.
+    /// Always follows the scan's last answer, even after a panic: only this lets the next scan
+    /// start.
     AgentsScanEnded,
-    /// The project's launcher runs were listed off the render thread (30-01, D-13).
-    ///
-    /// The whole result, **replaced and never merged** into
-    /// `ProjectViewCache::launcher_runs`: a run directory no longer on disk is
-    /// expressed by its absence. Each row carries the status `read_driver_run`
-    /// derived from the run lock, so a lock released by `SIGKILL` (which emits no
-    /// file event) reads as crashed on the next listing. Produced only by
-    /// `AppContext::schedule_launcher_refresh`, the single producer of launcher
+    /// Replaced, never merged. Status comes from the run lock, so a SIGKILLed launcher reads
+    /// crashed on the next listing. Only `AppContext::schedule_launcher_refresh` produces these
     /// rows.
     LauncherRunsRefreshed {
         alias: String,
         launcher_runs: Vec<crate::state_reader::driver_frontmatter::DriverRunEntry>,
-        /// The selected run's `DIRECTION.md` read in the same blocking task (30-02,
-        /// D-06, D-25): the run the pinned selection resolves to once the listing is
-        /// known. `None` when that run could not be read (its row is then an `Err`).
-        /// Applied only when `detail.run_id` is still the selected run's.
+        /// The selected run's `DIRECTION.md`; `None` if unreadable. Applied only while
+        /// `detail.run_id` is still selected.
         detail: Option<Box<crate::ui::screens::driver_run::RunDetail>>,
-        /// What was appended to that run's `LOG.md` since the cursor the cache held
-        /// when the task was scheduled (30-02, D-23). Applied only if the cache's
-        /// cursor is still where the read started.
+        /// Appended `LOG.md` text; applied only if the cached cursor is still where the read
+        /// started.
         log: Option<Box<crate::ui::screens::driver_run::LogRead>>,
     },
-    /// One launcher run was re-read off the render thread (30-02, D-24, D-25).
-    ///
-    /// Sent by `AppContext::schedule_selected_run_refresh` for a `DriverRun` watcher
-    /// event that names the *selected* run: one `DIRECTION.md` read with the lock
-    /// probe replaces that run's list row and the cached detail, instead of
-    /// re-listing all twenty. `Err` carries the reader's display text; the handler
-    /// answers it with a full re-listing, which produces the typed unreadable row.
+    /// A watcher event re-reads only the selected run instead of all twenty; on `Err` the handler
+    /// re-lists, which yields the unreadable row.
     LauncherRunRefreshed {
         alias: String,
         run_id: String,
         detail: Result<Box<crate::ui::screens::driver_run::RunDetail>, String>,
-        /// The run's `LOG.md` delta, read in the same task (30-02, D-23).
+        /// The run's `LOG.md` delta, read in the same task.
         log: Option<Box<crate::ui::screens::driver_run::LogRead>>,
     },
-    /// One project's launcher-run marker was re-scanned off the render thread
-    /// (30-03, D-13).
-    ///
-    /// Sent by `AppContext::schedule_launcher_marker` for a `ChangeKind::DriverRun`
-    /// watcher event on a project whose Driver tab is NOT on top (when it is, the
-    /// launcher-run refresh handlers recompute the marker from the cached rows). One
-    /// `list_driver_runs` for one project, reduced by `launcher_marker`; the 20-tick
-    /// scan still replaces every marker wholesale. Plain data, so `Action` stays
-    /// `Clone`.
+    /// A watcher event re-scanned one project's marker while its Driver tab is not on top; the
+    /// 20-tick scan still replaces all.
     LauncherMarkerScanned {
         alias: String,
         marker: crate::ui::screens::driver_run::LauncherMarker,
     },
-    /// One project's owner digest, computed off the render thread without a
-    /// re-parse: the first fill at startup and after a registration (36 D-03).
-    ///
-    /// Sent by `AppContext::schedule_owner_digest`. The handler fills an alias
-    /// that is registered and has no digest yet; a digest delivered by
-    /// `ProjectStateLoaded` is never older and is never replaced. Plain data, so
-    /// `Action` stays `Clone`.
+    /// First owner digest without a re-parse. Fills only a registered alias that has none: a digest
+    /// from `ProjectStateLoaded` is never older.
     OwnerDigestLoaded {
         alias: String,
         digest: Box<OwnerDigest>,
     },
-    /// The owner reader for `alias` could not produce a digest and will not
-    /// without a new trigger (37-04, coordinator directive 2): the digest-only
-    /// first fill panicked. The inbox shows the project as unreadable instead of
-    /// loading forever. Plain data, so `Action` stays `Clone`.
+    /// The digest-only first fill panicked: the inbox shows the project as unreadable instead of
+    /// loading forever.
     OwnerDigestFailed {
         alias: String,
     },
-    /// The user confirmed stopping launcher run `run_id` of `alias` from the Driver
-    /// tab (28-07, D-11).
-    ///
-    /// Two `String`s, plain data. The handler runs `launcher::stop::stop_run` on
-    /// `spawn_blocking` (it waits on a lock and on `systemctl`, so never on the
-    /// render thread) and answers with [`Action::LauncherStopped`]. The run id
-    /// travels from the confirmation screen, which is the id it named to the user
-    /// (T-28-18).
+    /// Confirmed stop of a launcher run; `launcher::stop::stop_run` runs off the render thread (it
+    /// waits on a lock and on `systemctl`). The id is the one the confirmation named.
     LauncherStopRequested {
         alias: String,
         run_id: String,
     },
-    /// A launcher stop finished. `report` is the already-rendered outcome: the
-    /// `StopReport` display, or the error's.
+    /// The rendered `StopReport` or error.
     LauncherStopped {
         alias: String,
         run_id: String,
         report: String,
     },
-    /// The owner inbox's acknowledge child finished (37 D-15, D-16).
-    ///
-    /// `outcome` is the already-composed status line (done, failed with gsd-core's
-    /// own refusal line, or timed out); the handler escapes it, sets the status and
-    /// clears the busy entry for `(alias, file)`, where `file` is the project-relative path the busy set is keyed by. Plain data, so `Action` stays
-    /// `Clone`.
+    /// The handler escapes `outcome` and clears the busy entry keyed `(alias, file)`, `file` being
+    /// project-relative.
     OwnerAcknowledged {
         alias: String,
         file: String,
         outcome: String,
     },
-    /// The clipboard tool finished (37-07, D-09). Sent by the blocking task that
-    /// ran it; `outcome` is the whole status line (`Copied 7 lines via wl-copy` or
-    /// `Copy failed: ...`), escaped by the handler. Plain data, so `Action` stays
-    /// `Clone`.
+    /// `outcome` is the whole status line, escaped by the handler.
     ClipboardCopied {
         outcome: String,
     },
-    /// A Driver-tab steering key asked for one edit to a launcher run's
-    /// `DIRECTION.md` body (30-04, D-14, D-15).
-    ///
-    /// Sent by a chooser or input screen, which touched no file. The handler resolves
-    /// the run directory from the registered project and the listed run id, runs
-    /// `driver::steer::steer_run` (a `write_body` closure under `DIRECTION.lock`) on
-    /// `spawn_blocking`, and answers [`Action::DriverSteered`]. Plain data, so
-    /// `Action` stays `Clone`.
+    /// A screen asked for a `DIRECTION.md` body edit; the handler runs `driver::steer::steer_run`
+    /// off the render thread (under `DIRECTION.lock`).
     DriverSteerRequested {
         alias: String,
         run_id: String,
         op: crate::driver::steer::SteerOp,
     },
-    /// A steering write finished (30-04). `outcome` says what happened to the file;
-    /// the handler words it for the status line and schedules a re-read of the run.
+    /// A steering write finished; the handler words `outcome` and re-reads the run.
     DriverSteered {
         alias: String,
         run_id: String,
         op: crate::driver::steer::SteerOp,
         outcome: crate::driver::steer::SteerOutcome,
     },
-    /// `e` on a readable launcher run (30-04, D-17). The handler makes the body-only
-    /// edit temp on `spawn_blocking` and answers [`Action::DriverEditReady`],
-    /// [`Action::DriverEditStale`] or [`Action::DriverEditFailed`].
+    /// `e` on a readable run: make the body-only edit temp off the render thread.
     DriverEditRequested {
         alias: String,
         run_id: String,
     },
-    /// The edit temp exists. `base` is the body it was written from (or, after a
-    /// re-open, the live body read just now): the apply is checked against it. The
-    /// handler records the session and asks the main loop to open `temp` in the
-    /// user's editor.
+    /// The apply is checked against `base`, the body the temp was written from (after a re-open,
+    /// the live body).
     DriverEditReady {
         alias: String,
         run_id: String,
         temp: std::path::PathBuf,
         base: String,
     },
-    /// A temp already exists (an edit a crashed TUI never applied): nothing was
-    /// written or overwritten; the chooser offers re-open, discard or keep.
+    /// A temp from an unapplied edit exists and is left untouched: re-open, discard or keep.
     DriverEditStale {
         alias: String,
         run_id: String,
@@ -352,16 +241,13 @@ pub enum Action {
         run_id: String,
         error: String,
     },
-    /// `r` in the edit chooser: open the kept text again, against the live body as it
-    /// is now. The handler reads that body off the UI thread and answers
-    /// [`Action::DriverEditReady`] with it as the new base.
+    /// Re-open the kept text against the live body, which becomes the new base.
     DriverEditReopen {
         alias: String,
         run_id: String,
         temp: std::path::PathBuf,
     },
-    /// `y` in the lint confirmation: apply the recorded session's edit although
-    /// `driver check` reported problems.
+    /// `y` in the lint confirmation: apply although `driver check` reported problems.
     DriverEditApply {
         temp: std::path::PathBuf,
         accept_lint: bool,
@@ -386,69 +272,55 @@ pub enum Action {
         run_id: String,
         error: Option<String>,
     },
-    /// `R` opened the launch form for `run_id` (30-05, D-20): run the host check and the
-    /// `driver check` lint off the UI thread and answer
-    /// [`Action::DriverLaunchPreflighted`]. Until that answer arrives the form shows
-    /// `Sandbox: Loading...` and `y` does nothing.
+    /// Run the host check and `driver check` lint off the UI thread; `y` does nothing until
+    /// answered.
     DriverLaunchPreflightRequested {
         alias: String,
         run_id: String,
     },
-    /// The preflight finished. Plain data, stored on the project's view cache under the
-    /// run id it was computed for.
+    /// Stored under the run id it was computed for.
     DriverLaunchPreflighted {
         alias: String,
         run_id: String,
         preflight: crate::ui::screens::driver_launch::LaunchPreflight,
     },
-    /// `y` on the launch form (30-05, D-19). `args` is the confirmed `driver launch`
-    /// argument set (plain data; `unsandboxed` is true only from the separate
-    /// confirmation). The handler builds the launcher options and calls the launcher
-    /// library's detached launch on `spawn_blocking`, then answers
-    /// [`Action::DriverLaunched`]. The run it starts outlives this process.
+    /// Confirmed `driver launch` arguments (`unsandboxed` only from the separate confirmation). The
+    /// run it starts outlives this process.
     DriverLaunchRequested {
         alias: String,
         run_id: String,
         args: crate::cli::LaunchArgs,
     },
-    /// Enter on a valid slug in the new-run input (30-05, D-18). The handler mints the
-    /// run id from today's UTC date and creates the run directory with the same
-    /// `driver_templates::create_run_dir` that `driver new` calls, on `spawn_blocking`,
-    /// and answers [`Action::DriverNewRunCreated`].
+    /// The run id is minted from today's UTC date; the directory is created by the same function as
+    /// `driver new`.
     DriverNewRunRequested {
         alias: String,
         slug: String,
     },
-    /// The run was created (`Ok(run id)`) or was not. An id that already exists is its
-    /// own failure so the input can stay open with the buffer kept.
+    /// An existing id is its own failure, so the input stays open with the buffer kept.
     DriverNewRunCreated {
         alias: String,
         slug: String,
         result: Result<String, NewRunFailure>,
     },
-    /// The new run's DIRECTION.md was edited and `driver check` ran over it. It carries
-    /// the problems, which block the launch; the launch form lists the warnings from its
-    /// own preflight.
+    /// `driver check` ran over the edited DIRECTION.md; its problems block the launch.
     DriverNewRunChecked {
         alias: String,
         run_id: String,
         problems: Vec<String>,
     },
-    /// `n` on the `Check DIRECTION.md` popup: the new-run flow ends with the run created
-    /// and not launched.
+    /// `n` on the `Check DIRECTION.md` popup: the run stays created, not launched.
     DriverNewRunLeft {
         alias: String,
         run_id: String,
     },
-    /// A launch finished. `Ok` carries the daemon's pid; `Err` is the already-worded
-    /// failure (`launch_error_copy`), every one of which says nothing was started.
+    /// `Ok`: the daemon's pid. Every `Err` message says nothing was started.
     DriverLaunched {
         alias: String,
         run_id: String,
         result: Result<u32, String>,
     },
-    /// The one-off picker opened (`t`, quick 261103-f5y): list the project's pending
-    /// todos off the render thread, answered by [`Action::OneoffTodosListed`].
+    /// `t`: list the pending todos off the render thread.
     OneoffTodosRequested {
         alias: String,
     },
@@ -457,8 +329,7 @@ pub enum Action {
         alias: String,
         todos: Result<crate::oneoff::todos::PendingTodos, String>,
     },
-    /// The confirm popup's Enter: start a detached one-off (never on the render
-    /// thread), answered by [`Action::OneoffRunStarted`].
+    /// Confirm popup's Enter: start a detached one-off off the render thread.
     OneoffRunRequested {
         alias: String,
         mode: crate::oneoff::Mode,
@@ -475,34 +346,31 @@ pub enum Action {
         alias: String,
         run_id: Option<String>,
         command: crate::oneoff::OneoffCommand,
-        /// For a discard: the processes nobody can look at that have nothing to do with the
-        /// run, by the owner's word. Empty for every other command.
+        /// For a discard: processes nobody can inspect that the owner says are unrelated to the
+        /// run. Empty otherwise.
         unrelated: Vec<String>,
     },
-    /// A discard ended, sent before its [`Action::OneoffCommandDone`]: the processes nobody
-    /// can look at that it was refused for, empty when there were none. The next `D` on the
-    /// run asks about them.
+    /// Sent before [`Action::OneoffCommandDone`]: the uninspectable processes a discard was refused
+    /// for; the next `D` asks about them.
     OneoffDiscardRefused {
         alias: String,
         run_id: String,
         unreadable: Vec<String>,
     },
-    /// `u` then `b` or `M` (quick 261103-klf, C-01): continue a paused, stopped or killed
-    /// run as a NEW run, from its branch or after merging the checkout's branch in.
+    /// `u` then `b` or `M`: continue a paused, stopped or killed run as a new run, from its branch
+    /// or after merging the checkout's branch in.
     OneoffResumeRequested {
         alias: String,
         run_id: String,
         from: crate::oneoff::resume::ResumeFrom,
     },
-    /// The startup cleanup scan is done with a project that has run folders. While it was at
-    /// a run it held that run's land lock, which a listing takes for a landing, so the list
-    /// is read again.
+    /// The startup scan held each run's land lock, which a listing reads as landing, so read the
+    /// list again.
     OneoffScanned {
         alias: String,
     },
-    /// The startup cleanup scan of the one-off run directories finished (quick
-    /// 261103-o2r, D-B): `summary` is the one status line (`None` when it did nothing),
-    /// `warnings` what it kept or could not do (logged).
+    /// `summary` is the status line (`None` if nothing was done); `warnings`, what was kept or
+    /// could not be done, are logged.
     OneoffRecycled {
         summary: Option<String>,
         warnings: Vec<String>,
@@ -512,16 +380,14 @@ pub enum Action {
         alias: String,
         message: String,
     },
-    /// `v` / `r` in the `T` run list (quick 261103-gt1, 261103-hx7): open the live
-    /// viewer of the named run (`attempt: None`) or of its conflict-resolver attempt
-    /// `land/<n>`, and start its background tail.
+    /// `v` / `r`: open the live viewer of a run, or of its conflict-resolver attempt `land/<n>`,
+    /// and start its tail.
     OneoffViewerOpen {
         alias: String,
         run_id: String,
         attempt: Option<u32>,
     },
-    /// `d` in the `T` run list (quick 261103-hx7, C-30): read the named run's landed
-    /// merge diff off the render thread, answered by [`Action::OneoffDiffLoaded`].
+    /// `d`: read the run's landed merge diff off the render thread.
     OneoffDiffRequested {
         alias: String,
         run_id: String,
@@ -532,9 +398,7 @@ pub enum Action {
         run_id: String,
         result: Result<Vec<String>, String>,
     },
-    /// `o` in the merge diff (quick 261103-klf, C-21): write the named run's full merge
-    /// diff to a file, git's stdout straight into it, answered by
-    /// [`Action::OneoffDiffExported`].
+    /// `o`: write the full merge diff to a file, git's stdout straight into it.
     OneoffDiffExportRequested {
         alias: String,
         run_id: String,
@@ -555,8 +419,7 @@ pub enum Action {
         info: crate::ui::screens::oneoff_viewer::RunInfo,
         done: bool,
     },
-    /// The viewer's composer sent a request: put it in the run's inbox off the render
-    /// thread, answered by [`Action::OneoffInjectDone`].
+    /// Put the composer's request in the run's inbox off the render thread.
     OneoffInjectRequested {
         alias: String,
         run_dir: std::path::PathBuf,
@@ -567,8 +430,7 @@ pub enum Action {
         alias: String,
         result: Result<String, String>,
     },
-    /// The project's listed one-off runs, newest first, and its run folders without a
-    /// readable record (`store::read_listed`), read by the Driver tab's refresh.
+    /// The one-off runs, newest first, and run folders without a readable record.
     OneoffStatusRefreshed {
         alias: String,
         runs: Vec<crate::oneoff::store::OneoffView>,
@@ -581,8 +443,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// The variant's name, for the log. A static name, so nothing the action carries,
-    /// a typed key included, can reach the log through it.
+    /// A static name for the log, so nothing the action carries (a typed key included) can reach
+    /// it.
     pub fn name(&self) -> &'static str {
         match self {
             Self::BackgroundDone(done) => done.name(),
@@ -667,8 +529,7 @@ mod tests {
 
     #[test]
     fn every_new_variant_is_plain_data_so_action_stays_clone() {
-        // The compiler proves the claim; the test names it so a later field
-        // addition that breaks `Clone` fails here with the reason attached.
+        // Fails here if a later field breaks `Clone`.
         let refreshed = Action::LauncherRunsRefreshed {
             alias: "proj".to_string(),
             launcher_runs: Vec::new(),

@@ -5,15 +5,10 @@ use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Config overrides every `git` this program starts on its own account carries, placed
-/// before the subcommand: the config-exec keys git lets a command line override for the
-/// subcommands it runs, so a planted `core.fsmonitor`, `core.hooksPath` or `core.pager`
-/// in a repository a driver wrote cannot steer them (D-24 A4) `[inferred — audit]`.
-///
-/// Used by the two builders, [`git_read_command`] for this module and
-/// `launcher::push::git_call` for the launcher. It lives here because this module also
-/// builds where `src/launcher` does not. `tests/spawn_seam_guard.rs` fails on a git
-/// start that uses neither builder and is not a named exception.
+/// Config overrides on every git this program starts, so a planted `core.fsmonitor`,
+/// `core.hooksPath` or `core.pager` cannot steer it.
+/// Used by [`git_read_command`] and `launcher::push::git_call`; `tests/spawn_seam_guard.rs` fails
+/// on any other git start that is not a named exception.
 pub(crate) const GIT_HARDENING: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
@@ -23,8 +18,7 @@ pub(crate) const GIT_HARDENING: &[&str] = &[
     "core.pager=cat",
 ];
 
-/// The `GIT_*` variables that point git at a repository other than the one its arguments
-/// name. Every git this program starts for a project loses them first.
+/// These point git at another repository than its arguments name; every project git loses them.
 pub(crate) const GIT_REPO_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -35,35 +29,17 @@ pub(crate) const GIT_REPO_ENV: &[&str] = &[
     "GIT_NAMESPACE",
 ];
 
-/// A project's current git `HEAD` commit sha, in full.
-///
-/// Synchronous by design. The run snapshot that called it from a blocking closure
-/// was retired in Phase 31, and its only remaining callers are tests, a retirement
-/// candidate tracked in todo 2026-10-28-retire-test-only-executor-remnants.md.
-/// Built on [`git_read_raw`].
-///
-/// Returns `None` — never an error — when the directory is not a git
-/// repository, has no commits yet, or git is unavailable. A project that is
-/// simply not under version control is a normal case, not a failure. Never
-/// panics.
+/// `None`, never an error, when not a repository, without commits or without git.
+/// TODO: retire; only tests call it.
 pub fn head_sha(project_root: &Path) -> Option<String> {
     git_read(project_root, &["rev-parse", "HEAD"])
 }
 
-/// The `git status` of [`is_dirty`] and [`dirty_count`]. Submodules are left out: git
-/// would run a `status` of its own in each of them.
+/// Submodules are left out: git would run its own `status` in each.
 const STATUS_ARGS: &[&str] = &["status", "--porcelain", "--ignore-submodules=all"];
 
-/// Whether a project's working tree carries any uncommitted change.
-///
-/// **Untracked files count as dirty.** `git status --porcelain` reports them by
-/// default, and an agent that creates a new file without committing it has
-/// unambiguously changed the project — which is exactly the corroboration
-/// signal the run delta wants. Changes inside a submodule are not counted.
-///
-/// Synchronous, and built on [`git_read_raw`], like [`head_sha`]. Returns
-/// `None` — never an error — when the directory is not a git repository, git
-/// is unavailable, or the project's own configuration defines a filter. Never panics.
+/// Untracked files count as dirty, submodule changes do not. `None` when not a repository, without
+/// git, or when the project defines a filter.
 pub fn is_dirty(project_root: &Path) -> Option<bool> {
     let read = git_project_read(project_root, STATUS_ARGS).ok()?;
     let output = read.comparing_files()?.output().ok()?;
@@ -71,50 +47,9 @@ pub fn is_dirty(project_root: &Path) -> Option<bool> {
     output.status.success().then_some(listed)
 }
 
-// ============================================================================
-// The dry-run preview half (D-22)
-//
-// Three read-only questions a preview has to answer before an autonomous agent
-// with push rights starts: what branch is checked out, what a commit from this
-// working tree would capture, and what refspecs a push would produce. All three
-// are answered from local reads alone.
-//
-// These extend this module rather than starting a second git wrapper, and they
-// follow the conventions the module already documents: `-C <root>` rather than
-// `current_dir`, plain values rather than `Result`, never panics. They are
-// synchronous for the same reason `head_sha` is, and follow the same rule: a
-// caller on an async runtime puts them on a blocking thread (`spawn_blocking`). The dry-run path is a CLI foreground invocation (D-24), so
-// it calls them directly.
-// ============================================================================
-
-/// Run `git --no-optional-locks -C <root> <args>` and hand back its raw stdout.
-///
-/// **`--no-optional-locks` is load-bearing, not hygiene.** `git diff` calls
-/// `refresh_index_quietly()`, which will opportunistically *write* `.git/index`
-/// when it finds entries that are stat-dirty but content-identical. That is a
-/// git write performed by a read — precisely what D-23 promises never happens
-/// during a preview — and because such a rewrite leaves the index the same
-/// length, a fingerprint that compared only file sizes would not even catch it.
-/// Setting the flag makes "zero git writes" true by construction rather than by
-/// luck. The environment variable `GIT_OPTIONAL_LOCKS=0` is set as well: the
-/// two are the same instruction to git, and both are set so the no-lock
-/// property survives an edit that drops either one (Phase 25 D-B02 names both,
-/// because this wrapper now also reads live agent worktrees whose index a
-/// running agent is using).
-///
-/// Raw rather than trimmed because `git diff --stat` renders aligned columns
-/// with a leading space per line; trimming the blob would silently unalign the
-/// first line of a preview whose whole job is to be read by a human.
-///
-/// `None` on a non-zero exit, an unreadable repository, or a missing git.
-/// Never panics.
-///
-/// `pub(crate)` rather than private so every in-crate git read has **this**
-/// shape - the `--no-optional-locks` flag and the failure-as-data return are the
-/// two properties that keep a read from mutating the repository it is judging.
-/// A second copy of this three-line function elsewhere would be a second place
-/// for one of those properties to go missing, and it would not be the spawn-seam
-/// allowlist entry that noticed.
+/// `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`, both on purpose: `git diff` would otherwise
+/// rewrite `.git/index` during a read, also under a running agent.
+/// Raw, as trimming would misalign `--stat`. All in-crate reads go through this, never a copy.
 pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String> {
     let output = git_project_read(project_root, args).ok()?.output().ok()?;
 
@@ -125,21 +60,9 @@ pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String>
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING> -c
-/// safe.bareRepository=explicit -c log.showSignature=false --no-optional-locks -C <dir>
-/// <args…>` under `GIT_OPTIONAL_LOCKS=0`, without the variables of [`GIT_REPO_ENV`]. A
-/// read ([`GitRead`]) and a question to the repository itself ([`RepositoryQuestion`])
-/// are both built on it, and there is no third kind, so neither the hardening nor the
-/// no-lock property can go missing.
-///
-/// `safe.bareRepository=explicit`: a project's git data is read only from its `.git`.
-/// Without it, git also takes a folder that holds a HEAD, `objects` and `refs` for a
-/// repository and applies the config in it. A linked worktree of a bare repository is
-/// read as before; an older git ignores the key.
-///
-/// `log.showSignature=false`, because a user's `true` puts the signature check into the
-/// output of `log` and `show`, where it reads as part of the commit message. It also
-/// keeps git from starting a signature program for each commit.
+/// The one place a read-only git is built. `safe.bareRepository=explicit`: a folder that looks bare
+/// must not apply its config. `log.showSignature=false`: no signature text in commit messages and
+/// no signature program per commit.
 fn git_read_command(dir: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     for name in GIT_REPO_ENV {
@@ -157,9 +80,8 @@ fn git_read_command(dir: &Path, args: &[&str]) -> std::process::Command {
     command
 }
 
-/// What this module asks the repository itself, with the repository's own configuration.
-/// None of these commands starts a program, whatever the configuration names, and the
-/// list is closed: every other read takes its settings from a [`HostGitDir`].
+/// Asked with the repository's own configuration. None of these starts a program whatever it names,
+/// and the list is closed: other reads use a [`HostGitDir`].
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RepositoryQuestion<'a> {
     /// The worktrees, with NUL-separated records.
@@ -170,17 +92,12 @@ pub(super) enum RepositoryQuestion<'a> {
     GitDirs,
     /// The git directory, or why git does not read the repository.
     GitDir,
-    /// The value of a configuration key.
     Value(&'a str),
-    /// All values of a configuration key.
     Values(&'a str),
-    /// The names of the remotes.
     Remotes,
-    /// The URL of a remote.
     RemoteUrl(&'a str),
     /// The repository's own settings, with the files they include.
     Settings,
-    /// The settings of the worktree itself.
     WorktreeSettings,
 }
 
@@ -203,10 +120,7 @@ impl<'a> RepositoryQuestion<'a> {
     }
 }
 
-/// What git answers in the project at `project_root` to `question`, within
-/// [`AGENT_GIT_BUDGET`]. A failure is an error with git's reason.
-///
-/// An error, and no git, when the `.git` directory holds a `commondir`
+/// Within [`AGENT_GIT_BUDGET`]. An error, and no git, when `.git` holds a `commondir`
 /// ([`nearest_dot_git`]).
 pub(super) fn ask_repository(
     project_root: &Path,
@@ -220,16 +134,14 @@ pub(super) fn ask_repository(
     Ok(output.stdout)
 }
 
-/// [`ask_repository`] as text without the blanks around it. `None` also for an empty
-/// answer.
+/// Trimmed; `None` also for an empty answer.
 fn ask_text(project_root: &Path, question: RepositoryQuestion) -> Option<String> {
     let answer = ask_repository(project_root, question).ok()?;
     let answer = String::from_utf8_lossy(&answer).trim().to_owned();
     (!answer.is_empty()).then_some(answer)
 }
 
-/// A read of git data: the command, and the folder it takes its settings from. The folder
-/// is deleted once git has ended.
+/// Its settings folder is deleted once git has ended.
 struct GitRead {
     command: std::process::Command,
     settings: HostGitDir,
@@ -242,8 +154,7 @@ impl GitRead {
         GitRead { command, settings }
     }
 
-    /// The read, if its answer compares files with the index and git can do that here
-    /// ([`HostGitDir::can_compare_files`]).
+    /// `Some` only if git can compare files here ([`HostGitDir::can_compare_files`]).
     fn comparing_files(self) -> Option<GitRead> {
         self.settings.can_compare_files().then_some(self)
     }
@@ -263,14 +174,13 @@ impl GitRead {
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Whether git exits with 0 within `budget`. `None` when it could not be asked.
+    /// `None` when git could not be asked.
     fn exits_with_zero(mut self, budget: Duration) -> Option<bool> {
         let output = crate::bounded_output::stdout_within(&mut self.command, budget)?;
         Some(output.status.code()? == 0)
     }
 
-    /// Why the read failed, for the user, from what git printed. Where the project is a
-    /// partial clone that comes first: a missing object is the usual reason then.
+    /// In a partial clone that comes first: a missing object is then the usual reason.
     fn failure(is_partial_clone: bool, stderr: &[u8]) -> String {
         let before = if is_partial_clone {
             "the project is a partial clone; objects it lacks are not fetched: "
@@ -280,27 +190,20 @@ impl GitRead {
         format!("{before}{}", git_reason(stderr))
     }
 
-    /// [`output`](Self::output) for a caller on the runtime.
     async fn output_async(self) -> std::io::Result<std::process::Output> {
         tokio::process::Command::from(self.command).output().await
     }
 }
 
-/// A read of the project at `project_root` itself. git takes the settings from a
-/// [`HostGitDir`], and the objects from the repository's own common directory.
-///
-/// An error, and no git, when the folder cannot be made, and when `.git` holds a
-/// `commondir` ([`nearest_dot_git`]).
-///
-/// `GIT_DIR` is not set on purpose. With it git skips its check that the repository
-/// belongs to the current user; without it git still makes it.
+/// Objects come from the repository's common directory. An error when `.git` holds a `commondir`.
+/// `GIT_DIR` is deliberately unset, so git keeps its ownership check.
 fn git_project_read(project_root: &Path, args: &[&str]) -> anyhow::Result<GitRead> {
     let settings = HostGitDir::for_project(project_root)?;
     Ok(GitRead::new(project_root, args, settings))
 }
 
-/// [`git_project_read`] on a thread of its own, for a caller on the runtime: making the
-/// folder reads files and may ask git. Quitting does not wait for that thread.
+/// Making the folder reads files and may ask git, so it runs on a thread that quitting does not
+/// wait for.
 fn project_read_on_a_thread(
     project_root: &Path,
     args: &[&str],
@@ -317,7 +220,6 @@ fn project_read_on_a_thread(
     Ok(receiver)
 }
 
-/// [`git_project_read`] for a caller on the runtime.
 async fn project_read(project_root: &Path, args: &[&str]) -> anyhow::Result<GitRead> {
     project_read_on_a_thread(project_root, args)?
         .await
@@ -326,26 +228,12 @@ async fn project_read(project_root: &Path, args: &[&str]) -> anyhow::Result<GitR
         .map_err(|error| anyhow::anyhow!("{error:#}"))
 }
 
-/// A read in `worktree`, or `None`, and no git, unless `worktree` belongs to the
-/// repository of the project at `project_root`.
-///
-/// A running agent can write its worktree and the worktree's entry in the project's git
-/// directory, so neither decides which repository is read. The rule, checked with file
-/// reads only:
-///
-/// * the worktree's `.git` is a regular file whose `gitdir:` names
-///   `<common>/worktrees/<name>`, `<common>` being the project's own git directory
-///   ([`project_git_dirs`]);
-/// * the `commondir` there is a regular file that leads back to `<common>`;
-/// * the worktree can have no configuration of its own: there is no `config.worktree`,
-///   and `<common>/config` does not mention `extensions.worktreeConfig`, without which
-///   git reads no such file.
-///
-/// The settings come from a [`HostGitDir`] of the project. `GIT_DIR`,
-/// `GIT_OBJECT_DIRECTORY` and `GIT_WORK_TREE` are set from the project's path, so a
-/// `.git` that changes after the check is not followed either. With `GIT_DIR` set git no
-/// longer checks whom the repository belongs to; the worktrees are only known from a
-/// listing of the project ([`worktree_list_porcelain`]), which passed that check.
+/// `None`, and no git, unless `worktree` belongs to the project's repository: an agent can write
+/// the worktree and its entry, so neither decides what is read.
+/// Checked by file reads: `.git` names `<common>/worktrees/<name>`, `commondir` leads back, and no
+/// worktree config can exist.
+/// `GIT_DIR`, `GIT_OBJECT_DIRECTORY` and `GIT_WORK_TREE` come from the project's path. Ownership
+/// was checked by the listing ([`worktree_list_porcelain`]).
 fn git_worktree_read(project_root: &Path, worktree: &Path, args: &[&str]) -> Option<GitRead> {
     let dirs = project_git_dirs(project_root)?;
     let common = &dirs.common;
@@ -373,8 +261,7 @@ fn git_worktree_read(project_root: &Path, worktree: &Path, args: &[&str]) -> Opt
         return None;
     }
 
-    // Spelled from the project's path: the canonical paths above are for comparing only,
-    // because git does not open the form `canonicalize` gives on Windows.
+    // The canonical paths are for comparing only: git cannot open that form on Windows.
     let git_dir = common.join("worktrees").join(admin.file_name()?);
     let settings = HostGitDir::for_repository(project_root, &dirs).ok()?;
     let mut read = GitRead::new(worktree, args, settings);
@@ -384,7 +271,6 @@ fn git_worktree_read(project_root: &Path, worktree: &Path, args: &[&str]) -> Opt
     Some(read)
 }
 
-/// The `.git` git finds for a project ([`nearest_dot_git`]).
 enum DotGit {
     /// A directory, or a link to one.
     Dir(PathBuf),
@@ -392,8 +278,7 @@ enum DotGit {
     Pointer(PathBuf),
 }
 
-/// What `read` gives, `None` when there is nothing at the path. Every other failure is an
-/// error that names `path`.
+/// `None` only when nothing is at the path; other failures are errors naming it.
 fn if_there<T>(path: &Path, read: std::io::Result<T>) -> anyhow::Result<Option<T>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     match read {
@@ -403,14 +288,11 @@ fn if_there<T>(path: &Path, read: std::io::Result<T>) -> anyhow::Result<Option<T
     }
 }
 
-/// The nearest `.git` at or above `project_root`, past a directory without a `HEAD`, as
-/// git looks for it.
-///
-/// An error when it is a directory that holds a `commondir`: git writes that file only for
-/// linked worktrees, and in a main checkout it would lend git another repository's data.
+/// As git looks for it, past a directory without `HEAD`. A `.git` directory with a `commondir` is
+/// an error: it would lend git another repository's data.
 fn nearest_dot_git(project_root: &Path) -> anyhow::Result<Option<DotGit>> {
-    // Git walks up the real path, not the symlinks the project was registered through.
-    // On Windows `canonicalize` gives a form git does not open.
+    // Git walks up the real path, not registered symlinks; on Windows `canonicalize` gives a form
+    // git cannot open.
     let root = if cfg!(windows) {
         std::path::absolute(project_root)
     } else {
@@ -443,18 +325,14 @@ fn nearest_dot_git(project_root: &Path) -> anyhow::Result<Option<DotGit>> {
     Ok(None)
 }
 
-/// Where a repository keeps its data.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct GitDirs {
-    /// The git directory of the checkout.
     pub git_dir: PathBuf,
-    /// The one its worktrees share. The same, except in a linked worktree.
+    /// Shared by the worktrees; the same as `git_dir` except in a linked worktree.
     pub common: PathBuf,
 }
 
-/// The git directories of the project at `project_root`: its `.git` directory, or where
-/// its `.git` file leads. `None` when there is no repository. A pointer that cannot be
-/// followed is an error that names it.
+/// `None` without a repository; an unfollowable pointer is an error.
 pub(super) fn git_dirs(project_root: &Path) -> anyhow::Result<Option<GitDirs>> {
     nearest_dot_git(project_root)?
         .map(|dot_git| dirs_of(&dot_git))
@@ -483,10 +361,8 @@ fn dirs_of(dot_git: &DotGit) -> anyhow::Result<GitDirs> {
     Ok(GitDirs { git_dir, common })
 }
 
-/// [`git_dirs`] for the reads in the project's worktrees.
-///
-/// `None` when there is none, and when `.git` is a file or a link and leads to a place
-/// inside the folder that holds it: an agent in the project can write both.
+/// Also `None` when a `.git` file or link leads inside the folder holding it: an agent can write
+/// both.
 fn project_git_dirs(project_root: &Path) -> Option<GitDirs> {
     let found = nearest_dot_git(project_root).ok()??;
     let dirs = dirs_of(&found).ok()?;
@@ -500,16 +376,14 @@ fn project_git_dirs(project_root: &Path) -> Option<GitDirs> {
     (is_real_dir || !inside).then_some(dirs)
 }
 
-/// Where the `gitdir:` line of the `.git` file at `path` leads. A relative one starts at
-/// the file's folder.
+/// A relative path starts at the file's folder.
 fn read_gitdir_pointer(path: &Path) -> Option<PathBuf> {
     let text = read_pointer_file(path)?;
     let target = text.strip_prefix("gitdir: ")?;
     Some(path.parent()?.join(target))
 }
 
-/// The content of one of git's pointer files without its line end, or `None` when it is
-/// empty, unreadable or not a regular file. A symlink is not one.
+/// `None` when empty, unreadable or not a regular file (a symlink is not one).
 fn read_pointer_file(path: &Path) -> Option<String> {
     /// Longer than any path a system opens.
     const POINTER_READ_CAP: u64 = 4096;
@@ -521,24 +395,12 @@ fn read_pointer_file(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// How long one git read of the agents scan may take before it is killed and
-/// read as a failure (Phase 25 review WR-02).
-///
-/// The next agents scan starts only after the last one has ended, so without a limit a
-/// `git status` that never returns — a stuck mount, a file system that stopped
-/// answering — would freeze the scan for the rest of the session. Ten seconds is far
-/// above any healthy read of these commands (a `status` of a large worktree on a cold
-/// cache takes a few seconds) and still short enough that a wedged worktree costs one
-/// late scan rather than every later one. A read that runs out renders as `?`, like any
-/// other git failure [inferred budget].
+/// Without a limit a `git status` on a stuck mount would freeze the agents scan for the session;
+/// healthy cold reads take a few seconds.
 pub(crate) const AGENT_GIT_BUDGET: Duration = Duration::from_secs(10);
 
-/// [`git_read_raw`], killed after `budget` (Phase 25 review WR-02).
-///
-/// The same command, the same no-lock flags and the same failure-as-`None`
-/// contract; a read that outlives `budget` is one more failure. Stdout is
-/// drained while git runs ([`crate::bounded_output::stdout_within`]), so a
-/// large answer is never mistaken for a hang.
+/// [`git_read_raw`] killed after `budget`; stdout is drained meanwhile, so a large answer is not
+/// mistaken for a hang.
 pub(crate) fn git_read_raw_within(
     project_root: &Path,
     args: &[&str],
@@ -549,23 +411,11 @@ pub(crate) fn git_read_raw_within(
         .stdout_within(budget)
 }
 
-/// How long [`planning_dir_gitignored`] may take before it is killed and the
-/// answer is unknown [inferred budget]. `git check-ignore`
-/// reads no index and answers from the ignore files alone, so a healthy run
-/// takes milliseconds; five seconds only bounds a wedged mount.
+/// `git check-ignore` takes milliseconds; this only bounds a wedged mount.
 pub(crate) const PLANNING_GITIGNORE_BUDGET: Duration = Duration::from_secs(5);
 
-/// Is `.planning` ignored by git in the project rooted at `project_root`?
-///
-/// A port of upstream's `isGitIgnored(cwd, '.planning/')` (gsd-core v1.24.0
-/// `src/config-loader.cts:403-415`), which the `commit_docs` rung at
-/// `:1226-1233` consults: the path is passed without its trailing slash
-/// (#2206), and exit code 0 means ignored while every other one (1 not
-/// ignored, 128 not a repository) means not ignored, as upstream tests
-/// `exitCode === 0`. `None` when git could not be asked: it is missing, it
-/// exceeded the budget, or the read got no settings. `--no-index` reads no index, and
-/// [`git_read_command`] adds `--no-optional-locks`. Synchronous, like the rest
-/// of this section: a caller on the runtime uses `spawn_blocking`.
+/// Port of gsd-core's `isGitIgnored(cwd, '.planning/')`, passing no trailing slash: exit 0 means
+/// ignored, any other not; `None` when git could not be asked. Synchronous.
 pub(crate) fn planning_dir_gitignored(project_root: &Path) -> Option<bool> {
     let args = ["check-ignore", "-q", "--no-index", "--", ".planning"];
     git_project_read(project_root, &args)
@@ -573,18 +423,8 @@ pub(crate) fn planning_dir_gitignored(project_root: &Path) -> Option<bool> {
         .exits_with_zero(PLANNING_GITIGNORE_BUDGET)
 }
 
-/// `(git_dir, common_dir)` for the repository `root` is in, via
-/// `git rev-parse --git-dir --git-common-dir`.
-///
-/// **The registry's fallback for gitfiles its structural read cannot classify**
-/// (quick 260925-x0v): `crate::registry::linked_worktree_main` reads `.git` /
-/// `commondir` itself and only lands here when that read is inconclusive. The
-/// two differ exactly in a linked worktree. A question to the repository itself
-/// ([`RepositoryQuestion`]); `None` on a failure.
-///
-/// git reports each path relative to the `-C` directory when it is not
-/// absolute, so each is resolved against `root` and canonicalized (falling back
-/// to the joined path).
+/// Paths resolved against `root` and canonicalized; `None` on failure. The fallback of
+/// `crate::registry::linked_worktree_main` when reading `.git` files is inconclusive.
 pub(crate) fn git_dir_pair(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let raw = ask_text(root, RepositoryQuestion::GitDirs)?;
     let lines: Vec<&str> = raw.lines().map(str::trim).collect();
@@ -601,12 +441,7 @@ pub(crate) fn git_dir_pair(root: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((resolve(git_dir), resolve(common_dir)))
 }
 
-/// [`git_read_raw`] trimmed, with an empty answer reported as `None`.
-///
-/// git exits 0 with empty stdout for plenty of questions whose honest answer is
-/// "nothing" — an unset config key under `--get-all`, a ref namespace with no
-/// entries — so an empty string is folded into `None` at the one place rather
-/// than at every call site.
+/// Trimmed; empty output is `None`, as git exits 0 with none for e.g. unset keys.
 fn git_read(project_root: &Path, args: &[&str]) -> Option<String> {
     let raw = git_read_raw(project_root, args)?;
     let trimmed = raw.trim();
@@ -616,15 +451,11 @@ fn git_read(project_root: &Path, args: &[&str]) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// One `git config --get <key>` value, or `None` when the key is unset.
 fn config_get(project_root: &Path, key: &str) -> Option<String> {
     ask_text(project_root, RepositoryQuestion::Value(key))
 }
 
-/// Every `git config --get-all <key>` value, in the order git reports them.
-///
-/// Empty rather than `None` for an unset key: the caller's question is always
-/// "how many are configured", and zero is a perfectly good answer.
+/// Empty, not `None`, for an unset key.
 fn config_get_all(project_root: &Path, key: &str) -> Vec<String> {
     ask_text(project_root, RepositoryQuestion::Values(key))
         .map(|out| {
@@ -636,13 +467,7 @@ fn config_get_all(project_root: &Path, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The short name of the branch `HEAD` points at.
-///
-/// **`None` is a real answer here, not a failure.** A detached `HEAD` genuinely
-/// has no branch to push, and reporting that as "no refspec" is the honest
-/// preview — the alternative, guessing a branch name, would show the user a push
-/// that cannot happen. `None` equally covers an empty repository and a directory
-/// that is not a repository at all. Never panics.
+/// `None` for a detached HEAD, an empty repository or no repository.
 pub fn current_branch(project_root: &Path) -> Option<String> {
     git_read(
         project_root,
@@ -650,39 +475,18 @@ pub fn current_branch(project_root: &Path) -> Option<String> {
     )
 }
 
-/// What a commit from this working tree would capture, in git's own words.
-///
-/// Two lists, kept separate on purpose. `git diff --stat HEAD` renders the
-/// tracked delta and **does not list untracked files at all**, so a preview that
-/// merged the two — or reported only the first — would silently under-report
-/// exactly the files a fresh agent is most likely to have created.
-///
-/// Deliberately **not** folded into [`GitDiffStat`]. That type models a *parsed*
-/// numeric summary of a commit range for the dashboard; this one carries git's
-/// own rendered stat lines verbatim for a human-readable preview. Parsing them
-/// and re-rendering them would only add a way to be wrong.
+/// What a commit would capture. Two lists, as `git diff --stat HEAD` omits untracked files. Lines
+/// are verbatim, not parsed as in [`GitDiffStat`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkingTreeStat {
-    /// `git diff --stat HEAD` output, one entry per line, trailing whitespace
-    /// stripped and blank lines dropped. Verbatim otherwise.
+    /// `git diff --stat HEAD` lines, blank ones dropped.
     pub stat_lines: Vec<String>,
-    /// Paths reported by `git ls-files --others --exclude-standard` — untracked
-    /// and *not* gitignored, because a gitignored file is not something a
-    /// `git add -A` would sweep up.
+    /// Untracked and not gitignored: what `git add -A` would sweep up.
     pub untracked: Vec<String>,
 }
 
-/// The working-tree state a run would inherit and could commit (D-22.2).
-///
-/// You cannot know the diff of a command you have not run, so what is previewed
-/// is the state that is actually computable: what is already modified and what
-/// is already untracked. That answers the question the user has — *"if this run
-/// does `git add -A && git commit`, what goes in?"* Changes inside a submodule are not
-/// listed.
-///
-/// Both reads are read-only. The value is empty where there is no repository, and has no
-/// stat lines where there is no commit. `None` when git could not say: a read failed, or
-/// the project's own configuration defines a filter. Never panics.
+/// What `git add -A && git commit` would take in, submodules excluded. Empty without a repository;
+/// `None` when git could not say or a filter is defined.
 pub fn working_tree_stat(project_root: &Path) -> Option<WorkingTreeStat> {
     if git_dirs(project_root).ok()?.is_none() {
         return Some(WorkingTreeStat::default());
@@ -712,8 +516,7 @@ pub fn working_tree_stat(project_root: &Path) -> Option<WorkingTreeStat> {
     })
 }
 
-/// Whether HEAD names a branch that git says does not exist yet. `false` when git could
-/// not say.
+/// `false` also when git could not say.
 fn has_no_commit(project_root: &Path) -> bool {
     let Some(branch) = git_read(project_root, &["symbolic-ref", "--quiet", "HEAD"]) else {
         return false;
@@ -723,47 +526,22 @@ fn has_no_commit(project_root: &Path) -> bool {
     listed.is_some_and(|refs| !refs.lines().any(|name| name == branch))
 }
 
-/// What a push from this repository would send, as far as local config knows.
-///
-/// Every field is advisory *preview* data. `refspecs` empty with `note` set is a
-/// complete and honest answer — "nothing would be pushed, and here is why" — and
-/// is never the same thing as "we could not work it out".
+/// Advisory preview from local config. Empty `refspecs` with a `note` is a complete answer, not a
+/// failure.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushPreview {
-    /// The remote a push would target, or `None` when none could be resolved.
     pub remote: Option<String>,
-    /// That remote's URL **verbatim**, never normalised or rewritten — the user
-    /// needs to recognise their own remote.
+    /// Verbatim, so the user recognises it.
     pub url: Option<String>,
-    /// Fully-qualified `<src>:<dst>` lines, never a bare branch name: the whole
-    /// point of the preview is that the destination is visible.
+    /// `<src>:<dst>`, never a bare branch name: the destination must be visible.
     pub refspecs: Vec<String>,
-    /// Why the list looks the way it does, when that is not self-evident.
     pub note: Option<String>,
 }
 
-/// The refspecs a `git push` from this state would produce — computed
-/// **entirely from local git config, never by invoking git's push subcommand in
-/// any form, including `--dry-run`** (D-22.3).
-///
-/// That prohibition is the first thing stated here because it is the single most
-/// likely thing a later reader will "improve". `git push --dry-run` contacts the
-/// network, needs credentials, and makes the preview non-deterministic and
-/// untestable in CI — three properties this function exists to avoid.
-///
-/// The computation, in order:
-///
-/// 1. [`current_branch`]. A detached `HEAD` has no refspec, with a note saying so.
-/// 2. The remote: `branch.<b>.remote`, then `remote.pushDefault`, then `origin`
-///    **only if** `git remote` actually lists it. An unresolvable remote yields
-///    `remote: None` and a note — guessing a remote that does not exist would
-///    report a push that cannot happen.
-/// 3. The URL, verbatim.
-/// 4. `remote.<r>.push`, which when configured is **authoritative** and ends the
-///    computation; `push.default` is not consulted.
-/// 5. Otherwise `push.default`, defaulting to `simple`.
-///
-/// Never panics; every failure degrades to a note.
+/// Computed from local git config only, NEVER by `git push` (not even `--dry-run`): that needs
+/// network and credentials and is untestable.
+/// Remote: `branch.<b>.remote`, `remote.pushDefault`, else an existing `origin`; `remote.<r>.push`
+/// overrides `push.default` (default `simple`).
 pub fn push_refspecs(project_root: &Path) -> PushPreview {
     let mut preview = PushPreview::default();
 
@@ -779,8 +557,7 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
     let remote = config_get(project_root, &format!("branch.{branch}.remote"))
         .or_else(|| config_get(project_root, "remote.pushDefault"))
         .or_else(|| {
-            // `origin` is a convention, not a guarantee, so it is only used when
-            // the repository actually has a remote by that name.
+            // `origin` is only used when such a remote exists.
             let remotes = ask_text(project_root, RepositoryQuestion::Remotes)?;
             remotes
                 .lines()
@@ -810,8 +587,7 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
         return preview;
     }
 
-    // `simple` has been git's own default since 2.0, so this is git's documented
-    // behaviour for an unset key rather than a guess of ours.
+    // git's documented default since 2.0.
     let mode = config_get(project_root, "push.default").unwrap_or_else(|| "simple".to_string());
     let upstream = config_get(project_root, &format!("branch.{branch}.merge"));
     let upstream_short = upstream
@@ -844,8 +620,7 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
                 ));
             }
         },
-        // `tracking` is git's deprecated alias for `upstream`; both are accepted
-        // in a config file, so both are understood here.
+        // `tracking` is git's deprecated alias for `upstream`.
         "upstream" | "tracking" => match &upstream {
             Some(reference) => {
                 preview.refspecs = vec![format!("refs/heads/{branch}:{reference}")];
@@ -911,9 +686,7 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
             );
         }
         other => {
-            // Forward compatibility, the same posture the config and journal
-            // readers take: carry an unrecognised value through verbatim rather
-            // than failing on it.
+            // An unrecognised value is carried through verbatim.
             preview.note = Some(format!(
                 "`push.default` is `{other}`, which this build does not recognise, so no \
                  refspec is previewed. The value is reported verbatim rather than guessed at."
@@ -924,44 +697,18 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
     preview
 }
 
-// ============================================================================
-// Agent-worktree reads (Phase 25)
-//
-// Three read-only questions the agent observer (`crate::agents`) asks of a
-// project and of each of its agent worktrees: which worktrees exist, how many
-// commits a worktree's HEAD carries beyond the main worktree's HEAD, and how
-// many paths it has changed. A running agent owns those worktrees, so no call
-// takes an optional lock (D-B02): a `git status` that refreshed the index of a
-// live agent's worktree, or took its `index.lock`, would be the observer
-// perturbing the thing it observes. For the same reason a read in a worktree is
-// built by `git_worktree_read`, which runs git only in a worktree of the
-// project's own repository. Every call is also killed after
-// [`AGENT_GIT_BUDGET`] (WR-02), so one wedged worktree cannot freeze the agents
-// scan for the session.
-//
-// Failure is data: every helper answers `None` rather than erroring, and the
-// caller renders that as `?` (D-C16).
-// ============================================================================
+// Agent-worktree reads take no optional lock (a live agent owns the worktree) and are killed after
+// [`AGENT_GIT_BUDGET`]; failure is `None`, shown as `?`.
 
-/// `git worktree list --porcelain` output, raw, plus which record separator it
-/// uses.
-///
-/// `raw` is untrimmed, because under `-z` the record separator is NUL and a
-/// trailing empty record is how the last block ends.
+/// `raw` is untrimmed: under `-z` a trailing empty record ends the last block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PorcelainListing {
     pub raw: String,
-    /// `true` for `-z` output (NUL-separated records); `false` for the
-    /// newline-separated fallback older git produces.
+    /// `false` for the newline fallback of older git.
     pub nul_separated: bool,
 }
 
-/// The project's worktrees, as git's porcelain listing.
-///
-/// Tries `worktree list --porcelain -z` first and, when that fails, retries
-/// without `-z`: git older than 2.36 has no `-z` for this command, and the
-/// newline form is still parseable (C-quoted paths aside). `None` when both
-/// fail — not a repository, or no git. Never panics.
+/// Retries without `-z` (git before 2.36). `None` when both fail.
 pub(crate) fn worktree_list_porcelain(project_root: &Path) -> Option<PorcelainListing> {
     let ask = |question| {
         let raw = ask_repository(project_root, question).ok()?;
@@ -979,32 +726,19 @@ pub(crate) fn worktree_list_porcelain(project_root: &Path) -> Option<PorcelainLi
     })
 }
 
-/// The raw stdout of one git read in `worktree` ([`git_worktree_read`]), within
-/// [`AGENT_GIT_BUDGET`].
 fn read_in_worktree(project_root: &Path, worktree: &Path, args: &[&str]) -> Option<String> {
     git_worktree_read(project_root, worktree, args)?.stdout_within(AGENT_GIT_BUDGET)
 }
 
-/// Whether `s` is a full git object id: 40 (SHA-1) or 64 (SHA-256) lowercase
-/// hex characters, and nothing else.
+/// 40 (SHA-1) or 64 (SHA-256) lowercase hex characters.
 pub(crate) fn is_full_hex_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64)
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// How many commits `worktree`'s HEAD carries beyond `base_sha`, `worktree` being one of
-/// `project_root`'s own ([`git_worktree_read`]).
-///
-/// **`base_sha` is refused unless it is a full lowercase hex object id**, and
-/// then git is not run at all. The value is formatted into an argument, so a
-/// string such as `--output=x` must never reach argv as an option; a ref name
-/// such as `HEAD~1` is refused too, because the only base this module means is
-/// the main worktree's resolved HEAD. The worktree side is always the literal
-/// `HEAD` inside `-C <worktree>`, so no branch name ever reaches argv (D-C04).
-///
-/// `None` when the worktree is not the project's own, when git fails or when its
-/// output does not parse as `u32` — never a wrapped or saturated number (D-C16).
+/// `base_sha` must be a full hex id, else git is not run: it goes into argv, where an option such
+/// as `--output=x` or a ref must never land. `None` on any failure, never a saturated number.
 pub(crate) fn commits_ahead(project_root: &Path, worktree: &Path, base_sha: &str) -> Option<u32> {
     if !is_full_hex_sha(base_sha) {
         return None;
@@ -1014,13 +748,8 @@ pub(crate) fn commits_ahead(project_root: &Path, worktree: &Path, base_sha: &str
     raw.trim().parse::<u32>().ok()
 }
 
-/// How many paths `git status --porcelain` reports in `worktree` — modified,
-/// staged and untracked alike, changes inside a submodule left out.
-///
-/// It takes no optional lock and never refreshes the worktree's index. `None`
-/// when `worktree` is not one of `project_root`'s own ([`git_worktree_read`]),
-/// when git fails, when the project's own configuration defines a filter
-/// ([`HostGitDir::can_compare_files`]) or when the count does not fit a `u32`.
+/// Modified, staged and untracked, submodules left out. Never refreshes the worktree's index.
+/// `None` also for a foreign worktree or a defined filter.
 pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
     let read = git_worktree_read(project_root, worktree, STATUS_ARGS)?;
     let raw = read.comparing_files()?.stdout_within(AGENT_GIT_BUDGET)?;
@@ -1028,17 +757,8 @@ pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
     u32::try_from(lines).ok()
 }
 
-/// The subjects of at most `max` commits in `range`, newest first, read in the project
-/// itself. [`worktree_log_subjects`] is the same for one of its worktrees.
-///
-/// **`range` is refused unless it is exactly `HEAD` or a full lowercase hex
-/// object id followed by `..HEAD`**, and then git is not run at all — the same
-/// rule, for the same reason, as [`commits_ahead`]: the value reaches argv, so
-/// `--all`, `--output=x` or a ref name must never get there. The count is
-/// bounded by `-n<max>`.
-///
-/// `None` when refused and when git fails. An empty range is an empty list.
-/// Blank subject lines are dropped.
+/// At most `max`, newest first. `range` must be `HEAD` or `<full sha>..HEAD`, else git is not run:
+/// it reaches argv. `None` when refused or failed.
 pub(crate) fn log_subjects(project_root: &Path, range: &str, max: u32) -> Option<Vec<String>> {
     subjects_with(range, max, |args| {
         git_read_raw_within(project_root, args, AGENT_GIT_BUDGET)
@@ -1058,7 +778,6 @@ pub(crate) fn worktree_log_subjects(
     })
 }
 
-/// The range check and the line filter of the two subject readers around `read`.
 fn subjects_with(
     range: &str,
     max: u32,
@@ -1074,95 +793,36 @@ fn subjects_with(
     Some(subjects.map(str::to_string).collect())
 }
 
-/// One row of a THIRD-PARTY repository's `git log`, in a type that cannot reach
-/// a terminal cell unescaped.
-///
-/// **Every field is [`crate::text::Untrusted`], and that is the mechanism**
-/// (D-21-10, T-21-23-01). This tool exists to watch other people's
-/// repositories, so a commit subject here is attacker-controlled in the
-/// strongest sense available — and a commit subject is the canonical Trojan
-/// Source carrier (CVE-2021-42574). Until round 9 these were bare `String`s
-/// rendered raw through a `List`/`ListItem`, which (measured per widget family)
-/// PRESERVES `U+202E` and `U+00AD` all the way into a cell.
-///
-/// The retype is what makes the render sites compile errors rather than sites a
-/// reader has to find: `Untrusted` implements no `Display`, `AsRef<str>`,
-/// `Deref`, `Borrow<str>` or `Into<Cow<'_, str>>`, so `Span::raw(&entry.message)`
-/// does not compile and `entry.message.shown()` is the only ergonomic
-/// resolution. Where a field is genuinely wanted raw — the `git show` argument —
-/// the call reads `as_raw_for_logic_only()` and is visible in a diff.
-///
-/// **Public-API note (D-21-10, `costly`).** These fields are `pub` on a crate
-/// published to crates.io, so this is a semver-breaking change and lands in the
-/// next minor. Fully revertible from git; no on-disk format changes.
+/// One row of a third-party repository's log. Every field is [`crate::text::Untrusted`]: subjects
+/// are attacker-controlled Trojan Source carriers (CVE-2021-42574), and lists keep `U+202E`.
+/// The fields are `pub` on a published crate, so their types are semver-relevant.
 #[derive(Debug, Clone)]
 pub struct GitLogEntry {
     pub hash: crate::text::Untrusted,
     pub date: crate::text::Untrusted,
     pub author: crate::text::Untrusted,
     pub message: crate::text::Untrusted,
-    /// Every `Co-authored-by` trailer value on this commit, names only, joined
-    /// `", "` — or `None` when the commit carries no such trailer.
-    ///
-    /// **The case-insensitive match is GIT's, not ours** (QD-02). The format
-    /// string asks for `%(trailers:key=Co-authored-by,...)`, and git's own
-    /// trailer matcher is case-insensitive on the key, so `Co-Authored-By:`,
-    /// `co-authored-by:` and every other spelling in the wild arrive here
-    /// already matched. There is deliberately no hand-rolled key matcher; a
-    /// second matcher would be a second thing to keep in agreement with git.
-    ///
-    /// **No known-model filter, and that is a decision** (QD-03). Every
-    /// co-author is shown, model or human. A name list ("show it only if it
-    /// looks like a model") is a closed list that is correct the day it lands
-    /// and silent on the seventh name — the exact shape phase 19 DELETED
-    /// rather than extended (D-08/19-11).
-    ///
-    /// `None` rather than an empty `Untrusted` on purpose: the render site
-    /// branches on presence to decide whether to emit the column AND its
-    /// separator, and an empty string would draw a dangling `"  ()"`.
+    /// All `Co-authored-by` names, joined by `, `; git's trailer matcher does the case-insensitive
+    /// match. Deliberately no model-name filter. `None`, not empty, so no dangling `()` is drawn.
     pub co_authors: Option<crate::text::Untrusted>,
-    /// gitk-style lane glyphs for this row (`◍` commit, `◦` merge commit, `│` a parallel
-    /// line of history, `╮` `╭` a lane opened by a merge, `╯` a lane joining back), padded
-    /// to one width across the whole log so the hash column stays aligned.
-    ///
-    /// **Not [`crate::text::Untrusted`], deliberately:** this string is
-    /// synthesised by `assign_lanes` from a fixed box-drawing alphabet. Not one byte
-    /// of it comes from git output, so there is nothing to escape. It is EMPTY
-    /// for every row when the log is linear (no information to draw), and for
-    /// entries not produced by [`load_git_log`].
+    /// Lane glyphs, padded to one width; empty for a linear log. Synthesised by `assign_lanes`, no
+    /// git bytes, hence not [`crate::text::Untrusted`].
     pub graph: String,
 }
 
-/// One commit's full message plus its touched-file stat, loaded together.
-///
-/// One value rather than two actions, because the Enter arm wants both halves
-/// of the same commit and two independent loads can land in either order under
-/// two different selections (QD-07).
-///
-/// `hash` is [`crate::text::Untrusted`] even though it is only ever COMPARED.
-/// Storing it as a bare `String` would leave a raw carrier in a struct whose
-/// other fields are typed, and a later reader could render it without the
-/// compiler asking — the same reasoning [`GitLogEntry`] records.
+/// Message and stat as one value: separate loads could land in either order. `hash` is only
+/// compared but typed, so it cannot be rendered raw.
 #[derive(Debug, Clone)]
 pub struct GitCommitDetail {
     pub hash: crate::text::Untrusted,
-    /// The commit message, ONE CARRIER PER LINE (QD-08).
-    ///
-    /// Not one `Untrusted` holding the whole body: measured,
-    /// `crate::text::strip_terminal_controls` replaces every character below
-    /// `0x20` — newline included — with the control replacement glyph, so a
-    /// whole multi-line body in one carrier renders as a single glyph-joined
-    /// line. Splitting at the producer is also what stops a body from
-    /// smuggling a fake row into the pane (T-vr1-03).
+    /// One per line: `strip_terminal_controls` replaces newlines too, and splitting here stops a
+    /// body from faking rows.
     pub body: Vec<crate::text::Untrusted>,
     pub stat: GitDiffStat,
 }
 
-/// What a commit changed against its first parent.
-///
-/// **Public-API note.** `file_stats` holds file names of a third-party repository, so its
-/// lines are [`crate::text::Untrusted`], as the fields of [`GitLogEntry`] are. The field is
-/// `pub` on a crate published to crates.io: its type is semver-relevant.
+/// `file_stats` holds third-party file names, hence [`crate::text::Untrusted`]; the `pub` type is
+/// semver-relevant.
 #[derive(Debug, Clone, Default)]
 pub struct GitDiffStat {
     pub files_changed: u32,
@@ -1172,11 +832,8 @@ pub struct GitDiffStat {
     pub file_stats: Vec<crate::text::Untrusted>,
 }
 
-/// Load git log entries for a project.
-/// If `planning_only` is true, only shows commits touching `.planning/` files.
-///
-/// A repository without commits and a folder without a repository are an empty log. Every
-/// other failure is an error that carries git's own reason ([`GitRead::failure`]).
+/// With `planning_only`, only commits touching `.planning/`. No repository or no commits is an
+/// empty log; other failures carry git's reason.
 pub async fn load_git_log(
     project_path: &Path,
     planning_only: bool,
@@ -1186,26 +843,17 @@ pub async fn load_git_log(
     let mut args = vec![
         "log",
         max_count.as_str(),
-        // The trailer field sits BEFORE `%s`, not after (QD-11, T-vr1-02).
-        // Keeping the subject LAST means `splitn(5, ..)` hands it every
-        // remaining byte, so a crafted `\x1f` inside a third-party subject
-        // cannot shift the hash, date, author or trailer slices along by one.
-        //
-        // Trailer values are joined by RECORD separator `\x1e`, so the UNIT
-        // separator keeps its one job of splitting the five fields.
-        // `--topo-order` guarantees every child precedes its parents, which
-        // the lane assignment in `assign_lanes` depends on.
+        // The subject stays last so a `\x1f` inside it cannot shift the fields; trailers are joined
+        // by `\x1e`. `assign_lanes` needs `--topo-order` (children first).
         "--topo-order",
-        // The graph ids go FIRST as one `\x1f`-terminated field (`%H %P`, hex
-        // and spaces only), so the existing five-field tail (subject last) is
-        // untouched and `parse_git_log_line` still owns it.
+        // The graph ids go first as one field, leaving the five-field tail to `parse_git_log_line`.
         "--format=%H %P\x1f%h\x1f%ad\x1f%an\x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1e)\x1f%s",
         "--date=short",
     ];
 
     if planning_only {
-        // Path-limited history rewrites parents; `--parents` makes `%P` report
-        // the REWRITTEN ones, so lanes connect the commits actually listed.
+        // Path-limited history rewrites parents; `--parents` reports the rewritten ones, so lanes
+        // connect.
         args.extend(["--parents", "--", ".planning/"]);
     }
 
@@ -1253,10 +901,7 @@ fn nothing_to_list(stderr: &[u8]) -> bool {
     text.contains("does not have any commits yet") || text.contains("not a git repository (or any")
 }
 
-/// What a failed git command printed on stderr, as one line.
-///
-/// All of git's lines are kept, joined with spaces: it states the cause and the command
-/// that fixes it on different ones. At most 500 characters of them.
+/// All of git's lines joined (cause and fix are on different ones), at most 500 characters.
 fn git_reason(stderr: &[u8]) -> String {
     const REASON_CAP: usize = 500;
     let stderr = String::from_utf8_lossy(stderr);
@@ -1271,7 +916,7 @@ fn git_reason(stderr: &[u8]) -> String {
     lines.join(" ").chars().take(REASON_CAP).collect()
 }
 
-/// Lane glyphs, in the rounded style of `git-graph`. One cell per lane.
+/// Rounded `git-graph` style, one cell per lane.
 pub(crate) const GRAPH_COMMIT: char = '\u{25CD}'; // ◍
 pub(crate) const GRAPH_MERGE: char = '\u{25E6}'; // ◦ (a commit with several parents)
 pub(crate) const GRAPH_VERTICAL: char = '\u{2502}'; // │
@@ -1281,22 +926,11 @@ pub(crate) const GRAPH_OPEN_RIGHT: char = '\u{256E}'; // ╮ a lane opened right
 pub(crate) const GRAPH_OPEN_LEFT: char = '\u{256D}'; // ╭ a lane opened left of the commit
 pub(crate) const GRAPH_JOIN: char = '\u{256F}'; // ╯ a lane joining back
 
-/// Widest graph column drawn, in lanes. Beyond this the rightmost lanes are
-/// clipped rather than eating the subject's width.
+/// Further lanes are clipped rather than eating the subject's width.
 const MAX_GRAPH_LANES: usize = 8;
 
-/// Compute gitk-style lane glyphs for a topologically ordered log.
-///
-/// `commits` is `(full id, parent ids)` newest first, children before parents.
-/// Returns one string per commit, all padded to the same width. A lane holds the
-/// id it is waiting for; a commit takes the first lane waiting for it (extra
-/// lanes waiting for it draw [`GRAPH_JOIN`] and close), hands its lane to its first
-/// parent, and opens a new lane ([`GRAPH_OPEN_RIGHT`] or [`GRAPH_OPEN_LEFT`]) for every
-/// further parent not already awaited.
-///
-/// Returns all-empty strings when no row needs more than one lane (a linear
-/// history carries no information, and drawing it would only shift the
-/// columns).
+/// `commits` is `(id, parents)`, children first; returns equal-width glyph strings, all empty for a
+/// linear history.
 pub(crate) fn assign_lanes(commits: &[(String, Vec<String>)]) -> Vec<String> {
     let mut lanes: Vec<Option<String>> = Vec::new();
     let mut rows: Vec<Vec<char>> = Vec::with_capacity(commits.len());
@@ -1367,8 +1001,7 @@ pub(crate) fn assign_lanes(commits: &[(String, Vec<String>)]) -> Vec<String> {
         while matches!(lanes.last(), Some(None)) {
             lanes.pop();
         }
-        // A horizontal run joins the commit to every lane it forks or merges,
-        // crossing any unrelated lane between (`┼`), as git-graph draws it.
+        // A fork or merge run crosses unrelated lanes with `┼`, as git-graph does.
         for cell in glyphs.iter_mut().take(span.1).skip(span.0 + 1) {
             *cell = match *cell {
                 ' ' => GRAPH_HORIZONTAL,
@@ -1419,24 +1052,8 @@ pub(crate) fn assign_lanes(commits: &[(String, Vec<String>)]) -> Vec<String> {
         .collect()
 }
 
-/// Parse ONE `git log` line in this module's format into an entry.
-///
-/// A free function rather than the closure it used to be so the parse is
-/// testable without spawning git — the arity branch below is the whole point
-/// and it needs to be exercised for a shape this build's own format string no
-/// longer produces.
-///
-/// **Two arities, deliberately** (QD-11). The guard here was `parts.len() == 4`
-/// and nothing else, so raising the format to five fields without this branch
-/// would have dropped EVERY line and emptied the whole tab — silently, since a
-/// log with no rows is indistinguishable from a repository with no commits. Five
-/// parts is today's shape; four is the pre-trailer shape (an older git, or a
-/// half-rolled-out build) and yields `co_authors: None`; anything else is still
-/// dropped.
-///
-/// This stays THE one producer. Wrapping here rather than at each consumer is
-/// what makes the carrier's guarantee structural: there is no other route from
-/// `git log` stdout into a [`GitLogEntry`].
+/// The one producer of [`GitLogEntry`], so every field is wrapped here. Four parts (no trailer
+/// field) are accepted beside five, so such output does not silently empty the log.
 fn parse_git_log_line(line: &str) -> Option<GitLogEntry> {
     let parts: Vec<&str> = line.splitn(5, '\x1f').collect();
     match parts.len() {
@@ -1460,17 +1077,7 @@ fn parse_git_log_line(line: &str) -> Option<GitLogEntry> {
     }
 }
 
-/// The `Co-authored-by` trailer field as a single displayable value.
-///
-/// Input is git's `valueonly` rendering of every matched trailer, joined by
-/// `\x1e`. Each value is conventionally `Name <address>`; the address is
-/// dropped because a row has no width to spend on it and the name is what
-/// answers "who wrote this". A value with no `<` is taken whole, since a
-/// trailer whose author left the address off is still an author.
-///
-/// Deduplicated on the LOWERCASED form while preserving first-seen order
-/// (QD-01): the same collaborator spelled two ways is one collaborator, and
-/// order is the order git recorded rather than an order this function invents.
+/// Names only (address dropped), deduplicated case-insensitively in git's order.
 fn parse_co_authors(field: &str) -> Option<Untrusted> {
     let mut seen: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -1500,14 +1107,8 @@ fn parse_co_authors(field: &str) -> Option<Untrusted> {
     }
 }
 
-/// Load one commit's full message AND its diff stat, in one value.
-///
-/// Two subprocesses, one action (QD-07): `git show -s --format=%B` for the
-/// message and the existing [`load_diff_stat`] for the files. When one of them
-/// fails, the error carries git's own reason.
-///
-/// `hash` arrives RAW and goes out as an argv element — a lookup, not something
-/// a human reads. An escaped hash would name no commit.
+/// Message and stat in one value; errors carry git's reason. `hash` goes raw into argv: escaped, it
+/// would name no commit.
 pub async fn load_commit_detail(
     project_path: &Path,
     hash: &str,
@@ -1523,8 +1124,7 @@ pub async fn load_commit_detail(
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines: Vec<&str> = stdout.lines().collect();
-    // `%B` ends with the message's own trailing newline, so `lines()`
-    // would otherwise hand the pane a blank tail row per newline.
+    // `%B` ends with newlines that would show as blank rows.
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
@@ -1542,11 +1142,8 @@ pub async fn load_commit_detail(
     })
 }
 
-/// Load the diff stat of one commit against its first parent. The root commit is compared
-/// with an empty tree. A `git show` that fails is an error with git's reason.
-///
-/// `git show` and not `git diff-tree`: with `-m --first-parent` the latter still prints one
-/// stat per parent of a merge, and its `--diff-merges=first-parent` needs git 2.31.
+/// Against the first parent (root: empty tree). `git show`, not `diff-tree`, which prints a stat
+/// per merge parent or needs git 2.31.
 pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<GitDiffStat> {
     let args = [
         "show",
@@ -1584,7 +1181,6 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
         .map(|s| Untrusted::from_untrusted_source(s.to_string()))
         .collect();
 
-    // Parse summary line
     for part in last_line.split(',') {
         let part = part.trim();
         if part.contains("file") && part.contains("changed") {
@@ -1617,9 +1213,7 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
-    /// Initialize a git repo with one commit in `dir`. Returns `false` if the
-    /// sandbox forbids git init/commit (e.g. no writable identity), so callers
-    /// can skip gracefully rather than fail.
+    /// `false` if the sandbox forbids git, so callers can skip.
     fn try_init_repo_with_commit(dir: &Path) -> bool {
         let git = |args: &[&str]| {
             Command::new("git")
@@ -1635,7 +1229,7 @@ mod tests {
         if !git(&["init"]) {
             return false;
         }
-        // Use local (repo-scoped) identity so we don't depend on global config.
+        // Local identity: no dependence on global config.
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "Test User"]);
 
@@ -1653,7 +1247,6 @@ mod tests {
     fn a_dirty_check_does_not_run_the_repositorys_fsmonitor() {
         let repo = tempfile::tempdir().unwrap();
         if !try_init_repo_with_commit(repo.path()) {
-            // Sandbox forbids git commit: skip gracefully.
             return;
         }
         let marker = repo.path().join("marker");
@@ -1701,8 +1294,7 @@ mod tests {
         }
     }
 
-    /// Quick task 261201-89j: the probe is `git check-ignore -q --no-index --
-    /// .planning`, true only for exit 0.
+    /// The probe is `git check-ignore -q --no-index -- .planning`, true only for exit 0.
     #[test]
     fn planning_dir_gitignored_follows_git_check_ignore() {
         let init = |dir: &Path| {
@@ -1716,15 +1308,14 @@ mod tests {
         };
         let ignored = tempfile::tempdir().unwrap();
         if !init(ignored.path()) {
-            // Sandbox forbids git init: skip gracefully.
             return;
         }
         std::fs::create_dir(ignored.path().join(".planning")).unwrap();
         std::fs::write(ignored.path().join(".gitignore"), ".planning/\n").unwrap();
         assert_eq!(planning_dir_gitignored(ignored.path()), Some(true));
 
-        // A repo-level negation outranks any user-level excludes file, so the
-        // result does not depend on the developer's machine.
+        // A repo-level negation outranks user excludes files, so the developer's machine does not
+        // matter.
         let tracked = tempfile::tempdir().unwrap();
         assert!(init(tracked.path()));
         std::fs::create_dir(tracked.path().join(".planning")).unwrap();
@@ -1746,7 +1337,6 @@ mod tests {
         let main = root.join("main");
         std::fs::create_dir_all(&main).unwrap();
         if !try_init_repo_with_commit(&main) {
-            // Sandbox forbids git commit — skip gracefully.
             return;
         }
         let added = Command::new("git")
@@ -1777,10 +1367,6 @@ mod tests {
         assert_eq!(git_dir_pair(&root), None, "not a repository");
     }
 
-    // ========================================================================
-    // The run-delta git half (D-11)
-    // ========================================================================
-
     #[test]
     fn head_sha_and_is_dirty_report_a_clean_repo_with_one_commit() {
         let tmp =
@@ -1789,7 +1375,6 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         if !try_init_repo_with_commit(&tmp) {
-            // Sandbox forbids git commit — skip gracefully.
             let _ = std::fs::remove_dir_all(&tmp);
             return;
         }
@@ -1855,15 +1440,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    // ========================================================================
-    // The dry-run preview half (D-22)
-    //
-    // Each test builds a real temporary repository and sets the specific config
-    // keys under test with `git -C <root> config`, never by hand-editing
-    // `.git/config` — the point is to exercise the same reader git itself would.
-    // ========================================================================
-
-    /// Run one git command in `dir`, reporting only whether it succeeded.
     pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
         Command::new("git")
             .arg("-C")
@@ -2096,21 +1672,7 @@ mod tests {
         assert!(current_branch(tmp.path()).is_none(), "and no branch either");
     }
 
-    // ========================================================================
-    // The co-author trailer and the commit body (260916-vr1)
-    //
-    // The pure-parser arms take a hand-built log line, so they need no repo and
-    // run everywhere. The two real-repo arms exist for the one claim a
-    // hand-built line CANNOT make: that git's own `%(trailers:key=...)`
-    // matching is what supplies the case-insensitivity (QD-02), not a matcher
-    // of ours. Those skip gracefully where the sandbox forbids `git commit`.
-    // ========================================================================
-
-    /// Initialize a repo in `dir` with one commit carrying `message` verbatim.
-    ///
-    /// `try_init_repo_with_commit`'s message is fixed, and these tests turn on
-    /// what is IN the message — a trailer block, a multi-line body — so the
-    /// message has to be the parameter.
+    /// The message is the parameter: these tests turn on its trailers and body.
     fn try_init_repo_with_message(dir: &Path, message: &str) -> bool {
         let git = |args: &[&str]| {
             Command::new("git")
@@ -2150,11 +1712,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_co_authored_by_trailer_is_parsed_case_insensitively_from_a_real_repo() {
-        // The SPELLING here is the point: `Co-Authored-By`, not the lowercase
-        // `Co-authored-by` the format string asks for. Nothing in this codebase
-        // lowercases it — git's trailer matcher does (QD-02). If that ever
-        // stopped being true this arm goes red and the fix is the format
-        // string, not a matcher of ours.
+        // `Co-Authored-By` is spelled unlike the format string on purpose: git's matcher, not ours,
+        // must match it.
         let Some(repo) = repo_with_message(
             "subject line\n\nCo-Authored-By: Claude Opus 5 <noreply@anthropic.com>\n",
         ) else {
@@ -2221,11 +1780,7 @@ mod tests {
 
     #[test]
     fn a_four_field_log_line_still_parses() {
-        // The arity guard used to be `parts.len() == 4` and nothing else.
-        // Bumping the format to five fields without this branch would have
-        // emptied the WHOLE log on any git that did not emit the trailer field
-        // (QD-11) — the failure mode being guarded here is silence, not an
-        // error message.
+        // Output without the trailer field must not silently empty the log.
         let line = "abc1234\x1f2026-09-17\x1fHuman\x1fthe subject";
         let entry = parse_git_log_line(line).expect("a four-field line still parses");
 
@@ -2261,9 +1816,7 @@ mod tests {
             "four lines, one carrier each — and no trailing blank from %B's newline"
         );
 
-        // The reason the split happens at the PRODUCER: `strip_terminal_controls`
-        // replaces every char below 0x20, newline included, so a whole body in
-        // one carrier renders as a single glyph-joined line (QD-08).
+        // `strip_terminal_controls` replaces newlines too, hence the split at the producer.
         for line in &shown {
             assert!(
                 !line.contains(crate::text::CONTROL_REPLACEMENT),
@@ -2272,10 +1825,6 @@ mod tests {
             );
         }
     }
-
-    // ========================================================================
-    // Agent-worktree reads (Phase 25)
-    // ========================================================================
 
     /// A project with one agent worktree that is one commit ahead and holds one
     /// untracked file.
@@ -2287,7 +1836,6 @@ mod tests {
     }
 
     impl WorktreeFixture {
-        /// `None` when the sandbox forbids git.
         fn new() -> Option<Self> {
             Self::with_init(|_| vec!["init".to_owned()])
         }
@@ -2344,7 +1892,6 @@ mod tests {
         }
     }
 
-    /// What [`WorktreeFixture::read`] gives for the untouched worktree.
     fn read_in_full() -> (Option<u32>, Option<u32>, Option<Vec<String>>) {
         (Some(1), Some(1), Some(vec!["ahead".to_owned()]))
     }
@@ -2531,7 +2078,6 @@ mod tests {
         assert!(!folder.exists(), "the folder goes with the read");
     }
 
-    /// The names of the keys in the configuration file at `path`, as git reads it.
     fn keys_of(path: &Path) -> Vec<String> {
         let out = Command::new("git")
             .args(["config", "--name-only", "--list", "--file"])
@@ -2671,7 +2217,6 @@ mod tests {
 
     #[cfg(unix)]
     impl CommandRepo {
-        /// `None` when the sandbox forbids git.
         pub(crate) fn new() -> Option<CommandRepo> {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().ok()?;
@@ -2734,7 +2279,6 @@ mod tests {
             self.dir.path().canonicalize().unwrap().join("project")
         }
 
-        /// Whether the command ran since the last call.
         pub(crate) fn command_ran(&self) -> bool {
             std::fs::remove_file(self.dir.path().join("marker")).is_ok()
         }
@@ -2821,8 +2365,7 @@ mod tests {
         };
         let ahead = |base: &str| commits_ahead(&fx.root, &fx.worktree, base);
 
-        // One assertion per refused value: each is something git itself would
-        // happily accept, which is exactly why it must not reach argv.
+        // git would accept each of these, so none may reach argv.
         assert_eq!(ahead("HEAD~1"), None, "a ref expression");
         assert_eq!(ahead("--output=x"), None, "an option");
         assert_eq!(ahead(&fx.base[..39]), None, "39 hex chars");
@@ -2869,8 +2412,7 @@ mod tests {
         let Some(repo) = repo_with_commit() else {
             return;
         };
-        // Each is a range git itself would accept, which is exactly why it must
-        // not reach argv: a ref name, an option, a relative ref, a short sha.
+        // git would accept each of these ranges, so none may reach argv.
         for range in [
             "main",
             "--all",
@@ -2925,10 +2467,6 @@ mod tests {
             "HEAD reaches the initial commit too"
         );
     }
-
-    // ========================================================================
-    // The diff stat and the failures of the Git tab
-    // ========================================================================
 
     #[tokio::test]
     async fn the_diff_stat_of_a_merge_is_against_its_first_parent() {

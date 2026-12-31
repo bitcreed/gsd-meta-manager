@@ -1,37 +1,6 @@
-//! The append-only pull-request ledger and the rolling-window cap (SAFE-06,
-//! D-19, D-20).
-//!
-//! One NDJSON file per alias, at `<envelope>/<alias>/pr-ledger.ndjson`, opened
-//! `create(true).append(true)` — an append-only file survives a torn write with at most the last line
-//! damaged, and no reader has to trust a writer that died mid-record.
-//!
-//! ## Where it lives, and what that placement prevents
-//!
-//! **Outside the driven repository**, under the alias's envelope directory. A
-//! cap the driven agent can reset is not a cap: a ledger inside the worktree
-//! would be removable by the very agent shell command the cap exists to bound, and
-//! `git checkout -- .` would do it without even naming the file. The placement
-//! is asserted by a test rather than only stated here.
-//!
-//! ## Rolling, not calendar
-//!
-//! The window is the 24 hours preceding the attempt, not "today". A calendar day
-//! lets a run at 23:50 open three pull requests and three more ten minutes
-//! later — six in twenty minutes, every one of them inside the cap.
-//!
-//! ## The boundary is inclusive, and that is a decision
-//!
-//! An entry stamped **exactly** 24 hours before the attempt counts toward the
-//! window. The requirement does not fix the tie-break, so the direction that
-//! over-counts was chosen, consistent with [D-20](#the-ordering-is-the-decision)
-//! below. Comparison is integer seconds throughout: there is no floating-point
-//! arithmetic anywhere in this decision, because a cap that rounds is a cap that
-//! is off by one at exactly the moment somebody looks.
-//!
-//! ## The ordering is the decision (D-20)
-//!
-//! See [`record_and_check`]. The entry is appended **before** the verdict is
-//! returned, never after the `gh pr create` call succeeds.
+//! Append-only pull-request ledger and rolling 24 h cap, one NDJSON file per alias.
+//! It lives outside the driven repository: a cap the agent can reset (`git checkout -- .`) is not a
+//! cap. The window boundary is inclusive, and every doubt errs toward over-counting.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,175 +10,61 @@ use serde::{Deserialize, Serialize};
 
 use super::policy::{EnvelopePolicy, ParkReason};
 
-/// The ledger's filename inside the alias's envelope directory.
 const LEDGER_FILE: &str = "pr-ledger.ndjson";
 
-/// The rolling window, in seconds. Integer, and integer for a reason: see the
-/// module doc.
+/// Integer seconds, so the boundary never rounds.
 const WINDOW_SECS: i64 = 24 * 60 * 60;
 
-/// The largest ledger [`record_and_check_in`] will read before refusing
-/// (`T-19-117`).
-///
-/// # WHY A BOUND AT ALL, AND WHY IT REFUSES RATHER THAN READS LESS
-///
-/// [`record_and_check_in`] reads this file WHOLE and [`tally`] walks every line,
-/// on the push step's critical path; this bound was sized against a five-second
-/// counting budget.
-/// **The file is append-only and can be inflated.** Under Phase 28.1 the ledger is
-/// outside the sandbox's `$HOME` allowlist (`T-19-112` closure), so a sandboxed
-/// agent command cannot reach it; any host process with the user's rights still can.
-/// Measured on this machine:
-///
-/// ```text
-///   ledger bytes     `gh pr create`     `git push --force`
-///   0                        49 ms                  44 ms
-///   1,010,000                96 ms                  47 ms
-///   20,200,000            1,008 ms                  46 ms
-///   202,000,000           7,900 ms                  46 ms      <- past the 5 s budget
-/// ```
-///
-/// **The forge/non-forge split is the shape of the finding**: the cost falls only
-/// on commands that reach this function, so the remedy belongs here and not in
-/// the push step at large.
-///
-/// **IT MUST FAIL CLOSED, AND A TAIL READ IS THE WRONG SHAPE.** [`tally`]'s own
-/// doc states the invariant — *"a line this function cannot parse is COUNTED,
-/// not skipped … under-counting is the one failure this file exists to
-/// prevent"*. A tail read, a line cap and sampling all UNDER-COUNT by
-/// construction, which violates that invariant **in the direction that
-/// permits**. Refusing preserves it: the push step says it cannot establish the
-/// count rather than establishing a smaller one.
-///
-/// **The contrast is three functions below.** [`ends_mid_line`] already refuses a
-/// whole-file read for a one-byte question, on exactly this reasoning — *"a
-/// whole-file read to answer a one-byte question is the sort of thing that turns
-/// a push step into a hang"* — and the read beneath it was unbounded until now.
-///
-/// # THE DERIVATION: FROM THE BUDGET, NEVER FROM THE CAPS
-///
-/// From the curve above, [`tally`] costs roughly **41 ms per megabyte**. At
-/// **8 MiB** that is about **340 ms**, under **7%** of the five-second budget,
-/// which leaves the rest of it for the rest of the push step.
-///
-/// **A CAP-DERIVED BOUND WOULD BE A BOUND THE AGENT STEERS.** `pr_cap_per_24h`
-/// and `pr_cap_per_run` are UNCLAMPED and are read from a file the driven agent
-/// can write (`C-15`), so deriving from them would hand the value to the party
-/// the value bounds. They are not clamped here and this constant is not
-/// computed from them. For SCALE rather than for derivation: at the default cap
-/// of three per 24 hours and about 101 bytes per entry, 8 MiB is roughly
-/// seventy-five years of maximal legitimate appending — which is why a
-/// long-lived envelope does not reach it and a deliberately inflated one does.
-///
-/// # THE OVER-REFUSAL, DISCLOSED FROM BOTH SIDES
-///
-/// A ledger past this bound refuses **the forge commands the cap governs** —
-/// `gh pr create` and its siblings — and **nothing else**: every command that
-/// does not reach this function is unaffected, including every `git` command and
-/// every ordinary shell call. The refusal names the file and says it can be
-/// archived, so it is one a human or an agent can act on (AR-19-11). A ledger
-/// just UNDER the bound still permits **and still counts**, which is the half
-/// that keeps this a size bound rather than a disarmed cap.
-///
-/// # WHAT THIS BOUND IS OVER, AND WHAT IT IS NOT OVER (`T-19-120`)
-///
-/// **It bounds SIZE. It does not bound KIND, and the difference was reachable.**
-/// This value closed unbounded WORK — a real ledger too large to count inside the
-/// budget — and left unbounded WAIT, which is strictly worse than the case it
-/// was written for: a FIFO at the ledger path stats at length **0**, passes this
-/// comparison, and the `std::fs::read` below then never returns. Measured at exit
-/// **124** after **20.02 s**, against the **18 ms** a 202 MB regular ledger now
-/// answers in and the **7.90 s** it answered in before this bound existed.
-///
-/// **The remedy is beside the size comparison rather than in this value**, in the
-/// same `stat` — see [`record_and_check_in`]'s `Ok` arm. This constant's value,
-/// its derivation and its just-under/just-over discrimination are unchanged by it:
-/// a bound over the wrong property is not corrected by moving the number.
+/// Larger ledgers are refused, not tail-read: under-counting would defeat the cap. [`tally`] takes
+/// about 340 ms at 8 MiB, of a 5 s budget. Deliberately not derived from the PR caps, which the
+/// driven agent can write.
 const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 
-/// One recorded pull-request attempt.
-///
-/// Serialised as one JSON object per line. The field names are the on-disk
-/// format an already-written ledger is read back with, so renaming one means
-/// tolerating both spellings forever — which is why the shape is fixed by D-19
-/// rather than chosen here.
+/// One attempt per line. The field names are the on-disk format: renaming one means reading both
+/// spellings forever.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
-    /// RFC3339 UTC at **second** precision.
-    ///
-    /// Produced by `chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs,
-    /// true)` — the same call
-    /// [`crate::config::DriverOptIn::opted_in_at`] uses, so a ledger stamp and an
-    /// opt-in stamp compare directly without normalising.
+    /// RFC3339 UTC at second precision, the same form as
+    /// [`crate::config::DriverOptIn::opted_in_at`], so the two compare directly.
     pub at: String,
     /// The run this attempt belongs to, which is what the per-run cap counts.
     pub run_id: String,
-    /// The **classified shape** of the attempt — `gh pr create`, `gh api POST
-    /// …/pulls`, `glab mr create` — and deliberately never the command line.
-    ///
-    /// The same rule the Phase 19 guard's refusal `detail` followed: a
-    /// field that quotes the command back is a field that can carry a token into
-    /// a file on disk (SAFE-04). This ledger is not a transcript.
+    /// The classified shape (`gh pr create`, ...), never the command line, which can carry a token
+    /// into a file.
     pub command: String,
     /// The forge the attempt was aimed at, for a human reading the file later.
     pub platform: String,
 }
 
-/// Where this alias's ledger lives, or `None` for a hostile alias.
-///
-/// The `Option` does the job it does in [`super::envelope_dir`]: it conscripts
-/// the compiler into making every caller decide about an alias that is not a
-/// plain path component, rather than leaving a validation helper that merely
-/// exists to be called at some of the sites.
+/// `None` for an alias that is not a plain path component, so every caller must decide about it.
 pub fn ledger_path(alias: &str) -> Option<PathBuf> {
     super::envelope_dir(alias).map(|dir| dir.join(LEDGER_FILE))
 }
 
-/// [`ledger_path`] against an explicit envelope root.
-///
-/// Split out so a test may not write into the developer's real `~/.local/share`.
+/// Explicit root, so tests never write into the real `~/.local/share`.
 pub fn ledger_path_in(root: &Path, alias: &str) -> Option<PathBuf> {
     super::envelope_dir_in(root, alias).map(|dir| dir.join(LEDGER_FILE))
 }
 
-/// What the cap decided about one pull-request attempt.
-///
-/// Both arms carry the counts, because a refusal that only says "no" leaves a
-/// human unable to tell a per-run bound from a rolling-window one — and those
-/// two have completely different remedies (wait, versus start a new run).
+/// Both arms carry the counts: a per-run refusal and a window refusal have different remedies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapVerdict {
     /// Within both bounds. The counts **include** this attempt.
-    Permit {
-        /// Attempts inside the rolling window, including this one.
-        used_24h: u32,
-        /// Attempts by this run, including this one.
-        used_run: u32,
-    },
-    /// Beyond one of the bounds. The entry is already on disk regardless (D-20).
+    Permit { used_24h: u32, used_run: u32 },
+    /// Beyond a bound. The entry is on disk regardless, and the counts include it.
     Refuse {
-        /// Always [`ParkReason::PrCapExceeded`]; carried rather than implied so
-        /// a caller writes `reason.as_str()` and cannot invent a string.
+        /// Always [`ParkReason::PrCapExceeded`], carried so a caller cannot invent a string.
         reason: ParkReason,
-        /// Attempts inside the rolling window, including this one.
         used_24h: u32,
-        /// The configured rolling-window cap.
         cap_24h: u32,
-        /// Attempts by this run, including this one.
         used_run: u32,
-        /// The configured per-run cap.
         cap_run: u32,
     },
 }
 
 impl CapVerdict {
-    /// The human-facing refusal line, or `None` for a permit.
-    ///
-    /// **It states the over-count bias out loud**, because D-20's bias is
-    /// exactly the kind of thing a user otherwise discovers by having a failed
-    /// attempt cost a slot and concluding the tool is broken. A limitation that
-    /// is stated is a limitation; a limitation that is discovered is a bug
-    /// report.
+    /// `None` for a permit. States the over-count bias, so a failed attempt costing a slot is no
+    /// surprise.
     pub fn refusal_detail(&self) -> Option<String> {
         match self {
             CapVerdict::Permit { .. } => None,
@@ -239,21 +94,8 @@ impl CapVerdict {
     }
 }
 
-/// Record one pull-request attempt and return the cap's verdict.
-///
-/// **The ordering is the decision (D-20), and it is the reverse of the obvious
-/// one.** The entry is appended *before* the verdict is returned, not after the
-/// `gh pr create` call succeeds. The push step is the only point that observes the
-/// attempt at all: a pull request opened through a path the push step never saw —
-/// a script the agent wrote, a nested shell — is one this ledger cannot know
-/// about. So the cap is deliberately biased to **over**
-/// count: a recorded-but-failed `gh pr create` costs one slot out of three.
-/// Under-counting is the failure that matters, which makes over-counting the
-/// correct direction to be wrong in, and [`CapVerdict::refusal_detail`] says so
-/// in the refusal itself rather than leaving it to be discovered.
-///
-/// This is a recorded asymmetry: the trade is named at the function, not left
-/// in a commit message.
+/// Records the attempt before the verdict, not after `gh pr create` succeeds: a PR opened behind
+/// the push step's back is invisible, so the cap errs toward over-counting.
 pub fn record_and_check(
     alias: &str,
     entry: &LedgerEntry,
@@ -268,15 +110,8 @@ pub fn record_and_check(
     record_and_check_in(&root, alias, entry, policy)
 }
 
-/// Name the kind of thing found at the ledger path, so the KIND refusal above is
-/// ACTIONABLE rather than merely correct (AR-19-11).
-///
-/// **A refusal a user cannot act on is a control that gets switched off**, and
-/// *"not a regular file"* alone leaves them guessing at which of several things it
-/// is. The `#[cfg(unix)]` arm names the exact kind; the portable arm names the
-/// class it belongs to and stops, rather than claiming a precision that platform
-/// cannot give. **Neither arm reads the file, follows a link or shells out** — the
-/// `Metadata` it is handed is the one the `stat` above already performed.
+/// Makes the refusal actionable. Works from the `Metadata` already taken: no read, no link
+/// following, no shelling out.
 fn describe_file_kind(metadata: &std::fs::Metadata) -> &'static str {
     if metadata.is_dir() {
         return "directory";
@@ -301,7 +136,6 @@ fn describe_file_kind(metadata: &std::fs::Metadata) -> &'static str {
     "special file rather than a regular one"
 }
 
-/// [`record_and_check`] against an explicit envelope root.
 pub fn record_and_check_in(
     root: &Path,
     alias: &str,
@@ -312,10 +146,7 @@ pub fn record_and_check_in(
         anyhow!("alias {alias:?} is not a plain path component, so it has no ledger")
     })?;
 
-    // The attempt's own stamp is the window's origin. An attempt whose stamp
-    // cannot be parsed is an attempt whose window cannot be computed, and the
-    // only safe answer to "I cannot compute the bound" is to refuse — which is
-    // what the `Err` becomes at the push step.
+    // An unparsable stamp means no window can be computed, so refuse.
     let now = parse_stamp(&entry.at).ok_or_else(|| {
         anyhow!(
             "the attempt's own timestamp is not RFC3339, so no rolling window can be \
@@ -323,25 +154,14 @@ pub fn record_and_check_in(
         )
     })?;
 
-    // Size and kind are checked before the append and before the read. A ledger past
-    // `MAX_LEDGER_BYTES` is refused, because a partial read would count too few. The
-    // kind comes from the same stat, because a FIFO has length 0, passes the size
-    // check and would then block the read forever.
-    //
-    // `std::fs::metadata` follows links on purpose: a ledger that links to a regular
-    // file stays countable. Two tests pin that:
-    // `a_symlinked_to_regular_ledger_is_permitted_and_counted` here, and
-    // `the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half` in
-    // tests/envelope_pr_cap.rs, which reads this source above the test module. So the
-    // other stat call must not be named here, not even in a comment.
-    //
-    // Both checks sit inside the `Ok` arm, because a fresh folder has no ledger yet.
-    // For any other fault the append below reports the real error.
+    // Size and kind are checked before append and read: a partial read would under-count, and a
+    // FIFO (length 0) would block the read. Inside the `Ok` arm, as a fresh folder has no ledger.
+    // `std::fs::metadata` follows links on purpose, so a linked regular ledger stays countable.
+    // `tests/envelope_pr_cap.rs` reads this source: do not name the other stat call, not even in a
+    // comment.
     if let Ok(metadata) = std::fs::metadata(&path) {
         if !metadata.file_type().is_file() {
-            // An `Err` rather than a `CapVerdict::Refuse`, for the same D-24
-            // reason the size bound gives below: `PrCapExceeded` names a cap that
-            // FIRED, and this ledger was never tallied — it could not be.
+            // `Err`, not `Refuse`, as for the size bound below.
             return Err(anyhow!(
                 "the pull-request ledger at {} is not a regular file — it is a {}, whose \
                  contents the push step cannot count and may not even be able to finish reading, \
@@ -355,12 +175,8 @@ pub fn record_and_check_in(
         }
         let size = metadata.len();
         if size > MAX_LEDGER_BYTES {
-            // An `Err` rather than a `CapVerdict::Refuse`, and the distinction is
-            // D-24: `CapVerdict::Refuse` carries `ParkReason::PrCapExceeded`,
-            // which names a cap that FIRED — and this ledger was never tallied.
-            // The caller turns an `Err` into a refusal of the push step's PR
-            // attempt, which is the honest attribution: an error reaching a
-            // verdict is not a verdict.
+            // `Err`, not `Refuse`: `PrCapExceeded` names a cap that fired, and this ledger was
+            // never tallied.
             return Err(anyhow!(
                 "the pull-request ledger at {} is {size} bytes, past the {MAX_LEDGER_BYTES}-byte \
                  bound up to which the push step counts a ledger, so how many pull requests \
@@ -402,20 +218,8 @@ pub fn record_and_check_in(
     })
 }
 
-/// Append one line, `create(true).append(true)`.
-///
-/// One `write_all` of the whole line including its newline, so the kernel is
-/// asked for one append rather than two: a line and its terminator written
-/// separately are two chances to be interrupted between them.
-///
-/// **The line is prefixed with a newline when the existing file does not end in
-/// one**, and that detail is load-bearing rather than tidy. A torn write leaves
-/// a final line with no terminator; appending straight onto it would fuse the
-/// torn record and the new one into a single unparseable line, which counts as
-/// **one** attempt instead of two — so the very failure the append-only format
-/// is meant to bound would swallow the attempt being recorded. Terminating the
-/// torn line first keeps it counted as the one damaged attempt it is, and keeps
-/// the new attempt countable as its own.
+/// One `write_all` of line and newline. After a torn write a newline is prefixed, or the torn
+/// record and this one would fuse and count as one.
 fn append_entry(path: &Path, entry: &LedgerEntry) -> anyhow::Result<()> {
     let mut line =
         serde_json::to_string(entry).context("failed to render a ledger entry as JSON")?;
@@ -437,14 +241,8 @@ fn append_entry(path: &Path, entry: &LedgerEntry) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether the file exists, is non-empty and does **not** end with a newline —
-/// the signature of a torn final record.
-///
-/// Reads one byte from the end rather than the whole file: this runs on the
-/// push step's critical path, and a whole-file read to answer a one-byte
-/// question is the sort of thing that turns a push step into a hang.
-/// An unreadable file answers `false`, because the append that follows will
-/// report the real error with the real context rather than this probe guessing.
+/// Reads only the last byte; an unreadable file answers `false`, and the append reports the real
+/// error.
 fn ends_mid_line(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -462,37 +260,19 @@ fn ends_mid_line(path: &Path) -> bool {
     }
 }
 
-/// How many attempts the ledger accounts for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Tally {
     used_24h: u32,
     used_run: u32,
 }
 
-/// Add one, without ever wrapping.
-///
-/// **Saturating rather than wrapping is the whole point.** A `u32` that wraps
-/// turns an implausibly long ledger into a count of zero, and a count of zero is
-/// a permit. Saturation makes the impossible case refuse instead, and it is
-/// asserted at this function rather than by writing four billion lines.
+/// Saturating: a count wrapped to zero would be a permit.
 fn saturating_bump(count: u32) -> u32 {
     count.saturating_add(1)
 }
 
-/// Count the ledger's lines against the window and the run.
-///
-/// **A line this function cannot parse is COUNTED, not skipped.** The reason is the
-/// consumer, not the format: skipping a malformed line would be the cheap choice for
-/// a log read for display, but a malformed line in a *cap ledger* is an attempt that
-/// demonstrably happened — forgetting it under-counts, and under-counting is the one
-/// failure this file exists to prevent.
-///
-/// An unparseable line counts toward the **window** only, never toward the
-/// per-run bound. A line whose run cannot be read cannot be attributed to one,
-/// and attributing it to every run would make a single torn write refuse the
-/// first pull request of every run forever — a permanent denial of service
-/// wearing the costume of caution. Counting it in the window is bounded: it
-/// expires after 24 hours, exactly like the attempt it stands for.
+/// An unparsable line is counted, not skipped: that attempt happened. It counts toward the window
+/// only, or one torn write would refuse every later run's first pull request.
 fn tally(bytes: &[u8], now: i64, run_id: &str) -> Tally {
     let mut tally = Tally::default();
 
@@ -513,9 +293,7 @@ fn tally(bytes: &[u8], now: i64, run_id: &str) -> Tally {
             tally.used_24h = saturating_bump(tally.used_24h);
             continue;
         };
-        // The per-run bound is deliberately NOT time-scoped: a run is a bounded
-        // thing, and letting its slots expire mid-run would silently turn the
-        // per-run cap into a second rolling-window cap.
+        // Deliberately not time-scoped, or the per-run cap becomes a second rolling window.
         if entry.run_id == run_id {
             tally.used_run = saturating_bump(tally.used_run);
         }
@@ -523,9 +301,7 @@ fn tally(bytes: &[u8], now: i64, run_id: &str) -> Tally {
             tally.used_24h = saturating_bump(tally.used_24h);
             continue;
         };
-        // Integer seconds, inclusive at the boundary. A stamp in the future
-        // yields a negative difference and is inside the window, which is the
-        // over-counting direction and therefore the right one.
+        // Inclusive at the boundary. A future stamp is inside the window (over-counting).
         if now.saturating_sub(at) <= WINDOW_SECS {
             tally.used_24h = saturating_bump(tally.used_24h);
         }
@@ -534,12 +310,7 @@ fn tally(bytes: &[u8], now: i64, run_id: &str) -> Tally {
     tally
 }
 
-/// One RFC3339 stamp as whole seconds since the epoch, or `None`.
-///
-/// `timestamp()` is integer seconds by construction, which is how the whole
-/// decision stays free of floating-point arithmetic: there is no sub-second
-/// component to round, so two stamps written a millisecond apart compare as
-/// equal rather than as an ordering nobody specified.
+/// Whole seconds since the epoch, so nothing rounds.
 fn parse_stamp(stamp: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(stamp)
         .ok()
@@ -548,8 +319,8 @@ fn parse_stamp(stamp: &str) -> Option<i64> {
 
 #[cfg(test)]
 thread_local! {
-    /// Whole-file ledger reads made by this thread in [`record_and_check_in`], so a
-    /// test can tell a refusal from the `stat` alone from one made after a read.
+    /// Whole-file reads by this thread, so a test can tell a `stat`-only refusal from one after a
+    /// read.
     static LEDGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -919,26 +690,17 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // The size bound (T-19-117) and the kind bound (T-19-120), pinned over
-    // `record_and_check_in` itself. They were first written against a PreToolUse
-    // guard that no longer exists; the bounds live here, so the pins do too.
-    // -----------------------------------------------------------------------
-
-    /// One ledger line dated outside the 24 h window, so the cap is unaffected and a
-    /// measurement is about size and kind alone.
+    /// Outside the 24 h window, so a measurement is about size and kind alone.
     const OLD_LEDGER_LINE: &str = "{\"at\":\"2020-01-01T00:00:00Z\",\"run_id\":\"old-run\",\
 \"command\":\"gh pr create\",\"platform\":\"github\"}\n";
 
-    /// The ledger path under `root` for alias `alpha`, with its directory made.
     fn ledger_file(root: &Path) -> PathBuf {
         let path = ledger_path_in(root, "alpha").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         path
     }
 
-    /// A REGULAR ledger of whole old lines totalling about `target_bytes`, returning
-    /// `(lines, bytes)`.
+    /// A regular ledger of old lines, about `target_bytes` long; returns `(lines, bytes)`.
     fn build_ledger(root: &Path, target_bytes: usize) -> (usize, u64) {
         use std::io::Write as _;
         let path = ledger_file(root);
@@ -971,12 +733,8 @@ mod tests {
         )
     }
 
-    /// [`attempt`] on a spawned thread, waiting at most 12 s for it.
-    ///
-    /// A FIFO at the ledger path blocks the open or the read forever, so a regressed
-    /// kind bound would hang an in-process call and with it the whole test binary.
-    /// On a thread, the regression fails the test instead of hanging it.
-    /// Only the FIFO rows call it, so it is Linux-only like `make_fifo`.
+    /// On a thread with a 12 s limit: a FIFO regression blocks forever and would hang the whole
+    /// test binary.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     fn attempt_within_twelve_seconds(root: &Path) -> anyhow::Result<CapVerdict> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -990,13 +748,8 @@ mod tests {
         )
     }
 
-    /// A FIFO at `path`, made without spawning a process: the spawn-seam census
-    /// (`tests/spawn_seam_guard.rs`) admits no new spawn site in `src/`.
-    ///
-    /// Not built on Apple targets: `rustix` exposes neither `mknodat` nor
-    /// `mkfifoat` there, so the FIFO rows below are Linux-only and the Apple
-    /// cross-target clippy (CI's `cross-target-check`) still compiles. The
-    /// directory, symlink-to-device and fresh-root rows run everywhere on Unix.
+    /// Spawns no process (`tests/spawn_seam_guard.rs` admits no new spawn site). Not on Apple:
+    /// `rustix` exposes neither `mknodat` nor `mkfifoat` there.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     fn make_fifo(path: &Path) {
         rustix::fs::mknodat(
@@ -1020,10 +773,8 @@ mod tests {
 
     #[test]
     fn t_19_117_unbounded_work_is_bounded() {
-        // A 202,000,000-byte ledger took `gh pr create` 7.9 s to count, against the
-        // 5 s budget the bound was sized for, before the bound existed. Past the bound it is refused from
-        // the `stat` alone, before the append and before the read, so the length is
-        // all the check sees; a sparse file of that length is the same input to it.
+        // A sparse file is enough: past the bound the refusal comes from the `stat` alone, before
+        // append and read.
         let root = tempfile::tempdir().unwrap();
         let path = ledger_file(root.path());
         std::fs::File::create(&path)
@@ -1037,8 +788,7 @@ mod tests {
         let text = refusal.to_string();
         assert!(text.contains("bytes, past the"), "{text}");
         assert!(text.contains("-byte bound"), "{text}");
-        // WR-04: the refusal states its real reason, the size bound, and names no time
-        // limit, because nothing enforces one at runtime.
+        // The refusal names the size bound and no time limit, because none is enforced at runtime.
         for word in [concat!("dead", "line"), "second", "timeout", "time limit"] {
             assert!(
                 !text.contains(word),
@@ -1075,9 +825,8 @@ mod tests {
         const UNDER_BYTES: usize = 1 << 20;
         const OVER_BYTES: usize = 24 << 20;
 
-        // The control, driven first: a ledger just under the bound still permits AND
-        // still counts. Without it the row proves only that a large number refuses,
-        // which a bound of zero would also do.
+        // Control: a ledger just under the bound still permits and counts, which a bound of zero
+        // would not.
         let under = tempfile::tempdir().unwrap();
         let (built, under_bytes) = build_ledger(under.path(), UNDER_BYTES);
         let verdict = attempt(under.path())
@@ -1089,8 +838,8 @@ mod tests {
             "a permitted attempt must have been APPENDED, or the bound disarmed the cap"
         );
 
-        // The row: a ledger past the bound is an `Err` (D-24), never a `Refuse`
-        // carrying `PrCapExceeded`, because the ledger was never tallied.
+        // Past the bound is an `Err`, never a `PrCapExceeded` refusal: the ledger was never
+        // tallied.
         let over = tempfile::tempdir().unwrap();
         let (_, over_bytes) = build_ledger(over.path(), OVER_BYTES);
         assert!(over_bytes > MAX_LEDGER_BYTES);
@@ -1146,9 +895,8 @@ mod tests {
 
     #[test]
     fn a_fresh_envelope_root_with_no_ledger_at_all_still_permits() {
-        // Control 2, the one the suite depends on: a fresh root has no ledger file, so
-        // `metadata` returns `Err` and the check falls through to the append. A kind
-        // check placed OUTSIDE the `Ok` arm would refuse every first forge call.
+        // Control: a fresh root has no ledger, so a kind check outside the `Ok` arm would refuse
+        // every first forge call.
         let root = tempfile::tempdir().unwrap();
         let path = ledger_path_in(root.path(), "alpha").unwrap();
         assert!(
@@ -1174,9 +922,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_to_regular_ledger_is_permitted_and_counted() {
-        // `std::fs::metadata` FOLLOWS symlinks, which keeps a ledger that is a link to a
-        // regular file countable. The link-non-following variant would answer about
-        // the link, never a regular file, and turn the kind bound into a link ban.
+        // `std::fs::metadata` follows symlinks; the non-following variant would turn the kind bound
+        // into a link ban.
         let root = tempfile::tempdir().unwrap();
         let path = ledger_file(root.path());
         let real = root.path().join("real-ledger");
@@ -1203,8 +950,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_ledger_kind_bound_is_non_vacuous_at_four_kinds_and_the_fresh_root_still_permits() {
-        // The non-vacuity half: without these, the symlink row passes against a check
-        // that was deleted entirely.
+        // Without these, the symlink row would pass with the check deleted.
         #[cfg(not(target_vendor = "apple"))]
         {
             let fifo = tempfile::tempdir().unwrap();
@@ -1219,9 +965,7 @@ mod tests {
         let refusal = attempt(directory.path()).expect_err("a directory is not a regular file");
         assert_not_a_regular_file(&refusal, "a directory");
 
-        // A symlink to a character device: the link is FOLLOWED, and what it points at
-        // is not a regular file. That is the row proving the check is a KIND bound and
-        // not a link ban, from the other side.
+        // A symlink to a character device is followed and refused: a kind bound, not a link ban.
         let chardev = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/dev/null", ledger_file(chardev.path())).unwrap();
         let refusal = attempt(chardev.path()).expect_err("a character device is refused");

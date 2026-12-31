@@ -1,28 +1,19 @@
-//! Where a file's YAML frontmatter starts and ends, and how its block is parsed: one
-//! rule for STATE.md, phase reports, plans and the inbox files.
-//!
-//! [`locate`] is a port of gsd-core's `locateFrontmatterFence` without its
-//! `allowPreamble` option: the block opens only at the first byte (one byte order mark
-//! is tolerated) with a line that is exactly `---`, and closes at the first line that
-//! is `---` plus blanks. A line of four or more dashes closes a block that has no such
-//! line. The reader of STATE.md accepts more opening lines than [`locate`] and shares the
-//! closing rule, [`scan`].
+//! Where frontmatter starts and ends, and how it is parsed. [`locate`] ports gsd-core's
+//! `locateFrontmatterFence` without `allowPreamble`: opens with `---` at the first byte (BOM
+//! tolerated), closes on `---` plus blanks, else on a longer dash line. The STATE.md reader accepts
+//! more openings and shares [`scan`].
 
 use serde_yml::Value;
 
-/// Where a frontmatter block sits inside a text.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Fence {
-    /// Byte range between the opening and the closing line, without the line ending in
-    /// front of the closing one. Reaches to the end of the text when the block never
-    /// closes.
+    /// Excludes the line ending before the closing line; runs to the end when unclosed.
     pub body: std::ops::Range<usize>,
     pub closed: bool,
     /// The offset right behind the closing line, or the end of the text.
     pub after: usize,
 }
 
-/// The leading frontmatter block of `text`, or `None` when no block opens there.
 pub(super) fn locate(text: &str) -> Option<Fence> {
     let start = if text.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
@@ -40,8 +31,7 @@ pub(super) fn locate(text: &str) -> Option<Fence> {
     Some(scan(text, start + open_len))
 }
 
-/// The block of `text` whose first line starts at `open_end`, right behind the opening
-/// line. For a caller that has accepted the opening line itself.
+/// For a caller that accepted the opening line itself; `open_end` is right behind it.
 pub(super) fn scan(text: &str, open_end: usize) -> Fence {
     let bytes = text.as_bytes();
     let strict = |line: &str| line.strip_prefix("---").is_some_and(only_blanks);
@@ -99,20 +89,14 @@ pub(super) fn only_blanks(rest: &str) -> bool {
     rest.chars().all(|c| c == ' ' || c == '\t')
 }
 
-/// The lines of the leading block, or of the rest of the text when it never closes, for
-/// the readers that scan lines instead of parsing. `None` when no block opens.
+/// For line-scanning readers; an unclosed block runs to the end.
 pub(super) fn leading_lines(text: &str) -> Option<std::str::Lines<'_>> {
     locate(text).map(|fence| text[fence.body].lines())
 }
 
-/// Parse a block body, with one [`repair_frontmatter_block`] retry when it is not YAML.
-/// Returns the value and how many lines the repair rewrote (0 for a clean parse), or
-/// the error of the first attempt.
-///
-/// The body has no final newline, and `serde_yml` rejects a last `key:` without one, so
-/// a newline is added.
-///
-/// [`repair_frontmatter_block`]: super::state_md::repair_frontmatter_block
+/// Retries once with [`repair_frontmatter_block`](super::state_md::repair_frontmatter_block),
+/// returning the rewritten line count, else the first error.
+/// A newline is added: `serde_yml` rejects a final `key:` without one.
 pub(super) fn parse(body: &str) -> Result<(Value, u32), serde_yml::Error> {
     let body = format!("{body}\n");
     let first = match serde_yml::from_str(&body) {

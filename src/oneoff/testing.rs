@@ -1,7 +1,5 @@
-//! A project and its one-off runs in scratch directories, for the tests of this module.
-//!
-//! [`World`] points the one-off root of its thread at its own directory, so a test calls
-//! the same functions the program calls. The clones are made as a launch makes them.
+//! A project and its one-off runs in scratch directories. [`World`] points its thread's one-off
+//! root there, so tests call the program's own functions; clones are made as a launch makes them.
 
 use std::ffi::OsString;
 use std::fs;

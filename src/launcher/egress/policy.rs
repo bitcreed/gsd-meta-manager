@@ -1,22 +1,11 @@
-//! The egress decisions, all pure (28.1-01, RESEARCH Pattern 2).
-//!
-//! Every function here takes parsed data and returns a verdict. None reads a
-//! file, resolves a name or touches a socket, so the whole policy is table-tested
-//! in CI the way `sandbox::bwrap_argv` is. The I/O modules only call these and act
-//! on the answer; a request is judged here BEFORE any upstream connection exists.
+//! Egress decisions, all pure, so the whole policy is table-tested. A request is judged here BEFORE
+//! any upstream connection exists.
 
-/// One request header as read off the wire: the name as sent (compare it with
-/// [`header_is`]) and the raw value bytes.
+/// The name as sent (compare with [`header_is`]) and the raw value bytes.
 pub type Header = (String, Vec<u8>);
 
-/// Request headers that are never forwarded upstream (RESEARCH Q1 rule 6).
-///
-/// The first group is the client's own credentials: the launcher injects the one
-/// `Authorization` the upstream sees, and a driver-supplied `x-api-key` or
-/// `cookie` must never ride alongside it. The second group is hop-by-hop or
-/// framing state the proxy re-creates itself (`Host`, `Content-Length`,
-/// `Connection: close`). Every `proxy-*` header is dropped as well
-/// ([`is_dropped_request_header`]).
+/// Never forwarded: the client's credentials (the launcher injects the only `Authorization`) and
+/// hop-by-hop or framing headers the proxy re-creates. `proxy-*` is dropped too.
 pub const DROP_REQUEST_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
@@ -32,30 +21,20 @@ pub const DROP_REQUEST_HEADERS: &[&str] = &[
     "expect",
 ];
 
-/// What a request-line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// `POST /v1/messages` or `POST /v1/messages/count_tokens`, origin-form.
-    /// `query` is the text after the first `?`, verbatim (D-05: any query).
+    /// `POST /v1/messages` or `POST /v1/messages/count_tokens`, origin-form; `query` is verbatim.
     Inference { path: String, query: Option<String> },
-    /// `CONNECT host:port`, authority-form. The host keeps its brackets when it
-    /// was an IPv6 literal, so [`connect_verdict`] can name it as an IP literal.
+    /// IPv6 literals keep their brackets, so [`connect_verdict`] can name them as IP literals.
     Connect { host: String, port: u16 },
     /// Anything else: absolute-form, asterisk-form, another path or method.
     Refuse(String),
 }
 
-/// The paths the inference reverse proxy forwards (D-05).
 const INFERENCE_PATHS: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 
-/// Classify a request-line.
-///
-/// Origin-form only on the inference side: an absolute-form target
-/// (`POST http://api.anthropic.com/v1/messages`) is what an `HTTP_PROXY` client
-/// sends for plain HTTP, and a proxy that strips the scheme and host forwards it
-/// to the inference upstream WITH the token (RESEARCH Pitfall 2). It is refused
-/// here, together with every target that is not plain visible ASCII, so what is
-/// later written into the upstream request line cannot carry a control byte.
+/// Absolute-form (what `HTTP_PROXY` clients send) is refused, or it would reach the upstream WITH
+/// the token; so is anything but visible ASCII, so no control byte reaches the request line.
 pub fn classify_target(method: &str, target: &str) -> Target {
     if method == "CONNECT" {
         return match parse_authority(target) {
@@ -87,9 +66,7 @@ pub fn classify_target(method: &str, target: &str) -> Target {
     }
 }
 
-/// `host:port` or `[v6]:port` to `(host, port)`. The port must be decimal digits
-/// that fit a `u16`; the host must be non-empty visible ASCII with no `/`, `@`
-/// or `?` (an authority has no userinfo, path or query).
+/// The port is a decimal `u16`; the host visible ASCII without `/`, `@` or `?`.
 fn parse_authority(target: &str) -> Option<(String, u16)> {
     let (host, port) = target.rsplit_once(':')?;
     if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -103,21 +80,17 @@ fn parse_authority(target: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port.parse().ok()?))
 }
 
-/// Whether `header` is the header called `name`; `name` is lowercase.
+/// `name` is lowercase.
 pub fn header_is(header: &Header, name: &str) -> bool {
     header.0.eq_ignore_ascii_case(name)
 }
 
-/// Whether a request header named `name` must not reach the upstream.
 pub fn is_dropped_request_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("proxy-") || DROP_REQUEST_HEADERS.contains(&lower.as_str())
 }
 
-/// The client's headers that survive to the upstream: everything except
-/// [`DROP_REQUEST_HEADERS`] and `proxy-*`, in their original order and spelling.
-/// `anthropic-*`, `x-stainless-*`, `user-agent`, `accept*` and `content-type`
-/// pass through untouched.
+/// All but [`DROP_REQUEST_HEADERS`] and `proxy-*`, order and spelling kept.
 pub fn forwarded_headers(headers: &[Header]) -> Vec<Header> {
     headers
         .iter()
@@ -126,16 +99,13 @@ pub fn forwarded_headers(headers: &[Header]) -> Vec<Header> {
         .collect()
 }
 
-/// The verdict on an inference request body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyVerdict {
     Forward,
-    /// Refused; the text names the field or the tool-type string (policy data,
-    /// never a URL or a value from the body).
+    /// Names the field or tool type, never a URL or value from the body.
     Deny(String),
 }
 
-/// Why a request is refused, and with which status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Denial {
     /// 403: the policy forbids it.
@@ -162,31 +132,21 @@ impl Denial {
     }
 }
 
-/// How the request body is delimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
     Length(u64),
     Chunked,
 }
 
-/// The server-side tool types an inference body may carry: `web_search_*` only
-/// (D-05). Every other server tool (`web_fetch_*`, `code_execution_*`,
-/// `advisor_*`, `mcp_toolset`, `computer_*`, `tool_search_*`) asks Anthropic's
-/// servers to fetch, run or connect on the driver's behalf.
+/// Only `web_search_*`: every other server tool makes Anthropic's servers fetch, run or connect for
+/// the driver.
 const ALLOWED_TOOL_TYPE_PREFIX: &str = "web_search_";
 
 /// Block types that are server-side reach by themselves, wherever they nest.
 const DENIED_BLOCK_TYPES: &[&str] = &["container_upload", "mcp_tool_use", "mcp_tool_result"];
 
-/// Judge a parsed `/v1/messages` body: forward only what asks the server for
-/// nothing beyond inference and `web_search` (D-05, RESEARCH Q1 rules 3-5).
-///
-/// A tool-type ALLOWLIST rather than a list of known-bad types, because the
-/// server-tool family keeps growing; and a recursive walk for `source.type` of
-/// `url` or `file`, because those content blocks are the same server-side fetch
-/// channel through `messages[]` (an image URL inside a `tool_result` included).
-/// The reason names the field or the tool-type string (policy data) and never a
-/// URL or a value from the body.
+/// An allowlist of tool types, since the server-tool family keeps growing, plus a recursive walk
+/// for `url` or `file` sources: the same server-side fetch through `messages[]`.
 pub fn inference_body_verdict(body: &serde_json::Value) -> BodyVerdict {
     use serde_json::Value;
     let Some(object) = body.as_object() else {
@@ -198,11 +158,9 @@ pub fn inference_body_verdict(body: &serde_json::Value) -> BodyVerdict {
     if object.get("container").is_some_and(|c| !c.is_null()) {
         return BodyVerdict::Deny("container".to_owned());
     }
-    // IN-07 / T-28.1-41: a field the policy reads, spelled in another case at the one
-    // place the Anthropic API defines it, is refused: a decoder that matches field names
-    // case-insensitively (Go's `encoding/json` does) would read `Tools` as `tools`.
-    // Only these fixed positions are checked, so PascalCase keys inside user data (a
-    // tool's input schema, `tool_use.input`) still pass.
+    // A policy field in another case is refused, because case-insensitive decoders (Go's
+    // `encoding/json`) read `Tools` as `tools`. Only fixed API positions are checked, so user data
+    // passes.
     if object
         .keys()
         .any(|key| is_case_variant(key, &["tools", "mcp_servers", "container"]))
@@ -240,12 +198,10 @@ pub fn inference_body_verdict(body: &serde_json::Value) -> BodyVerdict {
     }
 }
 
-/// The refusal text for a policy field spelled in another case. Fixed policy text.
 const CASE_VARIANT_REASON: &str = "body spells a policy field in another case";
 
-/// `key` folded to simple lowercase the way a case-insensitive decoder compares names:
-/// each character upper-cased and lower-cased again, so `S` and the long s `\u{17f}`, `K`
-/// and the Kelvin sign `\u{212a}` all meet.
+/// Folds as case-insensitive decoders do, so `S` and the long s `\u{17f}`, `K` and the Kelvin sign
+/// `\u{212a}` meet.
 fn fold_name(key: &str) -> String {
     key.chars()
         .flat_map(char::to_uppercase)
@@ -253,7 +209,6 @@ fn fold_name(key: &str) -> String {
         .collect()
 }
 
-/// True when `key` is not one of `names` exactly but folds to one of them.
 fn is_case_variant(key: &str, names: &[&str]) -> bool {
     !names.contains(&key) && {
         let folded = fold_name(key);
@@ -261,7 +216,6 @@ fn is_case_variant(key: &str, names: &[&str]) -> bool {
     }
 }
 
-/// Why `value` (or anything inside it) reaches outside the request, or `None`.
 fn remote_source(value: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     match value {
@@ -283,9 +237,7 @@ fn remote_source(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// A request-derived string reduced to what can safely be echoed in a refusal:
-/// the identity alphabet (ASCII letters, digits and `_ . -`, delegated to
-/// `text::is_identity_char`), anything else becoming `?`, at most 48 characters.
+/// Only identity characters (`text::is_identity_char`), others as `?`, at most 48: safe to echo.
 fn policy_word(text: &str) -> String {
     text.chars()
         .map(|c| {
@@ -299,17 +251,11 @@ fn policy_word(text: &str) -> String {
         .collect()
 }
 
-/// The refusal text for a body that repeats a JSON key. Fixed policy text: it
-/// never names the key or its value.
+/// Never names the key or its value.
 const DUPLICATE_KEY_REASON: &str = "body repeats a JSON key";
 
-/// A [`serde_json::Value`] parsed strictly: a repeated key in any object, at any
-/// depth, is an error instead of last-key-wins.
-///
-/// The visitor builds exactly the `Value` serde_json's own impl would build, so
-/// the policy judges the same reading as before. Keys arrive decoded (`next_key`
-/// as `String`), so `"tools"` and `"tool\u0073"` collide. Nesting depth stays
-/// bounded by serde_json's `Deserializer`, which owns the recursion limit.
+/// A repeated key at any depth is an error, not last-key-wins. Keys arrive decoded, so `"tools"`
+/// and `"tool\u0073"` collide. serde_json bounds the depth.
 struct UniqueKeys(serde_json::Value);
 
 impl<'de> serde::Deserialize<'de> for UniqueKeys {
@@ -384,29 +330,15 @@ impl<'de> serde::Deserialize<'de> for UniqueKeys {
     }
 }
 
-/// Parse `bytes` as JSON and judge it: malformed JSON, trailing data, a body that
-/// is not an object, JSON nested past serde_json's recursion limit and a body
-/// that repeats a key at any depth are all denied, so nothing the proxy could not
-/// fully read is forwarded.
-///
-/// The judged reading is the only reading, and the bytes forwarded are the bytes
-/// judged (nothing is re-serialised). serde_json keeps the last value of a
-/// repeated key, but another parser may keep the first, so a body with a repeated
-/// key could carry a refused field past the policy (WR-01 / T-28.1-02). Every
-/// other ambiguity (trailing commas, comments, a BOM, invalid UTF-8, lone
-/// surrogates, trailing data) is already a parse error, so a body with unique
-/// names means the same thing to every conforming parser. A decoder that also
-/// folds case is covered at the positions the policy reads (the top-level `tools`,
-/// `mcp_servers`, `container` and a tool's `type`): a case variant there is refused
-/// ([`inference_body_verdict`]); elsewhere a name's case is data.
+/// Anything the proxy cannot fully read is denied. Bytes are forwarded as judged, so repeated keys
+/// (another parser may keep the first) and, where the policy reads, case variants are refused.
 pub fn judge_body(bytes: &[u8]) -> BodyVerdict {
     use serde::Deserialize;
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let parsed = UniqueKeys::deserialize(&mut de).and_then(|v| de.end().map(|()| v));
     match parsed {
         Ok(UniqueKeys(value)) => inference_body_verdict(&value),
-        // The visitor's `custom` error is the only Data-category error this parse
-        // can raise (a syntax, EOF or I/O fault has its own category).
+        // The visitor's `custom` error is the only Data-category error this parse can raise.
         Err(e) if e.classify() == serde_json::error::Category::Data => {
             BodyVerdict::Deny(DUPLICATE_KEY_REASON.to_owned())
         }
@@ -414,7 +346,7 @@ pub fn judge_body(bytes: &[u8]) -> BodyVerdict {
     }
 }
 
-/// The header values called `name` as text; a value that is not UTF-8 is `None`.
+/// A value that is not UTF-8 is `None`.
 fn values<'a>(headers: &'a [Header], name: &'a str) -> impl Iterator<Item = Option<&'a str>> {
     headers
         .iter()
@@ -422,15 +354,8 @@ fn values<'a>(headers: &'a [Header], name: &'a str) -> impl Iterator<Item = Opti
         .map(|(_, value)| std::str::from_utf8(value).ok())
 }
 
-/// How the request body is delimited, or why the proxy will not judge it
-/// (RESEARCH Q1 rule 2, Pitfall 3).
-///
-/// Refused: an `Upgrade`; a `Content-Encoding` other than `identity` (the body
-/// could not be inspected); an `Expect` other than `100-continue`; both
-/// `Content-Length` and `Transfer-Encoding`, or either twice (a second request
-/// could ride along); a `Transfer-Encoding` other than a lone `chunked`; a
-/// `Content-Length` that is not plain decimal digits. A length over
-/// [`BODY_MAX_BYTES`](super::http1::BODY_MAX_BYTES) is [`Denial::TooLarge`],
+/// Refuses `Upgrade`, a `Content-Encoding` that cannot be inspected, odd `Expect` or
+/// `Transfer-Encoding`, and doubled or combined length framing (request smuggling). Oversize is
 /// decided from the head alone.
 pub fn framing_verdict(headers: &[Header]) -> Result<Framing, Denial> {
     let bad = |reason: &str| Err(Denial::BadRequest(reason.to_owned()));
@@ -483,16 +408,13 @@ pub fn framing_verdict(headers: &[Header]) -> Result<Framing, Denial> {
     }
 }
 
-/// Whether the client sent `Expect: 100-continue` and waits for the interim
-/// response before sending the body. Only meaningful after [`framing_verdict`]
-/// accepted the headers.
+/// Only meaningful after [`framing_verdict`] accepted the headers.
 pub fn wants_continue(headers: &[Header]) -> bool {
     values(headers, "expect")
         .any(|v| v.is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue")))
 }
 
-/// Cloud metadata singletons: addresses a sandbox must never reach through a
-/// name that resolves to them.
+/// Cloud metadata addresses a sandbox must never reach through a resolved name.
 const METADATA_V4: &[[u8; 4]] = &[
     [169, 254, 169, 254], // AWS, GCP, Azure, most clouds
     [169, 254, 170, 2],   // AWS ECS task metadata
@@ -501,19 +423,10 @@ const METADATA_V4: &[[u8; 4]] = &[
     [192, 0, 0, 192],     // Oracle
 ];
 
-/// The class of an address a `CONNECT` must never reach, or `None` for a public
-/// one (D-06, RESEARCH Pattern 3).
-///
-/// The class names the kind of address and never the address. Four IPv6 forms that
-/// carry an IPv4 address (IPv4-mapped `::ffff:0:0/96`, the deprecated
-/// IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`) are
-/// judged as that IPv4 address, so a name cannot smuggle `10.0.0.1` past the
-/// guard in an IPv6 coat. Three ranges no public host has are refused whole: local-use
-/// NAT64 `64:ff9b:1::/48` (RFC 8215), Teredo `2001::/32` and the deprecated site-local
-/// `fec0::/10`.
-///
-/// `198.18.0.0/15` (benchmarking) is deliberately not refused: a transparent proxy that
-/// answers every name from that range would lose all `CONNECT` egress.
+/// The class of a non-public address, never the address. IPv4-carrying IPv6 forms are judged as the
+/// IPv4 address; local-use NAT64 (RFC 8215), Teredo and site-local are refused whole.
+/// `198.18.0.0/15` is deliberately allowed: a transparent proxy answering from it would otherwise
+/// lose all `CONNECT` egress.
 pub fn ip_denied(ip: std::net::IpAddr) -> Option<&'static str> {
     use std::net::IpAddr;
     match ip {
@@ -538,8 +451,8 @@ pub fn ip_denied(ip: std::net::IpAddr) -> Option<&'static str> {
                 ))
             };
             if s[..6] == [0, 0, 0, 0, 0, 0] {
-                // The deprecated IPv4-compatible form: judged as its IPv4 address,
-                // and refused as reserved when that address is public.
+                // IPv4-compatible: judged as its IPv4 address, refused as reserved even when
+                // public.
                 return embedded(s[6], s[7]).or(Some("reserved"));
             }
             if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
@@ -601,9 +514,8 @@ fn normalize_host(host: &str) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
-/// Whether `host` is, or would be read by a resolver as, an IP literal: bracketed,
-/// a parseable address, or ending in a numeric label (`2130706433`, `127.1`,
-/// `0x7f.0.0.1`, `010.0.0.1`), which `getaddrinfo` takes as an IPv4 address.
+/// Also true for names `getaddrinfo` takes as IPv4: a numeric last label (`2130706433`, `127.1`,
+/// `0x7f.0.0.1`, `010.0.0.1`).
 fn looks_like_ip_literal(host: &str) -> bool {
     if host.starts_with('[') || host.contains(':') || host.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -617,16 +529,8 @@ fn looks_like_ip_literal(host: &str) -> bool {
     numeric || hex
 }
 
-/// May a `CONNECT` to `host:port` be tunnelled, given the run's allowlist (D-06)?
-///
-/// Deny by default. The host is normalised first (ASCII-lowercase, one root dot
-/// removed), so the IP-literal test sees the name every later step compares.
-/// Refused: any IP literal, even an allowlisted one (the allowlist is names
-/// only); `api.anthropic.com`, even allowlisted (inference
-/// goes only through the reverse proxy, which holds the token and judges the
-/// body); any port but 443; any name not in `allow_hosts` (exact,
-/// ASCII-case-insensitive, root dot ignored). Every refusal is a
-/// [`Denial::Forbidden`] whose reason is policy text.
+/// Deny by default. Refused: any IP literal and `api.anthropic.com` even if allowlisted (inference
+/// goes only through the reverse proxy), any port but 443, any name not in `allow_hosts`.
 pub fn connect_verdict(host: &str, port: u16, allow_hosts: &[String]) -> Result<(), Denial> {
     let no = |reason: &str| Err(Denial::Forbidden(reason.to_owned()));
     let host = normalize_host(host);
@@ -783,8 +687,6 @@ mod tests {
             ]
         );
     }
-
-    // ---------------------------------------------------------- body verdict
 
     use serde_json::json;
 
@@ -951,7 +853,6 @@ mod tests {
 
     #[test]
     fn a_case_variant_of_a_policy_field_is_denied_where_the_api_defines_it() {
-        // IN-07 / T-28.1-41
         let reason = CASE_VARIANT_REASON.to_owned();
         for body in [
             r#"{"tools":[],"Tools":[{"type":"web_fetch_20250910"}]}"#,
@@ -1001,8 +902,6 @@ mod tests {
             BodyVerdict::Forward
         );
     }
-
-    // ------------------------------------------------------------- framing
 
     fn hdrs(pairs: &[(&str, &str)]) -> Vec<Header> {
         pairs
@@ -1092,8 +991,6 @@ mod tests {
         assert!(!wants_continue(&hdrs(&[("Content-Length", "2")])));
     }
 
-    // ----------------------------------------------------------- ip_denied
-
     fn class(ip: &str) -> Option<&'static str> {
         ip_denied(ip.parse().expect("an IP literal"))
     }
@@ -1171,8 +1068,6 @@ mod tests {
             assert_eq!(class(ip), None, "{ip}");
         }
     }
-
-    // ------------------------------------------------------ connect_verdict
 
     fn allow(hosts: &[&str]) -> Vec<String> {
         hosts.iter().map(|h| (*h).to_owned()).collect()

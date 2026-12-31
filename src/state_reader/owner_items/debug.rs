@@ -1,25 +1,7 @@
-//! Layer A for debug sessions: a port of gsd-core 1.26.0's `scanDebugSessions`
-//! (`audit.cts`) for the `audit-open` oracle (Phase 35, D-02, D-10).
-//!
-//! # Numbered facts
-//!
-//! 1. **Root only.** The directory read is `<planning>/debug`, never a workstream's:
-//!    upstream's `debugDir` is root-scoped, so a workstream cannot hold sessions of
-//!    its own and none is listed twice.
-//! 2. **Which files.** Regular files by `lstat` (a symlink and `resolved/` are
-//!    skipped), named `*.md` (case-sensitive), never exactly `knowledge-base.md`.
-//! 3. **Status.** The frontmatter `status` as a FAILSAFE string, `unknown` when absent,
-//!    empty or no text (a bare line, a list, a mapping), lower-cased and **not trimmed**
-//!    (`resolved ` stays open upstream, `deriveArtifactStatus`).
-//!    `resolved` and `complete` are dropped before the acknowledgment check.
-//! 4. **Acknowledgment.** `audit_acknowledged` with a `status` snapshot equal to the
-//!    status above ([`frontmatter::is_acknowledged`]).
-//! 5. **Fail-safe, beyond upstream.** A file that cannot be read stays in the list
-//!    marked unreadable (upstream skips it; Layer B turns it into Fix work, and the
-//!    oracle comparison excludes it). A frontmatter fence that is closed but not YAML
-//!    keeps the Layer A status `unknown` (as upstream) and additionally records a
-//!    `recovered_status` from a column-0 `status:` line of the fence, which only
-//!    Layer B reads.
+//! Debug sessions, ported from gsd-core 1.26.0's `scanDebugSessions`: `*.md` regular files of
+//! `<planning>/debug` only, never a workstream's.
+//! Beyond upstream: an unreadable file stays listed, and a rejected frontmatter may still yield a
+//! `recovered_status`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -77,7 +59,6 @@ fn hypothesis_of(text: &str) -> Option<String> {
     (!capped.is_empty()).then_some(capped)
 }
 
-/// Parse the text of one session file.
 pub(crate) fn parse_session(text: &str) -> ParsedSession {
     let checked = frontmatter::extract_checked(text);
     let fm_unparseable = checked.is_err();

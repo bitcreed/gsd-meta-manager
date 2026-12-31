@@ -1,23 +1,6 @@
-//! The credential scan of what a push adds: every commit and every blob the remote
-//! would receive, not only the files of the tip.
-//!
-//! The tip scan of [`super::push_tip`] reads the final tree. A push also sends the
-//! commits before it, so a credential that a later commit removed again would leave
-//! with them. This scan lists every object reachable from the tip that the remote does
-//! not have, and runs the same matcher over each whole object, and over the path of every
-//! file those commits add.
-//!
-//! * What the remote has is what it named in this push and the mirror holds
-//!   ([`super::remote`]), given by commit id. Nothing else narrows the scan, no ref of
-//!   the mirror either, so it does not matter who made a commit, or in which run.
-//! * It reads the launcher-owned mirror only, never the checkout, with the host's git
-//!   configuration off.
-//! * Paths are stored in trees, which are not read themselves. A name counts as added when
-//!   no parent of the commit has it, also for a content the remote has.
-//! * It matches whole objects, never diff text: the prefix of each diff line would
-//!   break the rule for a key that spans lines.
-//! * An object it declines to read is counted in the report. A git call that fails is
-//!   an error, never a clean result.
+//! Credential scan of everything a push adds (every new commit, blob and added path, not only the
+//! tip), so a secret removed later does not leave. Only ids the remote named narrow it; whole
+//! objects are matched (a key can span lines), and a failed git call is never clean.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -31,19 +14,16 @@ use super::{git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GI
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
 use crate::journal::redact::credential_alternation;
 
-/// How many blobs with a finding get their commit looked up. Each lookup walks the
-/// added commits once more; past this the blob id has to do.
+/// Each lookup walks the added commits once more; past this the blob id has to do.
 const MAX_COMMIT_LOOKUPS: usize = 20;
 
-/// How many characters of an object id a label shows.
 const SHORT_ID_CHARS: usize = 12;
 
-/// One object chosen for reading.
 struct Picked {
     id: String,
     is_commit: bool,
     size: u64,
-    /// The path the listing gave a blob, fit for a report ([`path_for_report`]).
+    /// Already passed through [`path_for_report`].
     path: String,
 }
 
@@ -56,8 +36,7 @@ impl Picked {
         }
     }
 
-    /// What a report calls the object. For a blob it is the blob's id; a finding gets
-    /// the id of the commit that added it ([`name_the_commits`]).
+    /// For a blob its id; a finding gets the commit that added it ([`name_the_commits`]).
     fn label(&self) -> PathBuf {
         label(
             &self.id,
@@ -70,9 +49,8 @@ impl Picked {
     }
 }
 
-/// `path` as a report may show it: without what the credential rules match in it, and
-/// printable. The replacement comes first and on the path alone, because in the text around
-/// it a rule could take an ordinary name for a part of a credential.
+/// `path` printable and without credential matches, replaced on the path alone: in surrounding text
+/// a rule could take an ordinary name for part of a secret.
 pub(super) fn path_for_report(path: &str) -> String {
     printable(&credential_alternation().replace_all(path, "[REDACTED:credential]"))
 }
@@ -82,16 +60,9 @@ fn label(id: &str, what: &str) -> PathBuf {
     PathBuf::from(format!("{short}:{what}"))
 }
 
-/// Scan every commit and blob reachable from `tip` that is not reachable from one of
-/// `known`, and the paths these commits add. `known` are ids the remote named and the
-/// mirror holds.
-///
-/// `own_work_after` only sets the order: what was added after that commit is read before
-/// the older history, so the budget goes to it first. A commit the mirror does not have
-/// changes nothing. `temp_dir` is a private directory for unnamed temporary files.
-///
-/// The total budget is applied to the sizes before anything is read, so binary objects
-/// count toward it here.
+/// Scans what is reachable from `tip` but not from `known` (ids the remote named and the mirror
+/// holds). `own_work_after` only orders: newer work is read first. The budget applies to sizes
+/// before reading, so binaries count. `temp_dir` must be private.
 pub(super) fn scan_commits(
     mirror: &Path,
     tip: &str,
@@ -119,16 +90,14 @@ pub(super) fn scan_commits(
     Ok(report)
 }
 
-/// The revisions that select what is reachable from `tip` and from none of `known`, as
-/// git reads them from its stdin. A remote can have more refs than fit on a command line.
+/// Revisions for git's stdin: a remote can have more refs than fit on a command line.
 fn range(tip: &str, known: &[String]) -> Vec<String> {
     let mut range = vec![tip.to_owned()];
     range.extend(known.iter().map(|id| format!("^{id}")));
     range
 }
 
-/// Whether `commit` is reachable from one of `from`. An `Err` when git could not say, also
-/// because the mirror does not have `commit`.
+/// `Err` when git cannot say, also when the mirror lacks `commit`.
 pub(super) fn is_reached(
     mirror: &Path,
     commit: &str,
@@ -155,13 +124,12 @@ pub(super) fn is_reached(
     Ok(text.is_empty())
 }
 
-/// Whether `sha` is a commit of the mirror.
 fn mirror_has(mirror: &Path, sha: &str) -> bool {
     let commit = format!("{sha}^{{commit}}");
     is_hex_sha(sha) && mirror_git(mirror, &["cat-file", "-e", &commit], GIT_QUICK).success
 }
 
-/// List the objects of `range`, one `<type> <id> <size> <path>` line each.
+/// One `<type> <id> <size> <path>` line per object.
 fn list_objects(mirror: &Path, range: &[String], temp_dir: &Path) -> Result<File, String> {
     let listed = run_into_temp(
         mirror,
@@ -186,7 +154,6 @@ fn list_objects(mirror: &Path, range: &[String], temp_dir: &Path) -> Result<File
 struct Plan {
     limits: ScanLimits,
     picked: Vec<Picked>,
-    /// The bytes of the picked objects.
     planned: u64,
     /// The commits and blobs of the lists a later one can repeat.
     listed: HashSet<String>,
@@ -202,10 +169,8 @@ impl Plan {
         }
     }
 
-    /// Choose from a list of [`list_objects`] the objects to read, in its order. What the
-    /// limits leave out goes into the report; trees are neither read nor counted, and an
-    /// object of an earlier list is passed over. `more_follow` says that another list
-    /// comes after this one.
+    /// Picks in list order; what the limits leave out is reported, trees and repeats are skipped.
+    /// `more_follow`: another list comes after.
     fn pick(
         &mut self,
         list: impl Read,
@@ -263,8 +228,7 @@ impl Plan {
         }
     }
 
-    /// Whether no earlier list had `id`. Remembers it when another list follows; within
-    /// one list git names an object once.
+    /// Remembers `id` only when another list follows: within one list git names an object once.
     fn is_new(&mut self, id: &str, more_follow: bool) -> bool {
         if more_follow {
             self.listed.insert(id.to_owned())
@@ -274,8 +238,7 @@ impl Plan {
     }
 }
 
-/// Read the chosen objects and match each one whole. Returns, for every blob with a
-/// finding, the blob and the range of its findings in the report.
+/// Returns each blob with findings and their range in the report.
 fn read_objects<'a>(
     mirror: &Path,
     picked: &'a [Picked],
@@ -333,8 +296,8 @@ fn match_bodies<'a>(
     Ok(hits)
 }
 
-/// Relabel the findings of the first [`MAX_COMMIT_LOOKUPS`] blobs with the commit that
-/// added each. A failed lookup keeps the blob id and ends the lookups.
+/// Relabels up to [`MAX_COMMIT_LOOKUPS`] blobs with the commit that added each; a failed lookup
+/// keeps the blob id and ends the lookups.
 fn name_the_commits(
     mirror: &Path,
     range: &[String],
@@ -370,16 +333,11 @@ fn name_the_commits(
     }
 }
 
-/// What precedes the commit id in the list of added names. No path in a commit begins with
-/// a slash.
+/// Precedes the commit id in the added-names list; no committed path starts with a slash.
 const COMMIT_MARK: &[u8] = b"//";
 
-/// Match the path of every file the commits of `range` add. A finding names the oldest of
-/// these commits that added the path.
-///
-/// For a merge (`-c`) that is a path none of its parents has: what came in from one of them
-/// is listed there, or the remote has it. Without `--no-renames` a new name for an old
-/// content would be left out.
+/// A finding names the oldest commit that added the path. A merge (`-c`) adds what no parent has;
+/// without `--no-renames` a new name for old content is missed.
 fn scan_names(
     mirror: &Path,
     range: &[String],
@@ -408,11 +366,10 @@ fn scan_names(
     match_names(BufReader::new(listed), report)
 }
 
-/// [`scan_names`] on the output of git: for each commit [`COMMIT_MARK`] and its id, then
-/// the paths it adds, each entry ending in NUL.
+/// Input per commit: [`COMMIT_MARK`] and its id, then the added paths, each NUL-terminated.
 fn match_names(mut reader: impl BufRead, report: &mut ScanReport) -> Result<(), String> {
     let unknown = || "the list of added names has an unknown entry".to_owned();
-    // Of its own, because a name is not an object that was read.
+    // Separate, because a name is not an object that was read.
     let mut names = ScanReport::default();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut commit: Option<String> = None;
@@ -437,8 +394,7 @@ fn match_names(mut reader: impl BufRead, report: &mut ScanReport) -> Result<(), 
             continue;
         }
         let commit = commit.as_deref().ok_or_else(unknown)?;
-        // git sets the names off from the commit: with a line feed before the first one, for
-        // a merge with an empty entry.
+        // git separates names from the commit with a line feed, for a merge with an empty entry.
         if std::mem::take(&mut after_commit) {
             if name.is_empty() {
                 continue;
@@ -486,7 +442,7 @@ fn temp_file(dir: &Path) -> Result<File, String> {
     tempfile::tempfile_in(dir).map_err(|e| format!("create a temporary file: {e}"))
 }
 
-/// A temporary file with one line for each of `lines`, rewound for reading.
+/// Rewound for reading.
 pub(super) fn lines_file(
     dir: &Path,
     lines: impl IntoIterator<Item = impl AsRef<str>>,
@@ -503,7 +459,7 @@ pub(super) fn lines_file(
     Ok(file)
 }
 
-/// Run git against the mirror with its stdout in a temporary file, rewound for reading.
+/// Stdout goes to a temporary file, rewound for reading.
 pub(super) fn run_into_temp(
     mirror: &Path,
     args: &[&str],
@@ -551,7 +507,6 @@ mod tests {
             run.stdout
         }
 
-        /// Write `files`, commit everything and return the commit id.
         fn commit(&self, message: &str, files: &[(&str, &[u8])]) -> String {
             for (name, content) in files {
                 fs::write(self.0.path().join(name), content).expect("file");
@@ -821,7 +776,6 @@ mod tests {
         }
     }
 
-    /// The label of a finding in the name `shown`, added by `commit`.
     fn name_label(commit: &str, shown: &str) -> String {
         format!("{}:(file name) {shown}", &commit[..12])
     }

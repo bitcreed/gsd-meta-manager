@@ -1,26 +1,10 @@
-//! Execution waves, derived from the place GSD actually records them: the
-//! `wave:` key in each `*-PLAN.md`'s leading frontmatter.
-//!
-//! `/gsd-execute-phase` assigns each plan to a wave and writes that number into
-//! the plan's own frontmatter, so the frontmatter is the authoritative record of
-//! which plans ran concurrently and which were serialized. A `waves.json`
-//! manifest exists only under GSD 1.8.0's claude-orchestration backend and is
-//! absent from most projects; frontmatter is present in every plan this
-//! repository has measured (116 of 116).
-//!
-//! Derivation happens in the refresh-cadence scan
-//! ([`crate::state_reader::disk_status::infer_disk_status`]), never at render
-//! time, and it reuses the file content that scan already read for its
-//! superseded check — so it costs no additional file IO anywhere.
+//! Execution waves from the `wave:` frontmatter of each `*-PLAN.md`, the authoritative record:
+//! `waves.json` exists only under GSD 1.8.0's orchestration backend.
 
 use super::disk_status::leading_frontmatter_scalar;
 
-/// One execution wave: the plans GSD assigned to the same `wave:` number.
-///
-/// `wave` is `None` for the trailing bucket of plans that carry no readable
-/// wave number. That bucket is *not* a wave — it records plans whose wave is
-/// unknown — which is why [`PlanWave::label`] spells it differently and why
-/// callers counting parallelism must exclude it.
+/// `None` collects plans without a readable wave number; it is not a wave, so parallelism counts
+/// must exclude it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanWave {
     pub wave: Option<u32>,
@@ -28,13 +12,7 @@ pub struct PlanWave {
 }
 
 impl PlanWave {
-    /// A short display label: `w2` for a known wave, `w?` for the unknown bucket.
-    ///
-    /// **Formats the stored number, never a position.** The renderer iterates
-    /// waves with an index and the manifest's own `WaveEntry::label` falls back
-    /// to index-plus-one, so a phase whose plans ran in waves 1 and 3 would
-    /// otherwise render as waves 1 and 2 — a label that quietly contradicts the
-    /// frontmatter it came from.
+    /// The stored wave number, never a position: waves 1 and 3 must not render as 1 and 2.
     pub fn label(&self) -> String {
         match self.wave {
             Some(n) => format!("w{n}"),
@@ -43,42 +21,16 @@ impl PlanWave {
     }
 }
 
-/// The `wave:` number declared in a plan file's leading frontmatter.
-///
-/// Delegates the block anchoring, and the cutting of a trailing comment and quotes
-/// (gsd-core's plan template has a comment on its `wave:` line), to
-/// [`crate::state_reader::disk_status::leading_frontmatter_scalar`] rather than
-/// re-implementing it: the byte-zero block anchor and column-zero key match are
-/// load-bearing (a nested `wave:` under another mapping key is a different key),
-/// and a second, divergent copy would be a defect.
-///
-/// Non-numeric, negative, empty, absent and out-of-range values all yield
-/// `None`; the plan then falls into the unknown bucket instead of panicking or
-/// inventing a number.
+/// Uses [`leading_frontmatter_scalar`]: a nested `wave:` is a different key. Anything unreadable is
+/// `None`.
 pub fn plan_wave_number(content: &str) -> Option<u32> {
     leading_frontmatter_scalar(content, "wave")?
         .parse::<u32>()
         .ok()
 }
 
-/// Group `(plan id, wave number)` pairs into waves for display.
-///
-/// Numbered waves come first in ascending numeric order, each with its plan ids
-/// sorted; plans carrying no number collect into exactly one trailing
-/// `PlanWave` whose `wave` is `None`.
-///
-/// **When no entry carries a number the result is empty, deliberately.** The
-/// absence of wave metadata is reported as nothing to draw, never as a single
-/// anonymous bucket: the renderer would otherwise print a "Waves" heading over
-/// a flat list of every plan in the phase, which is the plan list the user
-/// already has one pane away. This is also the graceful degradation a project
-/// whose GSD version predates wave assignment depends on.
-///
-/// **The sorting is what makes the result stable across refreshes.** Directory
-/// iteration order is unspecified, `DiskInference` derives `PartialEq`, and
-/// that comparison drives the dashboard's unchanged-state suppression (quick
-/// task 260512-eyv) — an unsorted vector would make a project flap as
-/// `Updated` on every refresh.
+/// Numbered waves ascending, then one unknown bucket; empty when no plan has a number. Sorted, so
+/// directory order cannot flap the unchanged-state suppression.
 pub fn group_into_waves(entries: Vec<(String, Option<u32>)>) -> Vec<PlanWave> {
     let mut numbered: std::collections::BTreeMap<u32, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -112,24 +64,13 @@ pub fn group_into_waves(entries: Vec<(String, Option<u32>)>) -> Vec<PlanWave> {
     waves
 }
 
-/// A `waves.json` parallelism manifest (GSD 1.8.0 claude-orchestration),
-/// normalised for display.
-///
-/// Moved here from the Pipeline renderer (quick 260926-2l4, D-04): the file is
-/// now read once per refresh inside
-/// [`crate::state_reader::disk_status::infer_disk_status`] and cached on
-/// `DiskInference::waves_manifest`, so rendering performs no file I/O. The form
-/// carries no `serde_json::Value`, so it derives `PartialEq` for the
-/// unchanged-state suppression the rest of `DiskInference` feeds.
-///
-/// Every `label` and plan `id` is third-party text from another project's
-/// `.planning/` directory: a renderer puts it through the UI's `shown()`.
+/// `waves.json` (GSD 1.8.0), read once per refresh so rendering does no I/O. Labels and ids are
+/// third-party text: render through `shown()`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WavesManifest {
     pub waves: Vec<ManifestWave>,
 }
 
-/// One wave of a [`WavesManifest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestWave {
     /// The manifest's own wave id (`"w1"`), its numeric `wave`, or `wave N`
@@ -140,7 +81,6 @@ pub struct ManifestWave {
     pub plans: Vec<ManifestPlan>,
 }
 
-/// One plan of a [`ManifestWave`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestPlan {
     pub id: String,
@@ -148,9 +88,7 @@ pub struct ManifestPlan {
     pub files: usize,
 }
 
-/// The on-disk shape, deserialized leniently: unknown fields are ignored and
-/// any missing field defaults, so a partial or evolving manifest still parses.
-/// `{ "waves": [ { "id": "w1", "plans": [ { "id": "p1", "files_modified": [..] } ] } ] }`.
+/// Lenient: unknown fields are ignored, missing ones default.
 #[derive(Debug, serde::Deserialize)]
 struct RawManifest {
     #[serde(default)]
@@ -181,7 +119,6 @@ struct RawPlan {
 }
 
 impl RawWave {
-    /// A short display label for the wave, falling back to a 1-based index.
     fn label(&self, index: usize) -> String {
         match self.id.as_ref().or(self.wave.as_ref()) {
             Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
@@ -192,7 +129,6 @@ impl RawWave {
 }
 
 impl RawPlan {
-    /// The plan's identifier, if the manifest carried one.
     fn label(&self) -> Option<String> {
         self.id
             .clone()
@@ -201,8 +137,7 @@ impl RawPlan {
     }
 }
 
-/// Deserialize and normalise a `waves.json` manifest. `None` on unparsable
-/// input, so the scan silently records nothing rather than surfacing noise.
+/// `None` on unparsable input: the scan records nothing.
 pub fn parse_waves_manifest(raw: &str) -> Option<WavesManifest> {
     let parsed = serde_json::from_str::<RawManifest>(raw).ok()?;
     Some(WavesManifest {
@@ -275,9 +210,7 @@ mod tests {
 
     #[test]
     fn test_plan_waves_absent_everywhere_group_into_nothing() {
-        // The degradation the whole feature rests on: a project (or a GSD
-        // version) that records no waves draws no wave section, rather than one
-        // anonymous bucket holding every plan in the phase.
+        // A project that records no waves draws no wave section.
         let grouped = group_into_waves(vec![
             ("05-01".to_string(), None),
             ("05-02".to_string(), None),
@@ -360,7 +293,7 @@ mod tests {
 
     #[test]
     fn test_plan_waves_inherit_the_frontmatter_anchoring_rules() {
-        // A nested key is a different key (WR-05) ...
+        // A nested key is a different key ...
         assert_eq!(plan_wave_number("---\nexecution:\n  wave: 2\n---\n"), None);
         // ... and nothing below the closing marker is frontmatter at all.
         assert_eq!(plan_wave_number("---\nphase: 5\n---\nwave: 2\n"), None);

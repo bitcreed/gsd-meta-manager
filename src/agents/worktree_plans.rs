@@ -1,29 +1,8 @@
-//! Phase plans that exist only in a linked worktree (quick 261014-0jv).
-//!
-//! A project can keep a phase's `*-PLAN.md` files on a branch checked out in a
-//! linked worktree (`.claude/worktrees/lanes-15` on `gsd/phase-15`) while main's
-//! `.planning/phases/15-*/` is empty or absent. The Phases tab would then say
-//! "no plans" for a phase with seven executed plans. This module finds those
-//! plans so the screen can browse them.
-//!
-//! **Contract.**
-//!
-//! * Read-only, and it runs no git: it consumes the caller's [`CoreScan`], the
-//!   one `git worktree list` the scan already ran.
-//! * File content is read ONLY through
-//!   [`crate::state_reader::disk_status::infer_disk_status`], on a winning
-//!   holder's phase directory (the first agents detector that reads content —
-//!   plan titles, waves and tokens need it). Candidate discovery and the main
-//!   check read entry names only.
-//! * Display-only: the result lives on `ProjectAgents` / `AgentView` and is
-//!   never merged into `ProjectState` or `phase_disk_statuses`, so the driver
-//!   router and the DRIVE-05 gates cannot act on unmerged worktree content.
-//! * Main precedence: a phase key is skipped when main's `phases/<id>-*` dir
-//!   holds any `PLAN.md` / `*-PLAN.md`, or when main archives the key under
-//!   `milestones/*-phases/` (an archived phase is "held" by main).
-//!
-//! The same rules apply inside a workstream's planning directory
-//! ([`detect_in`] with `.planning/workstreams/<name>`).
+//! Phase plans that exist only in a linked worktree, so the Phases tab need not say "no plans".
+//! Read-only, no git of its own. Contents are read only via
+//! [`crate::state_reader::disk_status::infer_disk_status`] on the winning phase directory.
+//! Display only, never merged into `ProjectState`, so the driver cannot act on unmerged content. A
+//! key is skipped when main holds a plan for it or has archived it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -37,15 +16,12 @@ use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::phase_num::phase_key;
 use crate::text::Untrusted;
 
-/// One phase whose plans only a linked worktree holds, with that worktree's
-/// own disk inference.
+/// With that worktree's own disk inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreePlans {
-    /// The `phase_key` of the directory's id (`15`, `11.1`, `4A`); a declared
-    /// custom id (`AUTH`) and a qualified bracket key (`GSD.02-05`) are their own
-    /// key. Reader generated, never third-party text.
+    /// The `phase_key` of the directory's id, or the custom id / bracket key itself; reader
+    /// generated, never third-party text.
     pub key: String,
-    /// The holder worktree's root.
     pub worktree: PathBuf,
     /// The holder's `.planning/phases/<dir>`.
     pub phase_dir: PathBuf,
@@ -55,32 +31,25 @@ pub struct WorktreePlans {
     pub branch: Option<Untrusted>,
     /// The `@ref` form (`phase-15`) the Roadmap badge uses.
     pub short_ref: Untrusted,
-    /// How many OTHER holders also had plans for this key and lost (see
-    /// [`detect`] for the winner rule: newest PLAN mtime, then smallest path,
-    /// superseded-only holders falling through). The pane title shows it as
-    /// ` +N more`.
+    /// Other holders that lost (see [`detect`]); the pane title shows ` +N more`.
     pub others: u32,
-    /// `infer_disk_status` of [`WorktreePlans::phase_dir`]: the same plans,
-    /// waves, summarized plans and tokens a main phase would carry.
+    /// `infer_disk_status` of [`WorktreePlans::phase_dir`].
     pub inference: DiskInference,
 }
 
-/// `PLAN.md` or `<anything>-PLAN.md`.
 pub(super) fn is_plan_name(name: &str) -> bool {
     name == "PLAN.md" || name.ends_with("-PLAN.md")
 }
 
-/// The phase keys main holds: every `phases/` subdirectory whose entry names
-/// include a plan file, plus every key under `milestones/*-phases/` regardless
-/// of content (archived means main holds it).
+/// Every `phases/` directory with a plan file, plus every archived key (`milestones/*-phases/`)
+/// whatever it holds.
 #[cfg(test)]
 pub(crate) fn main_plan_keys(main_planning: &Path) -> BTreeSet<String> {
     main_plan_keys_with(main_planning, &IdentityContext::default())
 }
 
-/// [`main_plan_keys`] under the project's phase identity: each key is the
-/// identity key of the directory's id, so a custom id and a bracket key compare
-/// by owner, never by prefix.
+/// [`main_plan_keys`] by identity key, so custom ids and bracket keys compare by owner, never by
+/// prefix.
 pub(crate) fn main_plan_keys_with(
     main_planning: &Path,
     identity: &IdentityContext,
@@ -115,31 +84,19 @@ fn newest_plan_mtime(dir: &Path, entries: &[String]) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// One live worktree's phase dir that holds plans for a key main lacks.
 struct Candidate<'a> {
     wt: &'a worktrees::CoreWorktree,
     dir: PathBuf,
     newest: SystemTime,
 }
 
-/// Every phase main holds no plans for but a linked worktree does, one entry
-/// per phase key, sorted by phase number. Empty without reading main when no
-/// live linked worktree exists.
-///
-/// **Winner rule [inferred ID-4].** Several worktrees can hold plans for one
-/// key. They are ranked by the newest `*-PLAN.md` mtime in their phase dir
-/// (descending; an unreadable mtime ranks oldest), then by ascending worktree
-/// path, so two scans of the same disk agree. The first holder whose
-/// [`DiskInference::plan_count`] is above zero wins: a holder whose plans are
-/// all superseded falls through to the next. [`WorktreePlans::others`] counts
-/// the remaining candidates, which the pane title shows as ` +N more`.
+/// Phases main has no plans for but a linked worktree does, sorted. Holders rank by newest
+/// `*-PLAN.md` mtime, then path; the first with a non-superseded plan wins.
 pub fn detect(core: &worktrees::CoreScan, project_root: &Path) -> Vec<WorktreePlans> {
     detect_in(core, project_root, Path::new(".planning"))
 }
 
-/// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the project's folder in the main root and in each worktree (`.planning` is
-/// the project, `.planning/workstreams/<name>` one workstream; quick 261023-05i).
+/// [`detect`] for one scope: `planning_rel` is `.planning` or `.planning/workstreams/<name>`.
 pub fn detect_in(
     core: &worktrees::CoreScan,
     project_root: &Path,
@@ -155,7 +112,7 @@ pub fn detect_in(
         return Vec::new();
     }
     live.sort_by(|a, b| a.path.cmp(&b.path));
-    // One identity read per scan (T-40-11), the main project's.
+    // One identity read per scan, the main project's.
     let main_planning = core.in_checkout(main_root, planning_rel);
     let identity = IdentityContext::load(&main_planning);
     let main = main_plan_keys_with(&main_planning, &identity);
@@ -165,8 +122,7 @@ pub fn detect_in(
         .filter_map(|wt| wt.agent_id.as_deref())
         .collect();
 
-    // Names-only discovery: every holder's candidate dirs, grouped by identity
-    // key (a phase id owns its directories; `AUTH` and `AUTH-2` stay apart).
+    // Names only; grouped by identity key, so `AUTH` and `AUTH-2` stay apart.
     let mut by_key: Vec<(String, String, Vec<Candidate<'_>>)> = Vec::new();
     for wt in live {
         for (dir_name, dir) in subdirs(&core.in_checkout(&wt.path, planning_rel).join("phases")) {
@@ -189,8 +145,8 @@ pub fn detect_in(
             }
         }
     }
-    // Phase order: declared for a custom project, (milestone, phase, subphase)
-    // for a bracket one, phase number otherwise (D-05).
+    // Order: declared for a custom project, (milestone, phase, subphase) for a bracket one, else
+    // phase number.
     by_key.sort_by(|a, b| identity.cmp(&a.1, &b.1));
 
     let mut out = Vec::new();
@@ -228,7 +184,7 @@ pub fn detect_in(
         }
     }
     if !out.is_empty() {
-        // Counts only: never a branch, path or directory name (D-C13).
+        // Counts only: never a branch, path or directory name.
         tracing::debug!(phases = out.len(), "worktree plans detected");
     }
     out

@@ -1,84 +1,36 @@
-//! Per-session handoff files: the filename grammar, the bounded listing and
-//! the bounded body read (quick task 261201-89h, I-89h-1, I-89h-2, I-89h-4,
-//! I-89h-8).
-//!
-//! Since gsd-core v1.24.0 (#6796 / #6797 / #6798, ADR-4962) `/gsd-pause-work`
-//! writes `.planning/HANDOFF.<session_id>.json` or
-//! `.planning/HANDOFF.latest.<role_id>.json` (and `/gsd-resume-work --role`
-//! renames the latter to `HANDOFF.claimed.<role_id>.<session_id>.json`); the
-//! legacy `HANDOFF.json` is written only for a session with no id. This module
-//! is this build's follower of upstream's grammar, which has one owner,
-//! `classifyHandoffName` in `src/session-store.cts` (v1.24.0, lines 167-190);
-//! the statusline (`hooks/gsd-statusline.js`) carries the other follower. The
-//! dashboard and the owner inbox (quick task 261201-aox) read them as an
-//! observer with no session identity, so ownership (`isOwnHandoff`) is not
-//! consulted here and stays the router's question.
-//!
-//! Upstream facts followed:
-//!
-//! - Grammar (`session-store.cts:53-57`, `:109-116`, `:167-190`): `latest.<role>`,
-//!   `claimed.<role>.<session>` and `<session>`; a role is `ROLE_ID_RE`
-//!   (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) of at most 80 characters; a session id is a
-//!   fixed point of `sanitizeSessionId` (at most 160 characters, ASCII
-//!   `A-Za-z0-9._-`, alphanumeric at both ends, first dot-segment not
-//!   `latest` / `claimed` / `json`).
-//! - Body (`session-store.cts:236-258`): a regular, non-symlink file of at most
-//!   256 KiB (`HANDOFF_MAX_BYTES`) that parses to a JSON object; anything else
-//!   is skipped as data, never an error.
-//! - Bound (`hooks/gsd-statusline.js:89-90`, `:201-225`): the names are sorted,
-//!   the first 64 (`HANDOFF_ENTRY_CAP`) are kept, and only then are the bodies
-//!   read, so a refused entry still uses its slot.
-//! - Autopause records (gsd-core v1.25.0, ADR-7025; quick task 261212-fpy): the
-//!   resume hook (`hooks/gsd-resume-hook.js`) renames a `latest` slot to
-//!   `HANDOFF.claimed.<role>.<session>.json`, runs `state session-resume` (which
-//!   removes that claimed file), removes `.continue-here.latest.<role>.md`, and on
-//!   failure leaves the claimed file behind, so a completed resume leaves no
-//!   handoff here and a failed one shows `claimed by another session`. While a
-//!   `/clear` is in flight, `.planning/autopause/pending.<pid>.json` (at most
-//!   4096 bytes, fields `role_id` and `created_at`, fresh for
-//!   `autopause.pending_ttl_minutes`, default 30) names the role whose handoff the
-//!   hook is about to take: [`autopause_pending_records`] reads those two fields
-//!   and no other. `pending.<pid>.claimed.json`, `resumed.<pid>.json`,
-//!   `request.<pid>.json` and `requested.<session>.json` are not read. No record
-//!   holds a command string.
+//! gsd-core's per-session handoffs: filename grammar, bounded listing and body read. Read by an
+//! observer with no session identity, so ownership stays the router's question.
+//! Also the autopause `pending.<pid>.json` records: only `role_id` and `created_at` are read.
 
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-/// The most keyed handoff names read per parse (`HANDOFF_ENTRY_CAP`,
-/// `hooks/gsd-statusline.js:90`).
+/// Upstream's `HANDOFF_ENTRY_CAP`.
 pub(crate) const KEYED_HANDOFF_ENTRY_CAP: usize = 64;
 
-/// The largest keyed handoff body read (`HANDOFF_MAX_BYTES`,
-/// `session-store.cts:28`).
+/// Upstream's `HANDOFF_MAX_BYTES`.
 pub(crate) const KEYED_HANDOFF_MAX_BYTES: u64 = 256 * 1024;
 
-/// The largest autopause record read (ADR-7025's record cap).
+/// Upstream's record cap.
 pub(crate) const AUTOPAUSE_RECORD_MAX_BYTES: u64 = 4096;
 
-/// The most `pending.<pid>.json` names read per parse. Inferred (I-fpy-8): it
-/// mirrors [`KEYED_HANDOFF_ENTRY_CAP`], so a hostile directory costs the same.
+/// Mirrors [`KEYED_HANDOFF_ENTRY_CAP`], so a hostile directory costs the same.
 pub(crate) const AUTOPAUSE_PENDING_ENTRY_CAP: usize = 64;
 
-/// How long a pending record is fresh, in minutes: upstream's default
-/// `autopause.pending_ttl_minutes`. The configured value is not read (I-fpy-7).
+/// Upstream's default `autopause.pending_ttl_minutes`; the configured value is not read.
 pub(crate) const AUTOPAUSE_PENDING_TTL_MINUTES: i64 = 30;
 
-/// `SESSION_ID_MAX` (`session-store.cts:29`).
 const SESSION_ID_MAX: usize = 160;
 
-/// `ROLE_ID_MAX` (`session-store.cts:30`).
 const ROLE_ID_MAX: usize = 80;
 
 const HANDOFF_PREFIX: &str = "HANDOFF.";
 const HANDOFF_SUFFIX: &str = ".json";
 const LEGACY_HANDOFF: &str = "HANDOFF.json";
 
-/// Whether `s` is a role id: `^[a-z0-9]+(?:-[a-z0-9]+)*$`, at most 80
-/// characters (`ROLE_ID_RE` and `ROLE_ID_MAX`, `session-store.cts:30,54`).
-///
-/// Also the one role-id rule of the legacy `HANDOFF.json` ownership check.
+/// `^[a-z0-9]+(?:-[a-z0-9]+)*$`, at most 80 characters (upstream `ROLE_ID_RE`); the legacy
+/// ownership check uses it too.
 pub(crate) fn is_role_id(s: &str) -> bool {
     s.len() <= ROLE_ID_MAX
         && s.split('-').all(|segment| {
@@ -89,8 +41,7 @@ pub(crate) fn is_role_id(s: &str) -> bool {
         })
 }
 
-/// Whether `s` is a valid session id in a handoff filename: a fixed point of
-/// upstream's `sanitizeSessionId` (`session-store.cts:109-116`).
+/// A fixed point of upstream's `sanitizeSessionId`.
 fn is_session_id(s: &str) -> bool {
     let (Some(first), Some(last)) = (s.bytes().next(), s.bytes().next_back()) else {
         return false;
@@ -120,12 +71,8 @@ pub(crate) enum KeyedHandoff {
 }
 
 impl KeyedHandoff {
-    /// Why no command resumes this kind, `None` for a role slot (it has one).
-    ///
-    /// gsd-core v1.24.0 resumes a session file only in the session that wrote it
-    /// and never reads another session's claim (resume-project.md:79;
-    /// session-store.cts:466-471), so no command started by this app reaches either
-    /// (quick task 261201-nhe, I-nhe-1..3).
+    /// `None` for a role slot. gsd-core resumes a session file only in its own session and never
+    /// another's claim, so no command started here reaches either.
     pub(crate) fn no_command_reason(&self) -> Option<&'static str> {
         match self {
             Self::Latest { .. } => None,
@@ -135,9 +82,7 @@ impl KeyedHandoff {
     }
 }
 
-/// The kind of `name` when it is a per-session handoff file name: upstream's
-/// `latest`, `session` or `claimed` kind. The legacy `HANDOFF.json` is not
-/// keyed and gives `None`.
+/// The legacy `HANDOFF.json` is not keyed and gives `None`.
 pub(crate) fn classify_keyed_handoff_name(name: &str) -> Option<KeyedHandoff> {
     if name == LEGACY_HANDOFF {
         return None;
@@ -169,17 +114,12 @@ pub(crate) fn classify_keyed_handoff_name(name: &str) -> Option<KeyedHandoff> {
     }
 }
 
-/// Whether `name` is a per-session handoff file name.
 pub(crate) fn is_keyed_handoff_name(name: &str) -> bool {
     classify_keyed_handoff_name(name).is_some()
 }
 
-/// The keyed handoff names in `planning_dir`: grammar-valid only, in byte
-/// order, truncated to the first [`KEYED_HANDOFF_ENTRY_CAP`].
-///
-/// No file-type filter: a non-regular entry still uses its slot, as upstream's
-/// refused entry does. A missing or unreadable directory gives no names. A
-/// name that is not UTF-8 cannot satisfy the ASCII grammar.
+/// Grammar-valid names in byte order, the first [`KEYED_HANDOFF_ENTRY_CAP`]. No file-type filter: a
+/// refused entry still uses its slot, as upstream.
 pub(crate) fn keyed_handoff_names(planning_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(planning_dir) else {
         return Vec::new();
@@ -194,13 +134,8 @@ pub(crate) fn keyed_handoff_names(planning_dir: &Path) -> Vec<String> {
     names
 }
 
-/// The text of a keyed handoff, `None` when it is refused: a symlink, a
-/// non-regular file (directory, FIFO), a file over [`KEYED_HANDOFF_MAX_BYTES`],
-/// or one that cannot be read.
-///
-/// The `lstat` runs before an open that follows symlinks; the race between the
-/// two is accepted (T-89h-01): the target must still be a regular file within
-/// the cap that parses as a JSON object.
+/// Refuses symlinks, non-regular and oversized files. The race between `lstat` and open is
+/// accepted: the target must still pass the file, size and JSON checks.
 pub(crate) fn read_keyed_handoff_text(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > KEYED_HANDOFF_MAX_BYTES {
@@ -254,17 +189,8 @@ fn is_plain_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-/// The fresh-or-stale pending autopause records of `planning_dir`
-/// (`.planning/autopause/pending.<pid>.json`, gsd-core ADR-7025), in byte order,
-/// at most the first [`AUTOPAUSE_PENDING_ENTRY_CAP`] names.
-///
-/// Read-only and bounded, every refusal is data and never an error: a
-/// `.planning` or `.planning/autopause` that is not a plain directory gives
-/// nothing; an entry must be a regular non-symlink file of at most
-/// [`AUTOPAUSE_RECORD_MAX_BYTES`] holding a JSON object whose `role_id` is a role
-/// id and whose `created_at` is an RFC 3339 time. Only those two fields are read.
-/// Freshness is not decided here: the caller compares `created_at` with its own
-/// clock. The `lstat`-then-open race is accepted as T-89h-01 was.
+/// Read-only and bounded, in byte order; a non-plain directory or a refused entry gives nothing.
+/// Only `role_id` and `created_at` are read; the caller judges freshness.
 pub(crate) fn autopause_pending_records(planning_dir: &Path) -> Vec<AutopausePending> {
     if !is_plain_dir(planning_dir) {
         return Vec::new();
@@ -539,8 +465,6 @@ mod tests {
         std::fs::write(&path, object_of(KEYED_HANDOFF_MAX_BYTES as usize + 1)).unwrap();
         assert!(read_keyed_handoff(&path).is_none());
     }
-
-    // ---- autopause pending records (gsd-core v1.25.0, ADR-7025) ----
 
     fn pending_project() -> (tempfile::TempDir, std::path::PathBuf) {
         let td = tempfile::tempdir().unwrap();

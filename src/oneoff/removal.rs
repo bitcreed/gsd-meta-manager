@@ -1,34 +1,10 @@
-//! The one rule for deleting a run's work, and the only functions that delete it.
-//!
-//! A clone, a run folder and a run's branch in the project can each be the only place that
-//! holds some work. Each goes in one order: rename it, then prove that nothing is lost with
-//! it, then delete it. Whatever is written by the old path after the rename is not in what
-//! was proved, and stays. [`judge`] renames and proves, and returns a [`Cleared`] that
-//! nothing else can make; [`Cleared::remove`] is the only way to delete one. Two authorities
-//! clear a deletion: proof that everything in it is in the project, and the owner's own
-//! `task land discard`.
-//!
-//! For both, no scope or process of the run may still work in a clone ([`refuse_occupants`]):
-//! that is asked before the rename, and after it once more. Only the owner's discard can say
-//! that a process nobody can look at has nothing to do with the run.
-//!
-//! What counts as proof for a clone is in [`prove_clone`]. A project whose git data is not its
-//! own proves nothing, so [`judge`] asks for that first. Whatever cannot be answered (a
-//! git that fails, a timeout, a warning in place of an answer, an unreadable file) keeps the
-//! work, with a reason the user is shown.
-//!
-//! | Name | Means |
-//! |------|-------|
-//! | `work`, `<run-id>`, `gsd-oneoff/<run-id>` | the clone, the run folder, the run's branch |
-//! | the name with `.aside` behind it | set aside and not proved: it gets its name back |
-//! | a folder with `.removing` behind it | cleared: it is deleted without a second look |
-//!
-//! All of this happens under the run's land lock. A [`Cleared`] that is dropped gives the
-//! name back. After a kill the next holder of the lock does that ([`give_names_back`],
-//! [`own_branch`], [`finish_run_removals`]), or finishes the deletion.
-//!
-//! [`remove_litter`] and [`remove_host_file`] are for what the host itself wrote (logs,
-//! locks, an agent's config directory). They refuse a clone and a run's record.
+//! The one rule for deleting a run's work (clone, run folder, branch): rename, prove nothing is
+//! lost, delete; what is written by the old path after the rename stays. Only [`judge`] makes a
+//! [`Cleared`], on proof or the owner's discard; whatever cannot be answered keeps the work.
+//! `.aside`: not proved, gets its name back. `.removing`: cleared, deleted without a second look.
+//! All under the run's land lock.
+//! [`remove_litter`] and [`remove_host_file`] are for the host's own files and refuse a clone and a
+//! run's record.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -51,10 +27,8 @@ use super::store::valid_oneoff_run_id;
 use super::unshown;
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_DIR, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
-/// What a folder's name ends with once it was cleared.
 const REMOVING_SUFFIX: &str = ".removing";
 
-/// The name a clone has once it was cleared.
 pub(crate) const REMOVING_DIR: &str = "work.removing";
 
 /// How long one read of a clone may take. A clone with a large build output is slow to list.
@@ -63,7 +37,6 @@ const READ_BUDGET: Duration = Duration::from_secs(120);
 /// How many file names a reason for keeping a clone lists.
 const NAMED: usize = 3;
 
-/// How many commits one git call is asked about.
 const COMMITS_PER_CALL: usize = 100;
 
 /// The most remote-tracking refs of a clone that are looked up one by one.
@@ -76,7 +49,6 @@ const MAX_MARKER: u64 = 4096;
 /// The most directories one `git check-ignore` call is asked about.
 const DIRS_PER_CALL: usize = 200;
 
-/// What stands to be deleted.
 #[derive(Clone, Copy)]
 pub(crate) enum Subject<'a> {
     /// The clone `<holder>/work` of `run`. Its planted-file baseline sits beside it. `base`
@@ -97,7 +69,6 @@ pub(crate) enum Subject<'a> {
     },
 }
 
-/// Why something may be deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Authority<'a> {
     /// Everything in it must be proved to be in the project.
@@ -110,10 +81,8 @@ pub(crate) enum Authority<'a> {
     },
 }
 
-/// Something that was set aside and that [`judge`] allowed to delete.
-///
-/// It gets its name back when this is dropped without [`Cleared::remove`]. Not while the
-/// thread unwinds: a panic then leaves what a killed process leaves.
+/// Dropped without [`Cleared::remove`] it gets its name back, except while unwinding: a panic
+/// leaves what a killed process leaves.
 #[must_use]
 pub(crate) struct Cleared {
     what: What,
@@ -150,12 +119,10 @@ impl SetAside {
         Ok(SetAside { name, canonical })
     }
 
-    /// Where it is now.
     fn now(&self) -> PathBuf {
         aside_of(&self.name)
     }
 
-    /// The folder at `inside` of this one.
     fn moved(&self, inside: &Path) -> Moved {
         Moved {
             was: [&self.name, &self.canonical]
@@ -204,7 +171,6 @@ fn with_suffix(name: &Path, suffix: &str) -> PathBuf {
     name.with_file_name(last)
 }
 
-/// The path the folder `name` has while it is set aside.
 fn aside_of(name: &Path) -> PathBuf {
     with_suffix(name, ASIDE_SUFFIX)
 }
@@ -356,7 +322,6 @@ pub(crate) fn judge(
 }
 
 impl Cleared {
-    /// Itself when `proof` holds, otherwise the reason it does not.
     fn when(self, proof: impl FnOnce() -> Result<(), String>) -> Result<Cleared, String> {
         match proof() {
             Ok(()) => Ok(self),
@@ -442,8 +407,6 @@ impl Drop for Cleared {
         }
     }
 }
-
-// ------------------------------------------------------------------- giving a name back
 
 /// Give the folder that was set aside its own name `name` back. Returns whether there was
 /// one. Nothing is replaced: folders without a file in them make way, and anything else at
@@ -581,7 +544,6 @@ pub(crate) fn written_meanwhile(holder: &Path) -> Result<(), String> {
     }
 }
 
-/// Which way a run's branch is renamed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
     Aside,
@@ -770,29 +732,19 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
     Ok(clones)
 }
 
-// ------------------------------------------------------------------ the proof for a clone
-
-/// Prove that deleting `clone`, which was set aside, loses nothing. In this order:
-///
-/// 1. It is a directory with a repository of its own. Its linked worktrees are inside of it,
-///    no merge, rebase or the like is unfinished in any of them, and no other repository is
-///    inside. Their git directories hold no file but git's own plain data.
-/// 2. The planted-file check finds nothing git-relevant against the baseline in
-///    `holder`, and saw the whole tree. Its git data is its own ([`own_clone_data`]).
-///    Everything up to here reads files only: no git runs in the clone before it.
-/// 3. No directory that git takes for a submodule holds a file: git lists none of them. The
-///    project has every LFS object of the clone.
-/// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
-///    clone reaches, above `base`, is in a branch or tag of the project. That includes the
-///    refs that belong to one worktree alone ([`PER_WORKTREE`]), for every linked worktree,
-///    also one whose folder is gone. A branch that a rebase or bisect holds does not count.
-///    The project has every tag of the clone, under its name and at its object, and the
-///    object of every remote-tracking ref.
-/// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
-///    that hides one. Files a committed `.gitignore` ignores may go, and so may those in a
-///    cache folder ([`Caches`]), except those under a `.planning/` folder.
-/// 6. Every tracked file has the bytes that the project can give back: those git writes for
-///    the commit, those of the committed blob, or those of an LFS object the project has.
+/// Proves that deleting the set-aside `clone` loses nothing:
+/// 1. Its own repository; linked worktrees inside, no unfinished merge or rebase, no other
+///    repository, only git's plain data in their git directories.
+/// 2. No git-relevant planted finding, whole tree seen, own git data ([`own_clone_data`]); up to
+///    here files only, no git runs in the clone.
+/// 3. No submodule directory holds a file; the project has every LFS object.
+/// 4. Every commit above `base` that refs ([`PER_WORKTREE`] included), HEADs, stashes or reflogs
+///    reach is in a project branch (not one a rebase or bisect holds) or tag; tags and remote-tracking
+///    objects are in the project.
+/// 5. No change, untracked file or hiding index entry; only what a committed `.gitignore` or a
+///    cache folder ([`Caches`]) covers may go, never under `.planning/`.
+/// 6. Every tracked file has bytes the project can give back (as git writes them, the committed
+///    blob, or an LFS object).
 fn prove_clone(
     project: &Path,
     holder: &Path,
@@ -879,8 +831,6 @@ fn names_an_own_worktree(finding: &planted::Finding, clone: &Path, worktrees: &[
         })
 }
 
-// ------------------------------------------------------------------- git in the proof
-
 /// A working tree of the clone. git is told where its git directory is, because the
 /// pointers of a renamed clone lead to its old path, and because git would otherwise look
 /// for a repository above it.
@@ -896,7 +846,6 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    /// Whether `path` is in one of the clone's worktrees below this tree.
     pub(super) fn has_worktree_at(&self, path: &Path) -> bool {
         self.inside.iter().any(|tree| path.starts_with(tree))
     }
@@ -1027,7 +976,6 @@ fn no_clear_answer(run: &push::GitRun, args: &[&str], place: &str) -> String {
     )
 }
 
-/// A linked worktree of a clone.
 struct Linked {
     name: String,
     /// `<clone>/.git/worktrees/<name>`.
@@ -1307,10 +1255,9 @@ fn commits_are_in_the_project(
     Ok(())
 }
 
-/// The commits of `clone` that no other commit in the listing descends from: of everything
-/// its refs, HEADs, stashes and reflogs reach, without the tags and remote-tracking refs it
-/// was made with, and of what the commits `named` reach, above `base`. git leaves the refs
-/// that belong to one linked worktree alone out of `--all`: they come in `named`.
+/// Tips above `base` of all that refs, HEADs, stashes, reflogs and `named` reach, without the tags
+/// and remote-tracking refs the clone was made with. `--all` leaves out a linked worktree's own
+/// refs: they come in `named`.
 fn commit_tips(
     clone: &Tree,
     named: &BTreeSet<String>,
@@ -1419,9 +1366,8 @@ fn own_names<'a>(tree: &Tree, listing: &'a [String]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The names `git ls-files <args>` lists in `tree`. `-t` puts a letter and a blank before
-/// each: the answer of a git call is trimmed, and without them a name that begins with a
-/// blank would come first in it and lose that, or be gone when it is nothing but blanks.
+/// `-t` puts a letter before each name: git's answer is trimmed, so a first name starting with a
+/// blank would lose it, or vanish if all blanks.
 fn list_files(tree: &Tree, args: &[&str]) -> Result<Vec<String>, String> {
     let listed = read_tree(tree, &[&["ls-files", "-t", "-z"], args].concat())?;
     let name = |field: &str| Some(field.split_once(' ')?.1.to_owned());
@@ -1435,7 +1381,6 @@ pub(super) fn is_garbled(name: &str) -> bool {
     name.contains(char::REPLACEMENT_CHARACTER)
 }
 
-/// The NUL-separated fields of a git listing.
 pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
     text.split('\0').filter(|field| !field.is_empty())
 }
@@ -1474,12 +1419,10 @@ pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<()
     Err(format!("{count} {what} in {place}: {shown}"))
 }
 
-/// The first of `names`, and how many more there are.
 pub(super) fn some_of(names: &[&str]) -> String {
     first_of(names, NAMED)
 }
 
-/// The first `count` of `names`, and how many more there are.
 pub(super) fn first_of(names: &[&str], count: usize) -> String {
     let mut shown: Vec<String> = names
         .iter()
@@ -1500,7 +1443,6 @@ pub(super) fn first_of(names: &[&str], count: usize) -> String {
 /// ignores everything and nothing else, and with a valid `CACHEDIR.TAG`.
 struct Caches<'a> {
     tree: &'a Tree,
-    /// What was found out about each folder that was asked about.
     judged: HashMap<String, bool>,
     /// The folders with a tracked file below them, once they were needed.
     tracked: Option<HashSet<String>>,
@@ -1650,8 +1592,6 @@ fn nothing_staged(worktree: &Tree) -> Result<(), String> {
     ))
 }
 
-// ------------------------------------------------------------------------- the deleting
-
 /// How the name of a folder of [`with_private_folder`] begins. A scan tidies `.tmp*`.
 const PRIVATE_PREFIX: &str = ".tmp-proof-";
 
@@ -1695,10 +1635,8 @@ pub(super) fn is_there(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Finish what was cut short with the run folders under `project_dir`: one that was set
-/// aside gets its name back, one that was cleared is deleted, each under its own land lock
-/// (`lock` takes it, `None` when somebody else holds it). Returns the ids that are gone now,
-/// and a line for every one that could not be finished.
+/// A folder set aside gets its name back, a cleared one is deleted, each under its land lock
+/// (`lock` takes it, `None` when held). Returns the ids now gone and a line per failure.
 pub(crate) fn finish_run_removals<L>(
     project_dir: &Path,
     lock: impl Fn(&Path, &str) -> Option<L>,
@@ -2645,8 +2583,6 @@ mod tests {
         assert!(why.contains("uncommitted .gitignore file(s)"), "{why}");
     }
 
-    // ------------------------------------------------------- rename, then prove, then delete
-
     fn land(world: &World) -> String {
         let opts = super::super::land::LandOptions::new(Vec::new());
         super::super::land::merge(&world.project, RUN, &opts).unwrap()
@@ -2958,8 +2894,6 @@ mod tests {
         assert_eq!(fs::read_dir(&world.runs).unwrap().count(), 0);
         assert_eq!(world.tracked(RUN), None);
     }
-
-    // ------------------------------------------------------------------------ the branch
 
     fn branch() -> String {
         format!("{BRANCH_PREFIX}{RUN}")

@@ -1,9 +1,5 @@
-//! The VERIFICATION.md scan: which `gaps_found` files exist on disk right now (D-26).
-//!
-//! Port of `scan_gaps` from the spike-003 launcher, minus the counter call: the
-//! scan only *observes*, callers feed each [`VerificationWrite`] to
-//! [`super::counters::observe_gap`]. Counts therefore come only from bytes on
-//! disk, never from a value the driver sends.
+//! Only observes: callers feed each write to [`super::counters::observe_gap`], so counts come from
+//! bytes on disk, never from what the driver sends.
 
 use std::fs;
 #[cfg(unix)]
@@ -19,19 +15,12 @@ use crate::state_reader::phase_identity::IdentityContext;
 /// The longest project-relative path that may be written into a LOG header.
 const MAX_PATH_CHARS: usize = 200;
 
-/// The most bytes of one VERIFICATION.md the scan will read (CR-01). A larger file
-/// is skipped, not truncated: a truncated read would hash differently from the
-/// bytes on disk.
+/// A larger file is skipped, not truncated: a truncated read would hash differently from the disk.
 pub const MAX_VERIFICATION_BYTES: u64 = 1 << 20;
 
-/// Read one candidate safely: the sandboxed driver can plant anything at this path.
-///
-/// Only a regular, non-symlink file no larger than [`MAX_VERIFICATION_BYTES`] is
-/// read. The open is `O_NONBLOCK | O_NOFOLLOW`, so a FIFO with no writer cannot hang
-/// it; the type is re-checked on the open handle (`fstat`), so a swap between the
-/// `lstat` and the open is caught; and the read itself is bounded by `take`, so a
-/// `/dev/zero`-like file cannot grow the buffer without limit. Returns the bytes
-/// with the mtime before and after the read (`None` for anything skipped).
+/// The driver can plant anything here: regular non-symlink file only, non-blocking no-follow open,
+/// type re-checked by `fstat`, read bounded by `take`. Returns bytes and the mtime before and
+/// after.
 #[cfg(unix)]
 fn read_regular_bounded(path: &Path) -> Option<(Vec<u8>, SystemTime, SystemTime)> {
     let lmeta = fs::symlink_metadata(path).ok()?;
@@ -63,9 +52,7 @@ fn read_regular_bounded(path: &Path) -> Option<(Vec<u8>, SystemTime, SystemTime)
     Some((raw, before.modified().ok()?, after.modified().ok()?))
 }
 
-/// Off Unix the `O_NOFOLLOW | O_NONBLOCK` open and the `fstat` re-check that make
-/// the read safe against a planted FIFO or symlink (CR-01) cannot be reproduced, so
-/// every candidate is skipped: the scan fails closed `[inferred — audit]`.
+/// Off Unix the safe open cannot be reproduced, so every candidate is skipped (fails closed).
 #[cfg(not(unix))]
 fn read_regular_bounded(_path: &Path) -> Option<(Vec<u8>, SystemTime, SystemTime)> {
     None
@@ -100,17 +87,11 @@ fn visible_children(dir: &Path) -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
-/// Scan `<project>/.planning/phases/*/*-VERIFICATION.md`, in sorted order.
-///
-/// A file is skipped (never fatal) when it is not a regular file (a FIFO, a
-/// device, a symlink: CR-01), is over [`MAX_VERIFICATION_BYTES`], cannot be read, when its mtime moved
-/// while it was read (WR-07: stat, read, stat; the next tick retries), when its
-/// frontmatter status is not `gaps_found`, when its phase directory has no
-/// numeric key, or when its path could not be written as one LOG header value
-/// (contains `|`, CR or LF, or exceeds 200 characters).
+/// Sorted. Unfit files are skipped, never fatal: unsafe type, too large, changed mid-read, not
+/// `gaps_found`, no phase key, or a path unfit for a LOG header (`|`, CR, LF, over 200 characters).
 pub fn scan_verifications(project: &Path) -> Vec<VerificationWrite> {
     let planning = project.join(".planning");
-    // One identity read per scan, never per file (T-40-11).
+    // One identity read per scan, never per file.
     let identity = IdentityContext::load(&planning);
     let phases = planning.join("phases");
     let mut candidates: Vec<(String, std::path::PathBuf, String)> = Vec::new();
@@ -175,7 +156,6 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs_f64(secs)
     }
 
-    /// Write `bytes` to `<project>/.planning/phases/<dir>/<file>` and stamp its mtime.
     fn put(project: &Path, dir: &str, file: &str, bytes: &str, mtime: f64) {
         let d = project.join(".planning").join("phases").join(dir);
         fs::create_dir_all(&d).unwrap();

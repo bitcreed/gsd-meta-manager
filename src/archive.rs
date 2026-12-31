@@ -8,19 +8,19 @@ use crate::state_reader::phase_identity::{self, IdentityContext};
 use crate::state_reader::phase_num::{letter_phase_key, PhaseNum};
 use crate::text::Untrusted;
 
-/// Depth levels for archive drill-down navigation.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ArchiveDepth {
-    /// Level 0: List of milestones (v1.0, v1.1, ...)
     #[default]
     MilestoneList,
-    /// Level 1: Phases within a selected milestone
-    PhaseList { milestone: String },
-    /// Level 2: Artifact files within a selected phase
-    FileList { milestone: String, phase_idx: usize },
-    /// Level 3: Viewing file content with markdown styling
-    /// `phase_idx`: `None` = top-level file (entered from PhaseList),
-    /// `Some(idx)` = phase file (entered from FileList)
+    PhaseList {
+        milestone: String,
+    },
+    FileList {
+        milestone: String,
+        phase_idx: usize,
+    },
+    /// `phase_idx`: `None` is a top-level file (entered from PhaseList), `Some(idx)` a phase file
+    /// (entered from FileList).
     FileView {
         milestone: String,
         phase_idx: Option<usize>,
@@ -28,7 +28,6 @@ pub enum ArchiveDepth {
     },
 }
 
-/// Parsed milestone archive with top-level files and phase subdirectories.
 #[derive(Debug, Clone)]
 pub struct MilestoneArchive {
     pub version: String,
@@ -36,22 +35,8 @@ pub struct MilestoneArchive {
     pub phases: Vec<PhaseArchive>,
 }
 
-/// A phase directory within a milestone archive.
-///
-/// **`name` and `display_name` are [`Untrusted`]** (D-21-19). `name` is the
-/// slug half of a directory name under `.planning/archive/`, and
-/// `display_name` is a `format!` over a Title-Cased rendering of that same
-/// slug — so the untrusted bytes are in both, and the authored half of
-/// `display_name` (`"Phase {padded}: "`) is escaped harmlessly along with them.
-///
-/// `number` orders the phases of a numeric or bracket project, without a letter
-/// suffix (12 for `12A`). For a phase a custom id owns it is always 1 and nothing
-/// reads it: those are ordered by their ids.
-///
-/// It is a [`PhaseNum`]: it survived [`PhaseNum::parse`] (digits and dots
-/// only), which is a stronger guarantee than any carrier could give it. It was a
-/// `u32`, which silently dropped every archived inserted phase (`07.1-…`) from
-/// the Archive tab.
+/// `number` orders the phases of a numeric or bracket project, without a letter suffix (12 for
+/// `12A`); a phase a custom id owns has 1, which nothing reads.
 #[derive(Debug, Clone)]
 pub struct PhaseArchive {
     pub number: PhaseNum,
@@ -60,43 +45,26 @@ pub struct PhaseArchive {
     pub files: Vec<ArchiveFile>,
 }
 
-/// A single markdown file in the archive.
-///
-/// **`name` is [`Untrusted`]** (D-21-19): it is a file name read off disk from
-/// a repository the user cloned, and `detail.rs`'s Archive tab draws it through
-/// a `ListItem` — the widget family measured in 21-23 as PRESERVING the entire
-/// invisible class, including `U+202E`.
+/// `name` comes from a cloned repository and is drawn in a `ListItem`, which keeps invisible
+/// characters such as `U+202E`.
 #[derive(Debug, Clone)]
 pub struct ArchiveFile {
     pub name: Untrusted,
     pub path: PathBuf,
 }
 
-/// Every parsed milestone archive the TUI holds, keyed **alias first,
-/// milestone second**.
-///
-/// A type rather than a bare map because the bare map's key was misread. It
-/// was a `HashMap<String, MilestoneArchive>` keyed by milestone (`"v1.2"`), and
-/// debug session `archive-milestone-view-loading` found both of the defects
-/// that key allowed: `App::prune_driver_maps` retained it by registered ALIAS,
-/// so every entry was dropped on every 20-tick pass and the Archive tab's
-/// drill-in flipped back to `Loading...` a few seconds after it loaded; and two
-/// projects that both archived a `v1.2` shared one entry, so the second project
-/// drew the first one's phases. Every method here names both halves of the key,
-/// and the only pruning primitive is [`ArchiveCache::retain_aliases`], so
-/// neither mistake can be spelled against this type.
+/// Keyed by alias, then milestone: two projects can both archive a `v1.2`, and pruning goes by
+/// alias ([`ArchiveCache::retain_aliases`]).
 #[derive(Debug, Default)]
 pub struct ArchiveCache(
     std::collections::HashMap<String, std::collections::HashMap<String, MilestoneArchive>>,
 );
 
 impl ArchiveCache {
-    /// `alias`'s archive of `milestone`, if it has been loaded.
     pub fn get(&self, alias: &str, milestone: &str) -> Option<&MilestoneArchive> {
         self.0.get(alias)?.get(milestone)
     }
 
-    /// Store (or replace, on an in-place reload) `alias`'s archive of `milestone`.
     pub fn insert(&mut self, alias: String, milestone: String, data: MilestoneArchive) {
         self.0.entry(alias).or_default().insert(milestone, data);
     }
@@ -109,24 +77,18 @@ impl ArchiveCache {
             .unwrap_or_default()
     }
 
-    /// Whether anything is held for `alias`.
     #[cfg(test)]
     pub(crate) fn has_alias(&self, alias: &str) -> bool {
         self.0.contains_key(alias)
     }
 
-    /// Keep only the aliases `keep` accepts, dropping each rejected alias's
-    /// archives whole. The prune's primitive: it is handed an ALIAS, never a
-    /// milestone.
+    /// `keep` is handed an alias, never a milestone; a rejected alias loses all its archives.
     pub fn retain_aliases(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.0.retain(|alias, _| keep(alias));
     }
 }
 
-/// Discover milestones by scanning for `v*-ROADMAP.md` files.
-///
-/// Returns sorted version strings like `["v1.0", "v1.1"]`.
-/// Returns empty vec if the directory does not exist.
+/// Sorted versions from the `v*-ROADMAP.md` files; empty if the directory does not exist.
 pub fn discover_milestones(milestones_dir: &Path) -> Vec<String> {
     if !milestones_dir.is_dir() {
         return Vec::new();
@@ -154,9 +116,8 @@ pub fn discover_milestones(milestones_dir: &Path) -> Vec<String> {
     versions
 }
 
-/// Order two milestone versions: by the numbers of the dotted part before the first
-/// dash (each part counts with its leading digits), a pre-release before its release,
-/// two pre-releases as semver orders them, and at last by the text.
+/// By the numbers before the first dash (leading digits of each part), a pre-release before its
+/// release, two pre-releases as semver orders them, at last by the text.
 fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     fn split(version: &str) -> (Vec<u64>, Option<&str>) {
         let version = version.trim_start_matches('v');
@@ -180,8 +141,7 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| a.cmp(b))
 }
 
-/// The regular files in `dir` whose name `keep` accepts, by name. Empty when `dir`
-/// cannot be read.
+/// Empty when `dir` cannot be read.
 fn list_archive_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<ArchiveFile> {
     let mut files: Vec<ArchiveFile> = std::fs::read_dir(dir)
         .into_iter()
@@ -205,12 +165,7 @@ fn list_archive_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<ArchiveFil
     files
 }
 
-/// Load the archive of milestone `version`, its phases read under the project's phase
-/// identity (D-15, PID-04).
-///
-/// Scans for top-level files matching `{version}-*` and phase directories under
-/// `{version}-phases/`. The files of another milestone whose version starts the same
-/// way (`v1.0-rc.2` beside `v1.0`) are left to that milestone.
+/// The files of a milestone such as `v1.0-rc.2` beside `v1.0` are left to that milestone.
 pub fn load_milestone_archive_with(
     milestones_dir: &Path,
     version: &str,
@@ -226,7 +181,6 @@ pub fn load_milestone_archive_with(
         name.starts_with(&prefix) && !longer.iter().any(|other| name.starts_with(other))
     });
 
-    // Phases: scan {version}-phases/ directory
     let phases_dir = milestones_dir.join(format!("{}-phases", version));
     let phases = if phases_dir.is_dir() {
         collect_phases(&phases_dir, identity)
@@ -241,33 +195,22 @@ pub fn load_milestone_archive_with(
     }
 }
 
-/// Where a milestone key points, as parsed by [`parse_milestone_key`].
-///
-/// Docs › Milestones used to read ONE planning directory (`.planning/`, one
-/// `milestones/`), so a bare version was a unique identity. It now reads the
-/// project's plus each parallel workstream's, and `v0.13` can be archived in
-/// both, so the identity is (source planning directory, version). The key stays
-/// a `String` because that is what `Action::ArchiveLoaded`, [`ArchiveDepth`] and
-/// [`ArchiveCache`] carry; this type is the one way back from the string to a
-/// path.
+/// A `String` key for (planning directory, version), since the project and a workstream can archive
+/// the same version; [`parse_milestone_key`] is the one way back to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MilestoneSource<'a> {
-    /// An archived milestone of the project itself: `<planning>/milestones/`.
-    /// The key is the bare version (`v1.2`), exactly as before workstreams.
+    /// `<planning>/milestones/`; the key is the bare version (`v1.2`).
     Root { version: &'a str },
-    /// A workstream's ACTIVE milestone: its own planning directory,
-    /// `<planning>/workstreams/<dir>/`. The key is `<dir>/`.
+    /// The active milestone in `<planning>/workstreams/<dir>/`; the key is `<dir>/`.
     Workstream { workstream: &'a str },
-    /// A milestone a workstream archived:
-    /// `<planning>/workstreams/<dir>/milestones/`. The key is `<dir>/<version>`.
+    /// Archived in `<planning>/workstreams/<dir>/milestones/`; the key is `<dir>/<version>`.
     WorkstreamArchive {
         workstream: &'a str,
         version: &'a str,
     },
 }
 
-/// The key of a workstream's milestone: `<ws>/` for its active milestone,
-/// `<ws>/<version>` for an archived one. The inverse of [`parse_milestone_key`].
+/// `<ws>/` when active, `<ws>/<version>` when archived; the inverse of [`parse_milestone_key`].
 pub fn workstream_milestone_key(workstream: &str, version: Option<&str>) -> String {
     format!("{workstream}/{}", version.unwrap_or(""))
 }
@@ -277,19 +220,8 @@ fn is_plain_component(part: &str) -> bool {
     !part.is_empty() && part != "." && part != ".." && !part.contains('/')
 }
 
-/// Parse a milestone key into where it points; `None` when it names no
-/// directory this module may read.
-///
-/// The grammar follows the `scoped_phase_key` precedent (`/` cannot occur in a
-/// directory name, so it is a safe separator):
-///
-/// - `v1.2` (no `/`): [`MilestoneSource::Root`];
-/// - `<ws>/`: [`MilestoneSource::Workstream`];
-/// - `<ws>/<version>`: [`MilestoneSource::WorkstreamArchive`].
-///
-/// Every component must be a plain name: empty, `.`, `..` and extra segments are
-/// rejected, so a key can never walk out of the project (T-05h-01). Every
-/// loader resolves a key through this function before it builds a path.
+/// `None` unless the key is `v1.2`, `<ws>/` or `<ws>/<version>` with plain components, so it cannot
+/// walk out of the project. Every loader resolves a key here before building a path.
 pub fn parse_milestone_key(key: &str) -> Option<MilestoneSource<'_>> {
     match key.split_once('/') {
         None => is_plain_component(key).then_some(MilestoneSource::Root { version: key }),
@@ -311,9 +243,7 @@ pub fn parse_milestone_key(key: &str) -> Option<MilestoneSource<'_>> {
     }
 }
 
-/// The names of `planning_dir/workstreams/*` subdirectories, in name order.
-/// Hidden and non-UTF-8 names are skipped; so is anything that is not a
-/// directory. Empty when there is no `workstreams/` directory.
+/// Directories only, in name order; hidden and non-UTF-8 names are skipped.
 fn workstream_dir_names(planning_dir: &Path) -> Vec<String> {
     let Ok(read) = std::fs::read_dir(planning_dir.join("workstreams")) else {
         return Vec::new();
@@ -328,15 +258,8 @@ fn workstream_dir_names(planning_dir: &Path) -> Vec<String> {
     names
 }
 
-/// Every milestone Docs › Milestones lists for the project whose planning
-/// directory is `planning_dir` (`<project>/.planning`), as keys for
-/// [`load_milestone_by_key`].
-///
-/// The root's archived milestones come first, unchanged
-/// ([`discover_milestones`] over `milestones/`). Then, for each workstream in
-/// name order, its active milestone (`<ws>/`) and any milestones it archived
-/// (`<ws>/<version>`). A project without `workstreams/` yields exactly
-/// `discover_milestones(planning_dir/milestones)`.
+/// The root's archived milestones, then per workstream in name order its active one and its
+/// archived ones. `planning_dir` is `<project>/.planning`.
 pub fn discover_all_milestones(planning_dir: &Path) -> Vec<String> {
     let mut keys = discover_milestones(&planning_dir.join("milestones"));
     for workstream in workstream_dir_names(planning_dir) {
@@ -356,10 +279,7 @@ pub fn discover_all_milestones(planning_dir: &Path) -> Vec<String> {
     keys
 }
 
-/// Load the milestone a key from [`discover_all_milestones`] names.
-///
-/// The key is resolved through [`parse_milestone_key`] first; one that does not
-/// parse loads nothing (an empty archive, no filesystem access).
+/// A key that [`parse_milestone_key`] rejects loads nothing and touches no file.
 pub fn load_milestone_by_key(planning_dir: &Path, key: &str) -> MilestoneArchive {
     match parse_milestone_key(key) {
         Some(MilestoneSource::Root { version }) => load_milestone_archive_with(
@@ -389,41 +309,28 @@ pub fn load_milestone_by_key(planning_dir: &Path, key: &str) -> MilestoneArchive
     }
 }
 
-/// The file-name suffix of a milestone's per-repository release map:
-/// `<version>-RELEASE-MAP.json`, next to `<version>-ROADMAP.md`
-/// (gsd-core v1.24.0 `releaseMapArchivePath`, src/milestone-release-map.cts:182-185).
+/// `<version>-RELEASE-MAP.json`, next to `<version>-ROADMAP.md` (gsd-core v1.24.0
+/// `releaseMapArchivePath`, src/milestone-release-map.cts).
 pub const RELEASE_MAP_SUFFIX: &str = "-RELEASE-MAP.json";
 
-/// The most entries a release map may hold before the badge calls it unreadable
-/// (gsd-core v1.24.0 `MAX_RELEASE_MAP_ENTRIES`, src/milestone-release-map.cts:18).
+/// gsd-core v1.24.0 `MAX_RELEASE_MAP_ENTRIES` (src/milestone-release-map.cts); a longer map is
+/// unreadable.
 pub const MAX_RELEASE_MAP_ENTRIES: usize = 256;
 
-/// What Docs › Milestones shows for a milestone's release map (gsd-core #5706,
-/// epic #3628), as a badge after the milestone's row.
-///
-/// gsd-core's `milestone complete <version> --release-map <file> --confirm`
-/// writes `<version>-RELEASE-MAP.json` into the milestone archive directory
-/// (src/milestone.cts:1011-1012; the workstream base when `GSD_WORKSTREAM` is
-/// set, so `.planning/workstreams/<ws>/milestones/`). The workflow passes it only
-/// for `git.repo_tagging: per_repo` with sub-repos. The document is
-/// `{ "version", "entries": [{ repo, release, reference, environment, status,
-/// tag }] }` (src/milestone-release-map.cts:187-190, :35-42).
-///
-/// The badge carries counts and authored ASCII words only, never a string from
-/// the file, so it needs no `Untrusted` carrier and the render-escape guard has
-/// nothing to cover (quick task 261201-89k, I-89k-2).
+/// Badge for the release map gsd-core's `milestone complete --release-map` writes. It holds counts
+/// only, never a string from the file, so it needs no `Untrusted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseMapBadge {
-    /// A usable map: how many repositories it records, and how many of them
-    /// carry the tag (`tag` is `created` or `already_tagged`).
-    Recorded { repos: usize, tagged: usize },
-    /// A file is there but cannot be used (I-89k-3).
+    /// `tagged` counts entries whose `tag` is `created` or `already_tagged`.
+    Recorded {
+        repos: usize,
+        tagged: usize,
+    },
     Unreadable,
 }
 
 impl ReleaseMapBadge {
-    /// The badge text: `release map: 3 repos, 2 tagged` (`repo` for exactly
-    /// one) or `release map unreadable`. ASCII only (I-89k-7).
+    /// ASCII only: `release map: 3 repos, 2 tagged` or `release map unreadable`.
     pub fn label(&self) -> String {
         match *self {
             Self::Recorded { repos, tagged } => {
@@ -435,21 +342,9 @@ impl ReleaseMapBadge {
     }
 }
 
-/// Count a release-map document for the badge.
-///
-/// The document must be a JSON object whose `entries` member is an array of at
-/// most [`MAX_RELEASE_MAP_ENTRIES`] objects, each with a non-blank string `repo`
-/// that no other entry uses, else [`ReleaseMapBadge::Unreadable`]. These mirror
-/// gsd-core's `validateReleaseMap` for the one field the counts rest on
-/// (src/milestone-release-map.cts:89-101); the top-level `version` is ignored,
-/// as `readArchivedReleaseMap` ignores it. `repos` is the entry count; `tagged`
-/// counts entries whose `tag` is the string `created` or `already_tagged`.
-///
-/// Fields the badge does not read are deliberately NOT validated: unknown
-/// fields, `status`, `release`, `reference`, `environment` and unknown `tag`
-/// values are ignored, so a future gsd-core field cannot blank the badge. That
-/// departs from upstream, which rejects unknown fields and out-of-enum values
-/// (:82-87, :119-128) (I-89k-4).
+/// Unreadable unless `entries` is an array of at most [`MAX_RELEASE_MAP_ENTRIES`] objects with
+/// unique non-blank `repo`. Other fields are deliberately not validated (gsd-core rejects unknown
+/// ones), so a new field cannot blank the badge.
 pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
     let Ok(serde_json::Value::Object(doc)) = serde_json::from_str::<serde_json::Value>(text) else {
         return ReleaseMapBadge::Unreadable;
@@ -483,15 +378,8 @@ pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
     }
 }
 
-/// Read `<milestones_dir>/<version>-RELEASE-MAP.json` for the badge: `None` when
-/// there is no such file (upstream reads that as "no map", never an error),
-/// `Some(Unreadable)` when it is there but cannot be read or used (I-89k-3).
-///
-/// Reads through [`crate::state_reader::disk_status::read_text_file`]: an
-/// `O_NONBLOCK` open (a FIFO cannot park the discovery task), a regular-file
-/// check on the open handle, and a 1 MiB cap on metadata and on the read, which
-/// equals upstream's `MAX_RELEASE_MAP_FILE_BYTES` (I-89k-6). Never
-/// `std::fs::read_to_string`: it is unbounded and blocks on a FIFO.
+/// `None` when there is no file. Never `std::fs::read_to_string`: it is unbounded and blocks on a
+/// FIFO; the 1 MiB cap equals gsd-core's `MAX_RELEASE_MAP_FILE_BYTES`.
 pub fn read_release_map(milestones_dir: &Path, version: &str) -> Option<ReleaseMapBadge> {
     let path = milestones_dir.join(format!("{version}{RELEASE_MAP_SUFFIX}"));
     match crate::state_reader::disk_status::read_text_file(&path) {
@@ -501,12 +389,7 @@ pub fn read_release_map(milestones_dir: &Path, version: &str) -> Option<ReleaseM
     }
 }
 
-/// The release-map badge of every milestone key that has a map on disk, keyed by
-/// the milestone key. Keys without a map are absent. Blocking I/O: call it from
-/// the discovery's background thread, never from the render path.
-///
-/// Each key is resolved through [`parse_milestone_key`] first, so a key can never
-/// walk out of the project (T-89k-04).
+/// Keys without a map are absent. Blocking I/O: never call it from the render path.
 pub fn release_map_badges(
     planning_dir: &Path,
     keys: &[String],
@@ -538,9 +421,8 @@ pub fn release_map_badges(
     badges
 }
 
-/// Output of gsd-core 1.24.0 `milestone complete v1.2 --release-map map.json
-/// --confirm`, byte for byte (2-space indent, trailing newline); shared by the
-/// unit tests here and the App-level tests.
+/// Output of gsd-core 1.24.0 `milestone complete v1.2 --release-map map.json --confirm`, byte for
+/// byte.
 #[cfg(test)]
 pub(crate) const RELEASE_MAP_FIXTURE_GSD_1_24_0: &str = r#"{
   "version": "v1.2",
@@ -573,10 +455,8 @@ pub(crate) const RELEASE_MAP_FIXTURE_GSD_1_24_0: &str = r#"{
 }
 "#;
 
-/// A workstream's ACTIVE milestone: the docs sitting directly in its planning
-/// directory (`*.md`, plus `HANDOFF.json` when present; `config.json`,
-/// `state.json` and `milestone.lock` are machine state, not docs) and its
-/// `phases/`. Opened in place, so these are the files GSD itself edits.
+/// Opened in place, so these are the files GSD edits. `config.json`, `state.json` and
+/// `milestone.lock` are machine state, not docs.
 fn load_workstream_milestone(ws_dir: &Path, key: &str) -> MilestoneArchive {
     let top_level_files = list_archive_files(ws_dir, |name| {
         name.ends_with(".md") || name == "HANDOFF.json"
@@ -591,10 +471,8 @@ fn load_workstream_milestone(ws_dir: &Path, key: &str) -> MilestoneArchive {
     }
 }
 
-/// Read every phase directory under `phases_dir` and order them: a custom project by
-/// the identity order ([`IdentityContext::cmp`]), any other one as gsd-core's
-/// `comparePhaseNum` does: by integer, then letter suffix (none first), then the rest
-/// of the number (12, 12.1, 12A, 12A.1, 12B, 13).
+/// A custom project sorts by [`IdentityContext::cmp`], others as gsd-core's `comparePhaseNum`:
+/// integer, letter suffix (none first), rest (12, 12.1, 12A, 12A.1, 12B, 13).
 fn collect_phases(phases_dir: &Path, identity: &IdentityContext) -> Vec<PhaseArchive> {
     let mut parsed: Vec<(PhaseArchive, String)> = std::fs::read_dir(phases_dir)
         .into_iter()
@@ -614,8 +492,7 @@ fn collect_phases(phases_dir: &Path, identity: &IdentityContext) -> Vec<PhaseArc
         return parsed.into_iter().map(|(phase, _)| phase).collect();
     }
     let letter = |id: &str| split_letter_suffix(id).map(|(_, letter)| letter);
-    // Ties (the same bare number in two bracket milestones) order by label, so
-    // the listing does not depend on `read_dir`.
+    // Ties order by label, so the listing does not depend on `read_dir`.
     parsed.sort_by(|(a, ida), (b, idb)| {
         (a.number.major().cmp(&b.number.major()))
             .then_with(|| letter(ida).cmp(&letter(idb)))
@@ -625,12 +502,8 @@ fn collect_phases(phases_dir: &Path, identity: &IdentityContext) -> Vec<PhaseArc
     parsed.into_iter().map(|(phase, _)| phase).collect()
 }
 
-/// The text of `dir_name` after the phase id `id` and its dash: the slug. The
-/// id may be spelled as written or normalized (`03` for `3`), and the name may
-/// carry a project-code prefix; a bracket key is followed as the directory
-/// wrote its phase token (`GSD.02-5-x` has the slug `x`). `None` when the name
-/// does not carry the id and then a dash. Shared with the worktree phase
-/// detector (D-15).
+/// The slug after `id` and its dash. The id may be as written or normalized (`03` for `3`), after a
+/// project-code prefix; `GSD.02-5-x` has the slug `x`.
 pub(crate) fn phase_dir_slug(
     dir_name: &str,
     id: &str,
@@ -672,19 +545,14 @@ fn split_letter_suffix(id: &str) -> Option<(PhaseNum, char)> {
     Some((number, letter))
 }
 
-/// Parse a phase directory name like "01-core-infrastructure" into a PhaseArchive and
-/// the phase id it was read as.
-///
-/// Reads the phase through the identity layer (D-15): the numeric, decimal, `M-NN` or
-/// letter-suffixed id, a bracket directory as its qualified key, and a custom
-/// directory as the id that owns it. `None` for a directory that is no phase.
+/// Reads the phase through the identity layer; `None` for a directory that is no phase.
 fn parse_phase_entry(
     dir_name: &str,
     dir_path: &Path,
     identity: &IdentityContext,
 ) -> Option<(PhaseArchive, String)> {
-    // Archived directories live outside `phases/`, so a custom owner is found
-    // from the directory's own `.phase-id` (T-40-11: lstat, size cap).
+    // Archived directories live outside `phases/`, so a custom owner comes from the directory's own
+    // `.phase-id` (lstat, size cap).
     let owner = if identity.is_custom() {
         let marker = phase_identity::read_marker(dir_path);
         identity.dir_owner_marked(dir_name, marker.as_deref())
@@ -714,7 +582,6 @@ fn parse_phase_entry(
         (number, slug, id.clone())
     };
 
-    // Convert kebab-case to Title Case
     let title = slug
         .split('-')
         .map(|word| {
@@ -732,18 +599,14 @@ fn parse_phase_entry(
 
     let display_name = format!("Phase {}: {}", label, title);
 
-    // List .md files in the phase directory
     let files = list_archive_files(dir_path, |name| name.ends_with(".md"));
 
     Some((
         PhaseArchive {
             number,
             name: Untrusted::from_untrusted_source(slug),
-            // Wrapped at the END of the construction, once, rather than wrapping
-            // `title` and re-interpolating: `display_name` is a single string whose
-            // untrusted half is `title` and whose authored half is `"Phase {padded}: "`,
-            // and escaping the whole thing leaves the authored half unchanged
-            // (the invisible class contains no ASCII).
+            // Escaping the whole string is safe: the authored `"Phase {padded}: "` prefix is ASCII,
+            // so only `title` can change.
             display_name: Untrusted::from_untrusted_source(display_name),
             files,
         },
@@ -751,43 +614,8 @@ fn parse_phase_entry(
     ))
 }
 
-/// Render markdown text into styled ratatui Lines.
-///
-/// Supports: `#`/`##`/`###` headings, `**bold**` inline, triple-backtick
-/// code blocks (DarkGray), and `- ` list items (rendered as-is).
-///
-/// # Every line is escaped here, and this is the ONE place it happens
-///
-/// This function is the single render for BOTH file viewers — the Archive tab's
-/// `FileView` depth and the Browse tab's `View` depth — and what it draws is the
-/// BODY of a markdown file read off disk from a repository the user cloned.
-/// `ProjectViewCache::{archive_file_content, browser_file_content}` are
-/// deliberately still `String` rather than `crate::text::Untrusted`, because a
-/// file body is not a name and the carrier's accessors do not fit a value that
-/// is split into lines and pattern-matched for markdown prefixes. **What closes
-/// the gap that leaves is this function**, which every byte of both bodies flows
-/// through.
-///
-/// The Backlog tab's content pane is a third consumer (debug
-/// backlog-content-empty): its `BacklogItem::content` IS an `Untrusted`, and
-/// the pane hands this function `as_raw_for_logic_only()` precisely so the
-/// escape happens here, per line, rather than through `shown()` over the whole
-/// body — which turns every `\n` into a visible `·` and draws one row.
-///
-/// Found by POPULATING `browser_file_content` in the render probe (21-25 T2),
-/// not by reading. Verbatim, before this escape landed:
-///
-/// ```text
-/// thread 'ui::screens::render_escape_guard::tests::the_screen_renders_identity_escaped' (719875) panicked at src/ui/screens/render_escape_guard.rs:1670:17:
-/// DetailScreen (src/ui/screens/detail.rs) [Browse tab, file view] rendered ['\u{e0041}'] into the terminal buffer. Those characters render as nothing, so what the operator reads is not what the value is.
-/// ```
-///
-/// **Escaped per LINE, never over the whole document**, because
-/// `crate::text::strip_terminal_controls` replaces every C0 control with a
-/// visible marker and `\n` is `0x0A` — escaping first and splitting second
-/// would collapse the entire file into one row. Splitting first and escaping
-/// each line leaves the markdown prefixes (`#`, backticks, `-`) untouched:
-/// none of them is in either class.
+/// Renders markdown as styled lines, escaping file bodies line by line: escaping before the split
+/// would turn every `\n` into a visible mark and draw one row.
 pub fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code_block = false;
@@ -797,7 +625,6 @@ pub fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
         let line = escaped.as_str();
         if line.starts_with("```") {
             in_code_block = !in_code_block;
-            // Render the backtick delimiter itself in code block style
             lines.push(Line::from(Span::styled(
                 line.to_string(),
                 Style::default().fg(Color::DarkGray),
@@ -813,7 +640,6 @@ pub fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
             continue;
         }
 
-        // Check headings (### before ## before #)
         if line.starts_with("### ") {
             let text = line.trim_start_matches("### ").to_string();
             lines.push(Line::from(Span::styled(
@@ -845,7 +671,6 @@ pub fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
     lines
 }
 
-/// Parse inline `**bold**` markers into mixed Span sequences.
 fn parse_inline_styles(line: &str) -> Line<'static> {
     let mut spans = Vec::new();
     let mut remaining = line;
@@ -864,7 +689,6 @@ fn parse_inline_styles(line: &str) -> Line<'static> {
                 let after_open = &remaining[start + 2..];
                 match after_open.find("**") {
                     None => {
-                        // Unmatched **, render as-is
                         spans.push(Span::raw(remaining[start..].to_string()));
                         break;
                     }
@@ -902,9 +726,7 @@ mod tests {
         load_milestone_archive_with(milestones_dir, version, &identity)
     }
 
-    /// An archived inserted phase (`07.1-…`) is listed, ordered between its
-    /// neighbours, and labelled with GSD's padded spelling. A `u32` parse
-    /// dropped it from the Archive tab entirely.
+    /// Inserted phases (`07.1-…`) are ordered between their neighbors, with GSD's padded spelling.
     #[test]
     fn archived_decimal_phases_are_listed_in_numeric_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -966,8 +788,7 @@ mod tests {
             .collect()
     }
 
-    /// The pre-existing misread: `03-01-alpha` of a milestone-prefixed project
-    /// was phase `03` titled `01 Alpha`.
+    /// In a milestone-prefixed project `03-01-alpha` is not phase `03` titled `01 Alpha`.
     #[test]
     fn a_milestone_prefixed_archive_dir_is_its_whole_mm_nn_id() {
         let (_td, archive) = archive_project(
@@ -1103,7 +924,7 @@ mod tests {
                 ("CCM-AUTH-login", None),
                 // No heading, owned by its own marker.
                 ("RETIRED-old-things", Some("RETIRED")),
-                // Owned by nobody: skipped, as before.
+                // Owned by nobody: skipped.
                 ("misc", None),
                 ("CCM-ZETA-x", None),
                 ("CCM-2024-x", None),
@@ -1125,8 +946,6 @@ mod tests {
         assert!(archive.phases.is_empty());
     }
 
-    // ── quick 261023-05h: workstream milestones ─────────────────────────────
-
     use std::path::PathBuf;
 
     fn touch(path: PathBuf) {
@@ -1134,8 +953,7 @@ mod tests {
         std::fs::write(path, "# x\n").unwrap();
     }
 
-    /// The sentriq tree plus an archived root milestone `v0.11` and an archived
-    /// `v0.13` under the v0.13 workstream (so `v0.13` exists only there).
+    /// Adds an archived root `v0.11` and a `v0.13` that exists only under the v0.13 workstream.
     fn sentriq_planning() -> (tempfile::TempDir, PathBuf) {
         let td = tempfile::tempdir().unwrap();
         let planning = td.path().join(".planning");
@@ -1190,7 +1008,7 @@ mod tests {
     #[test]
     fn discover_all_milestones_lists_root_archives_then_each_workstream() {
         let (_td, planning) = sentriq_planning();
-        // v0.14's empty `milestones/archived-20261022-phases/` yields nothing.
+        // v0.14's empty archived phases directory yields nothing.
         assert_eq!(
             discover_all_milestones(&planning),
             [
@@ -1270,7 +1088,7 @@ mod tests {
             assert!(f.path.starts_with(&base), "{:?}", f.path);
         }
 
-        // A bare version is the root's, unchanged.
+        // A bare version is the root's.
         let root = load_milestone_by_key(&planning, "v0.11");
         assert_eq!(
             flatten(&root),
@@ -1358,13 +1176,10 @@ mod tests {
             discover_all_milestones(&planning),
             discover_milestones(&planning.join("milestones"))
         );
-        // And none at all.
         let empty = td.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(discover_all_milestones(&empty).is_empty());
     }
-
-    // ── quick 261201-89k: release-map badge ─────────────────────────────────
 
     fn recorded(repos: usize, tagged: usize) -> ReleaseMapBadge {
         ReleaseMapBadge::Recorded { repos, tagged }

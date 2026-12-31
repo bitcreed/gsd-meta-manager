@@ -1,15 +1,5 @@
-//! `*-VERIFICATION.md` files: the status gate and the open checks a verifier left for
-//! a human, ported from gsd-core 1.26.0 (`reportStatusOf`, `parseVerificationItems`,
-//! `parseHumanVerificationItems`, `parseVerificationGapsItems`,
-//! `normalizeHumanVerificationEntry`).
-//!
-//! # The gate
-//!
-//! Only a report whose frontmatter `status` is exactly `human_needed` or `gaps_found`
-//! is read for items. `passed` and an absent, blank or unparseable status contribute
-//! nothing. Any other value, including `Human_Needed` (no case folding) or a number,
-//! is outside the closed set: upstream aborts the whole run on it, this port marks
-//! that one file unreadable ([`Gate::OutOfSet`]) and keeps reading the rest.
+//! `*-VERIFICATION.md`, ported from gsd-core 1.26.0. Only `human_needed` and `gaps_found` (exact
+//! case) are read; an unknown status marks that one file unreadable, where upstream aborts the run.
 
 use serde_yml::{Mapping, Value};
 
@@ -20,7 +10,6 @@ use super::{
 };
 use crate::state_reader::phase_identity::depad;
 
-/// What the `status` key of a report says about reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Gate {
     /// `passed`, or no usable status: the file contributes nothing.
@@ -92,7 +81,6 @@ fn entry_field(entry: &Mapping, key: &str) -> Option<String> {
     }
 }
 
-/// The structured fields of a mapping entry (D-14), read as upstream's `entryField`.
 fn entry_fields(entry: &Mapping) -> EntryFields {
     EntryFields {
         test: entry_field(entry, "test"),
@@ -248,14 +236,8 @@ fn is_dash_row(cells: &[String]) -> bool {
     })
 }
 
-/// The numbered, bulleted and tabular items of a `## Human Verification` section,
-/// plus its `### N. Name` headings followed by a bold-led paragraph.
-///
-/// A row is closed by the first word of its status cell, or by any other cell after the
-/// description that reads exactly `pass` or `resolved`, so a note such as `Pass rate
-/// drops` closes nothing. The status column is the one the header above the row names:
-/// a row after the first numbered one is no header, and a line outside the table ends
-/// both.
+/// A row is closed by its status cell's first word, or a later cell reading exactly `pass` or
+/// `resolved`, so `Pass rate drops` closes nothing.
 fn body_items(lines: &[&str]) -> Vec<AuditItem> {
     let Some(section) = markdown::collect_section(
         lines,

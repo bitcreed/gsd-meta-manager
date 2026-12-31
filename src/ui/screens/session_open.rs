@@ -1,7 +1,5 @@
-//! Going to a running session and opening a new one, off the UI thread.
-//!
-//! Both ask tmux or herdr, which are child processes, and opening one first looks for a
-//! terminal program, which is several more. The answer is the status line.
+//! Focusing and opening sessions, off the UI thread: both run child processes. The answer is the
+//! status line.
 
 use super::inbox::InboxKey;
 use super::{normal, AppContext, ScreenAction};
@@ -29,8 +27,7 @@ pub(super) fn focus_session(
     })
 }
 
-/// Run `open`, which opens a session and says what happened. A second request is refused
-/// until the first has answered, so an impatient second key press opens no second
+/// A second request is refused until the first answers, so an impatient key press opens no second
 /// terminal.
 pub(super) fn open_session(
     ctx: &mut AppContext,
@@ -39,9 +36,8 @@ pub(super) fn open_session(
     report(ctx, OPEN, || (open(), None))
 }
 
-/// [`open_session`] for the command of `row`. `launch` returns the status line and whether
-/// a new session started; if one did, `ctx.recent_launches` holds the row back from the
-/// answer on.
+/// `launch` returns the status line and whether a session started; if so `ctx.recent_launches`
+/// holds the row back.
 pub(super) fn launch_row(
     ctx: &mut AppContext,
     row: InboxKey,
@@ -59,7 +55,7 @@ pub(super) fn launch_started(status: &str, success: &str) -> bool {
     status == success || status.contains("opened in")
 }
 
-/// Run `work` as `job`. It returns the status line and the row whose command it launched.
+/// `work` returns the status line and the row whose command it launched.
 fn report(
     ctx: &mut AppContext,
     job: Job,

@@ -1,12 +1,7 @@
-//! **The one-off live viewer** (quick 261103-gt1, C-20..C-24): `v` in the `T` run list
-//! opens a full-screen view that replays a run's `stream.jsonl` from the start and then
-//! follows it, with a meter (notional spend and the rate limit) and, while the run is
-//! live, a one-line composer (`i`) that sends a message through the host-only inbox.
-//!
-//! Runtime-neutral: the lines were classified and rendered by `oneoff::stream`. This
-//! screen reads only the view cache (the bounded [`OneoffStream`] ring) and dispatches
-//! actions; the tail itself runs on a thread that `App` starts and stops when the screen
-//! drops. Every file-derived string is drawn through [`render_for_terminal`].
+//! The one-off live viewer (`v`): replays a run's `stream.jsonl`, follows it, shows spend and rate
+//! limit, and sends messages to a live run.
+//! Reads only the view cache; `App` runs the tail, which stops on drop. File-derived text is drawn
+//! through [`render_for_terminal`].
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -35,10 +30,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-/// The most rendered lines the viewer keeps; the oldest are dropped.
 pub const ONEOFF_VIEWER_RING_LINES: usize = 10_000;
 
-/// What the viewer knows about the run besides its lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunInfo {
     pub live: LiveState,
@@ -49,23 +42,19 @@ pub struct RunInfo {
     pub soft_cap_hit_at: Option<String>,
 }
 
-/// The bounded buffer of one viewed run, kept in the project's view cache.
 #[derive(Debug, Clone)]
 pub struct OneoffStream {
     pub run_id: String,
-    /// Which `v` press filled this buffer: batches of an earlier viewer's loop that are
-    /// still in flight are ignored.
+    /// Set per `v` press: late batches of an earlier viewer are ignored.
     pub epoch: u64,
     pub run_dir: PathBuf,
     pub lines: VecDeque<String>,
-    /// How many lines were dropped from the front of the ring.
     pub dropped: u64,
     pub meter: Meter,
     pub info: RunInfo,
     pub done: bool,
-    /// The conflict-resolver attempt (`land/<n>`) this buffer follows, `None` for the
-    /// run's own stream (quick 261103-hx7, C-30). A resolver session has no inbox, so
-    /// the composer and the soft cap are refused on it.
+    /// The resolver attempt (`land/<n>`) followed, `None` for the run's own stream. A resolver has
+    /// no inbox, so composer and soft cap are refused.
     pub attempt: Option<u32>,
 }
 
@@ -84,13 +73,11 @@ impl OneoffStream {
         }
     }
 
-    /// The buffer of resolver attempt `attempt` (`None`: the run's own stream).
     pub fn with_attempt(mut self, attempt: Option<u32>) -> Self {
         self.attempt = attempt;
         self
     }
 
-    /// Append rendered lines, dropping the oldest past [`ONEOFF_VIEWER_RING_LINES`].
     pub fn push(&mut self, lines: Vec<String>) {
         self.lines.extend(lines);
         while self.lines.len() > ONEOFF_VIEWER_RING_LINES {
@@ -99,40 +86,32 @@ impl OneoffStream {
         }
     }
 
-    /// The absolute index one past the last line.
     fn end(&self) -> u64 {
         self.dropped + self.lines.len() as u64
     }
 }
 
-/// A drawn row: the absolute index of its line, and the row inside that line once it
-/// is wrapped at the drawn width.
+/// The line's absolute index and the row within it once wrapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct RowPos {
     line: u64,
     row: usize,
 }
 
-/// The most footer rows a message takes.
 const MAX_MESSAGE_ROWS: usize = 3;
 
-/// The viewer of one project's run.
 pub struct OneoffViewerScreen {
     alias: String,
     epoch: u64,
-    /// The top visible row while not following.
     top: RowPos,
     follow: bool,
     composer: Option<String>,
-    /// The soft-cap USD input (`b`), and what is wrong with what was typed.
+    /// USD input (`b`) and its error.
     soft_input: Option<String>,
     soft_error: Option<String>,
     notice: Option<String>,
-    /// The body's height as last drawn, for paging and for the follow anchor.
     height: Cell<usize>,
-    /// The width the lines were last wrapped at.
     width: Cell<usize>,
-    /// Set on drop: the tail loop stops.
     cancel: Arc<AtomicBool>,
 }
 
@@ -160,8 +139,7 @@ impl OneoffViewerScreen {
             .filter(|s| s.epoch == self.epoch)
     }
 
-    /// The drawn rows of the line at the absolute index `abs`, at least one: the line
-    /// escaped and wrapped, or the notice that stands for the dropped lines.
+    /// At least one row: the escaped, wrapped line, or the dropped-lines notice.
     fn rows_of(&self, stream: &OneoffStream, abs: u64) -> Vec<Line<'static>> {
         let line = match abs.checked_sub(stream.dropped) {
             Some(at) => usize::try_from(at)
@@ -176,8 +154,7 @@ impl OneoffViewerScreen {
         wrap_line(&line, self.width.get())
     }
 
-    /// The highest row the view can start at: the notice about dropped lines, else the
-    /// first line.
+    /// The dropped-lines notice, if any, else the first line.
     fn first(stream: &OneoffStream) -> RowPos {
         RowPos {
             line: stream.dropped.saturating_sub(1),
@@ -185,7 +162,7 @@ impl OneoffViewerScreen {
         }
     }
 
-    /// `by` rows up from `pos`, at most to the first row. Wraps only the lines it passes.
+    /// Wraps only the lines it passes.
     fn back(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
         let first = Self::first(stream);
         while by > pos.row {
@@ -200,8 +177,7 @@ impl OneoffViewerScreen {
         pos
     }
 
-    /// `by` rows down from `pos`, at most to the end of the stream. Wraps only the lines
-    /// it passes.
+    /// Wraps only the lines it passes.
     fn forward(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
         while pos.line < stream.end() {
             let below = self.rows_of(stream, pos.line).len() - 1 - pos.row;
@@ -218,7 +194,6 @@ impl OneoffViewerScreen {
         pos
     }
 
-    /// The top row that puts the last row of the newest line on the last body row.
     fn bottom(&self, stream: &OneoffStream) -> RowPos {
         let end = RowPos {
             line: stream.end(),
@@ -227,7 +202,6 @@ impl OneoffViewerScreen {
         self.back(stream, end, self.height.get())
     }
 
-    /// The first row drawn.
     fn effective_top(&self, stream: &OneoffStream) -> RowPos {
         let bottom = self.bottom(stream);
         if self.follow {
@@ -244,8 +218,7 @@ impl OneoffViewerScreen {
         self.follow = false;
     }
 
-    /// Down, at most to the end. Following is already there, and only `f` and `G` turn
-    /// it on.
+    /// Only `f` and `G` turn following on.
     fn scroll_down(&mut self, stream: &OneoffStream, by: usize) {
         if self.follow {
             return;
@@ -349,9 +322,8 @@ impl OneoffViewerScreen {
 }
 
 impl OneoffViewerScreen {
-    /// The footer: an open input, else what the last key could not do, else what became
-    /// of a request (`ctx.status_message`), else the keys. The two messages wrap to at
-    /// most `max` rows; an input and the keys take one.
+    /// An input, else the last refusal, else `ctx.status_message`, else the keys; messages wrap to
+    /// at most `max` rows.
     fn footer(&self, stream: &OneoffStream, ctx: &AppContext, max: usize) -> Vec<Line<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
         let asks = Style::default().fg(Color::Yellow);
@@ -407,10 +379,8 @@ crate::ui::screens::adjudicate_screen!(
      typed message, and a hostile status message in the footer.",
 );
 
-/// What `i` and `b` say on a conflict-resolver stream (quick 261103-hx7, I-18).
 pub const RESOLVER_NOTICE: &str = "not available for a resolver session";
 
-/// Why the run takes no message and no soft cap right now, or `None` when it does.
 fn input_refusal(live: LiveState) -> Option<&'static str> {
     match live {
         LiveState::Running => None,
@@ -419,8 +389,6 @@ fn input_refusal(live: LiveState) -> Option<&'static str> {
     }
 }
 
-/// `text` escaped and wrapped at `width` in at most `max` rows; the last one ends in an
-/// ellipsis when text is left.
 fn message_rows(text: &str, width: usize, max: usize) -> Vec<Line<'static>> {
     let style = Style::default().fg(Color::Yellow);
     let mut rows = wrap_line(&Line::from(Span::styled(shown(text), style)), width);
@@ -434,7 +402,6 @@ fn message_rows(text: &str, width: usize, max: usize) -> Vec<Line<'static>> {
     rows
 }
 
-/// `text` escaped, on one line.
 fn shown(text: &str) -> String {
     render_for_terminal(text).to_string()
 }
@@ -493,9 +460,8 @@ impl Screen for OneoffViewerScreen {
                 }
             }
             KeyCode::Char('G') | KeyCode::End => self.follow = true,
-            // klf C-01, I-16: stop, kill now and pause, asked first. The resolver viewer
-            // always aims at the landing; the run viewer at the agent while it is live,
-            // at the landing when it is not live but its landing runs.
+            // The resolver viewer always aims at the landing; the run viewer at the agent while
+            // live, else at a running landing.
             KeyCode::Char('x' | 'X' | 'z') => {
                 let key = CutKey::from_key(code).unwrap_or(CutKey::Stop);
                 let landing_runs = ctx
@@ -524,8 +490,6 @@ impl Screen for OneoffViewerScreen {
                     Err(refusal) => self.notice = Some(refusal),
                 }
             }
-            // klf C-01, I-16: `u` resumes a paused, stopped or killed run, or retries its
-            // paused landing; the same question the run list asks.
             KeyCode::Char('u') => {
                 let runs = ctx
                     .view_cache
@@ -680,8 +644,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Seed `ctx` with a buffer of `lines` for `run_id` under `alias`, and return a
-    /// viewer on it.
     pub(crate) fn seed(
         ctx: &mut AppContext,
         alias: &str,
@@ -699,7 +661,6 @@ pub(crate) mod tests {
         OneoffViewerScreen::new(alias.to_owned(), 7, Arc::new(AtomicBool::new(false)))
     }
 
-    /// A context whose cache holds a buffer of `lines` for `run_id`, and a viewer on it.
     pub(crate) fn viewer_over(
         run_id: &str,
         lines: Vec<String>,
@@ -858,7 +819,6 @@ pub(crate) mod tests {
             assert!(rows[18].contains(" END_"), "{drawn}");
             assert!(!drawn.contains('\u{1b}') && !drawn.contains('\u{202e}'));
         }
-        // The keys are named while there is room for them.
         screen.composer = Some("short".to_owned());
         assert!(text(&screen, &ctx, 100, 20).contains("short_   Enter send   Esc cancel"));
     }
@@ -982,7 +942,6 @@ pub(crate) mod tests {
             },
             _ => panic!("expected a dispatch"),
         }
-        // Empty clears.
         key(&mut screen, &mut ctx, KeyCode::Char('b'));
         match key(&mut screen, &mut ctx, KeyCode::Enter) {
             ScreenAction::DispatchAction(action) => match *action {
@@ -1054,7 +1013,6 @@ pub(crate) mod tests {
                 "{k}"
             );
         }
-        // The run's own stream still opens the composer while it is live.
         let (mut ctx, mut own) = viewer_over("oneoff-x", numbered(3), LiveState::Running);
         key(&mut own, &mut ctx, KeyCode::Char('i'));
         assert!(own.composer.is_some());
@@ -1076,7 +1034,6 @@ pub(crate) mod tests {
             else {
                 panic!("{code}: a confirmation is pushed");
             };
-            // n pops back to the viewer; y dispatches the command and pops.
             assert!(matches!(
                 ask.handle_key(KeyCode::Char('n'), KeyModifiers::NONE, &mut ctx),
                 ScreenAction::Pop
@@ -1099,7 +1056,6 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // A finished run with no landing refuses with a notice.
         let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Finished);
         assert!(matches!(
             key(&mut screen, &mut ctx, KeyCode::Char('z')),
@@ -1119,7 +1075,6 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(screen.composer.as_deref(), Some("xXz"));
-        // The soft-cap input takes only digits and a dot; the keys do not escape it.
         let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Running);
         key(&mut screen, &mut ctx, KeyCode::Char('b'));
         assert!(matches!(
@@ -1164,7 +1119,6 @@ pub(crate) mod tests {
     #[test]
     fn u_in_the_viewer_pushes_the_resume_question_for_a_resumable_run_only() {
         use crate::oneoff::AgentOutcome;
-        // The run is in the list, paused with a tracked branch: u pushes the question.
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         let mut screen = seed(
@@ -1191,7 +1145,6 @@ pub(crate) mod tests {
             key(&mut screen, &mut ctx, KeyCode::Char('u')),
             ScreenAction::Push(_)
         ));
-        // A run that finished on its own is refused with a notice.
         let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Finished);
         assert!(matches!(
             key(&mut screen, &mut ctx, KeyCode::Char('u')),
@@ -1267,7 +1220,6 @@ pub(crate) mod tests {
             .flat_map(|l| l.split(' ').map(str::to_owned).collect::<Vec<_>>())
             .collect();
         text(&screen, &ctx, 40, 12);
-        // To the top, one row at a time, then down and up again by pages.
         for _ in 0..1000 {
             key(&mut screen, &mut ctx, KeyCode::Char('k'));
         }
@@ -1318,7 +1270,6 @@ pub(crate) mod tests {
         let before = text(&screen, &ctx, 60, 20);
         stream_mut(&mut ctx).push(long_lines(5, 38));
         assert_eq!(text(&screen, &ctx, 60, 20), before, "lines arrived");
-        // The first row still shows the line it showed, whatever the width.
         let line = |drawn: &str| body_of(drawn)[0][..3].to_owned();
         let at = line(&before);
         for width in [100, 30, 60] {
@@ -1337,7 +1288,6 @@ pub(crate) mod tests {
             assert_eq!(text(&screen, &ctx, 100, 20), following, "{code:?}");
         }
         assert!(following.contains("[following]"), "{following}");
-        // Scrolled up, too many pages down stop at the end and follow nothing.
         key(&mut screen, &mut ctx, KeyCode::PageUp);
         for _ in 0..5 {
             key(&mut screen, &mut ctx, KeyCode::PageDown);
@@ -1362,7 +1312,6 @@ pub(crate) mod tests {
         let drawn = text(&screen, &ctx, 100, 20);
         assert!(drawn.contains(sent), "{drawn}");
         assert!(drawn.contains("line 59"), "the newest line stays: {drawn}");
-        // An open input and a notice of the screen itself come first.
         key(&mut screen, &mut ctx, KeyCode::Char('i'));
         let drawn = text(&screen, &ctx, 100, 20);
         assert!(
@@ -1376,7 +1325,6 @@ pub(crate) mod tests {
             drawn.contains("not in the run list") && !drawn.contains(sent),
             "{drawn}"
         );
-        // Without a message the keys come back.
         ctx.status_message = None;
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         assert!(text(&screen, &ctx, 100, 20).contains("f follow"));
@@ -1391,7 +1339,6 @@ pub(crate) mod tests {
         let drawn = text(&screen, &ctx, 80, 20);
         assert!(drawn.contains("the-end"), "{drawn}");
         assert!(drawn.contains("line 59"), "{drawn}");
-        // More than three rows end in an ellipsis, and the body keeps a row.
         say(&mut ctx, &"word ".repeat(200));
         for height in [20, 6] {
             let drawn = text(&screen, &ctx, 80, height);
@@ -1455,7 +1402,6 @@ pub(crate) mod tests {
         assert!(drawn.contains("into release"), "{drawn}");
         assert!(drawn.contains(".github/workflows/ci.yml"), "{drawn}");
 
-        // Dispatched on a detached HEAD: nothing is asked, and the notice says what to run.
         view.record.dispatch_branch = None;
         view.record.dispatch_detached = true;
         set(&mut ctx, &view);

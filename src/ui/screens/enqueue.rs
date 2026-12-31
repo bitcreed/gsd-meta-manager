@@ -25,16 +25,12 @@ impl EnqueueScreen {
 const PROMPT: &str = "  Enqueue> ";
 const HINT: &str = "  [Tab] suggestions  [Enter] queue  [Esc] cancel";
 
-/// Below this many cells beside the key hint, the text gets the hint's place as well:
-/// less does not show enough of a command to type on, and 20 are what is left at 80
-/// columns.
+/// Below this the text also takes the key hint's place; 20 are left at 80 columns.
 const MIN_TEXT_CELLS: usize = 20;
 
 const SUGGEST: Job = Job::read("suggest commands").one_at_a_time("Still looking for suggestions");
 
-/// Fill the empty field of the enqueue screen that is about to be opened for `alias`
-/// with the first suggestion, unless the user has typed something or left by the time it
-/// arrives.
+/// Only if the field is still empty and on screen when the suggestion arrives.
 pub(super) fn suggest_first(ctx: &mut AppContext, alias: &str) {
     if !ctx.project_states.contains_key(alias) {
         if let ScreenAction::SetStatusMessage(why) = ctx.not_loaded(alias) {
@@ -42,21 +38,15 @@ pub(super) fn suggest_first(ctx: &mut AppContext, alias: &str) {
         }
         return;
     }
-    // The screen itself is the one change of the stack to expect.
     let _ = suggest(ctx, alias, 1);
 }
 
-/// `Tab`: the suggestion after the one the field shows, or the first one when it shows
-/// something else.
 fn suggest_next(ctx: &mut AppContext, alias: &str) -> ScreenAction {
     suggest(ctx, alias, 0)
 }
 
-/// Look up the suggestions for `alias` and put one into the field: the one after the
-/// suggestion the field shows, and the first when it shows none. So
-/// `ctx.suggestion_index` needs no reset by whoever changes the field.
-/// The answer is dropped when the field changed since, or when more than `opens` screens
-/// were opened or closed: then it is another field.
+/// Puts the next suggestion (else the first) into the field; dropped if the field changed or more
+/// than `opens` screens opened or closed.
 fn suggest(ctx: &mut AppContext, alias: &str, opens: u64) -> ScreenAction {
     if !ctx.config.projects.contains_key(alias) {
         return ScreenAction::None;
@@ -130,30 +120,14 @@ impl Screen for EnqueueScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // The enqueue screen renders over the detail view.
-        // We delegate the main area to the detail screen's render but override the footer.
-        // For simplicity, we render the detail view content + our enqueue footer.
-
         let [main_area, footer_area] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-        // Render the detail view content in main area
-        // We reuse the detail screen rendering by creating a temporary one
         let detail = super::detail::DetailScreen::new(self.alias.clone());
-        // Render detail main area only (we handle footer)
         detail.render_main_only(frame, main_area, ctx);
 
-        // Enqueue input footer.
-        //
-        // Read, not queued: the command written to `.planning/queue.md` is
-        // `ctx.input_buffer` raw. Only the echo is escaped — and this field is
-        // not always something the operator typed, because `Tab` fills it from
-        // `queue_md::suggest_next_commands`, a function of the project's parsed
-        // `.planning/` state — which is third-party text under SAFE-07 and can
-        // carry a raw `ESC` as easily as a `U+202E`.
-        //
-        // Both halves, through the ONE composition (WR-05). See
-        // `crate::ui::tests` for the census that keeps this true.
+        // The command written to `.planning/queue.md` is the raw `ctx.input_buffer`; only the echo
+        // is escaped, since `Tab` can fill it from third-party `.planning/` text.
         let prompt = Span::styled(PROMPT, Style::default().add_modifier(Modifier::BOLD));
         let hint = Span::styled(HINT, Style::default().fg(Color::DarkGray));
         let caret = Span::raw("_");
@@ -165,7 +139,7 @@ impl Screen for EnqueueScreen {
             (beside_hint, Some(hint))
         };
         let typed = String::from(crate::text::render_for_terminal(&ctx.input_buffer));
-        // The end of a long command, because that is where the typing goes on.
+        // Keep the end of a long command, where typing goes on.
         let mut spans = vec![prompt, Span::raw(tail_cells(&typed, room)), caret];
         spans.extend(hint);
         frame.render_widget(Paragraph::new(Line::from(spans)), footer_area);
@@ -205,7 +179,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_late_suggestion_fills_only_the_empty_field_it_was_asked_for() {
-        // What the user does before the suggestion arrives, and whether it still fits.
         for (typed, screens, fits) in [("", 1, true), ("x", 1, false), ("", 2, false)] {
             let mut ctx = ctx();
             let mut rx = connect(&mut ctx);
@@ -253,12 +226,10 @@ mod tests {
             screen.handle_key(code, modifiers, ctx);
             ctx.input_buffer.clone()
         };
-        // From the empty field through the list and back to the first.
         for expected in suggestions.iter().chain([&suggestions[0]]) {
             assert_eq!(&press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE), expected);
         }
 
-        // A field that shows something else gets the first, wherever the index stands.
         ctx.input_buffer = "/gsd-review-backlog 999.1-idea".to_owned();
         ctx.suggestion_index = 1;
         let first = &suggestions[0];
@@ -299,7 +270,6 @@ mod tests {
         assert_eq!(status, "Queued: /gsd-progress");
     }
 
-    /// The bottom row of the screen, `width` columns wide.
     fn footer(ctx: &AppContext, width: u16) -> String {
         use ratatui::{backend::TestBackend, Terminal};
         let screen = EnqueueScreen::new(ALIAS.to_string());

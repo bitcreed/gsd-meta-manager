@@ -1,13 +1,6 @@
-//! The backlog items a one-off can pick (quick 261103-ubn).
-//!
-//! A dispatchable backlog item is one `999.N` directory of a project's
-//! `.planning/phases/` ([`crate::state_reader::backlog`]) whose entry (its ROADMAP.md
-//! section, else its directory's `.md` files) is the task. All of it is untrusted
-//! repository text (D-21-19, SAFE-07): the number is checked by
-//! [`valid_backlog_number`], the title is one sanitised line and the entry is stripped
-//! of control and invisible formatting characters and capped at [`MAX_ENTRY_BYTES`] by
-//! [`clean_entry`]. The prompt builder and the launcher re-apply both to whatever spec
-//! they are given, fresh or read back from a stored record.
+//! Backlog items a one-off can pick (`999.N` directories of `.planning/phases/`). All of it is
+//! untrusted repository text: number validated, title sanitized, entry cleaned by [`clean_entry`],
+//! re-applied to any spec, stored ones too.
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -20,15 +13,11 @@ use crate::text::carries_invisible_formatting;
 use super::todos::sanitize_title;
 use super::TaskSpec;
 
-/// The most bytes of an entry kept.
-///
-/// The budget, against `MAX_PROMPT_BYTES` (120 KiB): this entry, the title (800 bytes
-/// at most, 200 four-byte characters), the fixed instructions (about 2 KiB) and the
-/// largest `build_resume` continuation (20 follow-ups and 50 commit lines of 200
-/// four-byte characters, a 400-character note) stay under it. INFERRED: 48 KiB.
+/// With title, instructions and the largest `build_resume` continuation this stays under
+/// `MAX_PROMPT_BYTES`.
 pub const MAX_ENTRY_BYTES: usize = 48 * 1024;
 
-/// The note a cut entry ends with. ASCII, so its length is its byte count.
+/// ASCII, so its length is its byte count.
 const TRUNCATION_NOTE: &str =
     "\n[entry truncated by the dispatcher; the rest is in .planning/ROADMAP.md]";
 
@@ -40,10 +29,8 @@ pub fn valid_backlog_number(number: &str) -> bool {
     BACKLOG_NUMBER.is_match(number)
 }
 
-/// `entry` with `\r`, every other control character except `\n` and `\t`, and every
-/// invisible formatting character dropped; trailing whitespace trimmed; and, above
-/// [`MAX_ENTRY_BYTES`], cut on a character boundary with a visible note, the note
-/// included in the bound. A second application changes nothing.
+/// Drops `\r`, other controls but `\n` and `\t`, and invisible formatting, trims the end, and cuts
+/// above [`MAX_ENTRY_BYTES`] with a note inside the bound. Idempotent.
 pub fn clean_entry(entry: &str) -> String {
     let kept: String = entry
         .chars()
@@ -66,13 +53,8 @@ pub fn clean_entry(entry: &str) -> String {
     cut
 }
 
-/// The task for backlog item `number` of `project`, read from the checkout.
-///
-/// Refuses (with a message that never echoes a malformed number) a number that is not
-/// `999.<digits>`, a number that is no item of the project, a number that several
-/// directories carry (which one is meant cannot be told from it), and an item with no
-/// entry to dispatch. The number is only compared against the items' numbers, never joined
-/// into a path (T-ubn-03).
+/// Refuses a malformed number (never echoed), an unknown or ambiguous one and an empty entry. The
+/// number is only compared, never joined into a path.
 pub fn backlog_spec(project: &Path, number: &str) -> Result<TaskSpec, String> {
     if !valid_backlog_number(number) {
         return Err("not a backlog number: expected 999.<digits>".to_owned());
@@ -99,8 +81,7 @@ pub fn backlog_spec(project: &Path, number: &str) -> Result<TaskSpec, String> {
         .map(|raw| clean_entry(&raw))
         .filter(|entry| !entry.trim().is_empty())
         .ok_or_else(|| format!("backlog {number} has no ROADMAP.md entry to dispatch"))?;
-    // INFERRED: the title is the Backlog tab's own label for the item, so what is
-    // selected is what is dispatched.
+    // The Backlog tab's own label, so what is selected is what is dispatched.
     let title = sanitize_title(item.description.as_raw_for_logic_only());
     let title = if title.is_empty() {
         number.to_owned()

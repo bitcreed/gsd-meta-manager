@@ -1,10 +1,8 @@
-//! Proof that nothing a run made is lost: every operation is killed at every step, runs with a
-//! git that fails and with a writer at every step, and random sequences of what the agent, the
-//! owner and this program do are played.
-//!
-//! After each step every piece of work must be in the project (in a branch or tag, or in its
-//! LFS store), or still be in the run's clone, which is then listed. A sequence is made from a seed. A failure names it, and
-//! `GSDMM_PROOF_SEED=<seed>` plays that one alone; `GSDMM_PROOF_RUNS=<n>` plays more of them.
+//! Proof that nothing a run made is lost: operations are killed at every step, run with a failing
+//! git and a writer at every step, and random sequences are played.
+//! After each step all work is in the project (branch, tag or LFS store) or in the run's listed
+//! clone.
+//! `GSDMM_PROOF_SEED=<seed>` plays one sequence alone, `GSDMM_PROOF_RUNS=<n>` plays more of them.
 
 use std::cell::RefCell;
 use std::fs;
@@ -29,7 +27,6 @@ use crate::launcher::push::agent_clone::own_clone_data;
 /// A symbolic ref to `main`.
 const ALIAS: &str = "refs/heads/alias";
 
-/// A piece of the agent's work.
 #[derive(Debug, Clone)]
 enum Work {
     Commit(String),
@@ -64,9 +61,8 @@ struct Scene {
     config: Option<String>,
 }
 
-/// A project that ignores its planning files, keeps `*.bin` in LFS and has a submodule that
-/// nobody checks out. `main` cannot be rebased onto `side` without a conflict, so a rebase
-/// stops half-way. It has a second name, [`ALIAS`], and there is a branch of another run.
+/// Ignores its planning files, keeps `*.bin` in LFS and has a submodule nobody checks out. Rebasing
+/// `main` onto `side` conflicts. `main` has a second name, [`ALIAS`], and another run has a branch.
 fn model() -> World {
     let world = World::with_ignore("build/\ntarget/\n.planning/\n");
     let project = &world.project;
@@ -123,7 +119,6 @@ impl Scene {
         self.work.push(Work::Commit(commit));
     }
 
-    /// The agent writes `name` in its clone.
     fn write(&mut self, name: &str) {
         let text = self.unique("text ");
         put(&self.clone(), name, &text);
@@ -219,8 +214,6 @@ impl Scene {
         assert_eq!(there(self), before, "deleted: {:#?}", self.log);
     }
 
-    // ----------------------------------------------------------- what the program does
-
     fn scan(&self) {
         recycle_project(&self.world.project);
     }
@@ -284,8 +277,6 @@ impl Scene {
         }
         killed
     }
-
-    // ----------------------------------------------------------------- what must hold
 
     /// The first piece of work that is gone, or a landing that did not happen.
     fn wrong(&mut self) -> Option<String> {
@@ -389,8 +380,6 @@ impl Scene {
         }
     }
 }
-
-// ------------------------------------------------------------------- killed at every step
 
 /// What the agent left in the clone besides its commit.
 fn leave_everything(scene: &mut Scene) {
@@ -715,8 +704,6 @@ fn a_killed_discard_loses_nothing_of_the_other_runs() {
     }
 }
 
-// ---------------------------------------------------------------------- random sequences
-
 /// A small generator (splitmix64), so that a seed always gives the same sequence.
 struct Dice(u64);
 
@@ -1023,7 +1010,6 @@ fn time(scene: &mut Scene, dice: &mut Dice) -> &'static str {
     }
 }
 
-/// Play the sequence of `seed`.
 fn play(model: &World, seed: u64) {
     let mut dice = Dice(seed);
     let mut scene = Scene::new(model);

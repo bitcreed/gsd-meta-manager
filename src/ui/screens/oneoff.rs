@@ -1,19 +1,7 @@
-//! **The one-off popup** (quick 261103-f5y, C-22..C-26; quick 261103-hx7, C-26..C-30):
-//! the Driver tab's `t` (pick a pending todo or type a task, then `q` for /gsd-quick or
-//! `f` for /gsd-fast, then confirm the model, spend ceiling and wall clock) and `T`
-//! (the project's runs, newest first, live and finished, with `j`/`k` to select and
-//! Enter for one run's strict summary).
-//!
-//! Every action names the SELECTED run: `e` SUMMARY.md, `m` merge, `p` push, `D`
-//! discard and `x` kill (each asked first), `v` the run's live view, `r` its newest
-//! conflict-resolver session and `d` the merge diff of a landed merge. Esc in a run's
-//! summary returns to the list; Esc in the list closes it.
-//!
-//! One screen with internal modes (I-14). It reads only the view cache and dispatches
-//! actions: every file read, git read, launch and landing runs off the UI thread in
-//! `App`. Every todo title, typed task, report field, path, run id, conflicted file
-//! name and diff line is drawn through [`render_for_terminal`]. The defaults shown come
-//! from `cli::task_run_defaults` and the models from the runtime seam, never a copy.
+//! The one-off popup: the Driver tab's `t` (new task) and `T` (the project's runs).
+//! Reads only the view cache and dispatches actions: all file and git reads and launches run off
+//! the UI thread in `App`. File-derived text is drawn through [`render_for_terminal`]; defaults and
+//! models come from `cli::task_run_defaults` and the runtime seam, never a copy.
 
 use std::cell::Cell;
 
@@ -39,35 +27,26 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// The most characters of one drawn value.
 const MAX_SHOWN: usize = 200;
 
-/// The confirm popup's copy about the clone (C-23).
 pub const UNCOMMITTED_COPY: &str =
     "Uncommitted changes in the project are not included: the agent works in a private clone.";
 
-/// What the popup shows when the project has no one-off run.
 pub const NO_RUN_COPY: &str = "No one-off task has run here yet; press t";
 
-/// The picker row that opens the task input.
 const TYPE_ROW: &str = "type a task...";
 
-/// What the key hint starts with while the content is taller than its rows.
 const SCROLL_HINT: &str = "j/k PgUp/PgDn scroll";
 
-/// The keys of the run list.
 const LIST_HINT: &str =
     "j/k select   Enter details   m merge   p push   D discard   x stop   X kill now   \
      z pause   u resume   e SUMMARY   v view   r resolver   d merge diff   Esc close";
 
-/// The keys of a run's summary.
 const RESULT_HINT: &str =
     "e SUMMARY   v live view   r resolver view   d merge diff   m merge   p push   \
      D discard   x stop   X kill now   z pause   u resume   Esc back";
 
-/// The model a one-off starts with when none is chosen: the runtime's first model,
-/// else `opus`. The confirm popup and the Backlog tab's one-key dispatch (quick
-/// 261103-ubn) both use this, so the two never disagree.
+/// Shared with the Backlog tab's one-key dispatch, so the two never disagree.
 pub(crate) fn default_model() -> String {
     AgentRuntime::default()
         .models()
@@ -77,12 +56,10 @@ pub(crate) fn default_model() -> String {
         .to_owned()
 }
 
-/// `value` escaped, whole.
 fn escaped(value: &str) -> String {
     render_for_terminal(value).to_string()
 }
 
-/// `value` escaped and capped for one line.
 fn shown(value: &str) -> String {
     let rendered = escaped(value);
     if rendered.chars().count() <= MAX_SHOWN {
@@ -94,7 +71,6 @@ fn shown(value: &str) -> String {
     }
 }
 
-/// [`shown`] cut to `max` characters, for a table cell.
 fn shown_to(value: &str, max: usize) -> String {
     let rendered = shown(value);
     if rendered.chars().count() <= max {
@@ -106,27 +82,23 @@ fn shown_to(value: &str, max: usize) -> String {
     }
 }
 
-/// Which part of the flow the popup is in.
 #[derive(Debug, Clone, PartialEq)]
 enum OneoffMode {
-    /// The todo list plus the `type a task...` row.
-    Picker { selected: usize },
-    /// The single-line task input.
+    Picker {
+        selected: usize,
+    },
     Input {
         mode: Mode,
         buffer: String,
         error: Option<String>,
     },
-    /// Model, spend ceiling, wall clock; Enter launches.
     Confirm {
         mode: Mode,
         task: TaskSpec,
         model: String,
     },
-    /// The project's runs, newest first. The selection is [`OneoffScreen::run_id`], so a
-    /// refresh that reorders the list keeps it (quick 261103-hx7, C-27).
+    /// The selection is [`OneoffScreen::run_id`], so a refresh that reorders the list keeps it.
     List,
-    /// One run's summary.
     Result,
     /// A landing or kill, asked first, about exactly the run that was asked about.
     Ask {
@@ -136,26 +108,26 @@ enum OneoffMode {
         /// The processes the question names, which `y` declares to have nothing to do with
         /// the run. Only a discard has any.
         unrelated: Vec<String>,
-        /// Where `n` and Esc return to.
         from: AskFrom,
     },
-    /// `u` on a run that can be resumed: `b` from its branch, `M` merge the checkout's
-    /// branch first, Esc cancels (quick 261103-klf, C-01).
-    ResumeAsk { run_id: String, from: AskFrom },
-    /// The landed merge's diff (`d`), scrolled.
-    Diff { scroll: usize },
+    /// `b` resumes from the branch, `M` merges the checkout's branch first.
+    ResumeAsk {
+        run_id: String,
+        from: AskFrom,
+    },
+    Diff {
+        scroll: usize,
+    },
 }
 
-/// Where an [`OneoffMode::Ask`] returns to when it is declined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AskFrom {
     List,
     Result,
-    /// A viewer pushed the popup: popping it returns there (quick 261103-klf, I-16).
+    /// A viewer pushed the popup: popping it returns there.
     Viewer,
 }
 
-/// What `x`, `X` and `z` ask for (quick 261103-klf, C-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutKey {
     Stop,
@@ -164,7 +136,6 @@ pub enum CutKey {
 }
 
 impl CutKey {
-    /// The key, if `code` is one of the three.
     pub fn from_key(code: KeyCode) -> Option<CutKey> {
         match code {
             KeyCode::Char('x') => Some(CutKey::Stop),
@@ -182,8 +153,7 @@ impl CutKey {
         }
     }
 
-    /// The command and the confirmation text for the run (`landing`: its conflict
-    /// resolver instead of its agent).
+    /// `landing`: the target is its conflict resolver instead of its agent.
     pub fn ask(self, run_id: &str, landing: bool) -> (OneoffCommand, Vec<String>) {
         let id = shown(run_id);
         match (self, landing) {
@@ -233,9 +203,8 @@ impl CutKey {
         }
     }
 
-    /// What the key does on a run in state `live` (`landing`: it is being landed): the
-    /// command with its question, or why nothing is asked. A live run is asked about
-    /// first, then its landing. A state that could not be read is not called finished.
+    /// A live run is asked about first, then its landing. A state that could not be read is not
+    /// called finished.
     pub fn judge(
         self,
         run_id: &str,
@@ -258,17 +227,14 @@ impl CutKey {
     }
 }
 
-/// The one-off popup of one project.
 pub struct OneoffScreen {
     alias: String,
     mode: OneoffMode,
-    /// The selected run (`None`: the newest).
+    /// `None`: the newest.
     run_id: Option<String>,
-    /// The diff body's height as last drawn, for paging.
     diff_height: Cell<usize>,
-    /// The first row drawn of a summary, a question or the task confirmation.
     scroll: Cell<u16>,
-    /// The content of those as last drawn: the highest `scroll`, and the visible rows.
+    /// The highest `scroll` and the visible rows, as last drawn.
     scroll_room: Cell<(u16, u16)>,
 }
 
@@ -281,8 +247,6 @@ struct Body {
     hint: &'static str,
 }
 
-/// The rows below the content: a blank one and the keys, preceded by the scroll keys
-/// while there is something to scroll.
 fn hint_lines(hint: &str, scrolls: bool) -> Vec<Line<'static>> {
     if hint.is_empty() {
         return Vec::new();
@@ -298,7 +262,6 @@ fn hint_lines(hint: &str, scrolls: bool) -> Vec<Line<'static>> {
     ]
 }
 
-/// The `rows` entries around the selected one, of `total`.
 fn window(selected: usize, total: usize, rows: usize) -> std::ops::Range<usize> {
     let rows = rows.max(1).min(total);
     let top = selected.saturating_sub(rows / 2).min(total - rows);
@@ -317,7 +280,6 @@ impl OneoffScreen {
         }
     }
 
-    /// The resume question for one run, pushed by the viewers (klf, I-16).
     pub fn resume_ask_for(alias: String, run_id: String) -> Self {
         Self::in_mode(
             alias,
@@ -328,8 +290,7 @@ impl OneoffScreen {
         )
     }
 
-    /// A confirmation for one run, pushed by the viewers (quick 261103-klf, I-16): `y`
-    /// dispatches and pops, `n` and Esc pop back to the viewer.
+    /// `y` dispatches and pops; `n` and Esc pop back to the viewer.
     pub fn ask_for(
         alias: String,
         run_id: String,
@@ -348,12 +309,10 @@ impl OneoffScreen {
         )
     }
 
-    /// The picker (`t`).
     pub fn picker(alias: String) -> Self {
         Self::in_mode(alias, OneoffMode::Picker { selected: 0 })
     }
 
-    /// The run list (`T`).
     pub fn list(alias: String) -> Self {
         Self::in_mode(alias, OneoffMode::List)
     }
@@ -381,8 +340,6 @@ impl OneoffScreen {
             .map_or(&[], |c| c.oneoff_folders.as_slice())
     }
 
-    /// The index of the selected run in the list: the one named by `run_id`, else the
-    /// newest.
     fn selected_index(&self, runs: &[OneoffView]) -> usize {
         self.run_id
             .as_deref()
@@ -390,8 +347,8 @@ impl OneoffScreen {
             .unwrap_or(0)
     }
 
-    /// The selected run. In the list a run that vanished falls back to the newest; in a
-    /// run's own summary it is `None`, never another run.
+    /// In the list a vanished run falls back to the newest; in a run's summary it is `None`, never
+    /// another run.
     fn selected<'a>(&self, ctx: &'a AppContext) -> Option<&'a OneoffView> {
         let runs = self.runs(ctx);
         match &self.run_id {
@@ -513,8 +470,6 @@ impl OneoffScreen {
         }
     }
 
-    /// The run list: `j`/`k` move the selection (kept by run id), Enter opens the run's
-    /// summary, Esc closes, and the action keys act on the selected run.
     fn list_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         match code {
             KeyCode::Esc => ScreenAction::Pop,
@@ -551,7 +506,6 @@ impl OneoffScreen {
         self.run_action_key(code, ctx, false)
     }
 
-    /// The keys that act on the selected run, in the list and in a run's summary.
     fn run_action_key(
         &mut self,
         code: KeyCode,
@@ -655,8 +609,8 @@ impl OneoffScreen {
                     run_id,
                 }))
             }
-            // klf C-01: `u` retries a paused landing, or resumes a paused, stopped or
-            // killed run (asks `b` / `M` first).
+            // Retries a paused landing, or resumes a paused, stopped or killed run (asks `b` / `M`
+            // first).
             KeyCode::Char('u') => match resume::key_plan(&view) {
                 KeyPlan::Resume => {
                     self.mode = OneoffMode::ResumeAsk {
@@ -675,8 +629,7 @@ impl OneoffScreen {
                     format!("One-off {id} cannot be resumed: {}", shown(&why)),
                 ),
             },
-            // klf C-01: stop, kill now and pause; a run that is not live but whose
-            // landing is running asks about its landing (I-16).
+            // A run that is not live but is being landed is asked about its landing.
             KeyCode::Char('x' | 'X' | 'z') => {
                 let key = CutKey::from_key(code).unwrap_or(CutKey::Stop);
                 match key.judge(&run_id, view.live, view.landing) {
@@ -691,7 +644,6 @@ impl OneoffScreen {
         }
     }
 
-    /// `b` / `M` / Esc on the resume question.
     fn resume_ask_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         let OneoffMode::ResumeAsk { run_id, from } = &self.mode else {
             return ScreenAction::None;
@@ -763,7 +715,6 @@ impl OneoffScreen {
         }
     }
 
-    /// Whether the mode's content scrolls when it is taller than the popup.
     fn scrolls(&self) -> bool {
         matches!(
             self.mode,
@@ -800,7 +751,6 @@ impl OneoffScreen {
             .map(|(_, result)| result)
     }
 
-    /// `j`/`k`/PgUp/PgDn scroll the diff, Esc returns to the run's summary.
     fn diff_key(&mut self, code: KeyCode, ctx: &AppContext) -> ScreenAction {
         let OneoffMode::Diff { scroll } = self.mode else {
             return ScreenAction::None;
@@ -823,8 +773,7 @@ impl OneoffScreen {
             KeyCode::PageUp => scroll.saturating_sub(page),
             KeyCode::Home | KeyCode::Char('g') => 0,
             KeyCode::End | KeyCode::Char('G') => bottom,
-            // klf C-21: the full diff, written to a file and opened in $EDITOR. Only
-            // while a merge diff is shown (there is a merge commit to export).
+            // Only while a merge diff is shown (there is a merge commit to export).
             KeyCode::Char('o') => {
                 if let (Some(Ok(_)), Some(run_id)) = (
                     self.diff_lines(ctx),
@@ -847,7 +796,6 @@ impl OneoffScreen {
         ScreenAction::None
     }
 
-    /// The diff popup's title and the lines of the visible window.
     fn diff_body(
         &self,
         ctx: &AppContext,
@@ -885,7 +833,6 @@ impl OneoffScreen {
         }
     }
 
-    /// The popup's text for the current mode, for `avail` rows of `width` cells.
     fn body(&self, ctx: &AppContext, width: u16, avail: usize) -> Body {
         let alias = shown(&self.alias);
         let dim =
@@ -1051,9 +998,8 @@ impl OneoffScreen {
     }
 }
 
-/// The question before the run `id`, already escaped, is discarded. `processes` are those that
-/// the last discard was refused for because nobody can look at them. Each stands there whole:
-/// `y` is the owner's word about exactly these.
+/// `processes` are those the last discard was refused for as unreadable; each is shown whole, since
+/// `y` is the user's word about exactly these.
 fn discard_prompt(id: &str, processes: &[String]) -> Vec<String> {
     let mut lines = vec![format!(
         "Discard {id}? Its clone and its tracked branch are deleted, with every \
@@ -1071,12 +1017,11 @@ fn discard_prompt(id: &str, processes: &[String]) -> Vec<String> {
     lines
 }
 
-/// The rows `lines` take once wrapped to `width` cells.
 fn rows_of(lines: &[Line<'_>], width: u16) -> usize {
     usize::from(wrapped_rows(lines, width))
 }
 
-/// One row of a list, cut to `cells`; `text` is already escaped.
+/// `text` is already escaped.
 fn row_line(selected: bool, text: &str, cells: usize) -> Line<'static> {
     let (marker, style) = if selected {
         ("> ", Style::default().add_modifier(Modifier::BOLD))
@@ -1089,7 +1034,6 @@ fn row_line(selected: bool, text: &str, cells: usize) -> Line<'static> {
     ))
 }
 
-/// One diff line, coloured by its first characters; escaped like everything drawn.
 fn diff_line(line: &str) -> Line<'static> {
     let text = render_for_terminal(line).to_string();
     let style = if text.starts_with("+++") || text.starts_with("---") || text.starts_with("diff ") {
@@ -1121,16 +1065,13 @@ fn landing_label(view: &OneoffView) -> String {
             kind: LandingKind::AlreadyLanded,
             ..
         }) => "already".to_owned(),
-        // A landing recorded before merge facts were kept was a fast-forward.
+        // A landing without recorded merge facts counts as a fast-forward.
         Some(landing) => landing.how.unwrap_or(MergeHow::Ff).as_str().to_owned(),
         None if view.record.land_failure.is_some() => "land failed".to_owned(),
         None => "-".to_owned(),
     }
 }
 
-/// The run list in `avail` rows of `cells` cells: a header row, then one row per run
-/// (id, state, mode, outcome or report status, landing, headline), windowed around the
-/// selected one, which is marked.
 fn list_lines(
     runs: &[OneoffView],
     selected: usize,
@@ -1179,11 +1120,9 @@ fn list_lines(
     lines
 }
 
-/// How many run folders without a record the list names.
 const FOLDERS_SHOWN: usize = 3;
 
-/// The run folders without a readable record, below the run list: why each is there and
-/// what removes it. No key acts on them, because they have no run to select.
+/// No key acts on them: there is no run to select.
 fn folder_lines(folders: &[RunFolder], alias: &str) -> Vec<Line<'static>> {
     if folders.is_empty() {
         return Vec::new();
@@ -1212,9 +1151,8 @@ fn folder_lines(folders: &[RunFolder], alias: &str) -> Vec<Line<'static>> {
     lines
 }
 
-/// The merge prompt's sensitive-path warning (I-10), over the recorded files of the run
-/// and of the runs it continues, which land with it. `runs` are the popup's loaded runs:
-/// this is on the UI thread, so it reads no file and runs no git.
+/// Covers the recorded files of the run and of the runs it continues, which land with it. On the UI
+/// thread: reads no file, runs no git.
 fn merge_warning(view: &OneoffView, runs: &[OneoffView]) -> Vec<String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1231,9 +1169,6 @@ fn merge_warning(view: &OneoffView, runs: &[OneoffView]) -> Vec<String> {
     }
 }
 
-/// The lines one recorded landing adds to a run's summary: where it landed, and for an
-/// agent-resolved merge the `resolved by agent` marker with its conflicted files
-/// (D-06, C-29).
 fn landing_lines(landing: &Landing) -> Vec<Line<'static>> {
     if landing.kind == LandingKind::AlreadyLanded {
         let mut line = format!("Landed:    already in {}", shown(&landing.detail));
@@ -1294,9 +1229,6 @@ fn landing_lines(landing: &Landing) -> Vec<Line<'static>> {
     lines
 }
 
-/// What is asked before the run of `view` is merged, for the run list and the live view:
-/// [`merge_question`] and the warning about sensitive paths, or why nothing is asked.
-/// `runs` are the project's loaded runs.
 pub(crate) fn merge_prompt(view: &OneoffView, runs: &[OneoffView]) -> Result<Vec<String>, String> {
     let id = shown(&view.record.run_id);
     if view.landing {
@@ -1307,9 +1239,8 @@ pub(crate) fn merge_prompt(view: &OneoffView, runs: &[OneoffView]) -> Result<Vec
     Ok(prompt)
 }
 
-/// The question `m` asks, or why it asks nothing (quick 261103-o2r, D-C, I-16): the
-/// merge names the branch it lands into. A run dispatched on a detached HEAD cannot be
-/// landed from the TUI (it has no `--into` input).
+/// The merge names the branch it lands into; a run dispatched on a detached HEAD cannot be landed
+/// from the TUI.
 pub(crate) fn merge_question(view: &OneoffView, id: &str) -> Result<String, String> {
     let how = "It fast-forwards when it can; otherwise it makes a merge commit in a private \
                clone, and conflicts are resolved by a sandboxed agent.";
@@ -1333,8 +1264,7 @@ pub(crate) fn merge_question(view: &OneoffView, id: &str) -> Result<String, Stri
     }
 }
 
-/// The lines of a run's summary (C-25), the agent's report and the host's facts
-/// labelled apart (I-18), then how it landed or why it did not.
+/// The agent's report and the host's facts are labelled apart.
 pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     let record = &view.record;
     let mut lines = vec![Line::from(format!(
@@ -1457,13 +1387,11 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
             record.max_budget_usd
         )));
     }
-    // o2r D-C: where the run lands.
     lines.push(Line::from(format!(
         "Target:    {}",
         shown(&record.land_target_text())
     )));
-    // klf C-17, C-18: only what the record normalises to; an old record whose merge
-    // landing deleted the branch reads as gone.
+    // A record whose merge landing deleted the branch reads as gone.
     match record.branch_state() {
         BranchState::Tracked { name, head, note } => {
             let at = head
@@ -1539,8 +1467,6 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     lines
 }
 
-/// The Driver tab's one-line one-off status (C-24, quick 261103-hx7 C-26): the counts
-/// of the project's listed runs, `one-offs: 2 running, 1 to land (T)`.
 pub fn status_line(runs: &[OneoffView]) -> Line<'static> {
     Line::from(Span::styled(
         run_counts(runs).text(),
@@ -1595,7 +1521,6 @@ impl Screen for OneoffScreen {
         super::detail::DetailScreen::new(self.alias.clone()).render_main_only(frame, area, ctx);
         super::confirm_popup::dim_background(frame, area);
         if matches!(self.mode, OneoffMode::Diff { .. }) {
-            // The diff takes the screen: a window of its lines, no wrapping.
             let popup = Rect {
                 x: area.x + 1,
                 y: area.y,
@@ -1609,8 +1534,7 @@ impl Screen for OneoffScreen {
             frame.render_widget(Clear, popup);
             let mut block = Block::default().borders(Borders::ALL).title(title);
             if let Some((message, _)) = &ctx.status_message {
-                // The popup covers the rows that draw it elsewhere: an export that failed
-                // is said on the border, where it takes no row of the diff.
+                // The popup covers the rows that show it, so a failed export is said on the border.
                 let width = usize::from(popup.width.saturating_sub(2));
                 block = block.title_bottom(fit_cells(&format!(" {} ", shown(message)), width));
             }
@@ -1809,7 +1733,6 @@ pub(crate) mod tests {
         render_at(screen, ctx, (120, 40)).join("\n")
     }
 
-    /// The sizes every popup must be usable at.
     const SIZES: [(u16, u16); 2] = [(80, 24), (100, 30)];
 
     fn render_at(screen: &OneoffScreen, ctx: &AppContext, (w, h): (u16, u16)) -> Vec<String> {
@@ -1988,7 +1911,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A finished run whose summary is taller than a small popup.
     fn long_report() -> OneoffView {
         let mut view = finished_view("x");
         let items = |what: &str| {
@@ -2035,7 +1957,6 @@ pub(crate) mod tests {
             assert_ne!(render_at(&screen, &ctx, size), end, "one key moves up");
             assert_eq!(screen.mode, OneoffMode::Result);
 
-            // Opened again, it starts at the top.
             key(&mut screen, &mut ctx, KeyCode::Esc);
             key(&mut screen, &mut ctx, KeyCode::Enter);
             assert_eq!(render_at(&screen, &ctx, size), top);
@@ -2146,7 +2067,6 @@ pub(crate) mod tests {
                 );
             }
             assert!(shows(&render_at(&screen, &ctx, size), "Wall clock:"));
-            // The model changes in place.
             let before = render_at(&screen, &ctx, size);
             key(&mut screen, &mut ctx, KeyCode::Char('m'));
             assert!(shows(&before, "opus") && shows(&render_at(&screen, &ctx, size), "sonnet"));
@@ -2215,7 +2135,6 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{needle}:\n{text}"))
         };
         assert!(at(NEWEST) < at(MIDDLE) && at(MIDDLE) < at(OLDEST), "{text}");
-        // Finished runs show their report status, the landing column and the headline.
         for needle in [
             "running",
             "finished",
@@ -2226,7 +2145,6 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(needle), "{needle}:\n{text}");
         }
-        // The first row is selected, and the keys are named.
         assert!(text.contains(&format!("> {NEWEST}")), "{text}");
         assert!(text.contains("Enter details") && text.contains("D discard"));
         assert!(render_text(&OneoffScreen::list(ALIAS.to_owned()), &ctx).contains(NEWEST));
@@ -2254,7 +2172,6 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Up);
         assert_eq!(screen.run_id.as_deref(), Some(MIDDLE));
 
-        // A refresh puts a newer run on top: the selection stays on MIDDLE.
         let mut runs = three_runs();
         let mut newer = finished_view("newer");
         newer.record.run_id = "oneoff-20261103-160000".to_owned();
@@ -2265,7 +2182,6 @@ pub(crate) mod tests {
             screen.selected(&ctx).map(|v| v.record.run_id.as_str()),
             Some(MIDDLE)
         );
-        // A run that vanished falls back to the newest in the list.
         set_runs(&mut ctx, vec![three_runs().remove(0)]);
         assert_eq!(
             screen.selected(&ctx).map(|v| v.record.run_id.as_str()),
@@ -2326,7 +2242,6 @@ pub(crate) mod tests {
     #[test]
     fn r_opens_the_newest_resolver_session_or_says_there_is_none() {
         let (mut ctx, mut screen) = list_over(three_runs());
-        // The newest run has no resolver session.
         key(&mut screen, &mut ctx, KeyCode::Char('r'));
         let message = ctx.status_message.take().expect("a notice").0;
         assert!(message.contains("No resolver session"), "{message}");
@@ -2353,7 +2268,6 @@ pub(crate) mod tests {
             ('p', OneoffCommand::Push),
             ('D', OneoffCommand::Discard),
         ] {
-            // From the list: the second row is the one asked about.
             let mut screen = OneoffScreen::list(ALIAS.to_owned());
             key(&mut screen, &mut ctx, KeyCode::Char('j'));
             key(&mut screen, &mut ctx, KeyCode::Char(k));
@@ -2372,26 +2286,22 @@ pub(crate) mod tests {
             assert_eq!(command, expected);
             assert_eq!(run_id.as_deref(), Some(MIDDLE));
 
-            // From a run's own summary: n returns to the summary.
             let mut screen = OneoffScreen::list(ALIAS.to_owned());
             key(&mut screen, &mut ctx, KeyCode::Enter);
             key(&mut screen, &mut ctx, KeyCode::Char(k));
             key(&mut screen, &mut ctx, KeyCode::Esc);
             assert_eq!(screen.mode, OneoffMode::Result);
         }
-        // The old discard key is not discard any more: `d` is the merge diff.
         let mut screen = OneoffScreen::list(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('d'));
         assert!(!matches!(screen.mode, OneoffMode::Ask { .. }));
 
-        // `x` on a finished run kills nothing...
         let mut screen = OneoffScreen::list(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         ctx.status_message = None;
         key(&mut screen, &mut ctx, KeyCode::Char('x'));
         assert_eq!(screen.mode, OneoffMode::List);
         assert!(ctx.status_message.is_some());
-        // ...and on the live one it asks, then stops exactly that run.
         let mut screen = OneoffScreen::list(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('x'));
         key(&mut screen, &mut ctx, KeyCode::Char('y'));
@@ -2405,7 +2315,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Remember that the discard of `run` was refused because of `processes`.
     fn set_unreadable(ctx: &mut AppContext, run: &str, processes: &[&str]) {
         let processes = processes.iter().map(|&p| p.to_owned()).collect();
         let cache = ctx.view_cache.entry(ALIAS.to_owned()).or_default();
@@ -2480,7 +2389,6 @@ pub(crate) mod tests {
         let (mut ctx, mut rx) = ctx_with_project(dir.path());
         set_runs(&mut ctx, three_runs());
         set_unreadable(&mut ctx, MIDDLE, &["agent (pid 7)"]);
-        // Down to the run, the key, and whether it is asked about there.
         for (down, code) in [(2, 'D'), (1, 'p')] {
             let mut screen = OneoffScreen::list(ALIAS.to_owned());
             for _ in 0..down {
@@ -2520,7 +2428,6 @@ pub(crate) mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            // From the run's own summary the same keys ask the same thing.
             key(&mut screen, &mut ctx, KeyCode::Char('n'));
             assert_eq!(screen.mode, OneoffMode::List);
             key(&mut screen, &mut ctx, KeyCode::Char(code));
@@ -2535,7 +2442,6 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // `z` and `X` on a finished run with no landing are refused with a message.
         let mut screen = OneoffScreen::list(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         for code in ['z', 'X'] {
@@ -2655,7 +2561,6 @@ pub(crate) mod tests {
             key(&mut screen, &mut ctx, KeyCode::Char('u'));
             assert!(matches!(screen.mode, OneoffMode::ResumeAsk { .. }));
             assert!(render_text(&screen, &ctx).contains("M merge checkout's branch first"));
-            // Esc returns to the list.
             key(&mut screen, &mut ctx, KeyCode::Esc);
             assert_eq!(screen.mode, OneoffMode::List);
             key(&mut screen, &mut ctx, KeyCode::Char('u'));
@@ -2691,7 +2596,6 @@ pub(crate) mod tests {
                 ..
             }
         ));
-        // OLDEST finished on its own (and was landed): refused with a message.
         let mut screen = OneoffScreen::list(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
@@ -2770,7 +2674,6 @@ pub(crate) mod tests {
             text.contains("Clone:     removed after landing in main (2026-11-03T12:00:00Z)"),
             "{text}"
         );
-        // The other two shapes.
         let mut runs = three_runs();
         runs[1].record.dispatch_tip = Some(tip);
         runs[1].record.dispatch_detached = true;
@@ -2937,7 +2840,6 @@ pub(crate) mod tests {
     #[test]
     fn d_shows_the_capped_merge_diff_of_a_landed_merge_and_scrolls() {
         let (mut ctx, mut screen) = list_over(three_runs());
-        // A run no merge landed has nothing to show.
         key(&mut screen, &mut ctx, KeyCode::Char('d'));
         assert_eq!(screen.mode, OneoffMode::List);
         assert!(ctx
@@ -2957,7 +2859,6 @@ pub(crate) mod tests {
         assert!(matches!(screen.mode, OneoffMode::Diff { scroll: 0 }));
         assert!(render_text(&screen, &ctx).contains("Reading the diff"));
 
-        // Another run's diff is never shown for this one.
         ctx.view_cache.get_mut(ALIAS).unwrap().oneoff_diff =
             Some((MIDDLE.to_owned(), Ok(vec!["other".to_owned()])));
         assert!(render_text(&screen, &ctx).contains("Reading the diff"));
@@ -2998,12 +2899,10 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('d'));
-        // Still reading: nothing to export yet.
         assert!(matches!(
             key(&mut screen, &mut ctx, KeyCode::Char('o')),
             ScreenAction::None
         ));
-        // A failed read has no diff to export either.
         ctx.view_cache.get_mut(ALIAS).unwrap().oneoff_diff =
             Some((OLDEST.to_owned(), Err("no".to_owned())));
         assert!(matches!(

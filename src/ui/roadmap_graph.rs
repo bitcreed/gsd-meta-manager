@@ -1,61 +1,23 @@
-//! The Roadmap tab's phase dependency model (phase 24).
-//!
-//! An ordered list of phases ([`ListNode`]) and milestone bands
-//! ([`BandInput`]) becomes a [`RoadmapModel`] through [`layout_list`]: one
-//! [`ListRow::Phase`] per phase (no phase ever appears in two rows), one band
-//! row per milestone, one collapsed shipped-summary row, and connector rows
-//! drawn with git-log-style lanes. A parallel workstream whose roadmap lists
-//! no phases still gets its band row, followed by one [`ListRow::NoPhases`]
-//! placeholder row (never a cursor target). Dependencies are transitively reduced
-//! first; each dropped edge is kept as an `implied` pair `(dep, via)`.
-//! Per-phase facts (needs, unblocks, parallel, status, wave) and cursor
-//! navigation are pure functions on the model, so exact text ([`lane_text`])
-//! and every Roadmap key are pinned without a terminal. No ratatui type
-//! appears here; the widget is `ui::roadmap_view`, and the one
-//! `ProjectState` adapter is `ui::screens::detail::roadmap_model_for`.
-//!
-//! The dependency pipeline (D-A15) is `resolve_deps` → `break_cycles` →
-//! `longest_path_layers` (a wave is `layer + 1`); a broken cycle becomes one
-//! bounded note ([`cycle_note`]). Edges come only from declared
-//! dependencies. Ids are matched through [`phase_key`], never by raw string
-//! equality, so `07` and `7` are one phase. (The left-to-right graph this
-//! replaced, quick 260923-md1, was removed in plan 24-06: its reference rows
-//! drew a phase twice.)
-//!
-//! **Every phase id, dependency id, phase name, goal and milestone label is
-//! third-party text** read out of a project's `.planning/ROADMAP.md`. Each one
-//! is escaped through `crate::text::render_for_terminal` (or
-//! `Untrusted::shown()`) BEFORE it is measured, and only the escaped form is
-//! ever stored for display in a [`RoadmapModel`]. The raw text is used only
-//! for matching ([`phase_key`], [`BandKey`]), never drawn.
+//! The Roadmap tab's dependency model: [`layout_list`] makes a [`RoadmapModel`] with one row per
+//! phase, band rows and git-log-style lanes. Pure, no ratatui types.
+//! All ids, names, goals and labels are third-party ROADMAP.md text: escaped before they are
+//! measured or stored for display; raw text is only for matching ([`phase_key`]).
 
 use crate::state_reader::phase_num::phase_key;
 use crate::state_reader::roadmap_md;
 use crate::state_reader::PhaseMarker;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Escape third-party text for a cell. The ONE composition, via
-/// `render_for_terminal`; nothing in this file calls a narrower helper.
+/// The one composition, `render_for_terminal`; nothing here calls a narrower helper.
 fn esc(raw: &str) -> String {
     String::from(crate::text::render_for_terminal(raw))
 }
 
-// ---------------------------------------------------------------------------
-// Dependency resolution and cycle breaking
-// ---------------------------------------------------------------------------
-
-/// Per node, the in-graph parents (dependencies) in declared order.
 type ParentLists = Vec<Vec<usize>>;
-/// Per node, the escaped external dependency ids in declared order.
 type ExternalLists = Vec<Vec<String>>;
 
-/// Resolve every node's declared deps against the node index (D1).
-///
-/// `nodes` is `(raw id, raw declared deps, raw scope id)` per node, in list
-/// order. A dependency resolves only inside its dependent's scope: a
-/// workstream's `Phase 16` is not the project's own. Returns the in-graph
-/// parents, the external deps, and one self-cycle path (the node's escaped
-/// label) per node that names itself.
+/// `nodes` is (raw id, declared deps, scope id). A dependency resolves only inside its scope.
+/// Returns in-graph parents, external deps and self-cycles.
 fn resolve_deps(
     nodes: &[(&str, &[String], Option<&str>)],
     labels: &[String],
@@ -83,8 +45,7 @@ fn resolve_deps(
             }
             match index.get(&(scope, key)) {
                 Some(&j) if j != i => parents[i].push(j),
-                // A duplicate node whose key resolves to itself is a self-cycle
-                // too; `j == i` cannot differ from `key == own`, but stay total.
+                // A duplicate node resolving to itself is a self-cycle too.
                 Some(_) => self_cycle = true,
                 None => externals[i].push(esc(dep)),
             }
@@ -96,13 +57,7 @@ fn resolve_deps(
     (parents, externals, self_cycles)
 }
 
-/// Drop every edge that closes a cycle (D2, T-md1-02).
-///
-/// Iterative DFS with white/gray/black colouring and an explicit
-/// `(node, next-dep cursor)` stack: never recursion on third-party depth. An
-/// edge to a GRAY node is a back edge; it is dropped and `cycles` gains the
-/// stack path from the gray target up to the current node (escaped labels,
-/// comma-joined). [`cycle_note`] folds the paths into one footer line.
+/// Drops back edges. Iterative DFS: never recursion on third-party depth.
 fn break_cycles(parents: &mut ParentLists, labels: &[String], cycles: &mut Vec<String>) {
     const WHITE: u8 = 0;
     const GRAY: u8 = 1;
@@ -153,17 +108,13 @@ fn break_cycles(parents: &mut ParentLists, labels: &[String], cycles: &mut Vec<S
     }
 }
 
-/// Most cycle paths [`cycle_note`] spells out before a `+K more` suffix.
 const MAX_CYCLES_SHOWN: usize = 3;
 
 /// The cells a phase name keeps beside a long custom or bracket id
 /// ([`RoadmapModel::id_cap`]).
 const MIN_NAME_CELLS: usize = 12;
 
-/// ONE footer line for every broken cycle (WR-01), so a malformed roadmap with
-/// many back edges cannot grow the footer over the graph body. A single cycle
-/// keeps the singular form; several collapse into a count, the first
-/// [`MAX_CYCLES_SHOWN`] paths and a `+K more` suffix.
+/// One footer line for all cycles, so a malformed roadmap cannot grow the footer over the graph.
 fn cycle_note(cycles: &[String]) -> Option<String> {
     match cycles {
         [] => None,
@@ -190,7 +141,7 @@ fn cycle_note(cycles: &[String]) -> Option<String> {
     }
 }
 
-/// Longest-path layers over the (now acyclic) parent lists, via Kahn's order.
+/// The parent lists must be acyclic.
 fn longest_path_layers(parents: &ParentLists) -> Vec<usize> {
     let n = parents.len();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -215,20 +166,14 @@ fn longest_path_layers(parents: &ParentLists) -> Vec<usize> {
     layer
 }
 
-// ---------------------------------------------------------------------------
-// The vertical list model (phase 24)
-// ---------------------------------------------------------------------------
-
 /// Status glyph: done (drawn dim).
 pub const GLYPH_DONE: &str = crate::ui::glyphs::CIRCLE_FILLED;
 /// Status glyph: the active phase (yellow, bold).
 pub const GLYPH_ACTIVE: &str = crate::ui::glyphs::FISHEYE;
 /// Status glyph: ready — not done, every in-graph dependency done (green).
 pub const GLYPH_READY: &str = crate::ui::glyphs::CIRCLE_OPEN;
-/// Status glyph: blocked on an unfinished dependency.
 pub const GLYPH_BLOCKED: &str = crate::ui::glyphs::CIRCLE_DOTTED;
-/// Status glyph: every remaining plan finished on a worktree, not yet merged
-/// (cyan, not dim; quick 260929-szq). The one glyph the whole UI shares.
+/// Every remaining plan finished on a worktree, unmerged (cyan, not dim).
 pub const GLYPH_UNMERGED: &str = crate::agents::unmerged::GLYPH_UNMERGED;
 /// Marker of the selected row (the row is also drawn reversed).
 pub const MARK_SELECTED: &str = crate::ui::glyphs::POINTER_RIGHT;
@@ -238,17 +183,12 @@ pub const MARK_DEP: &str = crate::ui::glyphs::ARROW_UP_DASHED;
 pub const MARK_UNBLOCKS: &str = crate::ui::glyphs::ARROW_DOWN_DASHED;
 /// Marker of an implied (transitively reduced) dependency (dim).
 pub const MARK_IMPLIED: &str = crate::ui::glyphs::BULLET_OPERATOR;
-/// An unfolded band.
 pub const BAND_OPEN: &str = crate::ui::glyphs::TRIANGLE_DOWN_SMALL;
-/// A folded band.
 pub const BAND_FOLDED: &str = crate::ui::glyphs::TRIANGLE_RIGHT_SMALL;
-/// A band row's trailing fill.
 pub const BAND_FILL: &str = "\u{2501}";
 /// Separator between phases that can run in parallel (the Start-now line).
 pub const PARALLEL_SEP: &str = "\u{2551}";
-/// Lane: a pass-through vertical.
 pub const LANE_VERTICAL: &str = "\u{2502}";
-/// Lane: a horizontal run.
 pub const LANE_HORIZONTAL: &str = "\u{2500}";
 /// Lane junction `├`: a node's lane forking or merging to the right.
 pub const LANE_TEE_RIGHT: &str = "\u{251C}";
@@ -258,59 +198,42 @@ pub const LANE_TEE_LEFT: &str = "\u{2524}";
 pub const LANE_TEE_DOWN: &str = "\u{252C}";
 /// Lane junction `┴`: an intermediate merged lane.
 pub const LANE_TEE_UP: &str = "\u{2534}";
-/// Lane junction `╮`: the far right end of a fork. The four lane corners are
-/// rounded, the git-graph style shared with the Git tab's commit graph
-/// (quick 261006-ujx).
+/// Lane junction `╮`: the far right end of a fork. Corners are rounded, as in the Git tab's commit
+/// graph.
 pub const LANE_DOWN_LEFT: &str = "\u{256E}";
 /// Lane junction `╭`: the far left end of a fork.
 pub const LANE_DOWN_RIGHT: &str = "\u{256D}";
 /// Lane junction `╯`: the far right end of a merge.
 pub const LANE_UP_LEFT: &str = "\u{256F}";
-/// Lane junction `╰`: a merge ending to the right (not produced by the
-/// assigner, which always merges into the lowest lane; kept for totality).
+/// Lane junction `╰`: not produced by the assigner, which merges into the lowest lane; kept for
+/// totality.
 pub const LANE_UP_RIGHT: &str = "\u{2570}";
 /// Lane junction `┼`: a horizontal crossing an unrelated active lane.
 pub const LANE_CROSS: &str = "\u{253C}";
 
-/// Width of the lane column in [`lane_text`].
 const LANE_TEXT_COLUMN: usize = 10;
 
-/// Where a phase or band lives when it is NOT in the project's own roadmap: one
-/// of its parallel workstreams (GSD 1.8.0).
-///
-/// Phase numbers are only unique inside one roadmap — every workstream numbers
-/// its phases itself — so the scope is part of a phase's identity: dependencies
-/// resolve inside it, and its phases' keys and its bands' keys carry it.
-///
-/// All three strings are RAW third-party text (a directory name and a milestone
-/// id out of the workstream's `STATE.md`): `id` is used for matching only, the
-/// other two are escaped before they are stored for display.
+/// A parallel workstream's roadmap. Phase numbers are unique only inside one roadmap, so the scope
+/// is part of identity. All strings are raw third-party text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
-    /// The workstream's directory name. Identity only; never drawn raw.
+    /// Matching only; never drawn raw.
     pub id: String,
-    /// The workstream marker the dashboard already teaches: `ws`, or `ws*` for
-    /// the active workstream. Leads a scoped band's label.
+    /// `ws`, or `ws*` for the active workstream.
     pub marker: String,
-    /// What marks a scoped PHASE's rows: the marker and the workstream's
-    /// milestone, e.g. `ws v0.14`.
+    /// Marks a scoped phase's rows: marker and milestone (`ws v0.14`).
     pub tag: String,
-    /// The workstream's own STATE.md `status` (RAW third-party text, display
-    /// only; empty when it states none). Drawn dim on the placeholder row of a
-    /// workstream whose roadmap lists no phases.
+    /// The workstream's STATE.md `status` (raw, may be empty), drawn dim when its roadmap lists no
+    /// phases.
     pub status: String,
 }
 
-/// A [`Scope`] as a [`RoadmapModel`] stores it: everything escaped for display.
+/// A [`Scope`] escaped for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeFacts {
-    /// The workstream's directory name, escaped.
     pub id: String,
-    /// See [`Scope::marker`], escaped.
     pub marker: String,
-    /// See [`Scope::tag`], escaped.
     pub tag: String,
-    /// See [`Scope::status`], escaped.
     pub status: String,
 }
 
@@ -325,95 +248,72 @@ impl ScopeFacts {
     }
 }
 
-/// One phase as the list model sees it. `id`, `name` and `deps` are RAW
-/// third-party text, used for matching and escaped before anything is stored.
+/// `id`, `name` and `deps` are raw third-party text.
 #[derive(Debug, Clone)]
 pub struct ListNode<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub deps: &'a [String],
-    /// Index into [`ListInput::bands`]; `None` (or out of range) is band-less.
+    /// `None` or out of range is band-less.
     pub band: Option<usize>,
-    /// The caller's done/current decision (D-B12).
     pub marker: PhaseMarker,
-    /// Implementation finished, independent of the current marker; from
-    /// `state_reader::phase_is_done`. The band's `done` count reads this
-    /// rather than the marker, because a phase that is both finished and
-    /// current draws `*` yet still counts as done — which is what keeps the
-    /// active band's count equal to the Roadmap header's
-    /// (`ProjectState::phase_progress`). It also satisfies the phases that
-    /// depend on this one, so they are ready while it is still current.
+    /// Finished, independent of `marker` (`state_reader::phase_is_done`): counts in the band's
+    /// `done`, matching the Roadmap header, and satisfies dependents while still current.
     pub done: bool,
     /// Plans done / total, when known.
     pub plans: Option<(u32, u32)>,
     pub goal: Option<&'a crate::text::Untrusted>,
     /// A planned (placeholder, non-GSD) phase.
     pub planned: bool,
-    /// Reader-generated stage text carrying its own brackets
-    /// (e.g. `[Executing 16/18] [verified]`).
+    /// Stage text with its own brackets (`[Executing 16/18] [verified]`).
     pub badge: Option<String>,
-    /// The parallel workstream this phase belongs to; `None` for the project's
-    /// own roadmap. A dependency resolves only to a phase of the SAME scope.
+    /// `None` for the project's own roadmap. A dependency resolves only within its scope.
     pub scope: Option<&'a Scope>,
 }
 
-/// One milestone band as the list model sees it.
 #[derive(Debug, Clone)]
 pub struct BandInput {
     pub label: crate::text::Untrusted,
     pub shipped: bool,
-    /// The phase count the roadmap declares for this milestone (it may list
-    /// fewer phases than it shipped).
+    /// As declared by the roadmap, which may list fewer phases than shipped.
     pub declared_phases: u32,
-    /// The parallel workstream this milestone band is, `None` for one of the
-    /// project's own. A scoped band's label leads with the scope's marker
-    /// (`ws v0.14 — Voice Mechanic`) and its fold key carries the scope, so two
-    /// workstreams on identically named milestones fold independently.
+    /// The scope's marker leads the label and the fold key carries the scope, so same-named
+    /// milestones fold independently.
     pub scope: Option<Scope>,
 }
 
-/// Everything [`layout_list`] reads: the phases in list order and the bands.
 #[derive(Debug, Clone, Default)]
 pub struct ListInput<'a> {
     pub nodes: Vec<ListNode<'a>>,
     pub bands: Vec<BandInput>,
 }
 
-/// A band's identity for folding and the cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BandKey {
-    /// The one collapsed row standing for every shipped milestone.
     Shipped,
-    /// A milestone band: the lower-cased trimmed RAW label (logic only,
-    /// never drawn).
+    /// Lower-cased trimmed raw label; never drawn.
     Named(String),
 }
 
-/// What the Roadmap cursor rests on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CursorTarget {
     /// A phase, by `phase_key`.
     Phase(String),
-    /// A band row or the shipped-summary row.
     Band(BandKey),
 }
 
-/// A phase's status (D-A04), decided from the caller's [`PhaseMarker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhaseStatus {
     Done,
     Active,
     Ready,
     Blocked,
-    /// Not done in main; every remaining plan finished on a worktree,
-    /// unmerged — never satisfies dependents (quick 260929-szq, I-11). Set
-    /// only by the Roadmap's post-pass over an agent view, never by
-    /// [`layout_list`].
+    /// Every remaining plan finished on a worktree, unmerged; never satisfies dependents. Set only
+    /// by the Roadmap's agent-view post-pass.
     Unmerged,
 }
 
 impl PhaseStatus {
-    /// The status glyph (`◍` `◉` `◦` `◌` `∆`).
     pub fn glyph(self) -> &'static str {
         match self {
             PhaseStatus::Done => GLYPH_DONE,
@@ -425,16 +325,10 @@ impl PhaseStatus {
     }
 }
 
-/// One visible row of the list. Every string is already escaped; `lanes` is
-/// the lane column, two cells per lane, trailing blanks trimmed.
-///
-/// `links` carries one entry per char of `lanes`: the [`LaneLink`] edge that
-/// char draws, `None` on blanks and on a phase row's own node char. It decides
-/// only done-dimming and selection weight; a lane's hue is never derived from
-/// it (hue is `char_index / 2`, quick 261006-ujx).
+/// Strings are escaped; `lanes` is two cells per lane. `links` has one entry per char and decides
+/// only dimming and selection weight; hue is `char_index / 2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListRow {
-    /// Every shipped milestone, collapsed into one row (D-A07).
     ShippedSummary {
         /// First and last shipped short ids (`v1.0 … v1.4`).
         text: String,
@@ -444,7 +338,6 @@ pub enum ListRow {
         lanes: String,
         links: Vec<Option<LaneLink>>,
     },
-    /// A milestone band header.
     Band {
         band: usize,
         key: BandKey,
@@ -461,10 +354,7 @@ pub enum ListRow {
         lanes: String,
         links: Vec<Option<LaneLink>>,
     },
-    /// The placeholder row under the band of a parallel workstream whose
-    /// roadmap lists no phases. Never a cursor target (like a connector; the
-    /// band header is the stop and the fold handle). The widget draws its text
-    /// from the band's [`ScopeFacts`].
+    /// Never a cursor target; the band header is the stop and fold handle.
     NoPhases {
         band: usize,
         lanes: String,
@@ -479,16 +369,14 @@ pub enum ListRow {
     },
 }
 
-/// Everything the Roadmap knows about one phase. Display strings are escaped;
-/// indices point into [`RoadmapModel::phases`].
+/// Display strings are escaped; indices point into [`RoadmapModel::phases`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseFacts {
     /// `phase_key` of the raw id (logic only).
     pub key: String,
     pub id: String,
-    /// Whether `id` is a phase number that prose draws behind `P` (`P26`).
-    /// False for a custom or bracket id, set by the Roadmap's identity
-    /// post-pass; true from [`layout_list`] (quick 261201-nhc).
+    /// Prose draws a phase number behind `P` (`P26`); false for a custom or bracket id (set by the
+    /// identity post-pass).
     pub numbered: bool,
     pub name: String,
     pub goal: Option<String>,
@@ -497,8 +385,7 @@ pub struct PhaseFacts {
     pub status: PhaseStatus,
     pub planned: bool,
     pub plans: Option<(u32, u32)>,
-    /// Plans of this phase finished on a worktree, unmerged (either state);
-    /// 0 from [`layout_list`], filled by the Roadmap's agent-view post-pass.
+    /// Plans finished on a worktree, unmerged; filled by the agent-view post-pass.
     pub unmerged: u32,
     pub badge: Option<String>,
     /// Transitively reduced dependencies, declared order.
@@ -509,21 +396,17 @@ pub struct PhaseFacts {
     pub external: Vec<String>,
     /// Phases whose reduced dependencies include this one, list order.
     pub unblocks: Vec<usize>,
-    /// The other phases of the same wave, list order (D-A02).
+    /// The other phases of the same wave, list order.
     pub parallel: Vec<usize>,
     /// No needs, no implied and no external dependencies.
     pub no_deps: bool,
     /// `no_deps`, and no phase depends on this one either.
     pub no_edges: bool,
-    /// The last phase row of its band.
     pub last_in_band: bool,
-    /// The parallel workstream the phase belongs to (escaped); `None` for the
-    /// project's own phases. [`Self::key`] carries it, so two same-numbered
-    /// phases of different roadmaps are two phases.
+    /// `None` for the project's own phases; [`Self::key`] carries the scope too.
     pub scope: Option<ScopeFacts>,
 }
 
-/// Everything the Roadmap knows about one band (escaped display strings).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BandFacts {
     pub key: BandKey,
@@ -533,21 +416,17 @@ pub struct BandFacts {
     pub done: usize,
     pub total: usize,
     pub declared_phases: u32,
-    /// The parallel workstream this band is (escaped); `None` for one of the
-    /// project's own. [`Self::label`] already leads with its marker.
+    /// `None` for the project's own; [`Self::label`] already leads with its marker.
     pub scope: Option<ScopeFacts>,
 }
 
 impl BandFacts {
-    /// A parallel workstream's band whose roadmap lists no phases: the one
-    /// kind of empty band that is drawn (as a header plus a placeholder row).
-    /// The single rule the layout and the widget share.
+    /// The one kind of empty band that is drawn.
     pub fn is_empty_workstream(&self) -> bool {
         self.scope.is_some() && !self.shipped && self.total == 0
     }
 }
 
-/// The laid-out Roadmap list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoadmapModel {
     /// Visible rows only (folded rows dropped).
@@ -556,30 +435,22 @@ pub struct RoadmapModel {
     pub phases: Vec<PhaseFacts>,
     /// One per input band, input order.
     pub bands: Vec<BandFacts>,
-    /// Active and ready phases, list order (D-A06).
+    /// Active and ready phases, list order.
     pub start_now: Vec<usize>,
-    /// At most one bounded cycle line (WR-01).
+    /// At most one bounded cycle line.
     pub notes: Vec<String>,
-    /// The ids are custom or bracket ids as the project writes them (phase 40
-    /// D-17), set by the Roadmap's identity post-pass: the id column may then be
-    /// wider than a numeric one ([`RoadmapModel::id_cap`]).
+    /// Ids are custom or bracket ids, so the id column may be wider ([`RoadmapModel::id_cap`]). Set
+    /// by the identity post-pass.
     pub wide_ids: bool,
 }
 
-/// Whether `key` is folded: only the shipped summary is folded by default,
-/// and a toggle flips the default.
+/// Only the shipped summary is folded by default; a toggle flips the default.
 pub fn is_folded(key: &BandKey, fold_toggles: &HashSet<BandKey>) -> bool {
     (*key == BandKey::Shipped) != fold_toggles.contains(key)
 }
 
-/// Drop every declared parent that another declared parent already implies
-/// (D-A08, RESEARCH Pattern 1), over ACYCLIC parents.
-///
-/// Returns the reduced parents (declared order kept) and, per node, the
-/// dropped edges as `(implied parent, via)`. The witness `via` is the first
-/// KEPT parent whose ancestry contains the dropped one, else the first other
-/// declared parent that does. Ancestor sets are built in layer order (a
-/// parent always sits on a lower layer), iteratively: O(n·e), no recursion.
+/// Drops each declared parent that another implies, over acyclic parents; returns the kept parents
+/// (declared order) and `(parent, via)` pairs. Iterative, O(n·e).
 fn transitive_reduction(
     parents: &ParentLists,
     layer: &[usize],
@@ -625,27 +496,21 @@ fn transitive_reduction(
     (reduced, implied)
 }
 
-/// One entry of a row sequence: the full list order ([`row_sequence`]) or
-/// its visible part, which the lane assigner walks (quick 260927-gi9).
+/// An entry of [`row_sequence`], or of its visible part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Summary,
     Band(usize),
-    /// The placeholder row of an empty workstream band.
     NoPhases(usize),
     Phase(usize),
 }
 
-/// What a laid-out (visible) row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaneKind {
     Summary,
     Band(usize),
-    /// The placeholder row under an empty workstream band.
     NoPhases(usize),
-    /// A fork or merge between lanes.
     Connector,
-    /// A node on a lane.
     Phase(usize, usize),
 }
 
@@ -657,20 +522,16 @@ struct LaneRow {
     links: Vec<Option<LaneLink>>,
 }
 
-/// The reduced dependency edge a lane char draws (quick 261006-ujx). `owner`
-/// is the phase whose row opened the lane (upstream, the dependency), `target`
-/// the phase it runs down to (the dependent); both are indices into
-/// [`RoadmapModel::phases`].
+/// The edge a lane char draws: from `owner` (the dependency, whose row opened the lane) down to
+/// `target`; indices into [`RoadmapModel::phases`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaneLink {
     pub owner: usize,
     pub target: usize,
 }
 
-/// A lane string and its per-char links, as the lane builders return them.
 type LaneCells = (String, Vec<Option<LaneLink>>);
 
-/// A lane junction from its four connections.
 fn junction(left: bool, right: bool, up: bool, down: bool) -> &'static str {
     match (left, right, up, down) {
         (true, true, true, true) => LANE_CROSS,
@@ -687,8 +548,7 @@ fn junction(left: bool, right: bool, up: bool, down: bool) -> &'static str {
     }
 }
 
-/// The lowest free lane, never `avoid` (the previous phase row's lane, so an
-/// unrelated root never stacks under it as if chained — D-A08).
+/// Never `avoid` (the previous phase row's lane), so an unrelated root never looks chained to it.
 fn free_lane(active: &[Option<LaneLink>], avoid: Option<usize>) -> usize {
     (0..)
         .find(|&l| active.get(l).is_none_or(Option::is_none) && Some(l) != avoid)
@@ -702,11 +562,8 @@ fn claim(active: &mut Vec<Option<LaneLink>>, lane: usize, target: Option<LaneLin
     active[lane] = target;
 }
 
-/// Join per-lane cells into a lane string: each lane is its glyph plus the
-/// cell to its right (`─` inside a horizontal span, else blank), trimmed.
-/// Each cell carries its link; the separator right of lane `l` carries
-/// `sep_link(l)` when drawn `─`, else `None`. The links come back one per
-/// char of the trimmed string.
+/// Each lane is its glyph plus the cell to its right (`─` in a horizontal span), trimmed. The
+/// separator after lane `l` carries `sep_link(l)` when drawn `─`.
 fn join_cells(
     cells: &[(&str, Option<LaneLink>)],
     span: Option<(usize, usize)>,
@@ -731,13 +588,11 @@ fn join_cells(
     (trimmed, links)
 }
 
-/// The link at `active[l]`, `None` past the end or on a free lane.
 fn link_at(active: &[Option<LaneLink>], l: usize) -> Option<LaneLink> {
     active.get(l).copied().flatten()
 }
 
-/// A row that only passes active lanes through (band rows, phase rows' other
-/// lanes). The node's own cell carries no link.
+/// The node's own cell carries no link.
 fn pass_through(active: &[Option<LaneLink>], node: Option<(usize, &str)>) -> LaneCells {
     let width = active.len().max(node.map_or(0, |(l, _)| l + 1));
     let cells: Vec<(&str, Option<LaneLink>)> = (0..width)
@@ -752,13 +607,8 @@ fn pass_through(active: &[Option<LaneLink>], node: Option<(usize, &str)>) -> Lan
     join_cells(&cells, None, |_| None)
 }
 
-/// A fork (`fork`, `others` are the new lanes opening below) or merge
-/// (`others` are the lanes closing into `lane`) connector row around `lane`.
-///
-/// Links: a cell on an active lane (the node's, an `others` lane, a crossed
-/// `┼` lane) carries that lane's link. A horizontal-run char with no lane of
-/// its own — an inactive `─` cell or a `─` separator — carries the link of the
-/// nearest `others` lane beyond it, on the far side from `lane` (I-10).
+/// `others` are the lanes opening (`fork`) or closing into `lane`. A run cell without a lane of its
+/// own carries the link of the nearest `others` lane away from `lane`.
 fn connector_row(
     active: &[Option<LaneLink>],
     lane: usize,
@@ -768,9 +618,7 @@ fn connector_row(
     let lo = others.iter().copied().fold(lane, usize::min);
     let hi = others.iter().copied().fold(lane, usize::max);
     let width = active.len().max(hi + 1);
-    // The `others` lane owning run position `l`: right of `lane`, the
-    // smallest `o > l`; left of it, the largest `o <= l` (for a run cell,
-    // whose own column is never an `others` lane, that is the largest `o < l`).
+    // Right of `lane` the smallest `o > l`, left of it the largest `o <= l`.
     let beyond = |l: usize, right: bool| -> Option<LaneLink> {
         let o = if right {
             others.iter().copied().filter(|&o| o > l).min()
@@ -799,17 +647,9 @@ fn connector_row(
     join_cells(&cells, Some((lo, hi)), |l| beyond(l, l >= lane))
 }
 
-/// Assign git-log lanes over the row sequence it is given — the visible rows,
-/// folds already applied (RESEARCH Pattern 2; quick 260927-gi9).
-///
-/// Edges run only from an earlier row to a later one along REDUCED parents,
-/// and only when both endpoints are in `seq`: an edge touching a folded
-/// phase draws no lane.
-/// A node sits on its lowest incoming lane (several → one merge connector
-/// before it); a root takes the lowest free lane that is not the previous
-/// phase row's (a band row resets that). After a node, its first later child
-/// continues its lane and every further child takes the lowest free lane
-/// (one fork connector after it).
+/// Lanes over the visible rows, along reduced parents present in `seq`. A node sits on its lowest
+/// incoming lane; a root takes the lowest free lane but the previous phase row's (a band row resets
+/// that). The first later child continues the lane, further ones fork.
 fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<LaneRow> {
     let n = reduced.len();
     let mut pos = vec![usize::MAX; n];
@@ -918,19 +758,13 @@ fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<Lan
     out
 }
 
-/// Lay out `input` as the vertical Roadmap list (D-A01, D-A07, D-A08).
-///
-/// Pure: no ratatui types, no I/O. Rows hidden by `fold_toggles` (see
-/// [`is_folded`]) are dropped first, then lanes are laid out over the visible
-/// rows only, so a folded milestone reserves no gutter width and an edge
-/// touching a folded phase draws no lane (quick 260927-gi9). Facts, bands,
-/// `start_now` and waves stay computed over the full graph.
+/// Pure. Folded rows are dropped before lane layout; facts, bands, `start_now` and waves cover the
+/// full graph.
 pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> RoadmapModel {
     let nodes = &input.nodes;
     let n = nodes.len();
     let labels: Vec<String> = nodes.iter().map(|node| esc(node.id)).collect();
 
-    // The kept D-A15 pipeline.
     let pairs: Vec<(&str, &[String], Option<&str>)> = nodes
         .iter()
         .map(|node| (node.id, node.deps, node.scope.map(|s| s.id.as_str())))
@@ -957,7 +791,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
         })
         .collect();
 
-    // Bands (D-A07): members in input order; an out-of-range band is none.
+    // An out-of-range band index means none.
     let band_of: Vec<Option<usize>> = nodes
         .iter()
         .map(|node| node.band.filter(|&b| b < input.bands.len()))
@@ -974,8 +808,8 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
         .enumerate()
         .map(|(b, band)| {
             let plain = String::from(band.label.shown());
-            // The short id names the MILESTONE (`v0.14`), so it is split off
-            // the label before a workstream's marker leads it.
+            // The short id names the milestone, so split it off before the workstream marker leads
+            // the label.
             let (short, _) = roadmap_md::split_milestone_label(&plain);
             let scope = band.scope.as_ref().map(ScopeFacts::of);
             let label = match &scope {
@@ -998,13 +832,8 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
 
     let seq = row_sequence(&bands, &members, &band_of);
 
-    // Folding happens BEFORE lane layout (quick 260927-gi9, D-01): lanes
-    // exist only for the rows that are drawn, so a folded milestone reserves
-    // no gutter and visible rows pack into the leftmost columns. An edge with
-    // a folded endpoint has no position in the visible sequence, so
-    // `assign_lanes` draws no lane for it (I-1). The price: toggling a fold
-    // may move the lanes of rows outside it (I-4). With nothing folded the
-    // visible sequence is `seq` itself, so the unfolded layout is unchanged.
+    // Fold before lane layout, so hidden phases reserve no gutter; toggling a fold may move lanes
+    // outside it.
     let summary_folded = is_folded(&BandKey::Shipped, fold_toggles);
     let band_hidden = |b: usize| bands[b].shipped && summary_folded;
     let phases_hidden = |b: usize| band_hidden(b) || is_folded(&bands[b].key, fold_toggles);
@@ -1022,7 +851,6 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
     let glyphs: Vec<&str> = status.iter().map(|s| s.glyph()).collect();
     let laid = assign_lanes(&visible, &reduced, &glyphs);
 
-    // List order of the nodes.
     let order: Vec<usize> = seq
         .iter()
         .filter_map(|slot| match *slot {
@@ -1070,9 +898,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
                 implied: implied[u].clone(),
                 external: externals[u].clone(),
                 unblocks: unblocks[u].clone(),
-                // The same wave of the SAME roadmap: two workstreams' phases
-                // never share a dependency graph, so they are not "parallel
-                // within a wave" however their layers happen to line up.
+                // Same wave of the same roadmap only: workstreams share no dependency graph.
                 parallel: order
                     .iter()
                     .copied()
@@ -1101,8 +927,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
         })
         .fold(0u32, u32::saturating_add);
 
-    // Every laid row is visible: the `visible` filter above is the single
-    // place folding is decided.
+    // Folding is decided only by the `visible` filter above.
     let rows: Vec<ListRow> = laid
         .into_iter()
         .map(|row| match row.kind {
@@ -1167,26 +992,18 @@ fn band_key(band: &BandInput) -> BandKey {
     })
 }
 
-/// A phase's identity key: [`phase_key`] of its id, behind its workstream's
-/// directory name when it has one — the one rule
-/// [`crate::state_reader::workstreams::scoped_phase_key`] states, applied here
-/// without a second spelling of it.
+/// The rule of [`crate::state_reader::workstreams::scoped_phase_key`], applied without a second
+/// spelling.
 fn scoped_key(scope: Option<&Scope>, id: &str) -> String {
     crate::state_reader::workstreams::scoped_phase_key(scope.map(|s| s.id.as_str()), id)
 }
 
-/// Whether two nodes live in the same roadmap (both the project's own, or both
-/// in one workstream).
 fn same_scope(a: &ListNode<'_>, b: &ListNode<'_>) -> bool {
     a.scope.map(|s| s.id.as_str()) == b.scope.map(|s| s.id.as_str())
 }
 
-/// The unfolded row sequence (D-A07): the shipped summary (when any band
-/// shipped) followed by every shipped band and its phases; then every
-/// non-shipped band that has phases, each followed by its phases; then the
-/// band-less phases. A non-shipped band without phases draws nothing, except a
-/// parallel workstream's ([`BandFacts::is_empty_workstream`]): its header is
-/// followed by one placeholder row.
+/// Shipped summary and shipped bands first, then other bands with phases, then band-less phases. An
+/// empty non-shipped band draws only if it is a workstream's ([`BandFacts::is_empty_workstream`]).
 fn row_sequence(
     bands: &[BandFacts],
     members: &[Vec<usize>],
@@ -1221,7 +1038,6 @@ fn row_sequence(
     seq
 }
 
-/// Which edges `h` / `l` follow (D-A10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeDir {
     /// Dependencies: reduced needs, then implied ones (`h`).
@@ -1230,20 +1046,15 @@ pub enum EdgeDir {
     Unblocks,
 }
 
-/// An `h` / `l` walk in progress: repeating the key while the cursor still
-/// sits on `target` continues cycling the ORIGIN's edges.
+/// Repeating `h`/`l` while the cursor sits on `target` keeps cycling the origin's edges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeWalk {
-    /// `phase_key` of the phase the walk started from.
     pub origin: String,
     pub dir: EdgeDir,
-    /// Index into the origin's candidate list.
     pub index: usize,
-    /// `phase_key` of the phase the walk last jumped to.
     pub target: String,
 }
 
-/// `t` with a phase key normalised through [`phase_key`] (`07` → `7`).
 fn normalized(t: &CursorTarget) -> CursorTarget {
     match t {
         CursorTarget::Phase(key) => CursorTarget::Phase(phase_key(key)),
@@ -1251,26 +1062,17 @@ fn normalized(t: &CursorTarget) -> CursorTarget {
     }
 }
 
-/// Open `key` if `fold_toggles` folds it.
 fn open_band(key: &BandKey, fold_toggles: &mut HashSet<BandKey>) {
     if is_folded(key, fold_toggles) && !fold_toggles.remove(key) {
         fold_toggles.insert(key.clone());
     }
 }
 
-/// Cursor navigation (D-A05, D-A10). Pure: targets are keys, never row
-/// indices, so a ROADMAP reload or a fold never moves the selection to a
-/// different phase (RESEARCH Pitfall 7). A returned target may be a
-/// fold-hidden phase (`h`/`l`, `[`/`]`); the caller then calls
-/// [`RoadmapModel::unfold_for`].
+/// Targets are keys, not row indices, so a reload or fold never moves the selection to another
+/// phase. A target may be fold-hidden (`h`/`l`, `[`/`]`): then call [`RoadmapModel::unfold_for`].
 impl RoadmapModel {
-    /// The widest the id column grows when the id and name columns share `room`
-    /// cells: 8 for numeric, decimal and `M-NN` ids (unchanged); for custom and
-    /// bracket ids everything but [`MIN_NAME_CELLS`] of the room, never under 16.
-    /// The column still grows only to the widest id, so `[GSD.02] 05`,
-    /// `[WORDOCLOCK.02] 05.03` and `PRODUCT-PRICING-TIERS` are drawn whole rather
-    /// than as one shared prefix (phase-40 review WR-02, and its re-review's WR-01:
-    /// a fixed 16 still cut a long project code or custom id).
+    /// 8 cells for numeric and `M-NN` ids; for custom and bracket ids all but [`MIN_NAME_CELLS`] of
+    /// `room`, at least 16, so long ids are not cut to one shared prefix.
     pub fn id_cap(&self, room: usize) -> usize {
         if self.wide_ids {
             room.saturating_sub(MIN_NAME_CELLS).max(16)
@@ -1279,11 +1081,8 @@ impl RoadmapModel {
         }
     }
 
-    /// Re-status phase `node` after layout, keeping its lane glyph in step:
-    /// the glyph `layout_list` baked into the phase row's `lanes` at cell
-    /// `2 * lane` is replaced by the new status's glyph (quick 260929-szq's
-    /// unmerged post-pass). Lanes, edges and every other phase are untouched,
-    /// so dependents keep the status they were laid out with.
+    /// Also swaps the glyph baked into the row's `lanes` (cell `2 * lane`); dependents keep their
+    /// laid-out status.
     pub fn set_phase_status(&mut self, node: usize, status: PhaseStatus) {
         let Some(facts) = self.phases.get_mut(node) else {
             return;
@@ -1312,7 +1111,7 @@ impl RoadmapModel {
         }
     }
 
-    /// The cursor target a row stands for; connectors stand for none.
+    /// Connectors stand for none.
     fn target_of(&self, row: &ListRow) -> Option<CursorTarget> {
         match row {
             ListRow::ShippedSummary { .. } => Some(CursorTarget::Band(BandKey::Shipped)),
@@ -1325,17 +1124,12 @@ impl RoadmapModel {
         }
     }
 
-    /// The cursor target model row `row` stands for — the mouse's row mapping
-    /// (quick 260926-kes, D-01). The one `target_of` rule, so a click and the
-    /// keys agree on what a row is; `None` for a connector row and past the
-    /// last row.
+    /// The mouse's row mapping, by the same rule as the keys.
     pub fn target_at(&self, row: usize) -> Option<CursorTarget> {
         self.rows.get(row).and_then(|r| self.target_of(r))
     }
 
-    /// Every phase in list order, hidden ones included: shipped bands, then
-    /// the other bands, each in band order, then band-less phases — the
-    /// order `layout_list` lays them out in.
+    /// Hidden ones included: shipped bands, then the other bands, then band-less phases.
     fn list_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.phases.len()).collect();
         order.sort_by_key(|&u| match self.phases[u].band {
@@ -1372,11 +1166,8 @@ impl RoadmapModel {
         (self.bands[band].shipped && self.row_of(&summary).is_some()).then_some(summary)
     }
 
-    /// The target a stored cursor resolves to: the stored target when the
-    /// model still has it (a fold-hidden phase → its band row, or the shipped
-    /// summary); otherwise the active phase, else the first phase not done
-    /// outside the shipped milestones (a phase left unticked in one is
-    /// history, not the next thing to do), else the first visible target.
+    /// The stored target if the model has it (fold-hidden: the row folding it), else the active
+    /// phase, else the first unfinished phase outside shipped milestones, else the first target.
     /// `None` only for an empty model.
     pub fn resolve_cursor(&self, stored: Option<&CursorTarget>) -> Option<CursorTarget> {
         if let Some(t) = stored.and_then(|t| self.settle(t)) {
@@ -1398,7 +1189,6 @@ impl RoadmapModel {
             .or_else(|| self.first_target())
     }
 
-    /// The visible row index of `t`, `None` when it is hidden or unknown.
     pub fn row_of(&self, t: &CursorTarget) -> Option<usize> {
         let t = normalized(t);
         self.rows
@@ -1406,8 +1196,7 @@ impl RoadmapModel {
             .position(|row| self.target_of(row).as_ref() == Some(&t))
     }
 
-    /// Move `delta` targets from `from` (resolved first), clamped at both
-    /// ends; connector rows are never targets.
+    /// Clamped at both ends.
     pub fn step(&self, from: &CursorTarget, delta: isize) -> CursorTarget {
         let targets = self.visible_targets();
         let Some(current) = self.resolve_cursor(Some(from)) else {
@@ -1430,17 +1219,13 @@ impl RoadmapModel {
         self.visible_targets().pop()
     }
 
-    /// The index in [`RoadmapModel::phases`] of the phase with `key`
-    /// (matched through [`phase_key`], so `07` finds `7`; a workstream's phase
-    /// is found by its scoped key, which `phase_key` leaves as it is).
+    /// Matched through [`phase_key`] (`07` finds `7`); a workstream's by its scoped key.
     pub fn phase_index(&self, key: &str) -> Option<usize> {
         let key = phase_key(key);
         self.phases.iter().position(|p| p.key == key)
     }
 
-    /// The last wave of the roadmap `facts` belongs to — the `M` of "wave N of
-    /// M". A model can hold the phases of several workstreams, and each of
-    /// their roadmaps counts its own waves.
+    /// Each roadmap counts its own waves.
     pub fn max_wave_of(&self, facts: &PhaseFacts) -> usize {
         self.phases
             .iter()
@@ -1450,10 +1235,8 @@ impl RoadmapModel {
             .unwrap_or(0)
     }
 
-    /// Follow an edge from `from` (`h`: needs then implied deps; `l`: the
-    /// phases it unblocks). Repeating with the returned walk while the cursor
-    /// still sits on `walk.target` cycles the ORIGIN's edges, wrapping; any
-    /// other walk restarts at the cursor. `None` when there is no edge.
+    /// `h`: needs then implied deps; `l`: unblocks. Repeating with the returned walk cycles the
+    /// origin's edges; `None` when there is no edge.
     pub fn edge_jump(
         &self,
         from: &CursorTarget,
@@ -1525,8 +1308,7 @@ impl RoadmapModel {
         Some(CursorTarget::Phase(self.phases[same[next]].key.clone()))
     }
 
-    /// Edit `fold_toggles` so the phase `phase_key` is visible: its band is
-    /// unfolded and, for a shipped band, so is the shipped summary.
+    /// A shipped band also needs the shipped summary open.
     pub fn unfold_for(&self, phase_key: &str, fold_toggles: &mut HashSet<BandKey>) {
         let Some(band) = self
             .phase_index(phase_key)
@@ -1542,10 +1324,8 @@ impl RoadmapModel {
     }
 }
 
-/// The model as plain text, one line per visible row: the lane column padded
-/// to ten cells (the node cell drawn `o`), then the phase id, `[short]` for a
-/// band, `[shipped]` for the shipped summary, `(no phases)` for an empty
-/// workstream's placeholder, nothing for a connector.
+/// One line per visible row: lanes padded to ten cells (node drawn `o`), then the phase id,
+/// `[short]`, `[shipped]`, `(no phases)` or nothing.
 pub fn lane_text(model: &RoadmapModel) -> Vec<String> {
     model
         .rows
@@ -1580,10 +1360,6 @@ pub fn lane_text(model: &RoadmapModel) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // -----------------------------------------------------------------------
-    // The vertical list model (phase 24)
-    // -----------------------------------------------------------------------
 
     const D: PhaseMarker = PhaseMarker::Done;
     const C: PhaseMarker = PhaseMarker::Current;
@@ -1697,7 +1473,7 @@ mod tests {
             .collect()
     }
 
-    /// daily-vow v1.5 (Mockup B): 18 depends on the external 17.
+    /// 18 depends on the external 17.
     const DAILY_VOW: LSpec<'static> = &[
         ("18", "Calibration Foundation", &["17"], D),
         ("19", "Effective Profile Resolution", &["18"], D),
@@ -1707,7 +1483,6 @@ mod tests {
         ("23", "Transparency, Reset & History", &["21", "20"], C),
     ];
 
-    /// sentriq v0.12 (Mockup C).
     const SENTRIQ: LSpec<'static> = &[
         ("9", "Routine Event Logging", &[], C),
         ("10", "The Air Box Test", &["9"], F),
@@ -1715,7 +1490,6 @@ mod tests {
         ("12", "Two-Truck Hardware Validation", &[], F),
     ];
 
-    /// ttbook's v2 phases plus build phases 14-18.
     const TTBOOK: LSpec<'static> = &[
         ("8", "", &[], F),
         ("9", "", &["8"], F),
@@ -1823,7 +1597,6 @@ mod tests {
             )
             .count();
         assert_eq!(rows_of_20, 1);
-        // Every phase has exactly one row.
         let mut seen: Vec<usize> = model
             .rows
             .iter()
@@ -1871,7 +1644,6 @@ mod tests {
         assert_eq!(ids(&model, &model.start_now), vec!["9", "12"]);
     }
 
-    /// Mockup A's invented `bookly` roadmap.
     const BOOKLY: LSpec<'static> = &[
         ("8", "Booking data model", &[], D),
         ("9", "Availability API", &["8"], D),
@@ -1918,7 +1690,7 @@ mod tests {
         "  o       18",
     ];
 
-    /// daily-vow's five shipped milestones (no listed phases) and v1.5.
+    /// Five shipped milestones with no listed phases, and v1.5.
     const DAILY_VOW_BANDS: BSpec<'static> = &[
         ("v1.0 MVP", true, 3, &[]),
         ("v1.1 Daily Rhythm", true, 2, &[]),
@@ -2075,8 +1847,7 @@ mod tests {
         ));
     }
 
-    /// Quick 260927-gi9 (I-5, G3): folding M4 drops 13's fork lane to the
-    /// hidden 16, so lane 2 is no longer reserved on the rows below 13.
+    /// Folding M4 drops 13's fork lane to the hidden 16, freeing lane 2 below 13.
     #[test]
     fn folding_a_band_drops_the_lanes_only_its_phases_owned() {
         let m4 = BandKey::Named("m4 support chat".to_string());
@@ -2103,12 +1874,10 @@ mod tests {
             row,
             ListRow::Band { short, folded: true, lanes, .. } if short == "M4" && lanes == "  │"
         )));
-        // The facts still cover every phase.
         assert_eq!(model.phases.len(), BOOKLY.len());
     }
 
-    /// Quick 260927-gi9 (I-7): the reported shape. Shipped v1 lists no
-    /// phases; shipped v2's six independent phases all feed v3's 14.
+    /// Shipped v1 lists no phases; shipped v2's six independent phases all feed v3's 14.
     const CROSS_FOLD: LSpec<'static> = &[
         ("8", "Booking model", &[], D),
         ("9", "Availability", &[], D),
@@ -2151,9 +1920,7 @@ mod tests {
         BandKey::Named("v3 live booking, support chat and telegram".to_string())
     }
 
-    /// Quick 260927-gi9 (D-01, D-02, D-03, I-1, I-3; G1, G1b): folded
-    /// milestones reserve no lanes, and an edge with a hidden endpoint draws
-    /// nothing.
+    /// Folded milestones reserve no lanes, and an edge with a hidden end draws nothing.
     #[test]
     fn folding_the_shipped_summary_drops_lanes_of_hidden_phases() {
         let model = build(CROSS_FOLD, CROSS_FOLD_BANDS, &HashSet::new());
@@ -2195,7 +1962,7 @@ mod tests {
         ];
         assert_eq!(lane_text(&both), g1b.to_vec());
 
-        // The facts are fold-independent (I-3).
+        // The facts are fold-independent.
         let open = build(CROSS_FOLD, CROSS_FOLD_BANDS, &toggles(&[BandKey::Shipped]));
         for m in [&model, &both, &open] {
             assert_eq!(
@@ -2206,8 +1973,6 @@ mod tests {
         }
     }
 
-    /// Quick 260927-gi9 (D-04, G2): with every fold open the layout is what
-    /// the pre-fix code drew.
     #[test]
     fn unfolded_cross_fold_layout_is_pinned() {
         let model = build(CROSS_FOLD, CROSS_FOLD_BANDS, &toggles(&[BandKey::Shipped]));
@@ -2280,9 +2045,6 @@ mod tests {
         }
     }
 
-    // ----- robustness -------------------------------------------------------
-
-    /// Each phase index appears in exactly one visible phase row.
     fn assert_each_phase_once(model: &RoadmapModel) {
         let mut seen: Vec<usize> = model
             .rows
@@ -2360,9 +2122,7 @@ mod tests {
         );
     }
 
-    /// WR-01 on the list model (ported from the removed legacy layout's
-    /// `roadmap_graph_wr01_cycle_notes_collapse_into_one_line`): many broken
-    /// cycles collapse into ONE bounded note.
+    /// Many broken cycles collapse into one bounded note.
     #[test]
     fn list_many_cycles_collapse_into_one_bounded_note() {
         let model = plain(&[
@@ -2407,7 +2167,7 @@ mod tests {
         assert_eq!(lane_text(&model), vec!["o         14", "o         15"]);
         assert_eq!(facts(&model, "14").external, vec!["7".to_string()]);
         assert!(!facts(&model, "14").no_deps);
-        // An external dependency counts as satisfied (RESEARCH A12).
+        // An external dependency counts as satisfied.
         assert_eq!(facts(&model, "14").status, PhaseStatus::Ready);
         assert_eq!(facts(&model, "15").status, PhaseStatus::Blocked);
     }
@@ -2484,11 +2244,6 @@ mod tests {
         assert_eq!(connectors, 1);
     }
 
-    // -----------------------------------------------------------------------
-    // Lane links (quick 261006-ujx, I-2, I-10)
-    // -----------------------------------------------------------------------
-
-    /// A row's lane string and its per-char links.
     fn lanes_and_links(row: &ListRow) -> (&str, &[Option<LaneLink>]) {
         match row {
             ListRow::ShippedSummary { lanes, links, .. }
@@ -2499,7 +2254,6 @@ mod tests {
         }
     }
 
-    /// The single connector row of `model`.
     fn only_connector(model: &RoadmapModel) -> &ListRow {
         let mut it = model
             .rows
@@ -2510,7 +2264,6 @@ mod tests {
         row
     }
 
-    /// The phase row of `id`.
     fn phase_row<'m>(model: &'m RoadmapModel, id: &str) -> &'m ListRow {
         let node = idx(model, id);
         model
@@ -2559,7 +2312,7 @@ mod tests {
 
     #[test]
     fn lane_links_name_the_edge_each_cell_draws() {
-        // DAILY_VOW: 21 forks to 22 (lane 0) and 23 (lane 1).
+        // 21 forks to 22 (lane 0) and 23 (lane 1).
         let model = plain(DAILY_VOW);
         let (lanes, links) = lanes_and_links(only_connector(&model));
         assert_eq!(lanes.chars().count(), 3, "{lanes:?}");
@@ -2628,7 +2381,6 @@ mod tests {
         assert_eq!(junction(true, false, false, true), LANE_DOWN_LEFT);
         assert_eq!(junction(true, false, true, false), LANE_UP_LEFT);
         assert_eq!(junction(false, true, true, false), LANE_UP_RIGHT);
-        // The tees, the cross and the straights keep their code points.
         assert_eq!(LANE_TEE_RIGHT, "\u{251C}");
         assert_eq!(LANE_TEE_LEFT, "\u{2524}");
         assert_eq!(LANE_TEE_DOWN, "\u{252C}");
@@ -2695,8 +2447,6 @@ mod tests {
         assert_eq!(model.rows.len(), 60);
     }
 
-    // ----- navigation -------------------------------------------------------
-
     fn phase(key: &str) -> CursorTarget {
         CursorTarget::Phase(key.to_string())
     }
@@ -2717,12 +2467,10 @@ mod tests {
     fn default_cursor_is_the_active_phase() {
         assert_eq!(mockup_a().resolve_cursor(None), Some(phase("10")));
         assert_eq!(mockup_b().resolve_cursor(None), Some(phase("23")));
-        // An unknown stored key falls back to the default.
         assert_eq!(
             mockup_a().resolve_cursor(Some(&phase("99"))),
             Some(phase("10"))
         );
-        // A known visible phase stays where it is.
         assert_eq!(
             mockup_a().resolve_cursor(Some(&phase("14"))),
             Some(phase("14"))
@@ -2730,7 +2478,6 @@ mod tests {
         // No active phase: the first phase that is not done.
         let model = plain(&[("1", "", &[], D), ("2", "", &["1"], F)]);
         assert_eq!(model.resolve_cursor(None), Some(phase("2")));
-        // Everything done: the first visible target.
         let model = plain(&[("1", "", &[], D)]);
         assert_eq!(model.resolve_cursor(None), Some(phase("1")));
         assert_eq!(RoadmapModel::default().resolve_cursor(None), None);
@@ -2796,9 +2543,6 @@ mod tests {
         assert_eq!(model.row_of(&named("m5 web")), Some(16));
     }
 
-    /// Quick 260926-kes (D-01): the mouse's row -> target mapping is the one
-    /// `target_of` rule — bands, the shipped summary and phases map to their
-    /// target, connectors and rows past the end to none.
     #[test]
     fn mouse_target_at_maps_rows_and_skips_connectors() {
         let (mut bands, mut shipped, mut phases, mut connectors) = (0, 0, 0, 0);
@@ -2854,14 +2598,12 @@ mod tests {
             .expect("wrap");
         assert_eq!(t3, phase("21"));
 
-        // A walk whose target is not the cursor restarts at the cursor.
         let (t, w) = model
             .edge_jump(&phase("22"), Some(&w2), EdgeDir::Needs)
             .expect("22 needs 21");
         assert_eq!((t, w.origin.as_str()), (phase("21"), "22"));
         // Only an external dependency: nothing to jump to.
         assert_eq!(model.edge_jump(&phase("18"), None, EdgeDir::Needs), None);
-        // A band row has no edges.
         assert_eq!(
             model.edge_jump(&CursorTarget::Band(BandKey::Shipped), None, EdgeDir::Needs),
             None
@@ -2883,7 +2625,6 @@ mod tests {
             .edge_jump(&t2, Some(&w2), EdgeDir::Unblocks)
             .expect("wrap");
         assert_eq!(t3, phase("13"));
-        // A walk in the other direction restarts at the cursor.
         let (t, _) = model
             .edge_jump(&t2, Some(&w2), EdgeDir::Needs)
             .expect("18 needs 12");
@@ -2917,10 +2658,8 @@ mod tests {
             model.resolve_cursor(Some(&phase("16"))),
             Some(CursorTarget::Band(m4))
         );
-        // A fold-hidden target is still a phase the model knows.
         assert_eq!(model.phase_index("16"), Some(8));
 
-        // Under the folded shipped summary: the summary row.
         let model = build(SHIPPED_SPEC, SHIPPED_BANDS, &HashSet::new());
         assert_eq!(
             model.resolve_cursor(Some(&phase("1"))),
@@ -2945,11 +2684,9 @@ mod tests {
         assert!(folds.is_empty());
         let model = build(BOOKLY, BOOKLY_BANDS, &folds);
         assert!(model.row_of(&phase("16")).is_some());
-        // Already visible: nothing changes.
         model.unfold_for("16", &mut folds);
         assert!(folds.is_empty());
 
-        // A phase under the folded shipped summary opens the summary.
         let mut folds = HashSet::new();
         let model = build(SHIPPED_SPEC, SHIPPED_BANDS, &folds);
         model.unfold_for("1", &mut folds);
@@ -2957,8 +2694,6 @@ mod tests {
         let model = build(SHIPPED_SPEC, SHIPPED_BANDS, &folds);
         assert_eq!(model.row_of(&phase("1")), Some(2));
     }
-
-    // ----- escaping (T-24-06) -----------------------------------------------
 
     #[test]
     fn list_model_stores_only_escaped_text() {
@@ -3018,7 +2753,7 @@ mod tests {
         };
         let model = layout_list(&input, &toggles(&[BandKey::Shipped]));
 
-        // Every DISPLAY string; `key`/`BandKey` are logic-only and never drawn.
+        // `key` and `BandKey` are logic-only and never drawn.
         let mut shown: Vec<String> = lane_text(&model);
         shown.extend(model.notes.iter().cloned());
         for row in &model.rows {
@@ -3067,11 +2802,7 @@ mod tests {
         assert!(lane_text(&model).iter().any(|l| l.ends_with(&r(id))));
     }
 
-    // ── debug session `workstreams-not-surfaced`: scoped phases ───────────────
-    //
-    // A phase number is only unique inside ONE roadmap: the project and each of
-    // its parallel workstreams number their phases themselves, and sentriq's
-    // root and its v0.13 workstream both have a Phase 16.
+    // Roadmaps number phases independently: the project's and a workstream's `Phase 16` differ.
 
     fn scope(id: &str, tag: &str) -> Scope {
         Scope {
@@ -3153,7 +2884,6 @@ mod tests {
         assert!(model.phases[0].unblocks.is_empty());
         assert!(model.phases[3].unblocks.is_empty());
         assert!(model.phases[3].no_edges);
-        // The model keeps the escaped scope for display.
         assert_eq!(model.phases[0].scope, None);
         assert_eq!(
             model.phases[1].scope,
@@ -3166,8 +2896,7 @@ mod tests {
         );
     }
 
-    /// A dependency never crosses into another roadmap: ws-a's `17` declares
-    /// `16`, ws-a has none, the project does — so it is an OUTSIDE dependency.
+    /// ws-a has no `16`, so the project's does not count: external.
     #[test]
     fn a_dependency_never_crosses_into_another_roadmap() {
         let scopes = [scope("ws-a", "ws v1")];
@@ -3185,8 +2914,6 @@ mod tests {
         assert!(model.phases[0].unblocks.is_empty());
     }
 
-    /// A wave, a `parallel` set and `[`/`]` belong to one roadmap; "wave N of
-    /// M" counts its own roadmap's waves.
     #[test]
     fn waves_and_parallel_phases_stay_inside_one_roadmap() {
         let scopes = [scope("ws-a", "ws v1")];
@@ -3220,8 +2947,6 @@ mod tests {
         assert_eq!(model.max_wave_of(&model.phases[3]), 1);
     }
 
-    /// A scoped band leads with its marker but keeps the MILESTONE as its short
-    /// id, and two workstreams on identically named milestones fold alone.
     #[test]
     fn a_scoped_band_leads_with_its_marker_and_folds_on_its_own() {
         let scopes = [scope("ws-a", "ws v0.14"), scope("ws-b", "ws v0.14")];
@@ -3256,8 +2981,6 @@ mod tests {
             .is_none());
     }
 
-    /// A scoped key survives the cursor's normalisation (`phase_key` leaves a
-    /// non-numeric id as it is) and the cursor walks across scopes.
     #[test]
     fn the_cursor_walks_across_scoped_phases() {
         let scopes = [scope("ws-a", "ws v1")];
@@ -3280,8 +3003,7 @@ mod tests {
         assert_eq!(model.step(&band_row, 1), scoped);
     }
 
-    /// The scope is third-party text (a directory name and a milestone id out
-    /// of a workstream's STATE.md): escaped before it is stored.
+    /// The scope is third-party text, escaped before it is stored.
     #[test]
     fn scope_text_is_escaped_before_it_is_stored() {
         let mut hostile = scope("ws\u{1b}[2J", "ws \u{202E}v1\u{7}");
@@ -3311,11 +3033,7 @@ mod tests {
         }
     }
 
-    // ── quick 261023-05l: a workstream whose roadmap lists no phases ─────────
-
-    /// The project's own band (one phase), then ws-a (one phase), ws-e (NO
-    /// phases) and ws-b (one phase): the empty band sits between two populated
-    /// ones.
+    /// A phaseless `ws-e` band between two populated ones.
     fn empty_workstream_model(toggles: &HashSet<BandKey>) -> RoadmapModel {
         let scopes = [
             scope("ws-a", "ws v1"),
@@ -3373,8 +3091,7 @@ mod tests {
         }
     }
 
-    /// The D-A07 rule stays for the project's OWN bands: an unscoped,
-    /// non-shipped band with no members draws nothing.
+    /// The project's own empty, non-shipped band draws nothing.
     #[test]
     fn an_empty_workstream_rule_never_draws_the_projects_own_empty_band() {
         let model = scoped_model(

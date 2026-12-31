@@ -1,16 +1,5 @@
-//! `deferred-items.md`: the entries an executor logged as out of scope, ported from
-//! gsd-core 1.26.0 (`parseDeferredItemsWithStatus`, `splitGapsEntriesCore` with the
-//! deferred marker set, `splitDeferredHeadingEntriesDetailed`, `bodyIsItemList`,
-//! `isClosureHeading`, `extractGapEntryFields`, `rawGapEntryText`,
-//! `parseDeferredTableItems`).
-//!
-//! The file has no template. An entry is a list item (`-`, `*`, `+` or `1.`), a
-//! heading with list items under it, or a table row; an entry whose `status:` field
-//! starts with the word `resolved` is closed and everything else is an open item. A lone
-//! title over items that each carry a status is no entry itself, and a heading whose
-//! child headings only record its closure is one entry with them (gsd-core #7046,
-//! #6239). Code fences are content, never entries or fields, and a thematic break ends
-//! the list.
+//! `deferred-items.md`, ported from gsd-core 1.26.0: list items, headings with items and table rows
+//! are open until their status starts with `resolved`; code fences are never entries.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -18,9 +7,8 @@ use super::markdown::{self, scan_fenced_blocks};
 use super::uat::{collect_table_rows, js_space, js_trim, line_terminator};
 use super::{leading_status_keyword, status_column, AuditItem, Category, Origin};
 
-/// Port of `parseDeferredItems`: every entry that is not resolved, as an item with
-/// result `unresolved`. `None` when the fence bookkeeping outgrew its work budget (a
-/// pathological file): the caller marks the file unreadable instead of clean.
+/// Port of `parseDeferredItems`. `None` when the fence work budget is spent: the file is then
+/// unreadable, not clean.
 pub(super) fn parse_deferred_items(lines: &[&str]) -> Option<Vec<AuditItem>> {
     let section = markdown::collect_section(
         lines,
@@ -78,10 +66,8 @@ fn is_deferred_items_heading(text: &str) -> bool {
 struct Entry {
     lines: Vec<String>,
     opener: Vec<bool>,
-    /// Set for entries of the heading path: the opener flags then decide which lines
-    /// lose their marker before they are read as fields, and a flagged entry whose
-    /// line 0 is no opener is a leaf heading (its line 0 is heading text). Unset for
-    /// the list path, where only line 0 loses its marker.
+    /// Heading path: flagged lines lose their marker, and a flagged entry with an unflagged line 0
+    /// is a leaf heading. List path (unset): only line 0 loses it.
     flagged: bool,
 }
 
@@ -95,10 +81,6 @@ fn entries_of(body: &str) -> Option<Vec<Entry>> {
         None => split_list_entries(&lines, &work),
     }
 }
-
-// ---------------------------------------------------------------------------------
-// Markers
-// ---------------------------------------------------------------------------------
 
 /// `^(\s*)(?:[-*+]|\d{1,9}\.)[ \t]`: the leading whitespace and the marker token.
 fn match_open(line: &str) -> Option<(&str, &str)> {
@@ -141,7 +123,6 @@ fn indent_of(indent: &str) -> usize {
     column
 }
 
-/// [`indent_of`] a whole line.
 fn line_indent(line: &str) -> usize {
     indent_of(&line[..line.len() - line.trim_start_matches([' ', '\t']).len()])
 }
@@ -196,7 +177,6 @@ fn top_level_item_shape(line: &str, base_indent: Option<usize>) -> bool {
         .is_some_and(|(indent, _)| base_indent.is_none_or(|base| indent_of(indent) <= base))
 }
 
-/// Per-indent list memory: whether a list is open at an indent.
 #[derive(Default)]
 struct ListRuns(BTreeSet<usize>);
 
@@ -216,10 +196,6 @@ impl ListRuns {
     }
 }
 
-// ---------------------------------------------------------------------------------
-// Fences
-// ---------------------------------------------------------------------------------
-
 /// `deindentedForFences`: the same lines without leading spaces and tabs.
 fn deindented<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     lines
@@ -236,15 +212,13 @@ struct FenceScan {
 }
 
 impl FenceScan {
-    /// Whether `line` is fence content or a delimiter.
     fn hides(&self, line: usize) -> bool {
         self.fenced.contains(&line) || self.unterminated_from.is_some_and(|from| line >= from)
     }
 }
 
-/// How many line visits the fence bookkeeping of one body may spend, in multiples of
-/// its length. An honest file needs about one visit per line; a hostile one can force
-/// a re-scan of the tail per line, which would be quadratic (CR-01).
+/// A hostile file can force a rescan of the tail per line (quadratic); an honest one needs about
+/// one visit per line.
 const WORK_PER_LINE: usize = 8;
 
 /// The remaining fence work of one body, shared by its nested splits.
@@ -259,7 +233,6 @@ impl Work {
         ))
     }
 
-    /// Spend `visits`; `None` when the budget is gone.
     fn spend(&self, visits: usize) -> Option<()> {
         let left = self.0.get().checked_sub(visits)?;
         self.0.set(left);
@@ -269,10 +242,8 @@ impl Work {
 
 #[cfg(test)]
 thread_local! {
-    /// The fence-grammar line visits this thread may still make. Unlimited unless a
-    /// test lowers it; a visit past it panics, so a quadratic rescan fails at the
-    /// first visit past a linear allowance instead of running for minutes, and the
-    /// bound reads no clock.
+    /// Unlimited unless a test lowers it; a visit past it panics, so a quadratic rescan fails
+    /// without reading a clock.
     static FENCE_VISITS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
@@ -289,7 +260,6 @@ fn count_fence_visits(lines: usize) {
     });
 }
 
-/// The de-indented lines of one body, scanned for fences on demand.
 struct Fences<'a> {
     deindented: Vec<&'a str>,
     work: &'a Work,
@@ -341,10 +311,6 @@ fn fenced_line_set(lines: &[&str]) -> HashSet<usize> {
     }
     fenced
 }
-
-// ---------------------------------------------------------------------------------
-// Splitting
-// ---------------------------------------------------------------------------------
 
 /// `splitGapsEntriesCore` with the deferred markers: entries on top-level list
 /// openers.
@@ -408,7 +374,6 @@ fn split_list_entries(lines: &[&str], work: &Work) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
-/// Add a line to the open entry, or to the pending list-shaped region.
 fn push_line(current: &mut Option<Entry>, pending: &mut Vec<String>, line: &str, opener: bool) {
     match current.as_mut() {
         Some(entry) => {
@@ -419,10 +384,8 @@ fn push_line(current: &mut Option<Entry>, pending: &mut Vec<String>, line: &str,
     }
 }
 
-/// What a heading does to the walk of [`split_heading_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadingRole {
-    /// Opens an entry of its own.
     Leaf,
     /// Other entries sit under it: its headings, or the items of a title's list.
     Container,
@@ -430,9 +393,8 @@ enum HeadingRole {
     Absorbed,
 }
 
-/// `isClosureHeading`: the word `Resolution`, `Resolved` or `Closure`, optionally with a
-/// colon or dash and a version or date after it, emphasis or code marks around it. Free
-/// text after the word makes it a heading of its own (`Resolved — 2 blockers still open`).
+/// `Resolution`, `Resolved` or `Closure`, optionally with a version or date; free text after it
+/// makes a heading of its own.
 fn is_closure_heading(text: &str) -> bool {
     let text = text.trim_matches(['*', '_', '`']);
     let Some(rest) = ["resolution", "resolved", "closure"]
@@ -462,9 +424,8 @@ fn is_closure_heading(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'))
 }
 
-/// `bodyIsItemList`: whether the lines `from..to` are a list of items rather than the
-/// fields of one: two or more top-level bullets, none of them a field line, at least two
-/// with a nested `status:` of their own. `None` when the work budget is spent.
+/// `bodyIsItemList`: two or more top-level bullets, none a field line, at least two with their own
+/// `status:`. `None` when the budget is spent.
 fn body_is_item_list(lines: &[&str], fences: &Fences<'_>, from: usize, to: usize) -> Option<bool> {
     let scan = fences.scan(from, to)?;
     let mut runs = ListRuns::default();
@@ -526,13 +487,8 @@ fn body_is_item_list(lines: &[&str], fences: &Fences<'_>, from: usize, to: usize
     Some(with_status >= 2)
 }
 
-/// The role of every heading and the line its own text ends at: the next heading of any
-/// level, or the end of the body.
-///
-/// A heading with deeper headings under it is a container, unless its direct children
-/// (the shallowest level below it) all only record its closure: then it is one entry and
-/// everything under it belongs to it. The walk over the deeper headings needs no budget:
-/// six heading levels bound it to a handful of visits per heading.
+/// A heading with deeper headings is a container, unless its direct children only record its
+/// closure: then everything under it is one entry.
 fn heading_roles(
     lines: &[&str],
     headings: &[markdown::Heading],
@@ -577,13 +533,9 @@ fn heading_roles(
     Some(roles)
 }
 
-/// `splitDeferredHeadingEntriesDetailed`: an entry per leaf heading that has a list
-/// item under it, plus the list-shaped entries of the text outside any leaf.
-/// `Ok(None)` (the outer `Some`) is "the body has no headings"; the outer `None` is a
-/// spent work budget.
-///
-/// Fences are scanned up to the next heading only, which keeps a body of many headings
-/// linear.
+/// `splitDeferredHeadingEntriesDetailed`. `Ok(None)` (the outer `Some`) means no headings, the
+/// outer `None` a spent work budget.
+/// Fences are scanned only to the next heading, which keeps many headings linear.
 fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry>>> {
     let headings = markdown::tokenize_headings(lines);
     let Some(first) = headings.first() else {
@@ -699,11 +651,6 @@ fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry
     Some(Some(entries))
 }
 
-// ---------------------------------------------------------------------------------
-// Fields and names
-// ---------------------------------------------------------------------------------
-
-/// Whether line `idx` of an entry carries a marker to strip before it is read.
 fn strips_marker_at(entry: &Entry, idx: usize) -> bool {
     if entry.flagged {
         entry.opener.get(idx).copied().unwrap_or(false)
@@ -810,14 +757,8 @@ fn raw_entry_text(entry: &Entry) -> String {
     js_trim(&parts.join(" ")).to_owned()
 }
 
-// ---------------------------------------------------------------------------------
-// Tables
-// ---------------------------------------------------------------------------------
-
-/// `parseDeferredTableItems`: the open data rows of every pipe table, their cells joined
-/// with ` — `. A row is closed when the first word of its status cell is `resolved`,
-/// `done` or `pass`, or when any other cell reads exactly one of them, so a description
-/// such as `Done when X lands` closes nothing.
+/// `parseDeferredTableItems`: a row is closed when its status cell starts with `resolved`, `done`
+/// or `pass`, or another cell is exactly one of them (`Done when X lands` closes nothing).
 fn table_items(body: &str) -> Vec<String> {
     const CLOSED: [&str; 3] = ["resolved", "done", "pass"];
     let mut names = Vec::new();
@@ -995,12 +936,8 @@ mod tests {
         assert_eq!(parse(&text).len(), 200);
     }
 
-    /// Parse a hostile file under a fence-work allowance and return the result. The
-    /// allowance is the `Work` budget's own formula, `WORK_PER_LINE` visits per line
-    /// plus the fixed floor, plus one visit per line for the per-entry
-    /// `fenced_line_set` passes (entries partition the body). Anything beyond that is
-    /// the quadratic rescan of CR-01 and panics at its first visit. It counts visits,
-    /// not time, so a loaded machine cannot fail it (quick 261201-bw9).
+    /// The allowance is the `Work` budget's formula plus one visit per line for `fenced_line_set`.
+    /// It counts visits, not time, so load cannot fail it.
     fn parse_within_linear_fence_work(text: &str) -> Option<Vec<AuditItem>> {
         let lines: Vec<&str> = text.split('\n').collect();
         let allowance = (WORK_PER_LINE + 1) * lines.len() + WORK_PER_LINE * 1024;
@@ -1018,9 +955,7 @@ mod tests {
 
     #[test]
     fn a_megabyte_of_fence_openers_between_list_items_terminates() {
-        // An unterminated opener followed by top-level items forces a fresh scan per
-        // item; the work budget turns the pathological case into "unreadable". The
-        // helper's allowance proves the work stays linear while the budget ends it.
+        // A fresh scan per item: the work budget turns this into "unreadable".
         let text = "```x\n- a\n".repeat((1 << 20) / 9);
         assert!(
             parse_within_linear_fence_work(&text).is_none(),

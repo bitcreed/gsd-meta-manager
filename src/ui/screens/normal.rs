@@ -25,22 +25,16 @@ use std::cell::{Cell, RefCell};
 
 pub struct NormalScreen {
     pub searching: bool,
-    /// The table's scroll offset, kept across frames (quick 260926-dyf, I-12):
-    /// a fresh offset per frame would scroll a clicked row out from under the
-    /// pointer.
+    /// Kept across frames: a fresh offset would scroll a clicked row out from under the pointer.
     table_offset: Cell<usize>,
-    /// The table's body rows as drawn in the last frame (no header), for the
-    /// click hit test (D-04). `None` when no table was drawn.
+    /// Body rows drawn last frame (no header), for click hit tests; `None` when no table was drawn.
     table_region: Cell<Option<ListRegion>>,
-    /// The table's whole outer block as drawn in the last frame, for the wheel.
+    /// The whole outer block, for the wheel.
     table_area: Cell<Option<Rect>>,
-    /// How many terminal rows each project's table row occupied in the last
-    /// frame, in `filtered_aliases` order. A project with parallel workstreams
-    /// draws one extra line per workstream, so the click hit test cannot assume
-    /// one row per project.
+    /// Terminal rows per project in `filtered_aliases` order: workstreams add lines, so hit tests
+    /// cannot assume one.
     table_row_heights: RefCell<Vec<u16>>,
-    /// Set by a single click that selected a row; a double-click runs Enter only
-    /// while it is set (I-7).
+    /// Set by a single click that selected a row; a double-click runs Enter only while it is set.
     mouse_row_armed: bool,
 }
 
@@ -77,15 +71,8 @@ fn status_color(status: &str) -> Color {
     category_color(&classify_status(status))
 }
 
-/// Return the DiskStatus one step below the given threshold.
-///
-/// "One step below" is the *declaration-order predecessor*, so this function has
-/// to move whenever a variant is inserted into `DiskStatus`. `Executed` was
-/// inserted between `Partial` and `Complete`, so `Complete`'s predecessor is now
-/// `Executed` and not `Partial`. Leaving it at `Partial` would light the `V`
-/// stage yellow for a partially-executed phase — claiming verification is next
-/// up when execution has not finished — and leave it dark for the `Executed`
-/// phase where verification genuinely IS the next step.
+/// The declaration-order predecessor, so it must move whenever a variant is inserted into
+/// `DiskStatus`.
 fn prev_status(threshold: DiskStatus) -> DiskStatus {
     match threshold {
         DiskStatus::Discussed => DiskStatus::Empty,
@@ -98,74 +85,37 @@ fn prev_status(threshold: DiskStatus) -> DiskStatus {
     }
 }
 
-// ── Dashboard badge glyphs (Phase 18 UI-SPEC `## Surface 6`, D-24) ─────────
-//
-// Every glyph is a fixed `&'static str` written as a `\u{…}` escape rather than
-// a raw glyph in source (PATTERNS S7). Both properties are load-bearing:
-//
-// * `&'static str` is the *mechanism* enforcing "a badge is never derived from
-//   file content". A HANDOFF body, an agent's prose summary, or any other byte
-//   read off disk cannot be assigned to one of these, so it cannot reach a
-//   dashboard row through the badge (D-13, D-24, T-18-32).
-// * The escape form keeps the source readable in editors and diffs that render
-//   these codepoints ambiguously, and makes the intended codepoint checkable by
-//   eye against the UI-SPEC table.
-//
-// Each is one glyph plus one space — two terminal cells — and every glyph is a
-// member of `crate::ui::glyphs::ALL`: East-Asian-Width Neutral, Narrow or
-// Halfwidth, never emoji-capable, and 1 cell under both `unicode-width`
-// measures (the rule and its rationale live in that module). That is what keeps
-// the Alias column aligned at all three dashboard width tiers on any terminal
-// and font. `badge_glyphs_are_width_stable` pins the membership.
+// Badge glyphs are `&'static str` so file content can never reach a dashboard row. Each is a
+// width-safe `crate::ui::glyphs::ALL` glyph plus a space (2 cells), which keeps the Alias column
+// aligned.
 
-/// Rank 3 — an agent is driving this repo *right now*. `⧫` U+29EB BLACK LOZENGE.
-///
-/// Shape-distinct from every other badge at a glance. `▲` (up triangle) was
-/// rejected: it is the session `►` rotated, and two glyphs that differ only by
-/// rotation fail the at-a-glance test that is this badge's whole purpose.
+/// Rank 3, driven and live (U+29EB). A triangle would read as the session pointer rotated.
 pub(super) const BADGE_DRIVEN: &str = "\u{29EB} ";
 
-/// Rank 4, and rank 2 for a parked launcher run — this project is waiting on a human. `❢` U+2762 HEAVY EXCLAMATION MARK ORNAMENT.
-///
-/// An exclamation mark is the conventional "come look" mark and shares no
-/// outline with the lozenge, the two pause bars, the clock or the pointer.
+/// Ranks 2 (parked run) and 4: waiting on a human (U+2762).
 pub(super) const BADGE_NEEDS_HUMAN: &str = "\u{2762} ";
 
-/// Rank 1 — a launcher run of this project crashed: its run lock is free while the file
-/// says it was running. `✗` BALLOT X, U+2717. A false crash invites a relaunch over a
-/// live run, so only the lock probe raises it (never a stale heartbeat, never an unknown
-/// probe).
+/// Rank 1: a run's lock is free while its file says running (U+2717). Only the lock probe raises
+/// it: a false crash invites a relaunch over a live run.
 pub(super) const BADGE_CRASHED: &str = "\u{2717} ";
 
-/// Rank 5 — a launcher run is live but its heartbeat is older than the file's own
-/// threshold. `⬖` U+2B16 DIAMOND WITH LEFT HALF BLACK: filled = live, half = stale,
-/// open = unknown, and shape-distinct from both.
+/// Rank 5: live by its lock, heartbeat stale (U+2B16, half-filled).
 pub(super) const BADGE_STALE: &str = "\u{2B16} ";
 
-/// Rank 6 — whether a launcher run is alive could not be established: the lock probe
-/// failed. `◊` U+25CA LOZENGE, the run list's own liveness-unknown glyph.
+/// Rank 6: the lock probe failed (U+25CA).
 pub(super) const BADGE_UNKNOWN: &str = "\u{25CA} ";
 
-/// Rank 7 — a non-empty HANDOFF. `ǁ` U+01C1 LATIN LETTER LATERAL CLICK, which draws as two bars. Shipped
-/// in v1.4 as U+2016.
-/// Was `⏸` U+23F8, which several terminals draw emoji-wide (2 cells) while
-/// `unicode-width` reports 1 — see `badge_glyphs_are_width_stable`.
+/// Rank 7: a non-stale HANDOFF (U+01C1). Not U+23F8: several terminals draw it 2 cells while
+/// `unicode-width` says 1.
 pub(super) const BADGE_PAUSED: &str = "\u{01C1} ";
 
-/// Rank 8 — blocked on an external/async job, not stuck. `◷` clock face (WHITE
-/// CIRCLE WITH UPPER RIGHT QUADRANT). Was `⏳` U+23F3, East-Asian-Width Wide.
-/// Shipped in GSD 1.8.0.
+/// Rank 8: blocked on an external job (U+25F7). Not U+23F3, which is East-Asian-Width Wide.
 pub(super) const BADGE_EXTERNAL_JOB: &str = "\u{25F7} ";
 
-/// Rank 9 — an active Claude or Codex session in this project's directory. `►` U+25BA BLACK RIGHT-POINTING POINTER.
-/// Shipped in v1.0 as U+25B6.
+/// Rank 9: an active Claude or Codex session (U+25BA).
 pub(super) const BADGE_SESSION: &str = "\u{25BA} ";
 
-/// The single badge a dashboard alias cell leads with.
-///
-/// The glyph field is `&'static str` **by design, not by convenience** — see the
-/// constants above. Widening it to `String` would silently remove the guarantee
-/// that no file content can reach a dashboard row.
+/// The glyph stays `&'static str`, never `String`: that keeps file content off dashboard rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasBadge {
     pub glyph: &'static str,
@@ -173,70 +123,23 @@ pub struct AliasBadge {
     pub modifier: Modifier,
 }
 
-/// The independent facts that select a badge, named rather than positional.
-///
-/// A positional `bool` parameter list is an ordering hazard at every call site
-/// and in every test; a `Default`-able struct makes each fact self-labelling and
-/// lets a test state one condition and mean it.
+/// Named facts: positional bools are an ordering hazard at call sites.
 #[derive(Debug, Clone, Copy, Default)]
 struct BadgeInputs {
-    /// 18-04's `needs_human` predicate over evidence that exists today (D-14).
     needs_human: bool,
     /// `ProjectState::paused` — a non-empty HANDOFF that is not stale.
     is_paused: bool,
-    /// `ProjectState::external_job_waiting`.
     external_job_waiting: bool,
-    /// An active Claude or Codex session whose working dir is this project.
     has_session: bool,
-    /// The class of this project's launcher-run marker (30-03, D-12), already gated
-    /// on the experimental flag by [`row_badge`]. `None` before the project's first
-    /// scan, with no launcher runs, or with the flag off.
+    /// Gated on the experimental flag by [`row_badge`]; `None` before the first scan, without runs,
+    /// or with the flag off.
     launcher: Option<MarkerClass>,
 }
 
-/// Select the single leading badge for a dashboard alias cell.
-///
-/// **Badge priority, highest first** (Phase 18 UI-SPEC `## Surface 6`, D-24;
-/// extends the Phase 14 `### Badge Priority Rule`):
-///
-/// Launcher-run markers (Phase 30, D-12) are folded in; the shipped ranks keep
-/// their relative order:
-///
-/// 1. a launcher run crashed — `BADGE_CRASHED`, Red + BOLD
-/// 2. a launcher run parked — `BADGE_NEEDS_HUMAN`, Red + BOLD
-/// 3. driven **and** live (a launcher run holding its lock with a fresh heartbeat)
-///    — `BADGE_DRIVEN`, Magenta + BOLD
-/// 4. needs a human (the paused / external-job predicate alone) — `BADGE_NEEDS_HUMAN`,
-///    Red + BOLD
-/// 5. a launcher run's heartbeat stale — `BADGE_STALE`, Yellow + BOLD
-/// 6. a launcher run's liveness unknown — `BADGE_UNKNOWN`, Yellow
-/// 7. paused — `BADGE_PAUSED`, Cyan
-/// 8. external job waiting — `BADGE_EXTERNAL_JOB`, Yellow
-/// 9. active Claude or Codex session — `BADGE_SESSION`, Green
-/// 10. none of the above — no badge; the alias renders flush
-///
-/// **A crash outranks everything, and driven-and-live outranks the needs-a-human
-/// flag, and the reason is the whole point of the ranks:** the user must never be unsure
-/// whether something is driving their repo, nor whether a run died under them. The
-/// last three keep their v1.0/v1.4/1.8.0 order beneath the rest.
-///
-/// **At most one badge ever renders**, and the single `Option` return is the
-/// *mechanism* that enforces it, not a stylistic choice — badges never stack, so
-/// the Alias column stays aligned at all three width tiers. Every glyph is a
-/// fixed `&'static str`, which is the mechanism enforcing that no HANDOFF body
-/// or agent prose can leak onto a dashboard row (D-13, D-24).
-///
-/// **No meaning is carried by color alone.** Every badge has its own shape, so they stay
-/// distinguishable in a monochrome terminal or to a color-blind reader. The crashed,
-/// needs-human, driven and stale badges are additionally `BOLD`, which lifts them above
-/// the others without needing a second cell. Magenta is the color of "not one of the
-/// ordinary states", which an agent driving the user's repo is.
-///
-/// **The paused and the external-job arm are never reached from the dashboard.**
-/// `needs_human` (rank 4) counts a paused project and a waiting external job among its
-/// sources, so both show the red flag, the stronger "waiting on you" signal, and the
-/// help's legend lists neither badge. The arms stay because this function is pure over
-/// its inputs: a caller with a narrower predicate still gets them.
+/// At most one badge, first match wins: crashed, parked, driven and live, needs human, stale,
+/// unknown, paused, external job, session. Shape, not color alone, tells them apart.
+/// Paused and external job never show on the dashboard (`needs_human` covers them); the arms stay
+/// because this is pure over its inputs.
 fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     let BadgeInputs {
         needs_human,
@@ -250,33 +153,29 @@ fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     let plain = Modifier::empty();
 
     if launcher == Some(MarkerClass::Crashed) {
-        // A launcher run died without a final status: its lock is free. The one
-        // badge that outranks everything, because the user may be about to relaunch
-        // or to trust a run that is not running.
+        // Outranks everything: the user may be about to relaunch or trust a run that is not
+        // running.
         Some(AliasBadge {
             glyph: BADGE_CRASHED,
             color: Color::Red,
             modifier: bold,
         })
     } else if launcher == Some(MarkerClass::Parked) {
-        // A launcher run stopped for a human, or is live with an item parked: the
-        // shipped flag, from a new source.
+        // A run stopped for a human, or live with a parked item.
         Some(AliasBadge {
             glyph: BADGE_NEEDS_HUMAN,
             color: Color::Red,
             modifier: bold,
         })
     } else if launcher == Some(MarkerClass::Driven) {
-        // An agent is driving this repo right now; nothing below outranks that.
         Some(AliasBadge {
             glyph: BADGE_DRIVEN,
             color: Color::Magenta,
             modifier: bold,
         })
     } else if needs_human {
-        // Waiting on the user, per 18-04's evidence predicate (D-14). Rank 4: the
-        // legacy predicate alone, so a stale launcher project shows `⬖` below and
-        // still sorts first (`needs_attention_for`).
+        // The legacy predicate alone, so a stale launcher project shows the stale badge and still
+        // sorts first (`needs_attention_for`).
         Some(AliasBadge {
             glyph: BADGE_NEEDS_HUMAN,
             color: Color::Red,
@@ -297,14 +196,12 @@ fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
             modifier: plain,
         })
     } else if is_paused {
-        // Pause badge takes priority over the two lower indicators.
         Some(AliasBadge {
             glyph: BADGE_PAUSED,
             color: Color::Cyan,
             modifier: plain,
         })
     } else if external_job_waiting {
-        // Hourglass: waiting on an async job, not stuck.
         Some(AliasBadge {
             glyph: BADGE_EXTERNAL_JOB,
             color: Color::Yellow,
@@ -321,17 +218,8 @@ fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     }
 }
 
-/// The badge for one dashboard row, gathered from the context the row renders
-/// from.
-///
-/// Separated from [`alias_badge`] so the production wiring — *which* state feeds
-/// *which* input — is exercised by tests rather than living inline in a closure
-/// inside `render_main`, where the only way to reach it is to render a frame.
-///
-/// Every input is a typed flag or a typed predicate. **No string read from disk
-/// is inspected here**, so nothing an agent writes can decide what a badge says
-/// (D-13). An unregistered alias, an alias with no parsed state, and an alias
-/// that has never been driven all fall through to `None` without panicking.
+/// Separate from [`alias_badge`] so tests cover which state feeds which input. No string read from
+/// disk is inspected.
 pub(crate) fn row_badge(ctx: &AppContext, alias: &str) -> Option<AliasBadge> {
     let state = ctx.project_states.get(alias);
 
@@ -359,12 +247,8 @@ pub(crate) fn row_badge(ctx: &AppContext, alias: &str) -> Option<AliasBadge> {
             })
             .unwrap_or(false),
         has_session,
-        // **The single gate for the whole driven surface on this screen**
-        // (260917-fko D2): with the flag off no launcher marker reaches the badge,
-        // whatever an earlier scan cached. That removes the launcher badges from
-        // `alias_badge`, and therefore the attention-first sort's driver-first
-        // ordering, without touching any consumer. Gating each
-        // consumer instead is the version that gets half-applied.
+        // The single gate for the driven surface on this screen: with the flag off no marker
+        // reaches the badge or the attention sort. Gating each consumer gets half-applied.
         launcher: ctx
             .experimental
             .then(|| ctx.view_cache.get(alias))
@@ -374,8 +258,7 @@ pub(crate) fn row_badge(ctx: &AppContext, alias: &str) -> Option<AliasBadge> {
     })
 }
 
-/// The status message when Tab finds no session for `alias`. The single
-/// construction site of this text, shared by the dashboard and detail screens.
+/// Shared by the dashboard and detail screens.
 pub(super) fn no_active_session_status(alias: &str) -> String {
     format!("No active Claude or Codex session for {alias}")
 }
@@ -392,9 +275,7 @@ fn compact_pipeline(status: &DiskStatus) -> Line<'static> {
         ("V", "v", DiskStatus::Complete),
     ];
 
-    // The two-cell gap goes only *between* stages, so the cell aligns with sibling
-    // Status values such as `executing` and `v1.0 Complete`. Each stage is its own
-    // span, so it keeps its own color.
+    // Gaps go only between stages, so the cell aligns with other Status values.
     let mut spans: Vec<Span> = Vec::with_capacity(stages.len() * 2 - 1);
     for (i, (reached, next, threshold)) in stages.into_iter().enumerate() {
         if i > 0 {
@@ -413,34 +294,19 @@ fn compact_pipeline(status: &DiskStatus) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The exact number of terminal cells `compact_pipeline` produces:
-/// five one-cell stages plus four two-cell inter-stage gaps
-/// (`D  R  P  E  V`). The Status column must never be allocated fewer
-/// cells than this, or the trailing `V` is clipped and a fully-verified
-/// project renders identically to a mid-pipeline one (UIFIX-02 / CR-01).
+/// Five one-cell stages plus four two-cell gaps. The column must never be narrower, or the `V` is
+/// clipped and a verified project looks mid-pipeline.
 const STATUS_COLUMN_MIN_CELLS: u16 = 13;
 
-/// The `You` column's fixed width in cells (36 D-05): wide enough for the widest
-/// normal form, `decide 99 \u{b7} fix 99 ph`.
+/// Fits the widest normal form, `decide 99 \u{b7} fix 99 ph`.
 const YOU_COLUMN_CELLS: u16 = 21;
 
-/// Resolve the dashboard's header cells and column constraints for a terminal width.
-///
-/// Single source of truth for the three width tiers, so the render-level tests
-/// cannot drift from what `render_main` actually lays out.
-///
-/// `terminal_width` is the **outer** area width (borders included), which is what
-/// selects the tier — but the returned constraints are resolved by `Table` against
-/// the block's **inner** width, two cells narrower. That two-cell gap is exactly why
-/// a percentage-based Status column clipped at width 80; the `Constraint::Min` floor
-/// below is immune to it.
-///
-/// The `<60` tier is deliberately left on percentages (decision GD-02): its
-/// `Percentage(30)` already yields 13+ cells from width 44 upward, and adding a floor
-/// there would starve the Alias column at very narrow widths.
+/// `terminal_width` is the outer width, which picks the tier, while `Table` lays out over the inner
+/// width (two cells narrower): hence a `Min` floor for Status, not a percentage. The `<60` tier
+/// keeps percentages so Alias is not starved.
 fn dashboard_columns(terminal_width: u16) -> (Vec<&'static str>, Vec<Constraint>) {
     if terminal_width >= 100 {
-        // The `You` column (OWN-16). Status keeps its 13-cell floor and index 2.
+        // Status keeps its 13-cell floor and index 2.
         (
             vec!["Alias", "Phase", "Status", "You", "Progress", "Backlog"],
             vec![
@@ -485,19 +351,8 @@ fn dashboard_columns(terminal_width: u16) -> (Vec<&'static str>, Vec<Constraint>
     }
 }
 
-/// The Status column's rendered width, in cells, for a terminal width (D-C14).
-///
-/// Re-runs the layout `Table` itself runs — `Layout::horizontal` over
-/// [`dashboard_columns`]' constraints, `Flex::Start`, one cell of column
-/// spacing — so the answer comes from the same single source of truth the
-/// render uses and never from a literal. The area is the block's inner width
-/// (`terminal_width` minus the two border cells) minus the two-cell `"> "`
-/// highlight symbol `Table` reserves while a row is selected. With no row
-/// selected ratatui reserves no highlight column, the real column is two cells
-/// wider, and this answer under-estimates — which is the safe direction for a
-/// fit check.
-///
-/// Saturates at 0 for a terminal too narrow to hold the column at all.
+/// Reruns the `Table` layout over [`dashboard_columns`], assuming the highlight column is reserved:
+/// that under-estimates when nothing is selected, the safe direction. 0 when too narrow.
 fn status_column_cells(terminal_width: u16) -> u16 {
     let (_, widths) = dashboard_columns(terminal_width);
     let highlight =
@@ -511,27 +366,13 @@ fn status_column_cells(terminal_width: u16) -> u16 {
         .map_or(0, |r| r.width)
 }
 
-/// The Status column's index in every [`dashboard_columns`] tier.
 const DASHBOARD_STATUS_COLUMN: usize = 2;
 
-/// The selected-row marker [`dashboard_table`] draws, and whose width
-/// [`status_column_cells`] subtracts — one constant so the two cannot drift.
+/// One constant shared with [`status_column_cells`] so they cannot drift.
 const DASHBOARD_HIGHLIGHT_SYMBOL: &str = "> ";
 
-/// The running-agents summary for a Status cell `cells` wide (D-C14): the
-/// first — widest — of [`AgentView::summary_forms`] whose display width fits,
-/// so the cell always holds a whole ladder form and is never clipped
-/// mid-segment. `None` when the view has no forms or none fits, and the cell
-/// then renders exactly as it would without the view.
-///
-/// Widths are display cells from `Line::width`, never `str::len`: the `∙`
-/// separator (U+2219) is three bytes and one cell.
-///
-/// Cyan while agents run or work waits to be merged; yellow for every form that names
-/// stalled agents, with or without a suffix, which only a view with nothing running
-/// does. The meaning is carried by the text (`13run`, `2 stalled`), never by the color alone.
-///
-/// [`AgentView::summary_forms`]: crate::agents::waves::AgentView::summary_forms
+/// The widest [`crate::agents::waves::AgentView::summary_forms`] entry that fits, so nothing is
+/// clipped mid-segment; `None` if none. Widths are cells, not `str::len`.
 fn agent_summary_line(view: &crate::agents::waves::AgentView, cells: u16) -> Option<Line<'static>> {
     let form = view
         .summary_forms()
@@ -545,40 +386,20 @@ fn agent_summary_line(view: &crate::agents::waves::AgentView, cells: u16) -> Opt
     Some(Line::from(Span::styled(form, Style::default().fg(color))))
 }
 
-/// The most lines one project's row grows by for its parallel workstreams.
-///
-/// A project can hold any number of workstreams and the table is a fixed-height
-/// window; past this the last line becomes `ws +N more` instead of the rows
-/// pushing every other project off the screen.
+/// Past this the last line is `ws +N more`, so one project cannot push the others off screen.
 const MAX_WORKSTREAM_LINES: usize = 4;
 
-/// How many workstream lines a project's row carries: one per workstream, up to
-/// [`MAX_WORKSTREAM_LINES`].
-///
-/// The ONE count both the row's height and its cells are derived from, so a row
-/// can never be taller or shorter than the lines it draws.
+/// The one count both row height and cells derive from.
 fn workstream_line_count(state: Option<&ProjectState>) -> usize {
     state.map_or(0, |s| s.workstreams.len().min(MAX_WORKSTREAM_LINES))
 }
 
-/// A project row's height in terminal rows: its own line plus its workstream
-/// lines. `1` for every project without workstreams, which is what every row
-/// was before they were drawn.
 fn row_height(workstream_lines: usize) -> u16 {
     u16::try_from(1 + workstream_lines).unwrap_or(u16::MAX)
 }
 
-/// The lines drawn under a project's own, as `(Phase cell, Status cell)` pairs —
-/// one per workstream, or `ws +N more` for the tail past
-/// [`MAX_WORKSTREAM_LINES`].
-///
-/// The Phase cell reads `ws v0.14 P26: Push-to-Talk Voice`
-/// ([`format_workstream_display`]), tinted by the workstream's own status. The
-/// Status cell is the same D-R-P-E-V pipeline the project's row draws, for the
-/// workstream's focus phase, so a parallel milestone reads in the vocabulary the
-/// dashboard already teaches; a workstream with no phase to describe falls back
-/// to its status text. Both are third-party text and go through
-/// `render_for_terminal`.
+/// `(Phase cell, Status cell)` per workstream, or `ws +N more`. Third-party text, so it goes
+/// through `render_for_terminal`.
 fn workstream_lines(
     state: &ProjectState,
     now: chrono::DateTime<chrono::Utc>,
@@ -625,14 +446,8 @@ fn workstream_lines(
     lines
 }
 
-/// The project index under (`column`, `row`) when rows differ in height.
-///
-/// [`ListRegion::row_at`] assumes one terminal row per item, which stopped
-/// being true the moment a project could draw a line per workstream: every
-/// click below such a project would have selected the project above the one
-/// under the pointer. `heights` is [`NormalScreen::table_row_heights`], in
-/// `filtered_aliases` order; the walk starts at the region's scroll offset and
-/// stops at the last item, so the blank area under the table hits nothing.
+/// [`ListRegion::row_at`] assumes one terminal row per item; workstream lines break that. `heights`
+/// is in `filtered_aliases` order; blank space hits nothing.
 fn dashboard_row_at(region: ListRegion, heights: &[u16], column: u16, row: u16) -> Option<usize> {
     if !region
         .rect
@@ -656,11 +471,7 @@ fn dashboard_row_at(region: ListRegion, heights: &[u16], column: u16, row: u16) 
     None
 }
 
-/// Build the dashboard `Table` for a terminal width from already-built rows.
-///
-/// Pairs with [`dashboard_columns`] so the header cells and the constraint vector
-/// can never disagree. `terminal_width` is the outer area width — see
-/// [`dashboard_columns`] for why.
+/// `terminal_width` is the outer width; see [`dashboard_columns`].
 fn dashboard_table<'a>(rows: Vec<Row<'a>>, terminal_width: u16) -> Table<'a> {
     let (header_cells, widths) = dashboard_columns(terminal_width);
 
@@ -692,13 +503,10 @@ crate::ui::screens::adjudicate_screen!(
      the search footer active.",
 );
 
-/// The summary row appears from this width (D-10).
 const SUMMARY_MIN_WIDTH: u16 = 100;
-/// The summary row appears from this height (D-10).
 const SUMMARY_MIN_HEIGHT: u16 = 12;
 
-/// Draw the `You:` summary row: the fleet totals of the visible rows on the
-/// left, `[i] inbox` right-aligned (D-10, D-11). Reads only in-memory digests.
+/// Reads only in-memory digests.
 fn render_owner_summary(frame: &mut Frame, area: Rect, ctx: &AppContext) {
     use super::owner::{owner_totals, summary_left_line, summary_right_spans, INBOX_HINT_CELLS};
     let parts =
@@ -762,20 +570,8 @@ impl Screen for NormalScreen {
                     ScreenAction::None
                 }
             }
-            // ── The dashboard sort toggle (D-25, OBS-07) ──────────────────
-            //
-            // One key, one indicator, no new screen.
-            //
-            // **Alphabetical stays the default and that is load-bearing.** A
-            // dashboard whose row order changes under the cursor while a run
-            // progresses is a usability regression a demo will not catch, so
-            // the alternative ordering is opt-in, announced in the status
-            // message, and shown first in the footer for as long as it is on.
-            //
-            // The recompute is what applies the new order, and it is also what
-            // re-pins the selection to the previously selected **alias** — so
-            // toggling the sort does not move the cursor to a different
-            // project (`AppContext::pin_selection_to_alias`, 18-04).
+            // Alphabetical stays the default: rows moving under the cursor during a run is a
+            // regression. The recompute also re-pins the selection to the alias.
             KeyCode::Char('s') => {
                 ctx.sort_mode = match ctx.sort_mode {
                     SortMode::Alphabetical => SortMode::AttentionFirst,
@@ -790,18 +586,12 @@ impl Screen for NormalScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            // The Owner inbox (37-03, D-01). `i` resets the inbox's view state so
-            // every visit starts on the first row, and pushes the screen; `Esc`
-            // and `q` pop back here with the selection, sort and filter as they
-            // were. No status message: the 36 interim message is gone.
+            // `i` resets the inbox's view state, so every visit starts on the first row.
             KeyCode::Char('i') => {
                 ctx.inbox_view = Default::default();
                 ctx.needs_redraw = true;
                 ScreenAction::Push(Box::new(super::inbox::InboxScreen::new()))
             }
-            // Mouse capture toggle (quick 260926-dyf, D-06 / I-2). Runtime
-            // only; App flips the desired state and says so. Free: nothing in
-            // src/ bound `M` before this.
             KeyCode::Char('M') => ScreenAction::ToggleMouseCapture,
             KeyCode::Enter => {
                 if let Some(alias) = ctx.selected_alias() {
@@ -811,27 +601,8 @@ impl Screen for NormalScreen {
                     ScreenAction::None
                 }
             }
-            // ── Straight to the backlog (260916-vqz) ──────────────────────
-            //
-            // Placed beside `Enter` because it is a SECOND WAY TO OPEN THE SAME
-            // SCREEN, not a fourth driver key: the only difference is which tab
-            // the screen arrives on. The dashboard already shows a per-project
-            // backlog count in its Backlog column, so one-key access to the
-            // items behind that number belongs where the number is.
-            //
-            // The other keys of this match are `q`, `j`, `k`, `a`, `c`, `d`, `s`,
-            // `i`, `M`, `G`, `/`, `?`, `Tab`, `Enter`, `Esc`, `Up` and `Down`. The
-            // search short-circuits at the top of this handler, so a `b` typed into
-            // the filter never reaches here.
-            //
-            // The binding is DASHBOARD-SCOPED: `b` on the detail screen is that
-            // screen's own business and this arm cannot claim it.
-            //
-            // Landing here makes Backlog that project's sub-view from now on, so
-            // a later `Enter` returns to Backlog. That stickiness is not special
-            // to this key — `switch_to_tab` records the tab for every switch in
-            // the app — and it is what the todo asked for: land on Backlog
-            // "instead of whatever tab was last active".
+            // Opens the detail screen on Backlog; dashboard-scoped. `switch_to_tab` records the
+            // tab, so a later `Enter` returns there.
             KeyCode::Char('b') => {
                 if let Some(alias) = ctx.selected_alias() {
                     ctx.needs_redraw = true;
@@ -886,12 +657,10 @@ impl Screen for NormalScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // Regions are re-recorded every frame; a frame that draws no table
-        // (too small, empty state) leaves nothing clickable (D-04).
+        // Re-recorded every frame; a frame without a table leaves nothing clickable.
         self.table_region.set(None);
         self.table_area.set(None);
         self.table_row_heights.borrow_mut().clear();
-        // Minimum terminal size guard
         if area.width < 40 || area.height < 8 {
             let msg = Paragraph::new("Terminal too small. Resize to at least 40x8.")
                 .alignment(Alignment::Center);
@@ -899,9 +668,7 @@ impl Screen for NormalScreen {
             return;
         }
 
-        // Split into main area and footer. From 100 columns and 12 rows a
-        // one-row `You:` summary sits between them (D-10); narrower or shorter
-        // frames keep the two-part split and render as before.
+        // From 100 columns and 12 rows a one-row `You:` summary sits between main area and footer.
         let footer = if self.shows_error() {
             super::footer_rows(ctx, area)
         } else {
@@ -942,10 +709,8 @@ impl Screen for NormalScreen {
         "normal"
     }
 
-    /// Click selects a row, a double-click opens the row the first click
-    /// selected (the Enter path), the wheel steps the selection and clamps at
-    /// both ends (quick 260926-dyf: D-01, D-02, D-03, I-7, I-11). Everything is
-    /// ignored while the `/` search is being typed (I-13).
+    /// Click selects, double-click opens the row the first click selected, the wheel steps and
+    /// clamps. Ignored while the `/` search is being typed.
     fn handle_mouse(&mut self, input: MouseInput, ctx: &mut AppContext) -> ScreenAction {
         if self.searching {
             return ScreenAction::None;
@@ -1006,13 +771,11 @@ impl NormalScreen {
             KeyCode::Esc => {
                 self.searching = false;
                 ctx.filter_text.clear();
-                // Keeps the cursor on the selected project.
                 ctx.recompute_filtered_aliases();
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
             KeyCode::Enter => {
-                // Confirm filter and return to normal mode (filter stays active)
                 self.searching = false;
                 ctx.needs_redraw = true;
                 ScreenAction::None
@@ -1024,10 +787,8 @@ impl NormalScreen {
     fn render_main(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         const TITLE: &str = " GSD Manager ";
         let mut outer_block = Block::default().borders(Borders::ALL).title(TITLE);
-        // Quick 260926-j0a (inferred I-8): warn on the outer border ONLY when
-        // some project's effective gsd-core is newer than the synced version.
-        // An in-memory scan of already-parsed state, no I/O; with no Newer
-        // install nothing is drawn and the dashboard is byte-identical.
+        // Warns on the border only when some project's gsd-core is newer than the synced version;
+        // in-memory, no I/O.
         if let Some(newest) = crate::state_reader::gsd_install::newest_newer_than_synced(
             ctx.project_states.values().map(|state| &state.gsd_install),
         ) {
@@ -1049,7 +810,6 @@ impl NormalScreen {
         }
 
         if ctx.config.projects.is_empty() && !self.searching {
-            // Empty state
             let inner = outer_block.inner(area);
             frame.render_widget(outer_block, area);
 
@@ -1078,12 +838,10 @@ impl NormalScreen {
 
             frame.render_widget(paragraph, centered_area);
         } else {
-            // Project table
             let inner = outer_block.inner(area);
             frame.render_widget(outer_block, area);
 
             let terminal_width = area.width;
-            // Measured once per frame, from the same layout the table runs.
             let status_cells = status_column_cells(terminal_width);
 
             // One clock reading per frame: every workstream's claim is judged
@@ -1096,11 +854,8 @@ impl NormalScreen {
                 .map(|alias| {
                     let state = ctx.project_states.get(alias);
 
-                    // No state is not an unknown state (quick 261222-ih3, D-04): the
-                    // cells it would fill say the project is still loading, and a
-                    // project that failed to load leaves them blank beside its
-                    // `load failed`. The early summary fills Phase and Status with
-                    // what the full state will say too.
+                    // No state means still loading, not unknown; a failed load leaves the cells
+                    // blank beside `load failed`.
                     let load = ctx.load_phase(alias);
                     let summary = ctx.summary(alias);
                     let texts = ctx.row_texts(alias);
@@ -1117,34 +872,14 @@ impl NormalScreen {
                         texts.status
                     };
 
-                    // Every cell below carries values parsed out of the
-                    // project's `.planning/` — third-party text under SAFE-07 —
-                    // so each is escaped on the way to a cell while the raw
-                    // value keeps serving the lookups and comparisons around it
-                    // (the row colour below is the clearest case: it classifies
-                    // the RAW parsed status, never the ESCAPED display text).
-                    //
-                    // **Both classes, through the ONE composition (WR-05).**
-                    // These cells used to call `crate::text::display_identity`
-                    // alone, which answers only the invisible-formatting
-                    // question (`Cf` ∪ `Default_Ignorable`) and says nothing
-                    // about `ESC` / C0 / `DEL`. A `.planning/` file can carry a
-                    // raw `ESC` exactly as easily as a `U+202E`, so this file
-                    // no longer decides which halves apply — it inherits
-                    // `crate::text::render_for_terminal`'s resolution, the same
-                    // way `detail.rs`, `main.rs`'s CLI echoes and
-                    // `LegacyRegistryKey`'s display already do. The census in
-                    // `crate::ui::tests` is what keeps that true of the tree.
+                    // Third-party text from `.planning/`: every cell is escaped with
+                    // `crate::text::render_for_terminal` (controls and invisible formatting both);
+                    // the raw value serves lookups and color.
                     let phase_cell: Span = match &texts.phase {
                         Some(label) => Span::raw(crate::text::render_for_terminal(label)),
                         None => missing.clone(),
                     };
 
-                    // Parallel workstreams (GSD 1.8.0): one extra line each,
-                    // under the project's own, in the Phase and Status cells —
-                    // see `workstream_lines`. This used to be a `[N ws]` count
-                    // appended to the phase label itself, which a long label
-                    // clipped off the screen.
                     let ws_lines = state.map(|s| workstream_lines(s, now)).unwrap_or_default();
                     let ws_height = ws_lines.len();
                     let (ws_phase_lines, ws_status_lines): (Vec<Line>, Vec<Line>) =
@@ -1155,8 +890,7 @@ impl NormalScreen {
                             .collect::<Vec<_>>(),
                     );
 
-                    // The one phase-count definition the Roadmap header also
-                    // uses (quick 260926-16t), not the `## Progress` table.
+                    // The same phase count as the Roadmap header, not the `## Progress` table.
                     let progress_cell = match state {
                         Some(s) => {
                             let progress = s.phase_progress();
@@ -1171,16 +905,9 @@ impl NormalScreen {
                         None => missing.clone(),
                     };
 
-                    // A registered project that is no longer a working GSD
-                    // project on disk is red whatever its (default) status
-                    // says. Presence was decided at parse time; never stat here.
-                    //
-                    // Otherwise the colour is the project's AGGREGATE status
-                    // across the root and every workstream (most-attention /
-                    // most-active wins), so a project whose root says
-                    // `phase_complete` while a workstream is `executing` is not
-                    // painted as finished. Without a state a failed load is red, a
-                    // summary has its own status's color, and nothing yet is dim.
+                    // A project missing on disk is red (presence is decided at parse time, never
+                    // stat here); else the color is the most active status across root and
+                    // workstreams.
                     let row_color = match state {
                         Some(s) if s.presence != ProjectPresence::Present => Color::Red,
                         Some(s) => category_color(&project_status_category(s)),
@@ -1192,9 +919,8 @@ impl NormalScreen {
                         },
                     };
 
-                    // Build status cell: milestone complete, pipeline, or expanded
-                    // Deliberately the bookkeeping, not `phase_progress()`:
-                    // "Milestone Complete" is GSD's own closing statement, not a count.
+                    // The bookkeeping, not `phase_progress()`: "Milestone Complete" is GSD's own
+                    // closing statement, not a count.
                     let is_milestone_complete = match state {
                         Some(s) => s.completed_phases >= s.total_phases && s.total_phases > 0,
                         None => {
@@ -1207,10 +933,8 @@ impl NormalScreen {
                         .or(summary.map(|s| &s.milestone))
                         .filter(|milestone| !milestone.is_empty());
 
-                    // While a project has agents to report, the running-agents
-                    // summary wins the Status cell (D-C14) — no new column, no
-                    // badge change. Otherwise, including a view with no form
-                    // that fits, the expression below runs exactly as before.
+                    // While agents are reporting, their summary wins the Status cell, unless no
+                    // form fits.
                     let agent_summary = ctx
                         .agent_views
                         .get(alias)
@@ -1218,7 +942,6 @@ impl NormalScreen {
                     let status_cell: Line = if let Some(summary) = agent_summary {
                         summary
                     } else if is_milestone_complete {
-                        // D-03: Show milestone name for completed milestones
                         let milestone_text = match milestone {
                             Some(milestone) => {
                                 format!("{} Complete", crate::text::render_for_terminal(milestone))
@@ -1230,8 +953,7 @@ impl NormalScreen {
                             Style::default().fg(Color::DarkGray),
                         ))
                     } else {
-                        // The stages of the phase the label names. A phase the
-                        // roadmap does not know has none, so the first unfinished
+                        // A phase the roadmap does not know has no stages, so the first unfinished
                         // phase on disk stands in.
                         match state.and_then(|s| {
                             s.disk_status_for(&s.active_phase_id())
@@ -1245,15 +967,8 @@ impl NormalScreen {
                         }
                     };
 
-                    // Badge priority (D-24): driven-and-live > needs-human >
-                    // pause > external-job-waiting > session. At most one.
-                    //
-                    // **The worked example of the identity split (CR-01).**
-                    // `row_badge(ctx, alias)` is handed the RAW key, because it
-                    // is a LOOKUP — it indexes `view_cache` and `project_states`
-                    // by that exact string, and an escaped key would miss both. The cell rendered beside the
-                    // badge is what a HUMAN READS, so it carries the escaped
-                    // form. Same value, two questions, and the answer differs.
+                    // `row_badge` gets the raw key, which is a lookup; the cell beside it shows the
+                    // escaped form.
                     let alias_read = crate::text::render_for_terminal(alias);
                     let alias_cell: Line = match row_badge(ctx, alias) {
                         Some(badge) => Line::from(vec![
@@ -1265,18 +980,11 @@ impl NormalScreen {
                             ),
                             Span::raw(alias_read),
                         ]),
-                        // `Span::raw` rather than `Line::from(alias_read)`:
-                        // `Rendered` converts into `Cow<'static, str>`, which is
-                        // what `Span` takes, and `text.rs` deliberately does not
-                        // implement `Into<Line>` (that would put ratatui under
-                        // the module every identity seam consults). No
-                        // `.to_string()` is added at this site.
+                        // `Span::raw`, not `Line`: `text.rs` deliberately does not implement
+                        // `Into<Line>`, which would put ratatui under it.
                         None => Line::from(Span::raw(alias_read)),
                     };
 
-                    // The project's own status line, then one per workstream. A
-                    // single-line project builds a one-line `Text` and a
-                    // height-1 row, exactly what it drew before.
                     let status_text: Text = Text::from(
                         std::iter::once(status_cell)
                             .chain(ws_status_lines)
@@ -1329,8 +1037,7 @@ impl NormalScreen {
                 })
                 .collect();
 
-            // The heights the table just drew, for the click hit test: with
-            // workstream lines a project is no longer always one terminal row.
+            // For the click hit test: a project may be several rows tall.
             *self.table_row_heights.borrow_mut() = ctx
                 .filtered_aliases
                 .iter()
@@ -1339,14 +1046,11 @@ impl NormalScreen {
 
             let table = dashboard_table(rows, terminal_width);
 
-            // A copy of the selection, seeded with the offset the previous frame
-            // left, so a list scrolled by the keyboard stays where it is and a
-            // clicked row stays under the pointer (quick 260926-dyf, I-12).
+            // Seeded with last frame's offset, so a keyboard-scrolled list stays put and a clicked
+            // row stays under the pointer.
             let mut table_state = ctx.table_state.with_offset(self.table_offset.get());
             frame.render_stateful_widget(table, inner, &mut table_state);
-            // Note: table_state selection is managed by ctx directly through handle_key
             self.table_offset.set(table_state.offset());
-            // The body rows start below the one-row header (bottom_margin 0).
             let body = Rect {
                 y: inner.y.saturating_add(1),
                 height: inner.height.saturating_sub(1),
@@ -1391,7 +1095,6 @@ impl NormalScreen {
     }
 }
 
-/// Say in the table's `body` that the filter matches nothing.
 fn render_no_match(frame: &mut Frame, body: Rect, ctx: &AppContext) {
     const LEAD: &str = "No project matches ";
     let filter = crate::text::render_for_terminal(&ctx.filter_text).to_string();
@@ -1404,44 +1107,21 @@ fn render_no_match(frame: &mut Frame, body: Rect, ctx: &AppContext) {
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
 }
 
-/// What a cell shows while the project state that fills it is still loading.
 const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 
-/// The summary-row label for the non-default sort mode.
-///
-/// There is deliberately no constant for the default mode: it renders nothing.
+/// The default sort mode renders nothing.
 const SORT_INDICATOR: &str = "sort: attention";
 
-/// Build the left half of the footer: a kept filter, the sort indicator, then the
-/// counts, so that what changes the list is the last thing a narrow row loses.
-///
-/// Split out of [`render_normal_footer`] so the sort indicator is assertable on
-/// the spans themselves rather than only through a rendered buffer, where a
-/// missing indicator and a clipped one look identical.
-///
-/// Every count has the color of the rows it counts. The categories, the failed projects
-/// and the loading ones without a summary add up to the total.
-///
-/// **Nothing here is derived from an agent's prose (D-13).** Every count comes
-/// from `project_status_category` over `ProjectState` (the aggregate of the root
-/// and every workstream: most-attention / most-active wins, so a project is
-/// counted `done` only when every scope is Complete), and the sort indicator is a fixed
-/// literal selected by a typed enum. No `ResultMessage.result`, no HANDOFF body
-/// and no journal text may ever reach this row: a summary the user reads as a
-/// fleet-wide fact must be telemetry, not testimony.
-///
-/// **The indicator renders only in the non-default sort mode, and the silence in
-/// the default mode is deliberate.** A permanent `sort: alphabetical` label
-/// would be noise on every dashboard forever to communicate the state the user
-/// already assumes; what needs saying is that the order is *not* the one they
-/// assume (UI-SPEC Surface 7, mitigation 2). Do not add an `else` branch here.
+/// Ordered so that what changes the list is cut last. Counts come only from `ProjectState`, never
+/// agent prose: a fleet-wide fact must be telemetry, not testimony. The sort indicator shows only
+/// in the non-default mode; add no `else`.
 fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     let all_count = ctx.config.projects.len();
     let (mut active, mut blocked, mut idle, mut complete, mut unknown) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
 
-    // A project without a full state counts as loading, and in the category of its
-    // summary's status once that is there (quick 261222-ih3).
+    // Without a full state a project counts as loading, and in its summary status's category once
+    // there.
     let loading: Vec<&String> = ctx
         .config
         .projects
@@ -1516,7 +1196,6 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     spans
 }
 
-/// The cells of the filter text in the footer.
 const FILTER_CELLS: usize = 20;
 
 /// The dashboard's key hints in drawing order. When the row is too narrow the hint with
@@ -1531,7 +1210,6 @@ const KEY_HINTS: [(&str, &str, Option<u8>); 7] = [
     ("[q]", "uit", None),
 ];
 
-/// The hints left after the `dropped` least needed ones.
 fn key_hint_spans(dropped: u8) -> Vec<Span<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let mut spans = Vec::new();
@@ -1600,10 +1278,7 @@ fn render_normal_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
 }
 
 fn render_search_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
-    // Read, not matched: `recompute_filtered_aliases` matches against
-    // `ctx.filter_text` RAW, so what the filter selects is unchanged. Only the
-    // echo is escaped — and it must be, because a filter term the operator
-    // cannot fully see is a filter whose result they cannot explain.
+    // Matching uses the raw filter text; only the echo is escaped.
     let left_spans = vec![
         Span::raw("/ "),
         Span::styled(
@@ -1638,8 +1313,7 @@ fn move_selection_down(ctx: &mut AppContext) {
     ctx.table_state.select(Some(next));
 }
 
-/// One wheel step: like `j`/`k` but CLAMPED at both ends, where the keyboard
-/// wraps — a wheel flick past the end must not cycle to the top (I-11).
+/// Like `j`/`k` but clamped, not wrapping: a wheel flick must not cycle to the top.
 fn step_selection_clamped(ctx: &mut AppContext, down: bool) {
     let count = ctx.filtered_aliases.len();
     if count == 0 {
@@ -1676,12 +1350,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    /// The badges, as `(glyph, color, modifier)` expectations.
-    ///
-    /// Spelled out here rather than reusing the production constants for the
-    /// glyph *and* the colour together: an assertion built entirely from the
-    /// thing it is checking cannot fail, and the badge table is exactly the
-    /// place a silent swap (two ranks trading colours) would go unnoticed.
+    /// Glyph and color spelled out rather than taken from production, so swapped ranks fail.
     const DRIVEN_BADGE: AliasBadge = AliasBadge {
         glyph: "\u{29EB} ",
         color: Color::Magenta,
@@ -1702,17 +1371,12 @@ mod tests {
         color: Color::Yellow,
         modifier: Modifier::empty(),
     };
-    /// Cross-terminal alignment guard (todo 2026-07-29-badge-glyph-display-width-
-    /// alignment). A glyph whose width the terminal and `unicode-width` disagree
-    /// on shifts a badged row one cell against an unbadged one. Every badge glyph
-    /// must be a member of the width-safe registry (`crate::ui::glyphs::ALL`,
-    /// whose own test checks the rule) plus one space, render as exactly 2 cells,
-    /// and sit on the pinned registry constant.
+    /// Every badge glyph is in the width-safe registry (`crate::ui::glyphs::ALL`) plus a space and
+    /// renders as 2 cells, or badged rows misalign.
     #[test]
     fn badge_glyphs_are_width_stable() {
         use crate::ui::glyphs as g;
-        // Former glyphs, kept as regression witnesses (Wide, emoji-default or
-        // East-Asian-Ambiguous).
+        // Glyphs that must not return: Wide, emoji-default or East-Asian-Ambiguous.
         const FORBIDDEN: [char; 8] = [
             '\u{23F8}', '\u{23F3}', '\u{25C6}', '\u{2691}', '\u{2016}', '\u{25B6}', '\u{25C8}',
             '\u{25C7}',
@@ -1781,8 +1445,6 @@ mod tests {
         SESSION_BADGE,
     ];
 
-    /// The three badges Phase 30 adds for launcher-run markers (D-12). `⧫` and `❢`
-    /// are reused from the shipped table with new sources, so they are not here.
     const CRASHED_BADGE: AliasBadge = AliasBadge {
         glyph: "\u{2717} ",
         color: Color::Red,
@@ -1800,8 +1462,7 @@ mod tests {
     };
     const LAUNCHER_BADGES: [AliasBadge; 3] = [CRASHED_BADGE, STALE_BADGE, UNKNOWN_BADGE];
 
-    /// Mark `alias` as being driven right now by a live launcher run: its dashboard
-    /// marker is `Driven` and holds the run lock.
+    /// Marks `alias` driven: marker `Driven`, holding the run lock.
     fn drive(ctx: &mut AppContext, alias: &str) {
         ctx.view_cache
             .entry(alias.to_string())
@@ -1812,7 +1473,6 @@ mod tests {
         });
     }
 
-    /// Mark `alias` as paused — one of `needs_human`'s four evidence sources.
     fn pause(ctx: &mut AppContext, alias: &str) {
         ctx.project_states
             .get_mut(alias)
@@ -1820,29 +1480,17 @@ mod tests {
             .paused = true;
     }
 
-    /// Give `alias` an owner digest, as the reparse task would.
     pub(super) fn owe(ctx: &mut AppContext, alias: &str, digest: OwnerDigest) {
         ctx.owner_digests.insert(alias.to_string(), digest);
     }
 
-    /// Drive the real key handler, exactly as the event loop does.
-    ///
-    /// The `detail.rs:5041` idiom, and the lesson that produced it applies here
-    /// too: a test that calls the toggle helper directly cannot catch a key that
-    /// was never bound, and a test that hand-computes the filtered set cannot
-    /// catch a handler that forgot to recompute it.
+    /// Drives the real key handler: calling helpers directly misses an unbound key or a missing
+    /// recompute.
     fn press(screen: &mut NormalScreen, ctx: &mut AppContext, code: KeyCode) {
         screen.handle_key(code, KeyModifiers::NONE, ctx);
     }
 
-    /// Type `text` into the dashboard's search prompt, from a standing start.
-    ///
-    /// **The leading `/` is the prompt, not part of the filter.** `handle_key`
-    /// clears `filter_text` on `/` and never stores it, so the UI-SPEC's `//h`
-    /// is stored as `"/h"` and `/x/h` as `"x/h"` — which is what makes the
-    /// all-rows form fall out of the `/term/x` grammar with no special case
-    /// (18-04 deviation 6). Typing through this helper is the only way to assert
-    /// that rather than assume it.
+    /// The leading `/` is the prompt and is not stored, so `//h` is the all-rows form.
     fn search(screen: &mut NormalScreen, ctx: &mut AppContext, text: &str) {
         press(screen, ctx, KeyCode::Char('/'));
         for c in text.chars() {
@@ -1851,14 +1499,11 @@ mod tests {
         press(screen, ctx, KeyCode::Enter);
     }
 
-    /// The plain text of a span vector, concatenated.
     fn spans_text(spans: &[Span<'_>]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// Build a temp project with a `.planning/` dir holding the given files.
-    /// Returns the TempDir (keep it alive) — mirrors the `make_planning`
-    /// fixture in `state_reader::tests`.
+    /// Keep the returned TempDir alive.
     fn make_planning(files: &[(&str, &str)]) -> TempDir {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
@@ -1871,11 +1516,8 @@ mod tests {
         td
     }
 
-    // --- UIFIX-01: end-to-end tracer -------------------------------------
-
     #[test]
     fn test_paused_project_shows_pause_badge_end_to_end() {
-        // A real HANDOFF.md on disk → state reader → ProjectState → badge.
         let td = make_planning(&[
             ("STATE.md", "---\nstatus: executing\n---\n"),
             (
@@ -1891,8 +1533,6 @@ mod tests {
             Some("Resume with /gsd-execute-phase 14")
         );
 
-        // The same flag the dashboard row reads selects the cyan pause badge
-        // whenever the caller's needs-human answer is `false`.
         assert_eq!(
             alias_badge(BadgeInputs {
                 is_paused: state.paused,
@@ -1901,10 +1541,7 @@ mod tests {
             Some(PAUSE_BADGE)
         );
 
-        // On the live dashboard the needs-human predicate counts `paused` among
-        // its four sources (D-14), so the same project renders the red
-        // flag — the stronger "waiting on you" signal OBS-02 asks for. Asserted
-        // here so the supersession is a stated behaviour, not a surprise.
+        // The live predicate counts `paused`, so the dashboard shows the red flag instead.
         assert!(crate::ui::screens::needs_human(&state));
         assert_eq!(
             alias_badge(BadgeInputs {
@@ -1916,13 +1553,10 @@ mod tests {
         );
     }
 
-    // --- quick-261201-89h: a per-session handoff pauses the dashboard ------
-
     #[test]
     fn a_per_session_handoff_shows_the_pause_badge_end_to_end() {
-        // gsd-core v1.24.0 `/gsd-pause-work` writes `HANDOFF.<session_id>.json`
-        // for a session with an id; the dashboard reads it as a pause of the
-        // project while the router's `pause_recorded` stays false.
+        // gsd-core v1.24.0 `/gsd-pause-work` writes `HANDOFF.<session_id>.json`: a pause on the
+        // dashboard, while the router's `pause_recorded` stays false.
         let td = make_planning(&[
             ("STATE.md", "---\nstatus: executing\n---\n"),
             (
@@ -1959,11 +1593,9 @@ mod tests {
         );
     }
 
-    // --- quick-260926-16t: a stale HANDOFF raises no badge and no flag ----
-
     #[test]
     fn stale_handoff_raises_no_pause_badge_and_no_needs_human_end_to_end() {
-        // ttbook-shaped: STATE.md executing phase 13, HANDOFF.json for phase 12.
+        // STATE.md executing phase 13, HANDOFF.json for phase 12.
         let td = tempfile::TempDir::new().unwrap();
         let planning = td.path().join(".planning");
         crate::state_reader::write_ttbook_phase13_fixture(&planning);
@@ -1980,11 +1612,8 @@ mod tests {
         assert!(!crate::ui::screens::needs_human(&state));
     }
 
-    // --- UIFIX-01: badge priority (flag -> badge) -------------------------
-
     #[test]
     fn test_pause_badge_wins_over_session() {
-        // UI-SPEC UIFIX-01 row 5: pause replaces the session glyph.
         assert_eq!(
             alias_badge(BadgeInputs {
                 is_paused: true,
@@ -1997,7 +1626,6 @@ mod tests {
 
     #[test]
     fn test_pause_badge_wins_over_async_job() {
-        // UI-SPEC UIFIX-01 row 6: pause replaces the hourglass...
         assert_eq!(
             alias_badge(BadgeInputs {
                 is_paused: true,
@@ -2006,7 +1634,6 @@ mod tests {
             }),
             Some(PAUSE_BADGE)
         );
-        // ...and still wins when every lower-priority indicator is also set.
         assert_eq!(
             alias_badge(BadgeInputs {
                 is_paused: true,
@@ -2020,7 +1647,6 @@ mod tests {
 
     #[test]
     fn test_async_job_badge_when_not_paused() {
-        // UI-SPEC UIFIX-01 row 7: hourglass outranks the session glyph.
         assert_eq!(
             alias_badge(BadgeInputs {
                 external_job_waiting: true,
@@ -2040,11 +1666,8 @@ mod tests {
 
     #[test]
     fn test_no_badge_when_nothing_active() {
-        // UI-SPEC UIFIX-01 row 4/9: the alias renders flush.
         assert!(alias_badge(BadgeInputs::default()).is_none());
     }
-
-    // --- OBS-02 / D-24: the badge table ------------------------
 
     #[test]
     fn each_badge_rank_selects_its_own_glyph_in_isolation() {
@@ -2099,9 +1722,6 @@ mod tests {
 
     #[test]
     fn the_driven_badge_outranks_every_other_condition() {
-        // The user must never be unsure whether something is driving his repo. Every
-        // lower condition set at once
-        // must still yield exactly the driven badge.
         assert_eq!(
             alias_badge(BadgeInputs {
                 launcher: Some(MarkerClass::Driven),
@@ -2126,7 +1746,6 @@ mod tests {
 
     #[test]
     fn the_needs_human_badge_outranks_an_active_session() {
-        // A project waiting on the user (rank 4) must not be reported as merely "has a session open".
         assert_eq!(
             alias_badge(BadgeInputs {
                 needs_human: true,
@@ -2148,18 +1767,12 @@ mod tests {
 
     #[test]
     fn test_badge_is_never_two_glyphs() {
-        // Zero-one-many: every Some badge is exactly one glyph plus one space,
-        // so two glyphs can never appear in the alias cell, and every alias cell
-        // that carries a badge is indented by the same two cells regardless of
-        // which rank won.
+        // Every badge is exactly 2 cells, so alias text is indented alike whatever rank wins.
         for badge in ALL_BADGES {
             assert_eq!(badge.glyph.chars().count(), 2, "{badge:?}");
             assert!(badge.glyph.ends_with(' '), "{badge:?}");
         }
 
-        // The same property through the production selector, over the full
-        // 2^4 input space crossed with every launcher class (and none): no
-        // combination can produce a wider cell.
         let launchers = [
             None,
             Some(MarkerClass::Crashed),
@@ -2193,8 +1806,6 @@ mod tests {
         }
     }
 
-    /// The UI-SPEC rank table, one pair at a time: each rung beats every rung below
-    /// it, with the shipped inputs in the order the spec gives them.
     #[test]
     fn launcher_marker_badge_ranks_follow_the_ui_spec_table() {
         // (launcher class, shipped needs-human, expected), highest rank first.
@@ -2211,7 +1822,6 @@ mod tests {
             launcher: None,
         };
 
-        // 1 crashed beats everything.
         assert_eq!(
             alias_badge(BadgeInputs {
                 launcher: crashed,
@@ -2219,7 +1829,6 @@ mod tests {
             }),
             Some(CRASHED_BADGE)
         );
-        // 2 parked beats the needs-human flag and everything below it.
         assert_eq!(
             alias_badge(BadgeInputs {
                 launcher: parked,
@@ -2227,7 +1836,6 @@ mod tests {
             }),
             Some(NEEDS_HUMAN_BADGE)
         );
-        // 3 a launcher-driven run reads as driven...
         assert_eq!(
             alias_badge(BadgeInputs {
                 launcher: driven,
@@ -2235,7 +1843,6 @@ mod tests {
             }),
             Some(DRIVEN_BADGE)
         );
-        // ...and outranks the needs-human flag (rank 4).
         assert_eq!(
             alias_badge(BadgeInputs {
                 launcher: driven,
@@ -2244,7 +1851,6 @@ mod tests {
             }),
             Some(DRIVEN_BADGE)
         );
-        // 4 the needs-human flag outranks stale and unknown.
         for launcher in [stale, unknown] {
             assert_eq!(
                 alias_badge(BadgeInputs {
@@ -2256,7 +1862,6 @@ mod tests {
                 "{launcher:?}"
             );
         }
-        // 5 stale, 6 unknown, then the shipped paused / external job / session.
         let shipped_below = BadgeInputs {
             is_paused: true,
             external_job_waiting: true,
@@ -2282,8 +1887,6 @@ mod tests {
 
     #[test]
     fn every_badge_shape_is_distinct_so_no_meaning_rides_on_colour_alone() {
-        // A monochrome terminal, or a colour-blind reader, must still be able to
-        // tell the badges apart (UI-SPEC `## Colour`).
         let mut glyphs: Vec<&str> = ALL_BADGES.iter().map(|b| b.glyph).collect();
         glyphs.sort_unstable();
         let distinct = glyphs.len();
@@ -2299,7 +1902,6 @@ mod tests {
         colors.dedup();
         assert_eq!(colors.len(), distinct_colors, "two badges share a colour");
 
-        // BOLD lifts these two above the other three without needing a second cell.
         assert!(DRIVEN_BADGE.modifier.contains(Modifier::BOLD));
         assert!(NEEDS_HUMAN_BADGE.modifier.contains(Modifier::BOLD));
         for badge in [PAUSE_BADGE, ASYNC_BADGE, SESSION_BADGE] {
@@ -2312,7 +1914,6 @@ mod tests {
 
     #[test]
     fn an_empty_registry_and_a_never_driven_project_both_yield_no_badge() {
-        // Zero-one-many at the wiring layer, through the real `row_badge`.
         let empty = ctx_with_aliases(&[]);
         assert!(empty.filtered_aliases.is_empty());
         assert!(
@@ -2377,8 +1978,7 @@ mod tests {
 
     #[test]
     fn a_codex_session_lights_the_session_badge() {
-        // 260923-lr9: a Codex session arrives through the same
-        // `ctx.active_sessions` as a Claude one and badges its project alike.
+        // A Codex session badges its project like a Claude one.
         let mut ctx = ctx_with_aliases(&["alpha"]);
         ctx.active_sessions = vec![crate::session_detector::ClaudeSession {
             pid: 4242,
@@ -2396,10 +1996,8 @@ mod tests {
 
     #[test]
     fn the_driven_badge_is_wired_to_the_marker_class_not_to_a_marker_merely_being_present() {
-        // T-18-33: a badge claiming an agent is driving the repo when the run is
-        // gone is the spoofing failure this rank exists to avoid. The launcher
-        // marker's class owns that call: a marker with no class, or a crashed one,
-        // must not light the driven badge.
+        // A driven badge for a run that is gone is spoofing: a marker with no class or a crashed
+        // one must not light it.
         let mut ctx = ctx_with_aliases(&["alpha"]);
         drive(&mut ctx, "alpha");
         assert_eq!(row_badge(&ctx, "alpha"), Some(DRIVEN_BADGE));
@@ -2423,14 +2021,8 @@ mod tests {
         }
     }
 
-    // ── 260917-fko group 6: the dashboard's driver surface, flag off ──────
-
-    /// The driven badge is gated at its ONE computation site, so a genuinely
-    /// live run still yields no badge with the experimental surfaces off.
-    ///
-    /// This is the hostile case on purpose: a marker really is cached for a
-    /// driven run, and the dashboard still must not disclose that a driver
-    /// exists.
+    /// The hostile case: a marker is cached for a driven run, yet with the experimental surfaces
+    /// off the driver must not be disclosed.
     #[test]
     fn a_live_run_lights_no_driven_badge_when_experimental_is_off() {
         let mut ctx = ctx_with_aliases(&["alpha"]).with_experimental(false);
@@ -2459,8 +2051,7 @@ mod tests {
         assert_eq!(row_badge(&ctx, "alpha"), Some(DRIVEN_BADGE));
     }
 
-    /// Gating the launcher marker at its source also removes rank 1, so the
-    /// attention-first ordering is driver-free rather than merely un-badged.
+    /// Gating at the source also removes rank 1, so the sort is driver-free, not merely un-badged.
     #[test]
     fn attention_first_does_not_float_a_driven_project_when_experimental_is_off() {
         let mut ctx = ctx_with_aliases(&["alpha", "zulu"]).with_experimental(false);
@@ -2473,7 +2064,6 @@ mod tests {
              that ordering is itself a disclosure"
         );
 
-        // The control: with the flag on, the same live run does float.
         ctx.experimental = true;
         assert_eq!(
             ctx.sorted_aliases(),
@@ -2481,13 +2071,8 @@ mod tests {
         );
     }
 
-    /// The retired dashboard driver keys (`r`, `x`, `o`), driven through the real
-    /// `handle_key`.
-    ///
-    /// Phase 31 (D-03) removed the legacy start, stop and opt-in arms. A key that
-    /// is still bound would push a screen for a selected project, so the check
-    /// selects one and asserts nothing happens, with the experimental surfaces on
-    /// and off: the Driver tab, not the dashboard, owns `o` and `x` now.
+    /// `r`, `x` and `o` are unbound on the dashboard, flag on or off: the Driver tab owns `o` and
+    /// `x`.
     #[test]
     fn the_retired_dashboard_driver_keys_push_nothing_with_the_flag_on_or_off() {
         for experimental in [true, false] {
@@ -2534,8 +2119,6 @@ mod tests {
         );
     }
 
-    // --- UIFIX-02: D-R-P-E-V has no leading blank -------------------------
-
     const ALL_DISK_STATUSES: [DiskStatus; 8] = [
         DiskStatus::NoDirectory,
         DiskStatus::Empty,
@@ -2547,12 +2130,10 @@ mod tests {
         DiskStatus::Complete,
     ];
 
-    /// Concatenate a rendered `Line`'s span contents into a plain String.
     fn rendered(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// The `(text, color)` pairs of the stage spans, without the gaps between them.
     fn stage_colors(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
         line.spans
             .iter()
@@ -2653,25 +2234,13 @@ mod tests {
         }
     }
 
-    // --- UIFIX-02: rendered-frame regression (gap closure, 14-04) ----------
-    //
-    // Every test above asserts the *isolated* `Line` object. That is exactly
-    // why the clipping defect was invisible: `compact_pipeline` was always
-    // correct, and the column holding it was not. The tests below render a
-    // real frame through the production `dashboard_table` and read the cells
-    // back out of the buffer.
+    // Renders real frames through `dashboard_table`: testing the `Line` alone cannot see column
+    // clipping.
 
-    /// The literal 13-cell string the Status column must never clip.
     const PIPELINE: &str = "D  R  P  E  V";
 
-    /// Build the interior (inside the borders) text lines of a rendered
-    /// dashboard, from the top border downward: index 0 is the header row,
-    /// index 1 onward are the data rows.
-    ///
-    /// The x range is restricted to the columns strictly inside the left and
-    /// right border, so every returned string is pure ASCII and byte offsets
-    /// equal column offsets — which is what makes the alignment assertion in
-    /// `test_status_column_aligns_with_plain_status_text` sound.
+    /// Only columns strictly inside the borders, so strings are ASCII and byte offsets equal
+    /// columns.
     fn render_dashboard_interior(width: u16, rows: Vec<Vec<Line<'static>>>) -> Vec<String> {
         render_dashboard_interior_selecting(width, rows, None)
     }
@@ -2688,7 +2257,6 @@ mod tests {
         use ratatui::Terminal;
 
         let row_count = rows.len() as u16;
-        // top border + header + data rows + bottom border, plus slack.
         let height = row_count + 4;
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("TestBackend terminal");
@@ -2696,10 +2264,8 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                // The same bordered block `render_main` builds, and the same
-                // outer-width/inner-rect relationship: the tier is selected
-                // from the OUTER width while the columns are laid out over
-                // the INNER width, two cells narrower.
+                // The same block `render_main` builds: the tier comes from the outer width, columns
+                // are laid out over the inner one.
                 let outer_block = Block::default()
                     .borders(Borders::ALL)
                     .title(" GSD Manager ");
@@ -2731,14 +2297,12 @@ mod tests {
             .collect()
     }
 
-    /// The rendered data rows only — the header line dropped.
     fn render_dashboard_rows(width: u16, rows: Vec<Vec<Line<'static>>>) -> Vec<String> {
         let mut lines = render_dashboard_interior(width, rows);
         lines.remove(0);
         lines
     }
 
-    /// One dashboard row whose Status cell is the full D-R-P-E-V pipeline.
     fn pipeline_row() -> Vec<Line<'static>> {
         vec![
             Line::from("proj"),
@@ -2751,10 +2315,7 @@ mod tests {
 
     #[test]
     fn test_dashboard_columns_status_floor_at_upper_tiers() {
-        // The Status column carries a hard 13-cell floor at both upper tiers,
-        // so no percentage arithmetic can ever starve it below what
-        // `compact_pipeline` produces. `Constraint` is `PartialEq`, so this is
-        // a direct equality check against the production constraint.
+        // A hard 13-cell floor, so percentage arithmetic cannot starve `compact_pipeline`.
         let (headers_80, widths_80) = dashboard_columns(80);
         assert_eq!(headers_80.len(), 5);
         assert_eq!(widths_80.len(), 5);
@@ -2765,9 +2326,8 @@ mod tests {
         assert_eq!(widths_60.len(), 4);
         assert_eq!(widths_60[2], Constraint::Min(STATUS_COLUMN_MIN_CELLS));
 
-        // The narrowest tier is deliberately left on percentages (GD-02): it
-        // already holds all five stages from width 44 up, and a floor there
-        // would starve the Alias column instead.
+        // The narrowest tier keeps percentages: it holds all stages from width 44, and a floor
+        // would starve Alias.
         let (headers_40, widths_40) = dashboard_columns(40);
         assert_eq!(headers_40.len(), 3);
         assert_eq!(widths_40.len(), 3);
@@ -2793,7 +2353,6 @@ mod tests {
         assert!(!narrow.contains("test 2"), "no cell below 100:\n{narrow}");
     }
 
-    /// Counts-only digest, as the fleet literals need it.
     fn counts(test: usize, closeable: usize, decide: usize, fix_phases: usize) -> OwnerDigest {
         OwnerDigest {
             test,
@@ -2804,10 +2363,8 @@ mod tests {
         }
     }
 
-    /// The 15-project fleet of the UI-SPEC "Fixture fleet" table (synthetic
-    /// names, counts only). `juno-pending` gets no digest; `fir-sync` is paused.
-    /// Statuses and one missing folder spread the rows over Green, Yellow, Red
-    /// and the default color, for the quiet-color test.
+    /// Synthetic 15-project fleet: `juno-pending` has no digest, `fir-sync` is paused; statuses and
+    /// a missing folder vary the row colors.
     pub(super) fn owner_fleet_ctx() -> AppContext {
         let aliases = [
             "alder-api",
@@ -2876,7 +2433,6 @@ mod tests {
         ctx
     }
 
-    /// The fleet's expected `You` cell per alias (UI-SPEC "Fixture fleet").
     const FLEET_CELLS: [(&str, &str); 15] = [
         ("alder-api", "test 3 \u{2192} closes 1"),
         ("birch-cli", "test 10 \u{2192} closes 4"),
@@ -2895,8 +2451,6 @@ mod tests {
         ("oak-flat", "test 4"),
     ];
 
-    /// The trimmed text of `row` between the `You` and `Progress` header columns,
-    /// measured from the rendered header like [`status_cell_text`].
     pub(super) fn you_cell_text(rows: &[Vec<(String, Color)>], row: &[(String, Color)]) -> String {
         let (start, end) = you_span(rows);
         row[start..end]
@@ -2907,7 +2461,6 @@ mod tests {
             .to_string()
     }
 
-    /// The `You` column's [start, end) cell range, from the rendered header.
     fn you_span(rows: &[Vec<(String, Color)>]) -> (usize, usize) {
         let header = row_with(rows, "Progress");
         let start = find_in_row(header, "You").expect("You header");
@@ -2917,7 +2470,7 @@ mod tests {
 
     #[test]
     fn the_you_tier_resolves_the_specified_column_widths() {
-        // UI-SPEC "Resolved column widths": Alias, Phase, Status, You, Progress, Backlog.
+        // Alias, Phase, Status, You, Progress, Backlog.
         let table: [(u16, [u16; 6]); 5] = [
             (100, [18, 19, 13, 21, 11, 9]),
             (120, [23, 30, 13, 21, 14, 10]),
@@ -2941,7 +2494,6 @@ mod tests {
         assert_eq!(status_column_cells(100), 13);
         assert_eq!(status_column_cells(120), 13);
         assert!(status_column_cells(200) >= 22);
-        // The boundary: the cell vector and the header agree at 99 and 100.
         assert_eq!(dashboard_columns(99).0.len(), 5);
         assert_eq!(dashboard_columns(100).0.len(), 6);
     }
@@ -2949,7 +2501,6 @@ mod tests {
     const FLEET_SUMMARY: &str =
         "You: test 40 (8 close) \u{b7} decide 5 \u{b7} fix 11 \u{b7} 11 of 15 projects \u{b7} 1 loading";
 
-    /// The row directly above the footer, as text.
     fn summary_row(rows: &[Vec<(String, Color)>]) -> String {
         rendered_text(rows)[rows.len() - 2].clone()
     }
@@ -3014,7 +2565,6 @@ mod tests {
                     .count()
             );
         }
-        // The two fleet texts of the D-11 truth for the filtered subsets.
         for (filter, expected) in [
             (
                 "/y",
@@ -3232,7 +2782,6 @@ mod tests {
             let row = row_with(&rows, alias);
             assert_eq!(you_cell_text(&rows, row), form, "{alias} is unclipped");
         }
-        // Every non-blank value starts in the same column.
         let (start, _) = you_span(&rows);
         for (alias, expected) in FLEET_CELLS {
             if expected.is_empty() {
@@ -3282,7 +2831,6 @@ mod tests {
                 .iter()
                 .position(|r| find_in_row(r, alias).is_some())
                 .expect("row") as u16;
-            // The status cell's row color shows on the alias column's text.
             let alias_x = find_in_row(&rows[y as usize], alias).unwrap() as u16;
             row_colors.insert(format!("{:?}", buffer.cell((alias_x, y)).unwrap().fg));
             if expected.is_empty() {
@@ -3333,10 +2881,7 @@ mod tests {
         assert!(juno[start..end].iter().all(|(s, _)| s == " "));
     }
 
-    /// WR-01 (D-09): a project whose folder or `.planning/` is gone shows no owner
-    /// value, even with an older digest still in the map. Its `You` cell is blank
-    /// (never the clean `·`), it has no owner rank, `/y` skips it, and the summary
-    /// neither counts it nor reports it loading.
+    /// A gone project shows no owner value, even with an older digest still mapped.
     #[test]
     fn a_missing_project_shows_no_owner_value() {
         for presence in [ProjectPresence::FolderMissing, ProjectPresence::NoPlanning] {
@@ -3374,9 +2919,7 @@ mod tests {
 
     #[test]
     fn test_dashboard_columns_header_and_width_counts_match() {
-        // Header vector and width vector must stay the same length at every
-        // tier, with Status always at index 2 — the invariant that keeps the
-        // per-row cell vector in `render_main` from drifting out of step.
+        // Header and width vectors must stay equal in length, Status at index 2.
         for width in [200u16, 120, 100, 99, 80, 79, 60, 59, 40, 20] {
             let (headers, widths) = dashboard_columns(width);
             assert_eq!(
@@ -3395,8 +2938,7 @@ mod tests {
 
     #[test]
     fn test_status_column_renders_all_five_stages_from_44_to_200() {
-        // The gap: a fully-verified project and a mid-pipeline project must
-        // never render an identical Status cell. Sweep every supported width.
+        // A verified and a mid-pipeline project must never render identical Status cells.
         let mut clipped: Vec<u16> = Vec::new();
         for width in 44u16..=200 {
             let rows = render_dashboard_rows(width, vec![pipeline_row()]);
@@ -3413,9 +2955,7 @@ mod tests {
 
     #[test]
     fn test_status_column_not_clipped_at_reproduced_widths() {
-        // The eleven widths the verifier and the code reviewer independently
-        // reproduced as clipping the trailing `V`, plus 59, 86 and 120 as
-        // controls. Named for the reproduction so the gap traces to this test.
+        // Widths that clip the trailing `V` without the floor, plus 59, 86 and 120 as controls.
         const REPRODUCED: [u16; 11] = [60, 61, 62, 63, 66, 80, 81, 82, 83, 84, 85];
         const CONTROLS: [u16; 3] = [59, 86, 120];
 
@@ -3432,8 +2972,6 @@ mod tests {
 
     #[test]
     fn test_status_column_aligns_with_plain_status_text() {
-        // The pipeline cell must begin at the same buffer column as a sibling
-        // plain-text Status value, at the default 80-column terminal.
         let mut plain_row = pipeline_row();
         plain_row[2] = Line::from("executing");
 
@@ -3454,10 +2992,7 @@ mod tests {
 
     #[test]
     fn a_badged_row_and_an_unbadged_row_keep_every_later_column_aligned() {
-        // D-24's reason for the "at most one badge" rule, asserted where it is
-        // observable: whatever badge a row wins, the alias cell consumes the
-        // same allocation and every column after it starts at the same buffer
-        // column as an unbadged row's. Badge stacking is what would break this.
+        // Badge stacking would shift the later columns.
         let mut badged = pipeline_row();
         badged[0] = Line::from(vec![
             Span::styled(BADGE_DRIVEN, Style::default().fg(Color::Magenta)),
@@ -3471,10 +3006,7 @@ mod tests {
 
         let rows = render_dashboard_rows(80, vec![pipeline_row(), badged, flagged]);
 
-        // Column offsets, not byte offsets: a badged row is no longer pure
-        // ASCII, and `\u{29EB}` is three bytes wide but one cell wide. Every
-        // badge glyph is East-Asian-Width narrow, so one buffer cell is one
-        // char and a char count *is* the column.
+        // Column, not byte offset: `\u{29EB}` is three bytes but one cell.
         fn column_of(row: &str, needle: &str) -> usize {
             let byte = row
                 .find(needle)
@@ -3495,8 +3027,6 @@ mod tests {
             "a needs-human-badged row shifted the Phase column"
         );
 
-        // And the badge occupies exactly the two leading cells of the alias
-        // cell, so the alias text itself is indented identically by either rank.
         let alias_at: Vec<usize> = rows.iter().map(|row| column_of(row, "proj")).collect();
         assert_eq!(alias_at[1], alias_at[0] + 2);
         assert_eq!(alias_at[2], alias_at[0] + 2);
@@ -3504,8 +3034,6 @@ mod tests {
 
     #[test]
     fn test_dashboard_table_with_no_rows_renders_header() {
-        // Zero registered projects must still lay out the header, at all
-        // three tiers, without panicking.
         for width in [80u16, 60, 40] {
             let lines = render_dashboard_interior(width, Vec::new());
             assert!(
@@ -3516,8 +3044,6 @@ mod tests {
             );
         }
     }
-
-    // --- OBS-07 / D-25: the sort toggle, its indicator, and the filter ----
 
     #[test]
     fn s_toggles_the_sort_mode_and_confirms_with_the_pinned_copy() {
@@ -3550,9 +3076,7 @@ mod tests {
 
     #[test]
     fn the_sort_indicator_renders_only_in_the_non_default_mode() {
-        // Asserted on the built spans rather than a rendered buffer: a missing
-        // indicator and one clipped off the end of the row look identical once
-        // painted.
+        // On the spans: a missing indicator and a clipped one look identical when painted.
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["alpha"]);
 
@@ -3577,15 +3101,12 @@ mod tests {
             "there is no label for the default mode anywhere"
         );
 
-        // ...and toggling back removes it again.
         press(&mut screen, &mut ctx, KeyCode::Char('s'));
         assert!(!spans_text(&summary_spans(&ctx)).contains("sort"));
     }
 
     #[test]
     fn a_needs_human_filter_with_a_term_narrows_to_the_matching_needs_human_rows() {
-        // `/x/h` — the term still applies across every column, so this is
-        // "matches x AND needs a human".
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["alpha", "xenon", "xylo"]);
         pause(&mut ctx, "alpha");
@@ -3604,8 +3125,6 @@ mod tests {
 
     #[test]
     fn a_bare_needs_human_filter_yields_every_needs_human_project() {
-        // `//h` — the all-rows form, which falls out of the existing `/term/x`
-        // grammar with no special case because an empty term matches everything.
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["alpha", "xenon", "xylo"]);
         pause(&mut ctx, "alpha");
@@ -3623,8 +3142,6 @@ mod tests {
 
     #[test]
     fn a_needs_human_filter_matching_nothing_leaves_an_empty_list_and_no_panic() {
-        // Zero-one-many: the empty result is the one a fleet spends most of its
-        // time in — nobody is waiting on the user — so it must be the calm case.
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["alpha", "bravo"]);
 
@@ -3638,7 +3155,6 @@ mod tests {
         );
         assert_eq!(ctx.selected_alias(), None);
 
-        // Every key that acts on a selection must be a no-op here.
         for code in [
             KeyCode::Char('j'),
             KeyCode::Char('k'),
@@ -3654,8 +3170,6 @@ mod tests {
 
     #[test]
     fn a_project_that_is_both_driven_and_needs_human_appears_exactly_once() {
-        // The two new badge conditions are independent, so a project can hold
-        // both. It is still one row, under either form of the filter.
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["other", "solo"]);
         drive(&mut ctx, "solo");
@@ -3676,11 +3190,8 @@ mod tests {
 
     #[test]
     fn an_attention_sort_keeps_the_cursor_on_the_same_alias_when_a_run_finishes() {
-        // The mitigation that makes `AttentionFirst` safe rather than actively
-        // dangerous (D-25). Without it, a run finishing re-ranks its project,
-        // the row moves, and the next keystroke acts on a project the user
-        // never chose. The logic lives in `screens/mod.rs`, but the failure the
-        // user experiences is a dashboard failure, so it is asserted here.
+        // Without the alias pin a finishing run re-ranks its row and the next key acts on another
+        // project.
         let mut screen = NormalScreen::new();
         let mut ctx = ctx_with_aliases(&["alpha", "mid", "zebra"]);
         drive(&mut ctx, "zebra");
@@ -3692,12 +3203,10 @@ mod tests {
             "the driven project sorts first, the rest stay alphabetical"
         );
 
-        // Put the cursor on the driven project.
         press(&mut screen, &mut ctx, KeyCode::Up);
         assert_eq!(ctx.selected_alias().as_deref(), Some("zebra"));
         assert_eq!(ctx.table_state.selected(), Some(0));
 
-        // The run finishes and the rows are recomputed.
         ctx.view_cache
             .get_mut("zebra")
             .expect("driven above")
@@ -3721,16 +3230,8 @@ mod tests {
         );
     }
 
-    // --- 260916-vqz: `b` opens the Backlog tab ---------------------------
-
-    /// A context with one registered project whose `.planning/phases/` really
-    /// holds one backlog item, plus the `TempDir` that owns those files.
-    ///
-    /// [`ctx_with_aliases`] hardcodes `/nonexistent/<alias>` as every project's
-    /// path, so any test that needs the backlog parser to find something has to
-    /// overwrite that entry — and hold the returned `TempDir` for the whole
-    /// test, or the directory is removed before the reader looks at it (the
-    /// lesson [`make_planning`]'s doc comment already records).
+    /// [`ctx_with_aliases`] uses `/nonexistent/<alias>` paths; keep the returned `TempDir` alive
+    /// for the whole test.
     fn ctx_with_backlog(alias: &str) -> (AppContext, TempDir) {
         let td = TempDir::new().unwrap();
         let item_dir = td.path().join(".planning/phases/999.1-queue-editor");
@@ -3750,11 +3251,7 @@ mod tests {
         (ctx, td)
     }
 
-    /// The tracer: one key, the whole way to loaded rows.
-    ///
-    /// Driven through the real `handle_key` rather than through the constructor
-    /// it calls, because a test that calls the constructor directly cannot
-    /// catch a key that was never bound.
+    /// Through the real `handle_key`: calling the constructor would not catch an unbound key.
     #[test]
     fn b_on_the_dashboard_opens_the_detail_screen_on_a_populated_backlog_tab() {
         let (mut ctx, _td) = ctx_with_backlog("proj");
@@ -3787,12 +3284,8 @@ mod tests {
         );
     }
 
-    /// The property that survives the Backlog arm being rewritten: `b` and `3`
-    /// must load through the same code, so whatever one reads, the other reads.
-    ///
-    /// A count-only comparison would be satisfied by two empty vectors, which is
-    /// precisely the broken state 260916-vr0 fixed — so the non-emptiness is
-    /// asserted here too.
+    /// `b` and `3` must load through the same code; non-emptiness is asserted so two empty vectors
+    /// cannot pass.
     #[test]
     fn b_and_the_3_key_reach_the_backlog_through_one_load_path() {
         let (mut via_b, _td_b) = ctx_with_backlog("proj");
@@ -3834,7 +3327,6 @@ mod tests {
         );
     }
 
-    /// `b` is alias-scoped like every other dashboard key that acts on a row.
     #[test]
     fn b_with_no_project_selected_does_nothing() {
         let mut ctx = ctx_with_aliases(&[]);
@@ -3853,14 +3345,7 @@ mod tests {
         );
     }
 
-    // --- quick-260922-hdh: registered folders that are gone ---------------
-
-    /// Render the dashboard through the real [`Screen::render`] into a
-    /// `TestBackend` and return every terminal row as `(symbol, fg)` cells.
-    ///
-    /// Cells, not a joined string: the border glyph is multi-byte, so a byte
-    /// offset into a joined row would not be a column. Text is located by cell
-    /// column with [`find_in_row`].
+    /// Cells, not a joined string: the border glyph is multi-byte, so byte offsets are not columns.
     fn render_dashboard_cells(
         ctx: &AppContext,
         width: u16,
@@ -3891,14 +3376,12 @@ mod tests {
             .collect()
     }
 
-    /// The starting column of `text` in `row`, matching one char per cell.
     fn find_in_row(row: &[(String, Color)], text: &str) -> Option<usize> {
         let want: Vec<String> = text.chars().map(|c| c.to_string()).collect();
         (0..row.len().saturating_sub(want.len() - 1))
             .find(|&x| want.iter().enumerate().all(|(i, w)| row[x + i].0 == *w))
     }
 
-    /// Every rendered terminal row as plain text (borders included).
     fn rendered_text(cells: &[Vec<(String, Color)>]) -> Vec<String> {
         cells
             .iter()
@@ -3906,7 +3389,6 @@ mod tests {
             .collect()
     }
 
-    /// A dashboard context holding the parsed sentriq-shaped fixture.
     fn sentriq_ctx(planning: &std::path::Path) -> AppContext {
         let mut ctx = ctx_with_aliases(&["sentriq"]);
         ctx.project_states
@@ -3914,16 +3396,7 @@ mod tests {
         ctx
     }
 
-    /// Debug session `workstreams-not-surfaced`: a project with parallel
-    /// workstreams must SHOW them — each workstream's milestone and the phase it
-    /// is working — at every layout width.
-    ///
-    /// The workstreams used to reach the screen only as a trailing `[2 ws]`
-    /// count appended after the root's phase label. sentriq's root label is 54
-    /// cells wide and the Phase column is a percentage of the terminal, so the
-    /// count was clipped off at every ordinary width and no workstream milestone
-    /// or phase was drawn anywhere. The fixture is sentriq's layout: see
-    /// [`crate::state_reader::workstreams::write_sentriq_workstreams_fixture`].
+    /// Each workstream's milestone and phase must show at every width.
     #[test]
     fn sentriq_parallel_workstreams_are_drawn_with_their_milestone_and_active_phase() {
         let td = TempDir::new().unwrap();
@@ -3949,7 +3422,6 @@ mod tests {
         }
     }
 
-    /// A flat project parked at `phase_complete` (no workstreams).
     fn flat_complete_state() -> ProjectState {
         ProjectState {
             status: "phase_complete".to_string(),
@@ -3957,8 +3429,7 @@ mod tests {
         }
     }
 
-    /// quick 261023-05j: the footer must not count a project `done` while one of
-    /// its workstreams is still executing.
+    /// A project must not count `done` while a workstream is executing.
     #[test]
     fn ws_aggregate_footer_counts_sentriq_active_not_done() {
         let td = TempDir::new().unwrap();
@@ -3983,7 +3454,6 @@ mod tests {
         assert!(!text.contains("done"), "sentriq must not be done: {text}");
     }
 
-    /// quick 261023-05j: the row's alias cell takes the aggregate colour.
     #[test]
     fn ws_aggregate_row_colour_is_green_for_sentriq_and_dark_gray_for_flat_complete() {
         let td = TempDir::new().unwrap();
@@ -4008,8 +3478,7 @@ mod tests {
         assert!(text_is_colored(flat, "flatproj", Color::DarkGray));
     }
 
-    /// The sentriq fixture, parsed, with an async-jobs manifest in the v0.14
-    /// workstream when `external_job` is set.
+    /// The workstreams fixture, parsed, with an async-jobs manifest in v0.14 when `external_job`.
     fn sentriq_state_with_job(external_job: bool) -> (TempDir, ProjectState) {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
@@ -4017,11 +3486,8 @@ mod tests {
             &planning,
             chrono::Utc::now(),
         );
-        // The shared fixture's v0.13 HANDOFF.json declares no `phase` or
-        // `timestamp`, so the parser reads it as a CURRENT pause (written =
-        // mtime, newer than STATE.md). Real sentriq's is behind the workstream's
-        // current phase; declare phase 16 (< current_phase 20) so this fixture
-        // carries a genuinely stale HANDOFF and only the async-jobs file differs.
+        // The fixture's v0.13 HANDOFF.json has no `phase` or `timestamp`, so it reads as current;
+        // phase 16 (< current_phase 20) makes it stale, leaving only the async-jobs file to differ.
         fs::write(
             planning
                 .join("workstreams")
@@ -4042,8 +3508,6 @@ mod tests {
         (td, state)
     }
 
-    /// quick 261023-05j: a workstream waiting on an external job raises the
-    /// badge, the attention-first rank and survives the `/h` filter.
     #[test]
     fn ws_aggregate_workstream_external_job_raises_badge_sort_and_filter() {
         let (_td, state) = sentriq_state_with_job(true);
@@ -4071,8 +3535,7 @@ mod tests {
         assert_eq!(ctx.filtered_aliases, vec!["sentriq".to_string()]);
     }
 
-    /// The control: a STALE workstream HANDOFF is not a pause, so with no
-    /// async-jobs file the project raises nothing and sorts alphabetically.
+    /// Control: a stale workstream HANDOFF is not a pause.
     #[test]
     fn ws_aggregate_stale_workstream_handoff_does_not_raise_attention() {
         let (_td, state) = sentriq_state_with_job(false);
@@ -4095,15 +3558,13 @@ mod tests {
         );
     }
 
-    /// quick-260926-16t: the dashboard `k/n phases` cell is
-    /// `ProjectState::phase_progress()`, not the lagging `## Progress` table.
+    /// The cell is `ProjectState::phase_progress()`, not the lagging `## Progress` table.
     #[test]
     fn ttbook_phase13_dashboard_row_counts_current_milestone_implementation() {
         let td = TempDir::new().unwrap();
         let planning = td.path().join(".planning");
         crate::state_reader::write_ttbook_phase13_fixture(&planning);
         let state = parse_project_state(&planning);
-        // The bookkeeping still says 4 of 6; the cell must not.
         assert_eq!((state.completed_phases, state.total_phases), (4, 6));
         let progress = state.phase_progress();
 
@@ -4118,7 +3579,6 @@ mod tests {
         assert!(find_in_row(row, "4/6 phases").is_none());
     }
 
-    /// The single rendered row holding `text`, as its cells.
     fn row_with<'a>(rows: &'a [Vec<(String, Color)>], text: &str) -> &'a [(String, Color)] {
         let hits: Vec<&Vec<(String, Color)>> = rows
             .iter()
@@ -4132,7 +3592,6 @@ mod tests {
         hits[0]
     }
 
-    /// Every cell of `text` in `row` is drawn with foreground `color`.
     fn text_is_colored(row: &[(String, Color)], text: &str, color: Color) -> bool {
         let x = find_in_row(row, text).expect("text is on the row");
         (x..x + text.chars().count()).all(|c| row[c].1 == color)
@@ -4140,7 +3599,6 @@ mod tests {
 
     #[test]
     fn folder_presence_missing_folder_row_renders_red_end_to_end() {
-        // A real project folder, parsed after it genuinely disappeared.
         let td = TempDir::new().unwrap();
         let vanished = td.path().join("vanished");
         fs::create_dir_all(vanished.join(".planning")).unwrap();
@@ -4174,9 +3632,8 @@ mod tests {
             "the (missing) marker must be red"
         );
 
-        // Control: `intact` also has a nonexistent fixture path, but its state
-        // came from `ProjectState::default()`, not a parse. Presence is decided
-        // at parse time, never by a stat at render time.
+        // `intact`'s path does not exist either, but presence is decided at parse time, never at
+        // render.
         let intact = row_with(&rows, "intact");
         assert!(
             find_in_row(intact, "(missing)").is_none(),
@@ -4221,17 +3678,13 @@ mod tests {
         assert_eq!(ctx.filtered_aliases, vec!["vanished".to_string()]);
     }
 
-    // --- 25-04: the running-agents summary in the Status cell (D-C14) -------
-
     use crate::agents::waves::{AgentView, PlanRef};
     use crate::agents::{AgentLiveness, AgentRow};
     use crate::state_reader::phase_num::PhaseNum;
 
-    /// The widths the Status-cell ladder is checked at; RESEARCH Pattern 6
-    /// measured 13/13/13/13/19/25 at 60/80/100/120/160/200.
+    /// Status cells measure 13/13/13/13/19/25 at widths 60/80/100/120/160/200.
     const LADDER_WIDTHS: [u16; 5] = [60, 80, 120, 160, 200];
 
-    /// One agent worktree row in `liveness`, attributed to plan `id`.
     fn agent_row(n: usize, liveness: AgentLiveness, id: Option<&str>) -> AgentRow {
         AgentRow {
             path: PathBuf::from(format!("/nonexistent/.claude/worktrees/agent-{n:08x}")),
@@ -4241,9 +3694,8 @@ mod tests {
         }
     }
 
-    /// The observed 13-executor shape: wave 2 of 11, 8 of 35 plans done, 13
-    /// executors live on phase 13. A literal, so fields later plans add to
-    /// `AgentView` cannot break it.
+    /// Wave 2 of 11, 8 of 35 plans done, 13 executors on phase 13. A literal, so new `AgentView`
+    /// fields cannot break it.
     fn thirteen_executor_view() -> AgentView {
         AgentView {
             active_phase: PhaseNum::parse("13"),
@@ -4262,16 +3714,13 @@ mod tests {
         }
     }
 
-    /// Render the real dashboard with row 0 selected, as the app does.
     fn render_selected(ctx: &mut AppContext, width: u16) -> Vec<Vec<(String, Color)>> {
         ctx.recompute_filtered_aliases();
         ctx.table_state.select(Some(0));
         render_dashboard_cells(ctx, width, 12)
     }
 
-    /// The trimmed text of `row` between the `Status` and `Progress` headers'
-    /// columns — measured from the rendered header, not from
-    /// `status_column_cells`, so the two are independent.
+    /// Measured from the header, independent of `status_column_cells`.
     fn status_cell_text(rows: &[Vec<(String, Color)>], row: &[(String, Color)]) -> String {
         let header = row_with(rows, "Status");
         let start = find_in_row(header, "Status").expect("Status header");
@@ -4284,7 +3733,6 @@ mod tests {
             .to_string()
     }
 
-    /// The form `agent_summary_line` must pick: the first that fits.
     fn expected_form(view: &AgentView, cells: u16) -> String {
         view.summary_forms()
             .into_iter()
@@ -4384,8 +3832,6 @@ mod tests {
             "an Unknown-only view must not change a single cell"
         );
 
-        // A project with no entry at all is unchanged while its neighbour
-        // shows a summary.
         let mut ctx = ctx_with_aliases(&["alpha", "beta"]);
         ctx.agent_views
             .insert("alpha".to_string(), thirteen_executor_view());
@@ -4484,7 +3930,6 @@ mod tests {
         assert!(text_is_colored(row, "w2/11 13run", Color::Cyan));
     }
 
-    /// 25-07: `ctx_with_aliases(["orbit", "beta"])` with orbit milestone-complete.
     fn milestone_complete_ctx() -> AppContext {
         let mut ctx = ctx_with_aliases(&["orbit", "beta"]);
         let state = ctx.project_states.get_mut("orbit").expect("state");
@@ -4494,8 +3939,6 @@ mod tests {
         ctx
     }
 
-    /// 25-07: the verdict the real public classifier gives an agent whose last
-    /// activity is `age` old and whose lock is `lock_released`.
     fn classified(
         now: std::time::SystemTime,
         age: std::time::Duration,
@@ -4512,7 +3955,6 @@ mod tests {
         )
     }
 
-    /// 25-07: derive orbit's view from `rows` through the real wave model.
     fn orbit_view(ctx: &AppContext, rows: Vec<AgentRow>, now: std::time::SystemTime) -> AgentView {
         crate::agents::waves::derive(
             &crate::agents::ProjectAgents {
@@ -4524,9 +3966,7 @@ mod tests {
         )
     }
 
-    /// 25-07 (CR-01, AGENT-05): an aborted run's worktrees, three days silent,
-    /// read `Ended` whatever their locks say, and a milestone-complete
-    /// project's frame is byte-identical to the frame with no agent view.
+    /// An aborted run's days-old worktrees read `Ended` whatever their locks say.
     #[test]
     fn an_aged_out_orphan_leaves_the_status_cell_byte_identical() {
         use std::time::{Duration, SystemTime};
@@ -4586,9 +4026,8 @@ mod tests {
         );
     }
 
-    /// 25-07 (CR-01): a released-lock orphan two hours silent reads `Finished`
-    /// (inside the age bound), and `Finished` alone never switches the summary
-    /// on, so the milestone-complete frame is byte-identical.
+    /// A released-lock orphan two hours silent reads `Finished`, which alone never switches the
+    /// summary on.
     #[test]
     fn a_finished_orphan_within_the_age_bound_leaves_the_status_cell_byte_identical() {
         use std::time::{Duration, SystemTime};
@@ -4615,9 +4054,6 @@ mod tests {
         }
     }
 
-    /// 25-06 (D-C12, D-C14): three live code fixers that fixed an estimated
-    /// five of 48 findings read as the compact fixer form in the 13-cell
-    /// column and as the widest form — which keeps `fixed` — at 200.
     #[test]
     fn the_fixer_estimate_is_a_whole_ladder_form_at_80_120_and_200() {
         use crate::agents::fixers::FixerEstimate;
@@ -4656,12 +4092,8 @@ mod tests {
         }
     }
 
-    /// U+2219 BULLET OPERATOR, the Status-cell separator, is one cell under
-    /// `unicode-width`, which is what `Line::width` and ratatui's layout use.
-    /// It is East Asian Width Neutral and present in Ubuntu Sans Mono and DejaVu
-    /// Sans Mono. The earlier inference (keep U+00B7 MIDDLE DOT here) was
-    /// reversed by quick 261111-ixj, because U+00B7 is East-Asian-Ambiguous and
-    /// a fixed-width table cell must not hold an Ambiguous char.
+    /// U+2219 is one cell and East Asian Width Neutral; U+00B7 is Ambiguous and must not go in a
+    /// fixed-width cell.
     #[test]
     fn the_status_cell_separator_is_one_cell() {
         assert_eq!(Line::from("\u{2219}").width(), 1);
@@ -4723,7 +4155,6 @@ mod tests {
         }
     }
 
-    /// The drawn rows as text, borders included.
     fn drawn_at(ctx: &AppContext, width: u16, height: u16) -> Vec<String> {
         rendered_text(&render_dashboard_cells(ctx, width, height))
     }
@@ -4857,13 +4288,11 @@ mod tests {
                 .ends_with("[/]search  [Tab]session  [?]help  [a]dd  [c]reate  [d]el  [q]uit"),
             "a wide terminal keeps every key"
         );
-        // The keys go one by one, the least needed first.
         assert!(
             footer(&ctx, 115).contains("[a]dd  [q]uit"),
             "{}",
             footer(&ctx, 115)
         );
-        // What does not fit even then is left out whole, with a mark.
         let narrow = footer(&ctx, 50);
         assert!(
             narrow.starts_with("sort: attention  15 projects \u{2026}"),
@@ -4923,10 +4352,6 @@ mod tests {
         assert!(!rows.join("").contains("the disk is full"), "{rows:?}");
     }
 
-    // ── Mouse (quick 260926-dyf) ────────────────────────────────────────
-
-    /// Render `screen` into a `w`x`h` TestBackend, as the app does, and return
-    /// the rows as text.
     fn mouse_render(screen: &NormalScreen, ctx: &AppContext, w: u16, h: u16) -> Vec<String> {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -4939,8 +4364,6 @@ mod tests {
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
             .collect()
     }
-
-    // ── Installed GSD (quick 260926-j0a) ────────────────────────────────
 
     fn with_gsd_install(
         runtime: crate::state_reader::gsd_install::InstallRuntime,
@@ -5045,16 +4468,13 @@ mod tests {
             rows[usize::from(region.rect.y + 2)]
         );
 
-        // The header row and the footer are inert.
         screen.handle_mouse(click(centre, region.rect.y - 1), &mut ctx);
         assert_eq!(ctx.table_state.selected(), Some(2));
         screen.handle_mouse(click(centre, 29), &mut ctx);
         assert_eq!(ctx.table_state.selected(), Some(2));
     }
 
-    /// A project with parallel workstreams is several terminal rows tall, and
-    /// the click hit test used to assume one row per project: every click below
-    /// such a project selected the project ABOVE the one under the pointer.
+    /// A click below a multi-line project must select the row under the pointer, not the one above.
     #[test]
     fn mouse_click_below_a_project_with_workstreams_selects_the_project_under_the_pointer() {
         let td = TempDir::new().unwrap();
@@ -5075,7 +4495,6 @@ mod tests {
         let region = screen.table_region.get().expect("the table was drawn");
         let col = region.rect.x + 4;
 
-        // sentriq's own line and its two workstream lines all hit sentriq.
         for dy in 0..3 {
             screen.handle_mouse(click(col, region.rect.y + dy), &mut ctx);
             assert_eq!(
@@ -5084,7 +4503,6 @@ mod tests {
                 "line {dy} of the sentriq row must select sentriq"
             );
         }
-        // The fourth line is `tail`.
         screen.handle_mouse(click(col, region.rect.y + 3), &mut ctx);
         assert_eq!(ctx.table_state.selected(), Some(1));
         let rows = mouse_render(&screen, &ctx, 100, 30);
@@ -5093,14 +4511,11 @@ mod tests {
             "the clicked row is the highlighted one: {:?}",
             rows[usize::from(region.rect.y + 3)]
         );
-        // Below the last project there is nothing to hit.
         screen.handle_mouse(click(col, region.rect.y + 4), &mut ctx);
         assert_eq!(ctx.table_state.selected(), Some(1));
         assert!(!screen.mouse_row_armed, "a miss disarms the double-click");
     }
 
-    /// Past the cap the last line counts the rest instead of the rows growing
-    /// without bound; at exactly the cap every workstream is listed.
     #[test]
     fn workstreams_past_the_cap_end_in_an_overflow_line() {
         use crate::state_reader::workstreams::WorkstreamState;
@@ -5135,7 +4550,6 @@ mod tests {
         assert_eq!(text(&lines), ["ws ws0", "ws ws1", "ws ws2", "ws ws3"]);
     }
 
-    /// A project without workstreams is exactly the one row it always was.
     #[test]
     fn a_project_without_workstreams_is_one_row_tall() {
         let state = ProjectState::default();
@@ -5218,7 +4632,6 @@ mod tests {
             "the wheel stops at the first row"
         );
 
-        // Over the footer: nothing.
         screen.handle_mouse(
             MouseInput::Wheel {
                 column: 5,
@@ -5275,7 +4688,6 @@ mod tests {
         assert_eq!(ctx.table_state.selected(), before);
     }
 
-    /// Sets `alias`'s launcher-run marker as the 20-tick scan would.
     fn mark(ctx: &mut AppContext, alias: &str, class: Option<MarkerClass>) {
         ctx.view_cache
             .entry(alias.to_string())
@@ -5289,8 +4701,6 @@ mod tests {
         });
     }
 
-    /// A stale project sorts first (it needs attention) while its badge is `⬖`, and an
-    /// unknown project gets `◊` without moving: a failed probe is not a call for a human.
     #[test]
     fn launcher_marker_attention_first_sorts_a_stale_project_first_and_unknown_not_at_all() {
         let mut ctx = ctx_with_aliases(&["alpha", "mike", "zulu"]).with_experimental(true);
@@ -5306,7 +4716,6 @@ mod tests {
             vec!["zulu".to_string(), "alpha".to_string(), "mike".to_string()]
         );
 
-        // Crashed and parked count; a healthy driven run does not.
         mark(&mut ctx, "mike", Some(MarkerClass::Crashed));
         mark(&mut ctx, "alpha", Some(MarkerClass::Parked));
         assert!(ctx.needs_attention_for("mike") && ctx.needs_attention_for("alpha"));
@@ -5317,8 +4726,6 @@ mod tests {
         assert_eq!(row_badge(&ctx, "zulu"), Some(DRIVEN_BADGE));
     }
 
-    /// With the experimental flag off no cached marker reaches the badge, the filter
-    /// or the sort, whatever an earlier scan stored.
     #[test]
     fn launcher_marker_flag_off_hides_the_badge_the_attention_flag_and_the_sort() {
         let mut ctx = ctx_with_aliases(&["alpha", "zulu"]).with_experimental(false);
@@ -5332,8 +4739,6 @@ mod tests {
         );
     }
 
-    /// Before the first scan lands (no marker at all) and with a scan that found no
-    /// launcher runs, the badge falls through to the legacy ranks.
     #[test]
     fn launcher_marker_no_marker_and_an_empty_marker_fall_through_to_the_legacy_ranks() {
         let mut ctx = ctx_with_aliases(&["alpha"]).with_experimental(true);

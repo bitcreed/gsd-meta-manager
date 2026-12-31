@@ -1,13 +1,5 @@
-//! Test-only fixtures for the focus path: a process table laid out in a
-//! directory ([`FakeProc`]) and backends pointed at fixture scripts
-//! ([`World`]). Nothing here starts a real multiplexer, and nothing reads the
-//! real `/proc`, so the tests run where neither tmux nor herdr exists.
-//!
-//! A fake `/proc` is just the files [`super::ProcFs`] reads: `<pid>/stat`,
-//! `<pid>/cmdline`, `<pid>/environ` and the `<pid>/fd/0` link. The fixture
-//! scripts are `#!/bin/sh` programs that append their argv (and the herdr
-//! socket they were handed) to ONE shared log, so a test can assert the exact
-//! order of the herdr and tmux calls.
+//! Test fixtures for the focus path: a directory as `/proc` ([`FakeProc`]) and `sh` scripts that
+//! log their argv to one shared log ([`World`]); no real multiplexer is needed.
 
 use super::herdr::HerdrBackend;
 use super::tmux::TmuxBackend;
@@ -17,29 +9,17 @@ use crate::text::Untrusted;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-/// Serialises writing a fixture script and running it, across EVERY test that
-/// does. A fork on another test thread inherits a just-written script's write
-/// descriptor until it execs, which fails OUR exec with ETXTBSY ("Text file
-/// busy"); the script is therefore written and every process that runs it exits
-/// inside this lock, and a residual ETXTBSY is retried (the established pattern
-/// in `tests/launcher_config_dir.rs`).
+/// A fork on another test thread inherits a just-written script's write descriptor, failing the
+/// exec with ETXTBSY: write and run inside this lock, and retry.
 pub(crate) static EXEC_LOCK: Mutex<()> = Mutex::new(());
 
-/// Take [`EXEC_LOCK`], recovering from a poisoned one (a failed test must not
-/// fail the others).
+/// Recovers a poisoned lock, so one failed test does not fail the others.
 pub(crate) fn exec_lock() -> MutexGuard<'static, ()> {
     EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Write an executable fixture script at `path` without this process ever
-/// holding a write descriptor on it.
-///
-/// `EXEC_LOCK` only serializes the tests that take it; any other test thread in
-/// the same binary that spawns a process (git, mkfifo, ...) can fork while a
-/// plain `fs::write` has the script open, and the child keeps that descriptor
-/// until it execs, failing our exec with ETXTBSY. Writing the body to a sibling
-/// file and letting a `cp` child create the script means the only writer of the
-/// script's inode is that child, which has exited before we return.
+/// Writes an executable script through a `cp` child: a write descriptor held here could be
+/// inherited by a concurrent fork and fail the exec with ETXTBSY.
 #[cfg(unix)]
 pub(crate) fn write_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -55,7 +35,6 @@ pub(crate) fn write_script(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
-/// A process table in a temporary directory.
 pub(crate) struct FakeProc {
     dir: tempfile::TempDir,
 }
@@ -67,13 +46,11 @@ impl FakeProc {
         }
     }
 
-    /// The [`ProcFs`] that reads this table.
     pub(crate) fn procfs(&self) -> ProcFs {
         ProcFs::at(self.dir.path())
     }
 
-    /// Add one process: its comm and parent, its argv, its `environ` entries
-    /// (`KEY=VALUE`) and the target of its stdin link (`None`: no `fd/0`).
+    /// `environ` entries are `KEY=VALUE`; stdin `None` means no `fd/0`.
     #[cfg(unix)]
     pub(crate) fn process(
         &self,
@@ -111,11 +88,10 @@ impl FakeProc {
 /// The herdr socket the measured sessions' environ carried.
 pub(crate) const HERDR_SOCKET: &str = "/home/blk/.config/herdr/herdr.sock";
 
-/// The tmux server socket of the measured machine (`$TMUX` before the first
-/// comma).
+/// `$TMUX` before the first comma.
 pub(crate) const TMUX_SOCKET: &str = "/tmp/tmux-1000/default";
 
-/// A Claude session fixture. `tty` is the `pts/N` form the detector stores.
+/// `tty` is the `pts/N` form.
 pub(crate) fn claude(pid: u32, session_id: Option<&str>, tty: Option<&str>) -> ClaudeSession {
     ClaudeSession {
         pid,
@@ -143,8 +119,7 @@ pub(crate) fn pane_list_json(panes: &[(&str, &str, &str)]) -> String {
     )
 }
 
-/// Fixture `herdr` and `tmux` programs, a shared call log and the directory
-/// holding what they print. Holds [`EXEC_LOCK`] for its whole life.
+/// Holds [`EXEC_LOCK`] for its whole life.
 pub(crate) struct World {
     _guard: MutexGuard<'static, ()>,
     dir: tempfile::TempDir,
@@ -230,7 +205,6 @@ impl World {
         std::fs::write(&path, listing).expect("list-panes");
     }
 
-    /// Make every `tmux <verb>` call fail from now on.
     pub(crate) fn fail(&self, verb: &str) {
         std::fs::write(self.dir.path().join(format!("fail-{verb}")), "").expect("fail");
     }
@@ -276,8 +250,7 @@ pub(crate) fn tmux_call(socket: Option<&str>, rest: &str) -> String {
     }
 }
 
-/// The `list-panes` call the tmux backend makes (the format string is the
-/// backend's, pinned here so a drift shows up).
+/// Pinned here so a drift from the backend's format shows up.
 pub(crate) const LIST_PANES_ARGS: &str =
     "list-panes -a -F #{pane_tty} #{pane_id} #{session_id} #{session_attached} \
      #{session_name}:#{window_index}.#{pane_index}";
@@ -286,10 +259,7 @@ pub(crate) const LIST_PANES_ARGS: &str =
 pub(crate) const LIST_CLIENTS_ARGS: &str =
     "list-clients -F #{client_activity} #{pane_id} #{session_id} #{client_tty}";
 
-/// The `list-panes` output for short `<tty> <session:window.pane>` lines. The pane
-/// ids are made up: `%1` for the first line, `%2` for the second and so on. So are
-/// the session ids: `$0` for the first name, `$1` for the next new one. Every
-/// session is attached to one terminal.
+/// Pane and session ids are made up (`%1`, `$0`, ...); every session is attached to one terminal.
 pub(crate) fn list_panes_output(short: &str) -> String {
     let mut sessions: Vec<&str> = Vec::new();
     let mut out = String::new();

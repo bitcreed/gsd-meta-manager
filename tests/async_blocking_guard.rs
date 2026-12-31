@@ -57,7 +57,7 @@
 use std::path::{Path, PathBuf};
 
 /// The tree under audit. Resolved at compile time, so the test is
-/// cwd-independent — the idiom `tests/spawn_seam_guard.rs:23` already uses. The
+/// cwd-independent — the idiom `tests/spawn_seam_guard.rs` already uses. The
 /// joined subpath is `src`, never `tests`.
 const SRC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
@@ -232,7 +232,7 @@ type SourceFile = (String, Vec<String>);
 
 /// Whether `line` calls `marker`, as opposed to merely containing its letters.
 ///
-/// **A plain `contains` is wrong here and `tests/spawn_seam_guard.rs:88-102`
+/// **A plain `contains` is wrong here and `tests/spawn_seam_guard.rs`
 /// records the case that first proved it**: `rustix::process::kill_process_group(`
 /// contains `process_group(`, so a module that only *signals* an existing group
 /// was reported as a spawn site — and the only way to green the suite would have
@@ -510,7 +510,7 @@ fn scan(path: &str, lines: &[String]) -> (Vec<Hit>, usize) {
 
 /// Every `*.rs` file under `src/`, recursively, sorted by path.
 ///
-/// The recursive `read_dir` shape follows `tests/spawn_seam_guard.rs:219-260`.
+/// The recursive `read_dir` shape follows `tests/spawn_seam_guard.rs`.
 /// An unreadable entry is skipped rather than panicked on, exactly as it does.
 fn source_files() -> Vec<SourceFile> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

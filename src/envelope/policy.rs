@@ -1,72 +1,32 @@
-//! Pure decision functions over push refs and the reserved branch namespace.
-//!
-//! **No I/O, no processes, no network.** Everything here is a total function of
-//! its arguments, which is what makes the push step's namespace decision
-//! exhaustively unit-testable without a repository, a child process or a
-//! credential - the same property `journal::is_plain_path_component` was written
-//! for, and for the same reason: a decision that needs the world to answer cannot
-//! be tested against the world's hostile cases.
-//!
-//! What survives Phase 31 is what `launcher/push.rs` calls: the namespace shape
-//! rules ([`validate_namespace`], [`default_namespace`]), the destination
-//! classifier ([`classify_push_ref`]), the park-reason taxonomy ([`ParkReason`])
-//! and [`EnvelopePolicy`] with its pull-request caps. The argv classifier, the
-//! tokenizer and everything that judged a shell command line went with the
-//! Phase 19 guard.
+//! Pure decision functions over push refs and the reserved branch namespace: no I/O, so the hostile
+//! cases are unit-testable.
 
 use crate::config::DriverOptIn;
 
-/// The reserved push namespace root (D-05).
-///
-/// GitHub Copilot's precedent is a flat `copilot/` prefix. The extra `<alias>`
-/// segment is added because this tool drives N projects from one machine and one
-/// credential, so an errant ref names the project it came from without a lookup.
+/// `<alias>` is added below this because one machine and credential drive many projects: a stray
+/// ref names its project.
 pub const DEFAULT_NAMESPACE_ROOT: &str = "refs/heads/gsd-auto/";
 
-/// The ref prefix every branch namespace must sit under.
 const REFS_HEADS: &str = "refs/heads/";
 
-/// First segments a namespace may never claim, at any casing git treats as
-/// distinct. `HEAD` is included because `refs/heads/HEAD/` is a working shape
-/// that would make every push look like a detached-head update.
+/// First segments no namespace may claim, at any casing git treats as distinct. `refs/heads/HEAD/`
+/// would make every push look like a detached-head update.
 const RESERVED_FIRST_SEGMENTS: &[&str] = &["main", "master", "HEAD"];
 
-/// D-24's park reason for a push whose destination is outside the namespace.
 pub const REASON_PUSH_OUTSIDE_NAMESPACE: &str = "push_outside_namespace";
 
-/// D-24's park reason for a credential found by the pre-push scan (SAFE-03).
 pub const REASON_SECRET_DETECTED: &str = "secret_detected";
 
-/// D-24's park reason for a PR attempt beyond the configured cap (SAFE-06).
 pub const REASON_PR_CAP_EXCEEDED: &str = "pr_cap_exceeded";
 
-/// The namespace every push of an alias's runs uses.
-///
-/// Always a prefix, always ending in `/`: see [`validate_namespace`] for why the
-/// trailing slash is load-bearing rather than cosmetic.
+/// Always ends in `/`; see [`validate_namespace`].
 pub fn default_namespace(alias: &str) -> String {
     format!("{DEFAULT_NAMESPACE_ROOT}{alias}/")
 }
 
-/// `candidate`, or `None` if its shape would weaken the control. The push step holds
-/// the namespace it is about to use against these rules.
-///
-/// D-05's rules, each of which exists to refuse a specific way of accidentally
-/// disabling the boundary:
-///
-/// - **non-empty** and **under `refs/heads/`** — a namespace that is not a
-///   branch prefix does not constrain a branch push at all;
-/// - **at least two `/`-separated segments below `refs/heads/`** — a single
-///   segment like `refs/heads/x/` is legal but leaves no room for the per-alias
-///   segment the whole scheme is built on;
-/// - **the first segment below `refs/heads/` is not `main`, `master` or
-///   `HEAD`** — the branches the envelope exists to protect;
-/// - **it ends in `/`** — so it is a *prefix* and not one branch, and
-///   `refs/heads/gsd-auto/demo` cannot cover `refs/heads/gsd-auto/demo-2/x`.
-///
-/// Returns the candidate unchanged on success. It deliberately does **not**
-/// normalise: a namespace that has to be repaired before it is usable is a
-/// namespace whose written form differs from its effect.
+/// `None` if the shape would weaken the control: it must be under `refs/heads/`, have two segments
+/// or more below it, not start with `main`, `master` or `HEAD`, and end in `/` (so `.../demo`
+/// cannot cover `.../demo-2/x`). Deliberately does not normalise.
 pub fn validate_namespace(candidate: &str) -> Option<String> {
     let below = candidate.strip_prefix(REFS_HEADS)?;
     if !below.ends_with('/') {
@@ -85,30 +45,18 @@ pub fn validate_namespace(candidate: &str) -> Option<String> {
     Some(candidate.to_string())
 }
 
-/// What the envelope decided about one push destination.
-///
-/// `reason` is `&'static str` on purpose: every reason is a member of D-24's
-/// fixed taxonomy, so a caller cannot invent one at the call site and a reader
-/// can find every producer of a given reason by grepping the constant.
+/// `reason` is `&'static str` so a caller cannot invent one outside the fixed taxonomy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushVerdict {
-    /// The destination is inside the reserved namespace.
     Allow,
     /// The destination is outside it, or could not be read.
     Refuse {
-        /// A member of D-24's reason taxonomy.
         reason: &'static str,
         /// The destination ref as git reported it, for a legible message.
         ref_name: String,
     },
 }
 
-/// Classify one push destination against a namespace prefix.
-///
-/// A plain prefix test, and that is the whole decision. It is written as a
-/// separate function rather than inlined at the hook because this is the
-/// sentence the tracer test flips to prove the refusal is load-bearing: making
-/// this return [`PushVerdict::Allow`] unconditionally must turn the suite red.
 pub fn classify_push_ref(dest_ref: &str, namespace: &str) -> PushVerdict {
     if dest_ref.starts_with(namespace) {
         PushVerdict::Allow
@@ -120,41 +68,22 @@ pub fn classify_push_ref(dest_ref: &str, namespace: &str) -> PushVerdict {
     }
 }
 
-/// The park-reason taxonomy the push step and the PR ledger produce (D-24).
-///
-/// A short stable identifier for the condition, greppable by its `REASON_*`
-/// constant. Phase 31 pruned this to the three reasons the surviving push step
-/// and ledger still produce; the four that belonged to the deleted Phase 19
-/// guard (`force_push_blocked`, `hook_bypass_blocked`, `credential_unavailable`,
-/// `envelope_assertion_failed`) went with it `[inferred - audit]`.
-///
-/// **No resume, retry or backoff logic belongs next to this type:** a reason that
-/// also decides the recovery has to be edited every time the recovery changes,
-/// and then the identifier is no longer stable. The set is closed on purpose;
-/// inventing another reason at a call site is how a taxonomy stops being one.
+/// Why a push or PR was refused, as a stable greppable id. The set is closed, and no resume or
+/// retry logic belongs here, or the id stops being stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParkReason {
-    /// A push whose destination is outside the reserved namespace (D-05).
     PushOutsideNamespace,
-    /// The pre-push scan found a credential (SAFE-03).
     SecretDetected,
-    /// A PR attempt beyond the configured cap (SAFE-06).
     PrCapExceeded,
 }
 
 impl ParkReason {
-    /// Every reason, in declaration order.
     pub const ALL: [ParkReason; 3] = [
         ParkReason::PushOutsideNamespace,
         ParkReason::SecretDetected,
         ParkReason::PrCapExceeded,
     ];
 
-    /// The stable snake_case identifier a later reader greps for.
-    ///
-    /// Every arm returns one of the `REASON_*` constants above rather than a
-    /// fresh literal, so the constant and the enum can never disagree and
-    /// `grep REASON_PR_CAP_EXCEEDED` finds every producer.
     pub fn as_str(&self) -> &'static str {
         match self {
             ParkReason::PushOutsideNamespace => REASON_PUSH_OUTSIDE_NAMESPACE,
@@ -164,36 +93,23 @@ impl ParkReason {
     }
 }
 
-/// The default rolling-24h PR cap: **3**.
-///
-/// **Arbitrary, and recorded as arbitrary rather than presented as derived.**
-/// PITFALLS suggests it explicitly as a starting number, not as a measurement.
-/// A named constant with the reason beside it is what stops a later reader from
-/// reverse-engineering a justification that never existed.
+/// Arbitrary: a suggested starting number, not a measurement.
 pub const DEFAULT_PR_CAP_PER_24H: u32 = 3;
 
-/// The default per-run PR cap: **1**. Arbitrary in the same way as
-/// [`DEFAULT_PR_CAP_PER_24H`], and for the same recorded reason.
+/// Arbitrary, like [`DEFAULT_PR_CAP_PER_24H`].
 pub const DEFAULT_PR_CAP_PER_RUN: u32 = 1;
 
-/// The pull-request caps of one project, with every default already decided.
-///
-/// **`Default` is deliberately NOT derived**: a derived one would make each cap
-/// `0`, so no pull request could ever be opened. The constants above are the
-/// defaults, and
-/// [`EnvelopePolicy::resolve`] is the only place they are applied.
+/// `Default` is deliberately not derived: it would make each cap `0`, so no PR could ever be
+/// opened. [`EnvelopePolicy::resolve`] applies the defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopePolicy {
-    /// PRs allowed in a rolling 24 hours.
     pub pr_cap_per_24h: u32,
-    /// PRs allowed in a single run.
     pub pr_cap_per_run: u32,
 }
 
 impl EnvelopePolicy {
-    /// Resolve one project's envelope settings — **the only place an envelope
-    /// default is decided** (D-30): a default applied at each point of use is a
-    /// default that can differ between them.
+    /// The only place an envelope default is decided, so defaults cannot differ between points of
+    /// use.
     pub fn resolve(opt_in: &DriverOptIn) -> EnvelopePolicy {
         EnvelopePolicy {
             pr_cap_per_24h: opt_in.pr_cap_per_24h.unwrap_or(DEFAULT_PR_CAP_PER_24H),
@@ -206,15 +122,12 @@ impl EnvelopePolicy {
 mod tests {
     use super::*;
 
-    /// A `DriverOptIn` with every envelope field absent — the shape a
-    /// pre-Phase-19 config deserialises to.
+    /// A `DriverOptIn` with every envelope field absent.
     fn bare_opt_in() -> DriverOptIn {
         DriverOptIn {
             opted_in_at: "2026-08-18T00:00:00Z".to_string(),
             claude_md_digest: None,
-            // Deliberately empty: this fixture is the pre-Phase-19 shape, and
-            // these tests are about envelope field resolution rather than the
-            // prompt-input disclosure.
+            // Deliberately empty: these tests are about envelope field resolution.
             prompt_inputs: Vec::new(),
             extra: Default::default(),
             branch_namespace: None,
@@ -357,8 +270,7 @@ mod tests {
 
     #[test]
     fn a_one_character_difference_at_the_prefix_boundary_flips_the_verdict() {
-        // The edge SAFE-01's flagged assumption names: a ref one character
-        // outside the prefix is refused, a ref exactly at it is allowed.
+        // A ref one character outside the prefix is refused; one exactly at it is allowed.
         let namespace = default_namespace("demo");
         assert_eq!(
             classify_push_ref("refs/heads/gsd-auto/demo/x", &namespace),

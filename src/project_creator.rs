@@ -18,8 +18,7 @@ const GIT_LIMIT: Duration = Duration::from_secs(30);
 /// A hook may clone a template or ask a server, but `q` waits for it.
 const HOOK_LIMIT: Duration = Duration::from_secs(120);
 
-/// How long a killed command is given to be gone. One that is stuck in the kernel
-/// does not die, and waiting for it without a limit would hang the app after all.
+/// A command stuck in the kernel does not die: waiting for it without a limit would hang the app.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// How long `ps` may take to list the processes to kill.
@@ -29,7 +28,6 @@ const PS_LIMIT: Duration = Duration::from_secs(5);
 /// How often a waiting step looks whether the app is being ended.
 const LOOK_FOR_END: Duration = Duration::from_millis(100);
 
-/// The creations of this process.
 static CREATIONS: Creations = Creations::new();
 
 /// What the end of the app has to know about the creations that are under way.
@@ -76,17 +74,13 @@ impl Creations {
     }
 }
 
-/// Stop every creation that is under way, with everything its step started, and let no
-/// further step begin. For a process that is about to end without waiting for them: a
-/// step has a process group of its own, so a Ctrl-C in the terminal does not reach it,
-/// and its time limit ends with the app.
-///
-/// Blocking, for a few seconds at most.
+/// For a process about to end without waiting: a step has its own process group, so a terminal
+/// Ctrl-C does not reach it, and its time limit ends with the app. No further step begins.
+/// Blocking, a few seconds at most.
 pub fn stop_all() {
     CREATIONS.stop();
 }
 
-/// Expand tilde in a path string to the user's home directory.
 pub fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"))
@@ -99,8 +93,8 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
-/// Resolve a user-provided path string: expand tilde, then resolve relative paths
-/// against the current directory. Does NOT canonicalize (directory may not exist yet).
+/// Expands the tilde and resolves relative paths. Does NOT canonicalize: the directory may not
+/// exist yet.
 pub fn resolve_path(input: &str) -> PathBuf {
     let expanded = expand_tilde(input.trim());
     if expanded.is_relative() {
@@ -117,12 +111,8 @@ pub fn alias_for(name: &str) -> Result<Alias, AliasRefusal> {
     Alias::new(&name.to_lowercase().replace(' ', "-"))
 }
 
-/// Create a new GSD project: run the pre-create hook, create the directory, run
-/// `git init`, run the post-create hook. The first step that fails ends it. A folder
-/// that is registered in `config` is refused before the first step.
-///
-/// Blocking, but for a limited time: `git init` has [`GIT_LIMIT`] and each hook
-/// [`HOOK_LIMIT`]. A step that runs longer is killed with everything it started.
+/// The first failing step ends it; a folder registered in `config` is refused first. Blocking but
+/// bounded ([`GIT_LIMIT`], [`HOOK_LIMIT`]): a longer step is killed with everything it started.
 pub fn create_project(
     name: &str,
     alias: &Alias,
@@ -195,12 +185,9 @@ fn execute_hook(
     .map_err(|err| anyhow!("{err:#}: {hook_cmd}"))
 }
 
-/// Run `command` for at most `limit`, without input and with its output dropped. Any
-/// end but a success is an error. With a file for `stderr`, the error ends with the last
-/// line in it, escaped.
-///
-/// There is no pipe on purpose: a background process that a finished command leaves
-/// behind would hold it open. Such a process is left alone.
+/// No input, output dropped; any end but success is an error, ending with the last `stderr` line,
+/// escaped.
+/// No pipe on purpose: a background process left by a finished command would hold it open.
 fn run_within(
     command: &mut Command,
     stderr: Option<&File>,
@@ -264,14 +251,9 @@ fn run_to_the_end(
     }
 }
 
-/// A command and everything it starts.
-///
-/// The command leads a process group of its own, but the group is not all of it: a
-/// shell with job control, `timeout` and `setsid` put their children into other groups.
-/// Those are found through the parent links.
-///
-/// What this cannot find is a process in a group of its own whose parent has already
-/// ended, a real daemon. It keeps running, and nothing here waits for it.
+/// A command and everything it starts, beyond its process group (job control, `timeout` and
+/// `setsid` make others), found through parent links. A daemon in its own group whose parent ended
+/// is not found.
 #[cfg(unix)]
 struct Tree;
 
@@ -331,11 +313,8 @@ fn groups_below(table: &str, root: u32) -> std::collections::BTreeSet<u32> {
         .collect()
 }
 
-/// A command and everything it starts, held together by a Job Object.
-///
-/// The job has no limit that ends it when its handle is closed: the background process
-/// of a finished hook lives on. What the command starts in the moment between its own
-/// start and its assignment is not in the job.
+/// A Job Object without kill-on-close, so a finished hook's background process lives on. What the
+/// command starts before it is assigned is not in the job.
 #[cfg(windows)]
 struct Tree {
     job: std::os::windows::io::OwnedHandle,
@@ -387,7 +366,6 @@ pub struct Completion {
     /// The path as far as it is certain: with a `/` at the end for one match, else the
     /// longest beginning that all matches share.
     pub text: String,
-    /// How many folders match.
     pub matches: usize,
 }
 

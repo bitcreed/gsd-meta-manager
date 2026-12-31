@@ -1,31 +1,7 @@
-//! `gsd-meta-manager inbox [project...] [--json] [--lane ...] [--include ...]`: the
-//! checks the owner has to run, across every registered project or only the named
-//! ones (Phase 34, D-18).
-//!
-//! # Numbered facts
-//!
-//! 1. **It writes nothing.** `main` dispatches `Commands::Inbox` before
-//!    `init_tracing` (which creates a log file), and this module takes no lock,
-//!    appends to no journal and creates no directory. The inputs are the projects'
-//!    `.planning/` trees (read by the one shared state reader and the owner-items
-//!    reader) and the registry file (read by plain `config::load_config`, which
-//!    never writes). No process table is read.
-//! 2. **Views (D-02).** `--json` prints one compact JSON document on one stdout
-//!    line, built by [`gsd_meta_manager::inbox::build_document`] (no timestamp, so
-//!    the output is deterministic). Without it, [`view_of`] picks the text: `--all`
-//!    prints the full checklist of `inbox::render_text` (lane sections, `- [ ]`
-//!    items, folds), exactly one project argument prints that project, any
-//!    `--lane` prints the lanes, `--include` alone prints the full checklist, and
-//!    everything else prints the digest of `inbox::render_digest`.
-//! 3. **Exit codes.** `0` the document was printed, including per-project error
-//!    entries; `1` the registry could not be loaded or parsed, or the working
-//!    directory is unreadable (nothing on stdout, exactly one stderr line starting
-//!    `inbox: `); `2` is clap's usage error.
-//! 4. **Escaping.** Every project-authored string goes through
-//!    `text::terminal_capped` inside `build_document`. Filesystem paths are emitted
-//!    raw.
-//! 5. **Target resolution is shared with `status`** (`crate::cli_targets`), so the
-//!    two commands cannot drift on which project a name means.
+//! `gsd-meta-manager inbox`: the owner's open checks across projects. It writes nothing: dispatched
+//! before `init_tracing` (which creates a log file), no lock, no journal.
+//! Exit: `0` printed (per-project errors included), `1` registry or working directory unreadable
+//! (one `inbox: ` stderr line), `2` usage.
 
 use std::path::PathBuf;
 
@@ -51,20 +27,18 @@ fn lane_of(lane: InboxLane) -> Lane {
     }
 }
 
-/// Which output `inbox` prints (D-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Json,
-    /// The full checklist of the releases before the digest.
+    /// The full checklist.
     Legacy,
     Project,
     Lanes,
     Digest,
 }
 
-/// The view for the arguments, in the D-02 order: `--json`, then `--all`, then
-/// exactly one project argument, then any `--lane`, then `--include` alone (the
-/// full checklist, as before the digest), else the digest.
+/// First match wins: `--json`, `--all`, one project argument, `--lane`, `--include` alone (full
+/// checklist), else the digest.
 fn view_of(
     json: bool,
     all: bool,
@@ -132,7 +106,6 @@ fn read_entry(
     }
 }
 
-/// Run `inbox` and return the process exit code.
 pub fn run(
     targets: &[String],
     json: bool,

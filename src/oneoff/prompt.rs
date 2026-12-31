@@ -1,13 +1,7 @@
-//! The one-off prompt (C-15, T-f5y-08).
-//!
-//! `/gsd-quick <task>` or `/gsd-fast <task>` on the first line, then a fixed reporting
-//! instruction. A todo's body is never inlined: the prompt names its title (one
-//! sanitised line) and its path. Typed text is passed verbatim after the command, so
-//! it must be one line of at most [`MAX_TASK_TEXT`] characters with no control or
-//! invisible formatting character. A backlog item's entry IS inlined (quick
-//! 261103-ubn): as data between BEGIN/END markers, cleaned of control and invisible
-//! formatting characters and capped at [`super::backlog::MAX_ENTRY_BYTES`], because the entry is the
-//! task and a typed line cannot carry it.
+//! The one-off prompt. Typed text passes verbatim: one line, at most [`MAX_TASK_TEXT`] characters,
+//! none control or invisible.
+//! A todo gives only title and path; a backlog entry is inlined as data between BEGIN/END markers,
+//! cleaned and capped at [`super::backlog::MAX_ENTRY_BYTES`].
 
 use crate::launcher::sandbox::MAX_PROMPT_BYTES;
 use crate::text::carries_invisible_formatting;
@@ -47,7 +41,6 @@ pub fn check_task_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The prompt for one run.
 pub fn build(mode: Mode, task: &TaskSpec, run_id: &str) -> Result<String, String> {
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let mut prompt = String::new();
@@ -127,7 +120,7 @@ pub fn build(mode: Mode, task: &TaskSpec, run_id: &str) -> Result<String, String
     Ok(prompt)
 }
 
-/// What a resumed run is told besides its original task (quick 261103-klf, C-10, I-21).
+/// What a resumed run is told besides its original task.
 #[derive(Debug, Clone, Copy)]
 pub struct ResumePrompt<'a> {
     pub mode: Mode,
@@ -136,9 +129,7 @@ pub struct ResumePrompt<'a> {
     pub old_run_id: &'a str,
     /// The old run's outcome word (`paused`, `stopped`, `killed`).
     pub outcome_word: &'a str,
-    /// The old report's headline.
     pub headline: Option<&'a str>,
-    /// The old report's follow-ups.
     pub followups: &'a [String],
     /// `git log --format='%h %s' <old base>..<old head>`, one line each.
     pub commit_lines: &'a [String],
@@ -152,11 +143,8 @@ const MAX_RESUME_COMMITS: usize = 50;
 /// The longest listed follow-up or commit line, in characters.
 const MAX_RESUME_ITEM: usize = 200;
 
-/// The prompt of a resumed run: the old task's normal prompt plus a continuation block
-/// (quick 261103-klf, C-10): a FRESH session primed with the old task, the old report's
-/// headline and follow-ups, the commit log of the work already on the branch and, for
-/// `--from master`, a note about the merge. Everything agent-written is control-cleaned
-/// and capped; the whole prompt stays within `MAX_PROMPT_BYTES`.
+/// For a FRESH session: the old task's prompt plus a continuation block. Everything agent-written
+/// is control-cleaned and capped, the whole within `MAX_PROMPT_BYTES`.
 pub fn build_resume(p: &ResumePrompt<'_>) -> Result<String, String> {
     let mut prompt = build(p.mode, p.task, p.run_id)?;
     prompt.push_str(&format!(
@@ -195,7 +183,6 @@ pub fn build_resume(p: &ResumePrompt<'_>) -> Result<String, String> {
     Ok(prompt)
 }
 
-/// What the conflict resolver is told (quick 261103-hx7, C-13, C-16).
 #[derive(Debug, Clone, Copy)]
 pub struct ResolverPrompt<'a> {
     pub run_id: &'a str,
@@ -209,8 +196,8 @@ pub struct ResolverPrompt<'a> {
     pub conflicted: &'a [String],
     /// `workflow.test_command` of the project's config, when it is usable.
     pub test_command: Option<&'a str>,
-    /// A resume from master (klf, C-11): the target branch is merged INTO the run's
-    /// branch, so the first parent is the run's head.
+    /// A resume from master: the target branch is merged INTO the run's branch, so the first parent
+    /// is the run's head.
     pub into_run: bool,
 }
 
@@ -221,9 +208,8 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
-/// The prompt of the conflict resolver session: a merge is in progress in the clone it
-/// runs in. The resolver commits the merge and reports through the same strict
-/// `taskctl report` call a run uses (D-05, C-14).
+/// A merge is in progress in the clone; the resolver commits it and reports through the same strict
+/// `taskctl report` call a run uses.
 pub fn resolver(p: &ResolverPrompt<'_>) -> Result<String, String> {
     let mut prompt = String::new();
     if p.into_run {

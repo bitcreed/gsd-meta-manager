@@ -14,26 +14,13 @@ pub struct RoadmapPhase {
     pub completed: bool,
     pub total_plans: u32,
     pub completed_plans: u32,
-    /// The phase identifiers this phase's `**Depends on**:` line declares, in
-    /// the order written. Empty when the entry has no dependency line. The
-    /// entry's own phase is never listed (gsd-core #4764); see
-    /// [`parse_depends_on`] for the grammar.
-    ///
-    /// **Declared, never inferred.** GSD's own router gates two of its three
-    /// forward-motion actions on `deps_satisfied` (`init.cjs:2037-2064`), so a
-    /// dependency condition has to read what the roadmap says. Deriving one from
-    /// phase numbering — "20 depends on 19" — is exactly the kind of guess that
-    /// drifts from the runtime the driver is driving, and an absent line means
-    /// *no declared dependencies*, not *unknown*.
+    /// As declared, never inferred from numbering: an absent line means no dependencies, not
+    /// unknown.
     pub depends_on: Vec<String>,
 }
 
-/// Aggregate phase/plan counts parsed from a ROADMAP.md Progress table, for the
-/// current milestone when the table is grouped by milestone.
-///
-/// The Progress table is the authoritative source of progress counts for a GSD
-/// 1.8.0 roadmap. mod.rs prefers this over STATE.md frontmatter when present;
-/// when [`roadmap_progress`] returns `None` the caller keeps the STATE.md counts.
+/// From the Progress table, preferred over STATE.md frontmatter; the current milestone only when
+/// the table is grouped.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoadmapProgress {
     pub total_phases: u32,
@@ -42,41 +29,18 @@ pub struct RoadmapProgress {
     pub completed_plans: u32,
 }
 
-/// Phase-ID token used inside the phase recognizers.
-///
-/// Accepts:
-/// - bare numeric / decimal IDs (`4`, `0.3`, `14`, `26`)
-/// - letter-prefixed (project-code) IDs (`M-2`, `AB-29`)
-/// - a trailing letter (covers backlog sentinels like `999.x`)
-/// - letter-suffixed ids with dotted sub-phases (`12A`, `12A.1`, `23A.1.2`) —
-///   gsd-core's canonical `PHASE_NUMBER_TOKEN_SOURCE` `\d+[A-Z]?(?:\.\d+)*`
-///   (`src/phase-id.cts:65`, #2128 / #4830)
-///
-/// The optional leading `[A-Za-z]{1,4}-` is the project-code/milestone prefix;
-/// the numeric body is `[0-9][0-9.]*` with an optional trailing `[A-Za-z]`,
-/// then any number of `.N` segments. A strict superset of the upstream token:
-/// for letter-free input the `.N` tail adds nothing the greedy `[0-9.]*` body
-/// has not already consumed, so every decimal, padded, prefixed and sentinel
-/// match is unchanged; only a letter followed by `.N` segments newly matches.
+/// A superset of gsd-core's `\d+[A-Z]?(?:\.\d+)*` that also takes a 1-4 letter prefix (`M-2`).
 const PHASE_ID: &str = r"(?:[A-Za-z]{1,4}-)?[0-9][0-9.]*[A-Za-z]?(?:\.[0-9]+)*";
 
-/// [`PHASE_ID`] with gsd-core's `milestone-prefixed` `M-NN` segment: one
-/// optional `-NN` after the leading digit run (`3-01`, `03-01.1`). Upstream's
-/// `PHASE_NUMBER_TOKEN_SOURCE_MILESTONE_PREFIXED` (`src/phase-id.cts`, v1.20.1,
-/// #5675 / #5676), which the `regex` crate reads in linear time. Only used
-/// when `.planning/config.json` opts in (see [`phase_id_source`]).
+/// [`PHASE_ID`] plus one `-NN` segment (`3-01`), used only when the config opts in.
 const PHASE_ID_MILESTONE_PREFIXED: &str =
     r"(?:[A-Za-z]{1,4}-)?[0-9]+(?:-[0-9]+)?[0-9.]*[A-Za-z]?(?:\.[0-9]+)*";
 
-/// The id token a scanner reads under `convention` (upstream
-/// `phaseNumberTokenSource`). [`PhaseIdConvention::Legacy`] is exactly
-/// [`PHASE_ID`], so a project that did not opt in compiles the same pattern
-/// strings it compiled before (upstream `phaseHeadingPrefixSrcFor`'s rule).
+/// Legacy is exactly [`PHASE_ID`], so a project that did not opt in compiles the same patterns.
 fn phase_id_source(convention: PhaseIdConvention) -> &'static str {
     match convention {
-        // Bracket reads the legacy token too: a `### Phase 09:` heading still
-        // reads under it (the migration window), and the bracket intro below
-        // decides whether the token is a qualified bracket phase.
+        // Bracket reads the legacy token too (the migration window); the bracket intro decides
+        // whether it is a qualified phase.
         PhaseIdConvention::Legacy | PhaseIdConvention::Bracket => PHASE_ID,
         PhaseIdConvention::MilestonePrefixed => PHASE_ID_MILESTONE_PREFIXED,
     }
@@ -97,21 +61,8 @@ fn per_convention(
     slot.get_or_init(|| Regex::new(&build(phase_id_source(convention))).unwrap())
 }
 
-/// The bracket reader intro: `[CODE.MM]`, then optional blanks and an optional
-/// `Phase` label, or a bare `Phase` label (the migration window). The bracket
-/// interior is `{CODE}.{MM}` with the canonical milestone width
-/// (`BRACKET_ID_SRC`, `src/phase-id.cts:247`, v1.24.0) and is matched
-/// case-insensitively and ASCII-only, as upstream compiles `/i` without `/u`.
-///
-/// Port of `bracketAltIntroSrcFor` / `phaseHeadingPrefixSrcFor`
-/// (`src/phase-id.cts:359-363`, `:385-404`, v1.24.0). Upstream's intro is
-/// `\[ID\][ \t]*(?:Phase\s+|(?=\d))`; the `regex` crate has no lookahead, so the
-/// `(?=\d)` arm becomes an optional `Phase` label directly before the id token.
-/// The two are equivalent for every input a scanner accepts: the token that
-/// follows is digit-led for a bracket line (a letter-led token after a bracket
-/// is dropped by [`bracket_number`]). The interior is not captured; the number
-/// is read back from the text before the id token ([`bracket_lead`]), so the
-/// capture-group numbering of the Legacy and `M-NN` patterns is untouched.
+/// Port of upstream's bracket heading intro; its `(?=\d)` lookahead becomes an optional `Phase`
+/// label, as `regex` has none. The interior is not captured, so group numbers stay.
 const BRACKET_INTRO: &str = r"(?:\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+)?|(?i-u:phase)\s+)";
 
 /// What precedes the id token of a phase line: `Phase ` for Legacy and `M-NN`
@@ -139,12 +90,8 @@ fn bracket_lead(before_token: &str) -> Option<(String, String)> {
     Some((caps[1].to_string(), caps[2].to_string()))
 }
 
-/// The identity a phase line's id token names. Under Legacy and `M-NN` the token
-/// as written. Under bracket: a `[CODE.MM]` lead makes it the canonical
-/// qualified key (`GSD.02-05`, code upper-cased), or `None` when a segment is
-/// not canonical or the token is not digit-led (`[GSD.2] 5:`, `[GSD.02] 12A:`
-/// are no bracket phase, D-03); a bare `Phase 09` lead keeps the numeric token
-/// (the migration window).
+/// A `[CODE.MM]` lead gives the canonical key, `None` for a non-canonical one (`[GSD.2] 5:`); a
+/// bare `Phase 09` keeps its number.
 fn bracket_number(
     convention: PhaseIdConvention,
     line: &str,
@@ -165,16 +112,8 @@ fn bracket_number(
     }
 }
 
-/// A custom-grammar phase heading (`phase_naming: "custom"`): `##`-`####`,
-/// at most three leading spaces, `Phase`, a token with no blank, colon or
-/// newline, an optional parenthetical tag, a colon. Groups: 1=the token,
-/// 2=the title.
-///
-/// Port of the heading scan in `customIdentityIndex` (`src/phase-id.cts:1798-1801`,
-/// v1.24.0): `^Phase[ \t]+([^ \t:\n]+)(?:[ \t]+\([^)\n]*\))?[ \t]*:` over a
-/// level 2-4 heading's text, here anchored on the whole line. The colon is
-/// required (a custom heading without one is no phase), `Phase` is
-/// case-sensitive, and a fenced line is excluded by the callers.
+/// `##`-`####` `Phase <token> (tag): Title` (upstream `customIdentityIndex`): colon required,
+/// `Phase` case-sensitive, callers exclude fenced lines. Groups: 1=token, 2=title.
 fn custom_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -197,10 +136,8 @@ fn custom_heading(line: &str, include_legacy_shaped: bool) -> Option<(String, St
     Some((token.to_string(), caps[2].trim().to_string()))
 }
 
-/// The ids a ROADMAP's custom-grammar headings declare, in document order,
-/// de-duplicated by [`custom_fold`]: legacy-shaped ids (`2`) included, because
-/// they take part in a custom project's declared ordering. Fenced code is
-/// ignored. Feeds `IdentityContext::build`.
+/// Legacy-shaped ids (`2`) included, as they take part in declared ordering; fenced code is
+/// ignored.
 pub fn custom_heading_ids(content: &str) -> Vec<String> {
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
@@ -220,12 +157,8 @@ pub fn custom_heading_ids(content: &str) -> Vec<String> {
     ids
 }
 
-/// The checklist bullet grammar that carries a custom phase's status:
-/// `- [x] **Phase AUTH: Login**`. Groups: 1=checkbox, 2=strike-open, 3=token.
-///
-/// Port of `parsePhaseChecklistLine` with the custom token (v1.24.0), the
-/// upstream lookahead rewritten as a consumed class. Applied only to ids a
-/// heading declares ([`CustomScan::checklist`]): a bullet declares nothing.
+/// Applied only to ids a heading declares: a bullet declares nothing. Groups: 1=checkbox,
+/// 2=strike-open, 3=token.
 fn custom_checklist_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -252,18 +185,14 @@ fn custom_retired_re() -> &'static Regex {
     })
 }
 
-/// The plan-row grammar of a custom phase: `- [x] AUTH-01-PLAN.md`. Groups:
-/// 1=checkbox, 2=the stem before `-NN-PLAN.md`. The template form
-/// ([`plan_checklist_re`]) is not read here: `- [x] AUTH-01: ...` is also how
-/// GSD writes a requirement.
+/// Groups: 1=checkbox, 2=stem. The template form is not read: `- [x] AUTH-01: ...` is also how GSD
+/// writes a requirement.
 fn custom_plan_row_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*- \[([ xX])\] (\S+?)-\d+-PLAN\.md").unwrap())
 }
 
-/// What a custom-mode ROADMAP scan adds beside the numeric scanners: the
-/// custom-shaped ids its headings declare, keyed by [`custom_fold`] to the
-/// declared spelling. Built once per scan; absent outside custom naming.
+/// The declared custom ids by [`custom_fold`]; built once per scan, only under custom naming.
 struct CustomScan {
     declared: HashMap<String, String>,
 }
@@ -282,7 +211,6 @@ impl CustomScan {
         CustomScan { declared }
     }
 
-    /// A custom heading as a phase entry, or `None`.
     fn heading(&self, line: &str) -> Option<RecognizedLine> {
         let (number, name) = custom_heading(line, false)?;
         Some(RecognizedLine {
@@ -351,29 +279,9 @@ impl CustomScan {
     }
 }
 
-/// The phase identifier a written phase reference names, in the forms this file
-/// already recognises.
-///
-/// **One normaliser, because a gate keyed on one spelling is a gate that fails
-/// open on every other** (WR-06). GSD writes a phase reference several ways —
-/// `19`, `Phase 19`, `**19**`, `#19`, `19-gitsafe-git-blast-radius-envelope` —
-/// and [`parse_depends_on`] already accepts the keyword form for exactly this
-/// reason. A consumer comparing a table cell to an argv token by raw string
-/// equality matches this repository's own spelling and silently never fires on
-/// any other, which is worse than an absent gate: the journal grep that asks
-/// "how often did this gate stop a run?" answers zero for a reason unrelated to
-/// the gate.
-///
-/// Accepts an optional leading `Phase` keyword and `#`, surrounding `*`
-/// emphasis, and a trailing `-<slug>`. Returns `None` when nothing identifier
-/// shaped is there, so a caller can keep the raw text rather than substituting a
+/// The id in any written form (`19`, `**19**`, `#19`, `19-slug`), so a gate keyed on one spelling
+/// does not fail open on others. Milestone-prefixed keeps the whole `M-NN`. `None` rather than a
 /// guess.
-///
-/// **Under [`PhaseIdConvention::MilestonePrefixed`] the id is the whole `M-NN`**
-/// (`3-02`, not `3`), following upstream `parsePhaseFromProse`'s
-/// `PHASE_PROSE_MILESTONE_PREFIXED_RE` and `phaseKeyFromProse`
-/// (`phase-id.cts:2173-2187`, `:2225-2247`; #5626 / #5675 / #5676). The legacy
-/// pattern string is unchanged.
 pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<String> {
     static ID_AT_START: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let id_at_start = per_convention(&ID_AT_START, convention, |id| format!(r"^({id})"));
@@ -391,9 +299,7 @@ pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<Str
         _ => trimmed,
     };
 
-    // Under bracket the `[CODE.MM] PP` form names a qualified phase (D-09). A
-    // bracket lead that is not canonical (`[GSD.2] 5`, a letter suffix) names no
-    // phase: the reader abstains rather than guess (D-03).
+    // `[CODE.MM] PP` names a qualified phase; a non-canonical lead names none.
     if convention == PhaseIdConvention::Bracket && body.starts_with('[') {
         return bracket_prose_id(body);
     }
@@ -406,16 +312,8 @@ pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<Str
         .filter(|id| !id.is_empty())
 }
 
-/// The qualified key a prose field leading with a bracket names: `[GSD.01] 01:
-/// Alpha review` is `GSD.01-01`, `[GSD.02] Phase 05` is `GSD.02-05`. The lead is
-/// the bracket reader intro ([`BRACKET_INTRO`]'s `[CODE.MM]` and optional `Phase`
-/// label) followed by the id token; `None` unless every segment is canonical
-/// ([`super::phase_identity::qualified_key`]).
-///
-/// gsd-core's `parsePhaseFromProse` (`src/phase-id.cts:2248-2263`, v1.24.0) reads
-/// a bare token only; a project's prose labels are rewritten by the bracket
-/// migration (`Stopped at: [GSD.01] 01: ...`), so this is the one place gsdmm
-/// reads the display form out of free text (D-09).
+/// The one place a display form is read from free text: the bracket migration rewrites prose labels
+/// (`Stopped at: [GSD.01] 01: ...`).
 fn bracket_prose_id(body: &str) -> Option<String> {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     let lead = LEAD.get_or_init(|| {
@@ -428,9 +326,6 @@ fn bracket_prose_id(body: &str) -> Option<String> {
     super::phase_identity::qualified_key(&caps[1], &caps[2], caps[3].trim_end_matches(['.', ',']))
 }
 
-/// Whether `number` is a backlog sentinel under `convention`: the bracket rule
-/// ([`super::phase_identity::is_bracket_sentinel`]) for a bracket project,
-/// [`is_sentinel_phase`] for every other.
 fn is_sentinel_under(convention: PhaseIdConvention, number: &str) -> bool {
     match convention {
         PhaseIdConvention::Bracket => super::phase_identity::is_bracket_sentinel(number),
@@ -440,19 +335,8 @@ fn is_sentinel_under(convention: PhaseIdConvention, number: &str) -> bool {
     }
 }
 
-/// Returns true when a phase number is a backlog sentinel that must be excluded
-/// from the returned phase list (and every count).
-///
-/// Sentinels: `Phase 0` (pre-milestone) and `Phase 999` / `999.x` (backlog).
-/// A leading alphabetic project-code prefix (`M-`, `AB-`) is stripped first so
-/// only the numeric body is inspected. Ordinary decimals like `0.3` are kept.
-/// Numeric, so GSD's padded spellings (`00`, `0999.1`) are sentinels too.
-///
-/// A milestone-prefixed `M-NN` id (`0-01`, `999-01`) is a sentinel when its
-/// milestone (the leading integer) is 0 or 999 — upstream `isSentinelPhaseId`'s
-/// leading-int rule, `SENTINEL_RANGES` `[0, 999]`. Legacy decimals keep the
-/// local rule, so `0.3` stays a real phase. Sentinel-ness reads the same
-/// leading integer under both conventions, so it needs no convention argument.
+/// `0` and `999` / `999.x` are backlog, numerically (`00`, `0999.1` too), after any project-code
+/// prefix; an `M-NN` id is judged by its milestone. `0.3` is real.
 pub(crate) fn is_sentinel_phase(number: &str) -> bool {
     let n = match number.split_once('-') {
         Some((prefix, rest))
@@ -487,79 +371,17 @@ fn dependency_text(line: &str) -> Option<&str> {
 /// A parenthetical group, which every dependency grammar reads as prose.
 static PARENTHETICAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
 
-/// Whether a dependency line's text leads with Nothing or None and so declares
-/// no dependencies (gsd-core #6507, `isNegatedDependencyLead`): blanks and a
-/// leading `*` are skipped, then the word is matched case-insensitively and
-/// whole, so `Nonesuch Phase 3` is no such lead.
+/// A value leading with the whole word Nothing or None declares no dependencies (gsd-core #6507);
+/// `Nonesuch Phase 3` does not.
 fn is_negated_dependency_lead(text: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
     RE.is_match(text.trim().trim_start_matches('*').trim_start())
 }
 
-/// Extract the phase identifiers declared by a `**Depends on**:` line's text,
-/// for the entry whose own recognised number is `own_number`.
-///
-/// Two rules:
-///
-/// 1. **Parenthetical groups are stripped first** (Plan 20-03, threat
-///    mitigation T-20-16). A qualifier is prose about ordering, not a
-///    dependency — this repository's phase 20 declares `Phase 16, Phase 17,
-///    Phase 19 (and Phase 22 must land before this phase closes)`, and
-///    promoting `22` out of that aside would state a dependency the roadmap
-///    does not. It also disarms `Nothing (no v2.0 dependencies…)`, where a
-///    bare-number scan would invent a phase `2.0` from a version string.
-///    **This is the one recorded divergence from gsd-core 1.15.0** (which
-///    reads parentheticals): measured over this repository's ROADMAP, 1.15.0
-///    gives phase 20 → 16, 17, 19, 22 while phase 22 → 15, 17, 21, 20 — a
-///    20↔22 cycle that leaves both unsatisfiable — and phases 24/25 gain 15, 23,
-///    14 (and 24) out of an "independent of … phases 15-23 … like Phase 14"
-///    aside. Reversing a threat-register mitigation is a decision of its own,
-///    so the strip stays.
-/// 2. **gsd-core 1.15.0's `PHASE_DEP_REF` grammar** (`src/phase-id.cts:80`,
-///    #4764, the grammar `init manager` computes `dep_phases` with): a
-///    case-insensitive `phase` / `phases` keyword followed by a list of ids
-///    joined by `,` / `, and` / `and` / `&`, or ranges joined by `-` / `to` /
-///    `through` (hyphen only — en/em dashes are prose, as upstream). **A range
-///    contributes its ENDPOINTS only** (`Phases 17-21` → 17, 21), upstream's
-///    deliberate choice. The keyword is still required, because a bare number
-///    in prose is indistinguishable from an identifier — dates, shas and
-///    version strings stay prose. The id token is [`PHASE_ID`], so beyond
-///    upstream's `\d+[A-Z]?(?:\.\d+)*` it also reads project-code-prefixed
-///    ids (`Phase M-2`), which upstream skips. A value that LEADS with
-///    Nothing or None is the writer's decision and declares no dependencies
-///    (rule 3 below); negation prose AFTER a dependency (`Phase 3, and blocks
-///    on nothing in Phases 9-11`) is still read, as upstream reads it:
-///    dropping a real dependency is the dangerous direction.
-///
-/// 3. **A Nothing/None lead declares no dependencies** (gsd-core #6507,
-///    c14e2fc57 / PR #6703, v1.24.0, `isNegatedDependencyLead` in
-///    `src/phase-id.cts`, which gates `init manager`'s extraction): after
-///    trimming whitespace and any leading `*`, a value whose first word is
-///    `nothing` or `none`, case-insensitive with a word boundary, returns an
-///    empty list before any phase is mined. The `*` strip is this build's: its
-///    capture keeps the `**` of the `**Depends on:**` spelling. `Phase 9
-///    (Nothing else)` and `Nonesuch Phase 3` do not lead with the word and keep
-///    their phases. [`parse_build_depends_on`] keeps its own grammar (D-A12).
-///    Quick task 261130-mh5, I-mh5-4.
-///
-/// **Under [`PhaseIdConvention::Bracket`]** the value is read by
-/// [`parse_bracket_depends_on`] instead and the ids are canonical qualified keys
-/// (`GSD.02-05`); custom naming keeps this grammar (RESEARCH M1: custom ids are
-/// inert in a Depends-on line upstream).
-///
-/// **The grammar is the legacy token under every non-bracket convention.** Upstream
-/// 30322c042's maintainer decision is that "dependency lists keep reading
-/// `Phases 1-3` as range endpoints under every non-bracket convention", so
-/// `**Depends on**: Phase 3-01` reads as `["3", "01"]` (oracle gsd-core 1.20.1
-/// `dep_phases ["3","01"]`, `deps_satisfied` false). Reading `3-01` as one
-/// dependency would let the driver run a phase where GSD's router emits
-/// nothing; the upstream reading fails closed, and a test pins it.
-///
-/// The entry's own phase is never listed (#4764 self-reference), and a
-/// repeated identifier appears once — both compared by [`dep_ref_key`], so
-/// `Phase 8, phase 08` and `phase 12a` under `### Phase 12A:` resolve as
-/// upstream resolves them. Order written is preserved and the first-written
-/// spelling is kept.
+/// gsd-core's `PHASE_DEP_REF` grammar: ids need a `phase` keyword, a range gives only its
+/// endpoints, the own phase and repeats are dropped.
+/// Unlike upstream, parentheticals are stripped: an aside can invent a dependency cycle. `Phase
+/// 3-01` reads as `3` and `01` outside bracket, which fails closed.
 fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention) -> Vec<String> {
     if convention == PhaseIdConvention::Bracket {
         return parse_bracket_depends_on(text, own_number);
@@ -599,15 +421,8 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
     out
 }
 
-/// The comparison key [`parse_depends_on`] uses for the self-reference skip
-/// and the dedupe — a port of gsd-core's `init.cts` `normalizePhaseNumber`.
-/// Each `.`-separated segment of the form `^(\d+)([A-Za-z]?)$` becomes its
-/// digits with leading zeros stripped (an all-zero run becomes `0`) followed by
-/// the letter uppercased; any other segment (`M-2`) is kept verbatim.
-///
-/// Leading zeros are **stripped, not parsed**, so an absurdly long digit run
-/// cannot overflow. Private on purpose: it folds every segment, while
-/// [`phase_key`] keeps the decimals of a letter id as written.
+/// Strips leading zeros as text (no overflow) and upper-cases the letter in every segment, unlike
+/// [`phase_key`], which keeps a letter id's decimals.
 fn dep_ref_key(id: &str) -> String {
     id.trim()
         .split('.')
@@ -629,38 +444,9 @@ fn dep_ref_key(id: &str) -> String {
         .join(".")
 }
 
-/// The `**Depends on**` grammar of a bracket project (ADR-612): the four
-/// reference kinds gsd-core's `tokenizePhaseDependencyReferences` finds, each
-/// turned into the canonical qualified key (`GSD.02-05`) the phase list stores.
-///
-/// Port of `tokenizePhaseDependencyReferences` / `extractPhaseDependencyTokens`
-/// (`src/phase-id.cts:747-872`, v1.24.0; measured as RESEARCH M2):
-///
-/// - **legacy**: `Phase 01`, `Phases 1 and 2` (the `PHASE_DEP_REF_SOURCE` list,
-///   the token case-insensitive here, `gi` upstream);
-/// - **qualified**: `[GSD.02] 01`, `[GSD.02] Phase 01, 05` (a bracket, an optional
-///   `Phase` label and a token list; every list member takes that bracket). A
-///   legacy token sharing the span of a qualified one is dropped;
-/// - **identity**: a whitespace chunk that, after edge punctuation
-///   (`` `*_([{ `` / `` `*_])}.:,; ``) is stripped, is exactly a canonical
-///   `CODE.MM-PP[.SS]` (`GSD.02-05`; upstream's `parsePhaseId` is case-sensitive
-///   on the code and rejects a plan or slug tail);
-/// - **bare**: the whole trimmed value is one numeric token (`05`).
-///
-/// Tokens are sorted by position and de-duplicated; a value that LEADS with
-/// Nothing or None declares no dependencies (`isNegatedDependencyLead`). A legacy
-/// or bare token names a phase of the declaring phase's own milestone (`CODE.MM`
-/// of `own_number`, RESEARCH Q3: every row `init.manager` emits is in the active
-/// milestone). Where `own_number` is a legacy numeric id (the migration window)
-/// there is no milestone to qualify with and such a token is kept as written,
-/// as the non-bracket grammar keeps it.
-///
-/// **Abstains** (drops the token) rather than guess: a token whose key is not
-/// canonical (`12A`, `05.03.07`, a milestone width `[GSD.2]` the id regex never
-/// matches). A self-reference is dropped, and so is a repeat, both compared by
-/// the folded identity. Parenthetical groups are stripped first, the one
-/// divergence [`parse_depends_on`] documents, kept so a bracket project reads a
-/// qualifier as prose exactly as the other conventions do [inferred].
+/// Port of upstream `tokenizePhaseDependencyReferences`. References become qualified keys, a legacy
+/// one taking the declaring phase's milestone; one with no canonical key is dropped. Parentheticals
+/// are stripped.
 fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     use super::phase_identity::{bracket_key, canonical_pad, qualified_key, split_canonical};
 
@@ -671,7 +457,6 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     static IDENTITY: OnceLock<Regex> = OnceLock::new();
     static BARE: OnceLock<Regex> = OnceLock::new();
 
-    /// One found reference, before it is resolved.
     enum Found {
         /// A numeric token to qualify with the declaring phase's milestone.
         Bare(String),
@@ -803,40 +588,9 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     out
 }
 
-/// Parse ROADMAP.md content and extract phase checklist items with per-phase plan counts.
-///
-/// Recognizes several phase-line shapes used by GSD roadmaps, one grammar
-/// shared with [`parse_shipped_phases`] (see [`recognize_phase_line`]):
-/// - bold checklist with a dash tail: `- [ ] **Phase N: Title** - desc`
-///   (the original grammar, tried first so its captures never change)
-/// - bold checklist with any other tail, or none: `- [ ] **Phase N: Title**`,
-///   `- [x] **Phase N: Title** (INSERTED) - desc`, `… (3/3 plans) — done`
-/// - plain checklist: `- [x] Phase N: Title — desc`
-/// - parenthetical cluster tags: `- [ ] **Phase 26 (Cluster B): Title** - desc`
-/// - letter-prefixed (project-code) IDs: `Phase M-2`, `Phase AB-29`
-/// - under [`PhaseIdConvention::MilestonePrefixed`] only, gsd-core's `M-NN`
-///   ids: `Phase 3-01: Alpha`
-/// - markdown headings, colon or spaced-dash separated: `### Phase 4:
-///   Visualization`, `### Phase 13 — Title` (no checkbox → `completed: false`)
-/// - `<details>` / `</details>` / `<summary>` wrapper lines are transparent, so
-///   phases and plans nested inside an active or unlabelled `<details>` block
-///   are still counted — but **every line of a closed-milestone collapse is
-///   skipped** ([`closed_milestone_lines`], GSD's own rule): those phases are
-///   shipped history and go to [`parse_shipped_phases`] instead.
-/// - a struck checklist line (`- [x] ~~**Phase 4: Title**~~`) retires its phase:
-///   neither the line nor the phase's detail heading is listed ([`retired_id`])
-/// - lines inside fenced code are ignored: a fenced example neither opens an
-///   entry nor ends one nor counts as a plan item (gsd-core #5880, v1.22.0).
-///
-/// **Under custom naming** (`mode.custom`, `phase_naming: "custom"`) the same
-/// scan also reads gsd-core's custom grammar, beside the numeric recognizers and
-/// never instead of them: a `### Phase PRODUCT-BOUNDARY: Title` heading (with an
-/// optional `(tag)`) declares a phase named by its title, and a checklist bullet
-/// `- [x] **Phase AUTH: Login**` only carries the status of an id a heading
-/// declares (a bullet declares nothing). A heading id that is legacy-shaped
-/// (`2`) is left to the numeric recognizers, so a custom project whose ids are
-/// all numeric reads byte-identically to a sequential one. A bare convention
-/// (`PhaseIdConvention`) converts to a mode with custom reading off.
+/// The GSD-facing phase list, merged per phase; closed collapses, retired lines, sentinels and
+/// fenced code are left out.
+/// Custom naming also reads custom headings; a custom bullet only carries status.
 pub fn parse_roadmap_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
     parse_phases_in_region(content, Region::Current, mode.into())
 }
@@ -850,7 +604,6 @@ enum Region {
     Closed,
 }
 
-/// Which recognizer matched a phase line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryShape {
     Checklist,
@@ -866,23 +619,8 @@ struct RecognizedLine {
     shape: EntryShape,
 }
 
-/// The opening of a checklist phase entry, shared by every recognizer so that
-/// [`is_entry_line`], both phase parsers and the milestone scope agree on what
-/// starts a line (gsd-core #5763 readers, #5764 writers;
-/// `src/phase-entry-grammar.cts`, `docs/reference/roadmap-phase-entry.md`).
-///
-/// Up to the caller's tail the grammar is: line start, an optional BOM, a
-/// space/tab indent, one `markers` character (`-`, or `[-*]`), a **1-4 space or
-/// tab gap** (`-[ ]` is not a list item, five spaces make a code block), a
-/// `[ ]` / `[x]` / `[X]` box, and any run of spaces or tabs. Anchoring at the
-/// line start is what keeps `see - [ ] **Phase 1: X**` and a blockquoted
-/// `> - [ ] ...` from being entries. With `capture_box` the box character is
-/// capture group 1.
-///
-/// The indent is spaces and tabs plus the BOM, exactly upstream's grammar (I-8);
-/// it was `\s*` (any Unicode whitespace) before. A caller adds [`PHASE_ENTRY_BOLD_OPEN`]
-/// when its entries must be bold, after its own `(~~)?` strike slot (a local
-/// extension beyond upstream, I-7).
+/// Shared opening of a checklist entry (gsd-core #5763): line-anchored, so quoted or mid-line boxes
+/// are none, with a 1-4 space gap (`-[ ]` is no list item, five spaces are code).
 fn phase_entry_open(markers: &str, capture_box: bool) -> String {
     let state = if capture_box { "([ xX])" } else { "[ xX]" };
     format!(r"^\x{{FEFF}}?[ \t]*{markers}[ \t]{{1,4}}\[{state}\][ \t]*")
@@ -892,13 +630,8 @@ fn phase_entry_open(markers: &str, capture_box: bool) -> String {
 /// spaces/tabs (`- [ ] ** Phase 6: X**` is an entry).
 const PHASE_ENTRY_BOLD_OPEN: &str = r"(?:\*\*|__)[ \t]*";
 
-/// The id of the phase a checklist line retires: the struck text starts with the
-/// phase reference (`- [x] ~~**Phase 04: Delta**~~ - folded`, `- [x] ~~Phase
-/// 04~~`), with an optional bold opening before it. `None` for every other line.
-///
-/// gsd-core's rule (`extractRetiredPhaseNumbers`, `src/state.cts`): only a struck
-/// phase reference retires a phase. Struck prose in a name or a description, and a
-/// struck reference to another phase later on the line, retire nothing.
+/// Only a struck phase reference at the start retires a phase (gsd-core
+/// `extractRetiredPhaseNumbers`); struck prose or later references retire nothing.
 fn retired_id(line: &str, convention: PhaseIdConvention) -> Option<String> {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     if !line.contains("~~") {
@@ -918,15 +651,8 @@ fn retired_id(line: &str, convention: PhaseIdConvention) -> Option<String> {
     Some(number.trim_end_matches(['.', ',']).to_string())
 }
 
-/// R1, the original bold checklist grammar. Groups: 1=checkbox,
-/// 2=strike-open (`~~`), 3=id, 4=name, 5=strike-close (`~~`), 6=description.
-///
-/// Anchored on [`phase_entry_open`] (#5763); it was an unanchored `- [x] `
-/// pattern. Keeps the `-` marker only (I-9): `*` bullets have always gone to
-/// [`bold_checkbox_re`], whose [`split_bold_tail`] strips a `--` separator
-/// differently (`desc`, not `- desc`), so moving them here would change
-/// captures. It closes on `**` only: a `__` wrapper closes only at the end of
-/// the line and so never has this grammar's dash tail.
+/// Bold checklist with a dash tail. Groups: 1=checkbox, 2=`~~`, 3=id, 4=name, 5=`~~`,
+/// 6=description. `-` only: `*` bullets go to [`bold_checkbox_re`], which splits `--` differently.
 fn checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
@@ -940,14 +666,8 @@ fn checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     })
 }
 
-/// R2, a bold checklist line whose tail is not a dash description — nothing,
-/// a `(TAG)`, a plan tally. Anchored. Groups as [`checklist_re`], 6=the tail.
-///
-/// The wrapper closes on `**` anywhere, or on `__` only at the end of the line
-/// so a name holding `__init__` is not cut short (upstream's
-/// `PHASE_ENTRY_BOLD_CLOSE_SRC`). The `regex` crate has no lookahead, so the
-/// `__` close consumes its trailing blanks and asserts `$`; groups 5 and 6 then
-/// match empty.
+/// Bold checklist without a dash description; groups as [`checklist_re`], 6=tail. `__` closes only
+/// at line end, so `__init__` in a name is not cut.
 fn bold_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
@@ -961,9 +681,8 @@ fn bold_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
     })
 }
 
-/// R5, a bare `Phase 01: Name (3 plans, complete)` line — this repository's
-/// own v1.0-v1.2 shape. Consulted ONLY inside a closed collapse: anywhere
-/// else a bare line is prose. Groups: 1=id, 2=the text after the colon.
+/// A bare `Phase 01: Name (3 plans, complete)` line, read ONLY inside a closed collapse. Groups:
+/// 1=id, 2=text.
 fn bare_phase_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
@@ -984,11 +703,7 @@ fn is_entry_line(line: &str, region: Region, convention: PhaseIdConvention) -> b
         || (region == Region::Closed && bare_phase_re(convention).is_match(line))
 }
 
-/// The one phase-line grammar both channels share. Recognizers are tried in
-/// order — R1 [`checklist_re`], R2 [`bold_checkbox_re`], R3
-/// [`plain_checkbox_re`], headings [`phase_heading_re`], and in the closed
-/// region only R5 [`bare_phase_re`] — so an original-grammar line keeps its
-/// captures exactly. Only R2, R3 and R5 read a plan tally.
+/// The order matters: the first recognizer that matches decides the captures.
 fn recognize_phase_line(
     line: &str,
     region: Region,
@@ -1114,19 +829,11 @@ fn recognize_phase_line(
     None
 }
 
-/// The phase entries of one region of a roadmap: every recognized line in
-/// the region opens an entry that runs to the next entry line, the next build
-/// phase heading or the edge of the region. Inside it, plan-checklist lines are
-/// counted and the first `**Depends on**:` line with a value is read, whatever
-/// it says. Plan counts are the per-field max of the
-/// line's tally and the scanned items. A heading is complete only in the
-/// closed region, and only when it lists plans and every one is checked.
+/// Each entry runs to the next entry, build-phase heading or region edge. Plan counts are the
+/// per-field max of the line's tally and the listed items.
 fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<RoadmapPhase> {
     let convention = mode.convention;
-    // The phase part of a plan filename may be decimal: an inserted phase's
-    // plans are `07.1-01-PLAN.md`, and `\d+-` alone never counted them. It
-    // may carry a letter too (`12A-01-PLAN.md`, `23A.1.2-01-PLAN.md`), the
-    // same token [`PHASE_ID`] recognises in the phase line itself.
+    // The phase part may be decimal or lettered (`07.1-01-PLAN.md`, `12A-01-PLAN.md`).
     let plan_re = plan_checklist_re(convention);
 
     let lines: Vec<&str> = content.lines().collect();
@@ -1155,10 +862,8 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
             listed.insert(merge_key(&phase.number, mode.custom));
         }
 
-        // Scan subsequent lines for plan items. `<details>`/`</details>`/
-        // `<summary>` lines match no recognizer, so inside one region they
-        // are transparent; the region's edge ends the entry, so a plan item
-        // in a closed collapse is never credited to a live phase above it.
+        // The region edge ends the entry, so a closed collapse's plan items are never credited to a
+        // live phase.
         let (mut scanned_total, mut scanned_done) = (0u32, 0u32);
         let mut depends_seen = false;
         for (j, l) in lines.iter().enumerate().skip(i + 1) {
@@ -1187,11 +892,7 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
                     scanned_done += 1;
                 }
             }
-            // The first dependency line with a value wins, also when it says
-            // Nothing and so leaves the list empty. Only the `## Phase Details`
-            // copy of a phase carries one; the summary checklist copy stops at
-            // the next entry, and `merge_duplicate_phases` takes the detail
-            // copy's list.
+            // The first dependency line with a value wins, also when it says Nothing.
             if !depends_seen {
                 if let Some(text) = dependency_text(l) {
                     depends_seen = true;
@@ -1210,10 +911,8 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
 
     let mut merged = merge_duplicate_phases(phases, mode.custom);
     if region == Region::Current {
-        // Retiring a phase strikes its checklist line and leaves its detail
-        // heading as it was; gsd-core leaves such a phase out of its totals. A
-        // phase that also has a checklist line of its own is live: its number
-        // was used again.
+        // Retiring strikes only the checklist line; a number with another unstruck line was reused
+        // and is live.
         let retired: HashSet<String> = lines
             .iter()
             .enumerate()
@@ -1230,25 +929,8 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
     merged
 }
 
-/// A plan-checklist item, `- [x] 07.1-01-PLAN.md …` or a bare `- [ ] PLAN.md`.
-/// Group 1 is the checkbox. The phase part of the optional `NN-NN-` prefix is
-/// `\d+[A-Za-z]?(?:\.\d+)*`, so a letter-suffixed phase's `12A-01-PLAN.md` and
-/// `23A.1.2-01-PLAN.md` items count.
-///
-/// The number may end in a colon instead: `- [x] 01-01: Brief description` is
-/// the row of gsd-core's roadmap template (`templates/roadmap.md`), and
-/// `phase complete` ticks it as well (`src/roadmap.cts`). `- [ ] 10-12 call` is
-/// no plan row.
-///
-/// **Under [`PhaseIdConvention::MilestonePrefixed`]** the phase part may carry
-/// the `M-NN` segment too (`(?:-\d+)?` right after the leading digit run), so
-/// `03-01-01-PLAN.md` counts.
-///
-/// [inferred] Upstream has no roadmap plan-row counter: its plan counts come
-/// from disk (`roadmap.cts:812`, `init.cts:3152`). It does recognise plan rows
-/// by the literal disk filename (`roadmap.cts:1810-1815`, `core-utils.cts:575`)
-/// and its writers emit `03-01-01-PLAN.md` rows for M-NN phases, so this local
-/// counter reads the filename upstream writes.
+/// `- [x] 07.1-01-PLAN.md`, `- [ ] PLAN.md` or the template's `- [x] 01-01: desc`; `- [ ] 10-12
+/// call` is no plan row. Group 1=checkbox.
 fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |_| {
@@ -1269,7 +951,6 @@ fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     })
 }
 
-/// The key two spellings of one phase share, see [`merge_duplicate_phases`].
 fn merge_key(number: &str, custom: bool) -> String {
     if custom && is_custom_shaped(number) {
         custom_fold(number)
@@ -1278,45 +959,8 @@ fn merge_key(number: &str, custom: bool) -> String {
     }
 }
 
-/// Collapse repeated sightings of the same phase number into one entry.
-///
-/// A standard GSD 1.8.0 ROADMAP.md describes every phase twice: once in the
-/// summary checklist near the top (`- [x] **Phase 4: Title** - desc`) and once
-/// under `## Phase Details` (`### Phase 4: Title`, with the plan items beneath
-/// it). Without this step the Phases pane lists each phase twice, and the two
-/// copies disagree — the checklist copy reports `total_plans: 0` because the
-/// next line is another header, while the detail copy carries the real counts.
-///
-/// Phases are keyed by `number` alone; that is already the identity key the
-/// caller uses when building `phase_disk_statuses`. Merge rule per field:
-/// - `completed` — logical OR (any checked copy marks the phase complete)
-/// - `name`, `description` — first non-empty value wins (the heading form
-///   carries no description, so the checklist text survives)
-/// - `total_plans`, `completed_plans` — max (the copy that actually scanned the
-///   plan list wins over the one that stopped at the next header)
-/// - `depends_on` — first non-empty value wins (only the detail copy sees the
-///   `**Depends on**:` line)
-///
-/// First-seen order is preserved, and the pass is O(n) — no nested scan.
-///
-/// **"Prefer the richer entry" is honoured field by field, never wholesale**
-/// (quick 260926-fi9): the detail heading's plans (max) and dependencies (only
-/// it has them) win, the checkbox fills completion (OR), and the checklist
-/// description fills the heading's empty one. The name stays first-non-empty
-/// rather than switching to the heading's, because this repository's phases 15
-/// and 17 title their checklist line and their detail heading differently, and
-/// switching would rename them.
-///
-/// **Keyed pad-insensitively** ([`super::phase_num::phase_key`]): GSD writes an
-/// inserted phase as `Phase 7.1` in the checklist and `### Phase 07.1:` in its
-/// details heading, and keying on the raw text listed it twice — one row with
-/// the checklist's name and no directory, one with the detail's plans. The
-/// first-seen spelling is kept as the row's `number`.
-///
-/// Under custom naming (`custom`) a custom-shaped id is keyed by its
-/// [`custom_fold`] instead (`AUTH` and `auth` are one phase, and the first-seen
-/// spelling is kept); every other id keeps the [`phase_key`] key, so a numeric
-/// id merges exactly as before.
+/// GSD lists a phase twice (checklist and `## Phase Details`). Merged field by field: completed OR,
+/// plan counts max, texts and dependencies first non-empty; keyed pad-insensitively.
 fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<RoadmapPhase> {
     let mut merged: Vec<RoadmapPhase> = Vec::with_capacity(phases.len());
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -1335,9 +979,7 @@ fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<Roadma
                 }
                 existing.total_plans = existing.total_plans.max(phase.total_plans);
                 existing.completed_plans = existing.completed_plans.max(phase.completed_plans);
-                // Same rule as `name`/`description`: first non-empty wins. The
-                // checklist copy never carries a dependency line, so this is
-                // what lets the `## Phase Details` copy's declaration survive.
+                // Only the `## Phase Details` copy carries a dependency line.
                 if existing.depends_on.is_empty() {
                     existing.depends_on = phase.depends_on;
                 }
@@ -1352,21 +994,8 @@ fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<Roadma
     merged
 }
 
-/// One flag per line: `true` when the line lies inside a **closed-milestone**
-/// `<details>` block, its `<details>` and `</details>` lines included.
-///
-/// **A port of GSD's own rule** (`gsd-core/bin/lib/roadmap-parser.cjs`,
-/// `stripClosedMilestoneDetails` / `isClosedMilestoneHeading`): a block is
-/// closed when its first `<summary>…</summary>` text carries a closed marker
-/// (`CLOSED`, `ARCHIVED`, `ABANDONED`, `SHIPPED`, `FAILED`, `✅`, `🗄`) and no
-/// active marker (`STARTED`, `ACTIVE`, `WIP`, `in progress`, `🚧`, `🔄`). GSD
-/// strips exactly these blocks before it enumerates phases, which is why
-/// [`parse_roadmap_phases`] must not see their lines and
-/// [`parse_shipped_phases`] reads only them.
-///
-/// A block without a summary, and a block with no terminating `</details>`,
-/// is not closed — GSD's pattern matches neither. Nesting is tracked with a
-/// stack, so a closed outer block covers everything inside it.
+/// Port of gsd-core's `stripClosedMilestoneDetails`: a `<details>` is closed when its summary has a
+/// closed marker and no active one; without a summary or `</details>` it is not.
 fn closed_milestone_lines(lines: &[&str]) -> Vec<bool> {
     static OPEN: OnceLock<Regex> = OnceLock::new();
     static CLOSE: OnceLock<Regex> = OnceLock::new();
@@ -1470,7 +1099,6 @@ fn strip_separator(text: &str) -> &str {
         .unwrap_or(t)
 }
 
-/// Whitespace runs collapsed to one space, trimmed.
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1504,10 +1132,8 @@ fn split_summary_rest(rest: &str) -> (String, String, Option<PlanTally>) {
     )
 }
 
-/// R3, the plain (non-bold) checkbox phase line GSD's `complete-milestone`
-/// workflow writes: `- [x] Phase 1: Name (2/2 plans) — completed D`. Opens on
-/// [`phase_entry_open`], so `- [ ]Phase 1: Name` (no gap after the box) counts.
-/// Groups: 1=checkbox, 2=strike-open, 3=id, 4=the text after the colon.
+/// The non-bold checkbox line `complete-milestone` writes. Groups: 1=checkbox, 2=strike-open, 3=id,
+/// 4=text.
 fn plain_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
@@ -1520,12 +1146,8 @@ fn plain_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
     })
 }
 
-/// Split the tail after a bold `**Phase N: Title**` into `(tags,
-/// description, tally)`. Leading parenthetical groups are read first: a plan
-/// tally sets the counts, any other `(TAG)` is returned to be appended to the
-/// name (so mailbot's `**Phase 03.1: X** (INSERTED) - d` and its `### Phase
-/// 03.1: X (INSERTED)` heading spell one name). Then one leading separator is
-/// stripped; a tally later in the tail is read and removed as well.
+/// A plan tally sets the counts; any other leading `(TAG)` joins the name, so checklist and heading
+/// spell one name.
 fn split_bold_tail(tail: &str) -> (Vec<String>, String, Option<PlanTally>) {
     let tally_re = plan_tally_re();
     let mut rest = tail.trim_start();
@@ -1559,37 +1181,14 @@ fn split_bold_tail(tail: &str) -> (Vec<String>, String, Option<PlanTally>) {
     (tags, collapse_whitespace(&description), tally)
 }
 
-/// The phases a roadmap lists inside **closed-milestone** `<details>`
-/// collapses — the shipped history GSD's `complete-milestone` folds away.
-/// Display-only.
-///
-/// **Deliberately separate from [`parse_roadmap_phases`].** GSD strips these
-/// blocks before it counts phases (see [`closed_milestone_lines`]), so they
-/// are not GSD phases: in the GSD-facing list an archived phase with no
-/// directory would infer `NoDirectory`, take the current-phase cell, and
-/// become a legal driver target. The two parsers share one grammar
-/// ([`recognize_phase_line`]) and split the roadmap by region, not by shape —
-/// this one reads only closed lines, where a bare `Phase 01: Name (3 plans,
-/// complete)` line is recognized too.
-///
-/// `completed` comes from the checkbox; a bare line is complete iff its tally
-/// says so, a heading iff it lists plans and all are checked. Plan counts are
-/// the per-field max of the line's tally and the plan items listed below it.
-/// Retired ([`retired_id`]) and sentinel ids are excluded. Duplicates merge as in
-/// [`parse_roadmap_phases`].
+/// Phases inside closed-milestone collapses, display-only. Kept out of [`parse_roadmap_phases`]: an
+/// archived phase without a directory would become a legal driver target.
 pub fn parse_shipped_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
     parse_phases_in_region(content, Region::Closed, mode.into())
 }
 
-/// The `#### Build phase N (Milestone M): Title` heading a roadmap uses for a
-/// placeholder phase of a planned milestone (ttbook's shape). Groups: 1=id,
-/// 2=title. Level 2-4, case-insensitive, the parenthetical optional.
-///
-/// **Not a GSD phase heading.** GSD's recogniser wants `Phase` right after the
-/// hashes (an optional `[...]` tag aside), so `Build ` in between keeps these
-/// out of every count GSD makes — which is why [`parse_roadmap_phases`] must not
-/// match them either and they are returned by [`parse_planned_build_phases`]
-/// instead.
+/// `#### Build phase N (Milestone M): Title`. GSD does not count it, so only
+/// [`parse_planned_build_phases`] reads it.
 fn build_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1608,28 +1207,12 @@ fn any_heading_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^\s*#{1,6}[ \t]").unwrap())
 }
 
-/// An ordinary GSD phase-entry heading, `## / ### / #### Phase N: Title`, with
-/// an optional parenthetical tag before the colon. Group 1 is the id, group 2
-/// the title. **One grammar** shared by [`parse_roadmap_phases`],
-/// [`parse_phase_goals`] and [`phase_section`], so the phase list, the Roadmap
-/// tab's goals and the Backlog tab's content cannot disagree about which lines
-/// open an entry.
-///
-/// The separator may also be a **spaced** dash (`### Phase 13 — Title`, `-`,
-/// `–`, `--`). Spaced, so `### Phase 3 Implementation Scope` stays prose.
-///
-/// Only a real level 2-4 ATX heading opens an entry: at most three leading
-/// spaces (CommonMark), so a four-space-indented, blockquoted, `#####` or
-/// no-space line is prose. A heading inside fenced code is excluded by the
-/// callers through [`fenced_line_mask`]. A port of gsd-core #5880 / PR #6291
-/// (v1.22.0, `tokenizeHeadings`).
+/// One grammar for the phase list, goals and sections: level 2-4, colon or spaced dash (`### Phase
+/// 3 Implementation Scope` is prose). Callers exclude fenced lines.
 fn phase_heading_re(convention: PhaseIdConvention) -> &'static Regex {
     static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
-        // Under bracket the separator is the colon only: upstream's heading scan
-        // is `…<token><tag>:\s*(title)` (`buildPhaseHeadingScanRegex`,
-        // `src/phase-id.cts:475-484`, v1.24.0), so the spaced-dash form
-        // (`### [GSD.02] 06 - Name`) is no phase (a declaration-only scan there).
+        // Bracket takes the colon only, as upstream's heading scan does.
         let separator = match convention {
             PhaseIdConvention::Bracket => r"(?::\s*)",
             PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => {
@@ -1666,20 +1249,8 @@ fn is_fence_line(line: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
-/// Extract the phase identifiers a build-phase entry's `**Depends on**:` line
-/// declares. Applied ONLY inside a build-phase entry; [`parse_depends_on`]
-/// stays the grammar for every GSD phase. The two differ on ranges: the GSD
-/// grammar reads a range's ENDPOINTS only (gsd-core 1.15.0 parity, #4764),
-/// while this build-phase grammar EXPANDS a range against the known ids.
-///
-/// Parentheticals are stripped first, as [`parse_depends_on`] does. Then four
-/// forms are accepted: `Build phase N`, `Build phases A, B[, C]`,
-/// `Build phases A-B` (hyphen, en or em dash) and the ordinary `Phase N`. A
-/// range expands to every id in `known_ids` whose [`PhaseNum`] lies inside it
-/// inclusively, in numeric order — **bounded by the known ids, never by the
-/// numeric span**, so `Build phases 1-999999999` invents nothing and allocates
-/// nothing extra (T-24-02). A repeated id (pad-insensitively) appears once, in
-/// first-written order.
+/// Unlike [`parse_depends_on`], a range expands against `known_ids`, never the numeric span, so
+/// `Build phases 1-999999999` allocates nothing extra.
 fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
     static REF: OnceLock<Regex> = OnceLock::new();
     static RANGE: OnceLock<Regex> = OnceLock::new();
@@ -1732,19 +1303,8 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
     out
 }
 
-/// The placeholder phases a roadmap declares as `#### Build phase N
-/// (Milestone M): Title` headings (D-A12), one [`RoadmapPhase`] per heading.
-///
-/// Each entry runs to the next markdown heading of any level; inside it,
-/// plan-checklist lines count toward `total_plans` / `completed_plans` and the
-/// first `**Depends on**:` line with a value is read by the build-phase dependency grammar
-/// (`Build phases 8-13` expands against the ids [`parse_roadmap_phases`] and
-/// this function see). `completed` is always `false` and `description` empty.
-/// Lines inside fenced code are ignored, as in [`parse_roadmap_phases`].
-///
-/// **Display-only, kept apart from [`parse_roadmap_phases`].** GSD does not
-/// count these headings, so merging them into the GSD phase list would let the
-/// driver router and the frontier target a phase GSD does not know exists.
+/// `#### Build phase N` placeholders, display-only. Kept apart from [`parse_roadmap_phases`]: the
+/// driver must not target a phase GSD does not count.
 pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
     let mode = mode.into();
     let convention = mode.convention;
@@ -1818,44 +1378,9 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
     merge_duplicate_phases(phases, mode.custom)
 }
 
-/// Every phase's goal, keyed by [`phase_key`] (D-A03). Display-only.
-///
-/// Walks every ordinary `## Phase N: Title` heading (the shape
-/// [`parse_roadmap_phases`] reads) and every `#### Build phase N` heading;
-/// inside each entry — up to the next markdown heading of any level — the first
-/// goal label (`**Goal**: text`, `**Goal:** text`, `**Goal** text`,
-/// case-insensitive) opens the goal. An empty goal is skipped; the first entry
-/// for a key wins, so `### Phase 07:` and a later `### Phase 7:` do not
-/// overwrite each other.
-///
-/// **A renumbered phase never shows the goal of its shipped namesake.** The goal
-/// of an entry in a shipped collapse ([`closed_milestone_lines`]) counts only
-/// when no live phase, build phases included, holds its key. One map is enough,
-/// because the Roadmap draws no shipped row whose key a live entry holds.
-///
-/// **Hard-wrapped goals are read in full** — a port of gsd-core 1.15.0's
-/// `extractPhaseFieldMultiline` (`src/roadmap-parser.cts:2294`, #4731 / #4837).
-/// Following lines are joined with single spaces, each trimmed, until the first
-/// line that [`ends_field_continuation`]: a blank line, a `-` / `*` / `+` list
-/// item (numbered items are NOT boundaries, as upstream), any `**Label**` line
-/// of either case, a heading, a table row, or a code fence. A fence on the label
-/// line itself means no goal, as upstream returns null. Two recorded
-/// divergences:
-///
-/// * **C** — a `#####` / `######` heading ends the goal (upstream stops only at
-///   `#{1,4}` and folds a deeper heading's text into the goal): here every
-///   heading already ends the entry, one boundary for goals, the phase list and
-///   sections.
-/// * **D** — continuation always starts on the line AFTER the label line and
-///   the same boundaries apply to it. Upstream's label regex crosses the newline
-///   when the label line is empty, borrowing the next non-blank line even
-///   across a blank line or when it is another field (`**Goal**:` then
-///   `**Depends on**: Phase 1` reads as the goal upstream); here both yield no
-///   goal, while an empty label line followed by plain prose still reads it.
-///
-/// **`Untrusted` values**: the text is the project's own prose and reaches a
-/// cell only through `shown()`. Lines are joined with spaces, so no raw
-/// newline from the roadmap reaches a cell.
+/// Display-only goals, hard wraps joined as in gsd-core, except that any heading ends one and an
+/// empty label never borrows across a blank line or field. A shipped goal never covers a live
+/// namesake.
 pub fn parse_phase_goals(
     content: &str,
     mode: impl Into<ScanMode>,
@@ -1919,9 +1444,8 @@ pub fn parse_phase_goals(
             open = phase_heading
                 .captures(line)
                 .or_else(|| build_heading.captures(line))
-                // Under bracket the key is the qualified identity the phase list
-                // stores (`GSD.02-05`); a malformed bracket heading opens no
-                // entry. `phase_key` leaves a qualified key as written.
+                // Under bracket the key is the qualified one; a malformed bracket heading opens no
+                // entry.
                 .and_then(|caps| bracket_number(mode.convention, line, &caps, 1))
                 .map(|number| phase_key(number.trim_end_matches(['.', ','])))
                 // Custom naming: a custom heading opens an entry too, keyed by
@@ -1970,11 +1494,7 @@ pub fn parse_phase_goals(
     goals
 }
 
-/// Whether `line` ends a multi-line field's continuation — gsd-core 1.15.0's
-/// `extractPhaseFieldMultiline` boundary set, checked on the raw line: blank,
-/// a `-` / `*` / `+` list item, a `**Label**` / `**Label:**` line of either
-/// case, a heading ([`any_heading_re`], any level — divergence C), a table
-/// row, or a code-fence opener.
+/// gsd-core's `extractPhaseFieldMultiline` boundaries, except that any heading level ends it.
 fn ends_field_continuation(line: &str) -> bool {
     static LIST_ITEM: OnceLock<Regex> = OnceLock::new();
     static LABEL: OnceLock<Regex> = OnceLock::new();
@@ -1994,41 +1514,14 @@ fn ends_field_continuation(line: &str) -> bool {
         || fence.is_match(line)
 }
 
-/// The full text of the roadmap entry for `phase_id` — its `Phase N:` heading
-/// line and everything under it — or `None` when the roadmap has no such entry.
-/// Display-only; the caller wraps the result as untrusted text.
-///
-/// **Why this exists (debug backlog-content-empty).** GSD's backlog capture
-/// (`gsd-core/workflows/add-backlog.md`) writes an item's content ONLY here, as
-/// `### Phase 999.N: … (BACKLOG)` under `## Backlog`, and gives its
-/// `.planning/phases/999.N-<slug>/` directory nothing but a `.gitkeep`. So the
-/// Backlog tab's content pane must read this section, not only the directory.
-///
-/// # Where the entry ends
-///
-/// At the first of, outside a fenced code block:
-///
-/// * a heading of the SAME or a HIGHER level than the entry's own (a deeper
-///   `####` sub-heading inside a `###` entry is part of it), or
-/// * a thematic break (`---`). Measured 2026-09-24 over every registered
-///   project's ROADMAP.md: all six breaks inside a `Phase` entry sit directly
-///   before the next entry or the document footer (`*Roadmap created: …*`),
-///   none mid-body — so ending there keeps a footer out of the LAST entry
-///   without truncating any real one.
-///
-/// Trailing blank lines are dropped. The id is matched by [`phase_key`], so
-/// `999.1` never takes `999.10`'s entry and `0999.1` names `999.1`; the first
-/// matching entry wins. The heading suffix is not inspected — a delivered item
-/// reads `(PROMOTED AND DELIVERED)`, not `(BACKLOG)`, and is still its entry.
+/// The roadmap entry of `phase_id`; GSD's backlog capture writes an item's content only there. Ends
+/// at a same-or-higher heading or a thematic break, which keeps the footer out.
 pub fn phase_section(content: &str, phase_id: &str) -> Option<String> {
     locate_phase_section(content, phase_id, None).map(|(_, text)| text)
 }
 
-/// [`phase_section`] for a bracket project: a bare token (`05`, `05.03`) also
-/// finds the section of that phase in `active_milestone` (`GSD.02`, upper case,
-/// [`super::phase_identity::IdentityContext::active_milestone`]); a qualified id
-/// (`GSD.02-05`, `gsd.2-5`) finds its own as [`phase_section`] does. With `None`
-/// this is exactly [`phase_section`].
+/// [`phase_section`], where a bare token (`05`) also finds that phase of `active_milestone`
+/// (`GSD.02`).
 pub fn phase_section_in(
     content: &str,
     phase_id: &str,
@@ -2037,22 +1530,15 @@ pub fn phase_section_in(
     locate_phase_section(content, phase_id, active_milestone).map(|(_, text)| text)
 }
 
-/// The 1-based line of the heading [`phase_section`] would open on — the line
-/// an editor jumps to when the Backlog tab's edit key opens ROADMAP.md
-/// (quick-260924-drx). The SAME locator as [`phase_section`], so the line and
-/// the displayed section cannot disagree about which entry is meant.
+/// The 1-based heading line, by the same locator as [`phase_section`] so they cannot disagree.
 pub fn phase_section_line(content: &str, phase_id: &str) -> Option<usize> {
     locate_phase_section(content, phase_id, None).map(|(line, _)| line)
 }
 
-/// The title in the heading [`phase_section`] opens on, without `Phase N:` and an
-/// optional tag before the separator. The SAME locator, so the title and the displayed
-/// section cannot disagree about which entry is meant. A tag after the title
-/// (`(BACKLOG)`) is part of it.
+/// The title without `Phase N:`; a trailing tag (`(BACKLOG)`) is part of it.
 pub fn phase_section_title(content: &str, phase_id: &str) -> Option<String> {
     let (_, section) = locate_phase_section(content, phase_id, None)?;
     let heading = section.lines().next()?;
-    // The grammars of the locator, in its order.
     [
         PhaseIdConvention::MilestonePrefixed,
         PhaseIdConvention::Bracket,
@@ -2063,13 +1549,7 @@ pub fn phase_section_title(content: &str, phase_id: &str) -> Option<String> {
     .or_else(|| custom_heading(heading, false).map(|(_, title)| title))
 }
 
-/// `(1-based heading line, section text)` for [`phase_section`],
-/// [`phase_section_line`] and [`phase_section_title`].
-///
-/// Headings are read with the milestone-prefixed id token under every
-/// convention: upstream looks an already-known id up the same way
-/// (`phaseMarkdownRegexSource` reads `M-NN` unconditionally). The wanted key
-/// decides the match, so every legacy lookup is unchanged.
+/// Reads headings with the `M-NN` token under every convention, as upstream looks up a known id.
 fn locate_phase_section(
     content: &str,
     phase_id: &str,
@@ -2123,9 +1603,7 @@ fn locate_phase_section(
                     }
                 }
                 if section.is_none() && want_custom {
-                    // A custom-shaped id is found through the custom heading
-                    // grammar, folded (`auth` finds `### Phase AUTH:`). A numeric
-                    // wanted id never reaches this branch.
+                    // Custom headings are matched folded (`auth` finds `### Phase AUTH:`).
                     if let Some((id, _)) = custom_heading(line, false) {
                         if custom_fold(&id) == want_fold {
                             section = Some((heading_level(line), idx + 1, Vec::new()));
@@ -2179,11 +1657,8 @@ fn strip_phase_cell_decoration(cell: &str) -> String {
     AFTER_ID.replace_all(text, "$1$2").trim().to_string()
 }
 
-/// The phase id at the start of a Progress table's Phase cell (`parseProgressPhaseCell`,
-/// gsd-core #6643): `3`, `3.`, `3:`, `Phase 3: C`, `**3.** C` and `[3. C](#p3)` are phase 3,
-/// `2FA` and `01-setup` ids of their own. An id is matched whole, so `3.1` is not `3`; under
-/// [`PhaseIdConvention::MilestonePrefixed`] it may carry one `-NN` part. Any other cell that
-/// starts with a digit is read by that number, and `None` is a cell without an id (`AUTH`).
+/// Upstream `parseProgressPhaseCell`: `3.`, `Phase 3: C` and `**3.** C` are phase 3, `2FA` its own
+/// id, `3.1` is not `3`; `None` without an id.
 fn progress_phase_id(cell: &str, convention: PhaseIdConvention) -> Option<ProgressPhase> {
     static PATTERNS: [LazyLock<[Regex; 3]>; 2] = [
         LazyLock::new(|| phase_cell_patterns("")),
@@ -2227,11 +1702,7 @@ fn phase_cell_patterns(sub: &str) -> [Regex; 3] {
     .map(|pattern| Regex::new(&pattern).unwrap())
 }
 
-/// Returns true when a `## Progress` table Phase cell is a backlog sentinel
-/// (`Phase 0` / `Phase 999` / `999.x`) that must not be counted. The cell may
-/// carry a label and markdown (`Phase 999: Ice`, `**999.** Ice`), so its id
-/// ([`progress_phase_id`]) decides, or its first word where it has none. Bracket
-/// cells are read by their own rule.
+/// Judged by [`progress_phase_id`], else the first word; bracket cells have their own rule.
 fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool {
     // Under bracket a cell may lead with its `[CODE.MM]` tag (`[GSD.999] 01. Ice`,
     // the display form): the tag's milestone decides, as it does for a heading.
@@ -2277,13 +1748,8 @@ fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool
     is_sentinel_under(convention, token)
 }
 
-/// An ATX heading line as gsd-core's `tokenizeHeadings` reads it
-/// (`src/markdown-sectionizer.cts`): up to 3 leading spaces, 1-6 `#`, then
-/// end of line or a space/tab and the title. Returns `(level, title)`. The
-/// title has its leading blanks, a closing `#` run (preceded by a blank) and
-/// surrounding whitespace removed; a title made only of `#` is empty. A
-/// trailing `\r` is ignored. Four leading spaces, or `#` glued to the title
-/// (`##Progress`), make no heading.
+/// An ATX heading as gsd-core's `tokenizeHeadings` reads it: `(level, title)`; four leading spaces
+/// or a glued `##Progress` is none.
 pub(super) fn atx_heading(line: &str) -> Option<(usize, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     static CLOSING: OnceLock<Regex> = OnceLock::new();
@@ -2301,18 +1767,8 @@ pub(super) fn atx_heading(line: &str) -> Option<(usize, String)> {
     Some((caps[1].len(), rest.trim().to_string()))
 }
 
-/// Per line: whether it is a code-fence delimiter or sits inside a fenced code
-/// block. A port of the fence state machine in gsd-core's
-/// `src/markdown-sectionizer.cts` (`stripFencedCode` / `tokenizeHeadings`):
-/// - a delimiter is up to 3 spaces, then 3+ backticks or tildes, then anything;
-/// - with no fence open, a backtick run whose trailing text holds a backtick is
-///   an ordinary line (CommonMark 4.5); any other delimiter opens a fence;
-/// - inside a fence, a delimiter of the same character, at least as long and
-///   followed by only whitespace, closes it; every other line is content;
-/// - an unterminated fence runs to the end of the input.
-///
-/// Every reader of this file that skips fenced code asks this one mask, and so does the
-/// title of a backlog item's `.md` file.
+/// Port of gsd-core's fence state machine; an unterminated fence runs to the end. Every reader here
+/// that skips code uses this mask.
 pub(crate) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
     let mut open: Option<FenceDelimiter<'_>> = None;
     lines
@@ -2353,7 +1809,6 @@ pub(super) fn closed_fences(lines: &[&str]) -> Vec<(usize, usize)> {
     blocks
 }
 
-/// A line that is a code-fence delimiter by its shape (see [`fenced_line_mask`]).
 struct FenceDelimiter<'a> {
     mark: char,
     length: usize,
@@ -2382,11 +1837,8 @@ impl<'a> FenceDelimiter<'a> {
     }
 }
 
-/// Per line: whether it is inside an HTML comment (`hiddenLineStarts`, gsd-core #7265). A
-/// comment opens on a line whose first text is `<!--`, so one quoted in prose or in a
-/// closed code fence opens nothing. A stray opener must not hide what follows: a comment
-/// that is never closed covers its own line, and a fence that is never closed ends the
-/// pass.
+/// Only a comment opening a line counts (gsd-core #7265); an unclosed one covers just its line, so
+/// a stray opener hides nothing.
 fn html_comment_mask(lines: &[&str]) -> Vec<bool> {
     let mut hidden = vec![false; lines.len()];
     let last_end = lines.iter().rposition(|line| line.contains("-->"));
@@ -2415,28 +1867,16 @@ fn html_comment_mask(lines: &[&str]) -> Vec<bool> {
     hidden
 }
 
-/// gsd-core's `isProgressHeadingTitle` (`src/roadmap-progress.cts`): the title
-/// starts with the word `Progress`, any suffix admitted (`Progress`, `Progress
-/// Tracker`, `Progress (v2.1)`), case-insensitive. `Progression` is not one.
+/// `Progress` plus any suffix, case-insensitive, not `Progression` (upstream
+/// `isProgressHeadingTitle`).
 fn is_progress_heading_title(title: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^Progress\b").unwrap())
         .is_match(title.trim())
 }
 
-/// The milestone token gsd-core compares by identity, not spelling (#5165,
-/// `normalizeMilestoneToken` in `src/roadmap-progress.cts`): `v1.1`, `V1.1`,
-/// ` 1.1 `, `**v1.1**`, a backticked `v1.1`, `v1.1 (current)` and
-/// `[v1.1](ROADMAP.md#v11)` all name `1.1`, and `v1.10` stays `1.10`.
-///
-/// A markdown link is replaced by its text; the first whitespace-separated
-/// token is kept; a leading run of `*`, `_`, backtick and a trailing run of
-/// `*`, `_`, backtick, `:`, `,`, `;` are stripped; then one leading `v`/`V` is
-/// dropped and the rest ASCII-lowercased. Blank input gives an empty string.
-///
-/// Deliberately not built on [`same_milestone`] / `split_milestone_label`:
-/// those need a `v`/`M` short id and so would not match `1.1` to `v1.1`.
-/// [`label_names_milestone`] combines the two for STATE.md's `milestone:`.
+/// Upstream `normalizeMilestoneToken`: `v1.1`, `**V1.1**` and `[v1.1](...)` all give `1.1`, `v1.10`
+/// stays. Not [`same_milestone`], which needs a `v`/`M` id.
 fn normalize_milestone_token(value: &str) -> String {
     static LINK: OnceLock<Regex> = OnceLock::new();
     let link = LINK.get_or_init(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
@@ -2449,66 +1889,15 @@ fn normalize_milestone_token(value: &str) -> String {
     first.to_ascii_lowercase()
 }
 
-/// Parse the authoritative Progress table from ROADMAP.md content, for the
-/// current milestone.
-///
-/// **Which table (gsd-core #5761, `src/roadmap-progress.cts`).** A Progress section
-/// is a level-2 ATX heading outside fenced code and HTML comments whose title
-/// starts with the word `Progress` (`## Progress`, `## Progress Tracker`,
-/// `## Progress (v2.1)`; not `## Progression`, `### Progress`, `# Progress`, or a
-/// 4-space-indented heading), ending at the next level-1/2 heading outside fenced
-/// code. Of several, [`current_progress_section`] takes the current milestone's. The
-/// table is the first one in that section whose header holds `Phase` and `Plans
-/// Complete`; a table without them (a milestone summary table, say) is skipped.
-/// A section with no such table gives `None` and never falls through to a later
-/// table (#2012). A document with no Progress heading also gives `None`: upstream
-/// scans the whole document there, but this app's only caller then keeps the
-/// STATE.md counts GSD itself writes, and a whole-document scan would reopen the
-/// decoy risk (inferred, I-1).
-///
-/// Columns are matched by NAME (case-insensitive), not position, so both the
-/// flat 4-column layout (`Phase | Plans Complete | Status | Completed`) and the
-/// milestone-grouped 5-column layout (with an extra `Milestone` column) — as
-/// well as any column reordering — are handled. Returns `None` when the
-/// `## Progress` section is absent or its table header cannot be interpreted
-/// (missing the required `Phase` / `Plans Complete` columns).
-///
-/// **Milestone slice (gsd-core #5165, `src/roadmap-progress.cts`).** The wanted
-/// milestone is `state_milestone` (STATE.md `milestone:`, the caller's source),
-/// else the ROADMAP's own in-progress milestone ([`active_milestone`]). When one
-/// resolves and the table has a `Milestone` column, only rows whose Milestone
-/// cell names it (compared by [`normalize_milestone_token`]) are counted, so a
-/// roadmap that keeps v1, v2 and v3 rows in one table reports the current
-/// milestone's counts alone. Two rules, each an audit-tagged inference:
-/// - no resolvable milestone, or no `Milestone` column: every row counts
-///   (upstream: an absent milestone keeps every row);
-/// - a resolved milestone the table has no row for: `None`, so the caller keeps
-///   the STATE.md counts rather than a foreign milestone's (upstream's
-///   `deriveProgressFromRoadmap` yields nulls for the same case).
-///
-/// **Phases, not rows (gsd-core #7455).** Rows whose cells name one phase
-/// ([`progress_phase_id`], so `3` and `03`) count once, and the phase is complete
-/// when every row that names it is; plan rows (`3-01`) decide only about a phase
-/// without a row of its own. A cell without an id counts as a phase of its own. The
-/// plan totals are the sum over all counted rows.
-///
-/// Pure: takes `&str`, returns `Option<RoadmapProgress>`, mutates nothing.
-///
-/// mod.rs prefers this over STATE.md frontmatter when present.
+/// The current milestone's counts from its `## Progress` table, per phase rather than per row.
+/// `None` (no table, or no row of the milestone) keeps STATE.md's counts; no whole-document scan,
+/// which would admit decoys.
 pub fn roadmap_progress(content: &str, state_milestone: &str) -> Option<RoadmapProgress> {
     roadmap_progress_in(content, state_milestone, PhaseIdConvention::Legacy)
 }
 
-/// Whether a Progress-table Status cell counts the phase as complete.
-///
-/// gsd-core #6170 (`phase-status.cts`, `CELL_TOKEN_RE`): the cell's LEADING
-/// token is `Complete` or `Completed` (ASCII case-insensitive) followed by the
-/// end of the cell or a non-word character (the regex's `(?!\w)`; the `regex`
-/// crate has no lookahead, so this is a prefix check). Prose after the token is
-/// ignored (#4925), because `phase complete` now writes `Complete - <prose>` and
-/// leaves `Completed` cells as they are. `Completeness review`, `Complete_x`,
-/// `Not started`, `In Progress` and a glyph-led `✅ Complete` do not count. An
-/// exact `Done` also counts: gsdmm's own long-standing extra, kept.
+/// The leading token must be `Complete` / `Completed` (gsd-core #6170), prose may follow; an exact
+/// `Done` also counts, a gsdmm extra.
 fn is_complete_status_cell(cell: &str) -> bool {
     let cell = cell.trim();
     if cell.eq_ignore_ascii_case("done") {
@@ -2533,18 +1922,15 @@ fn is_complete_status_cell(cell: &str) -> bool {
         .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
-/// [`roadmap_progress`] under `convention`: the sentinel rows the table leaves
-/// out are the convention's own ([`is_sentinel_under`]), so under
-/// [`PhaseIdConvention::Bracket`] a `[GSD.999]`-tagged or `999` row is not
-/// counted and a bare `0` row is (D-06). Every other convention reads exactly
-/// what [`roadmap_progress`] reads.
+/// Sentinel rows follow the convention: under bracket `[GSD.999]` is left out and a bare `0`
+/// counts.
 pub fn roadmap_progress_in(
     content: &str,
     state_milestone: &str,
     convention: PhaseIdConvention,
 ) -> Option<RoadmapProgress> {
     let lines: Vec<&str> = content.lines().collect();
-    // #5165: the wanted milestone, STATE.md's first, else the roadmap's own.
+    // STATE.md's milestone first, else the roadmap's own.
     let wanted = if normalize_milestone_token(state_milestone).is_empty() {
         active_milestone(content).unwrap_or_default()
     } else {
@@ -2573,7 +1959,7 @@ pub fn roadmap_progress_in(
 
     for l in scope.iter().skip(header_idx + 2) {
         if !is_table_row(l) {
-            break; // table ended
+            break;
         }
         let cells = split_table_row(l);
         if cells.len() < columns {
@@ -2666,12 +2052,8 @@ fn progress_sections(lines: &[&str]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// The Progress section that counts for the milestone `wanted` names (gsd-core #6920,
-/// #6643): the first one in that milestone's part of the roadmap when it holds a table,
-/// else the first whose table has a row of that milestone, else the first of all. The
-/// milestone's part runs from a heading that names it to the next one that names another
-/// ([`scan_milestones`]). The last fallback is gsdmm's own [inferred]: upstream counts
-/// nothing there, while this app would then show the STATE.md counts of the same table.
+/// The section in the milestone's part of the roadmap, else one with its rows, else the first
+/// (gsdmm's own: upstream counts nothing there).
 fn current_progress_section(
     content: &str,
     lines: &[&str],
@@ -2723,7 +2105,6 @@ fn is_table_row(line: &str) -> bool {
     line.trim().starts_with('|')
 }
 
-/// Where a section's Progress table starts and what its columns are.
 struct ProgressTable {
     /// The header's line in the section; the delimiter row follows it.
     header_idx: usize,
@@ -2734,11 +2115,8 @@ struct ProgressTable {
     milestone_col: Option<usize>,
 }
 
-/// The first table of the section `scope` whose header holds both `Phase` and `Plans
-/// Complete` (case-insensitive, I-5). A table without them is skipped; a section with none
-/// yields `None` and never reaches past its own end (#2012 decoy avoidance). The probe
-/// reads the section's lines as they are, fenced ones included (I-6), as upstream
-/// `findTableWithColumns` does.
+/// A section without such a table yields `None`, never a later one (decoy avoidance); fenced lines
+/// are read, as upstream does.
 fn progress_table(scope: &[&str]) -> Option<ProgressTable> {
     let is_delimiter = |line: &str| {
         let t = line.trim();
@@ -2765,23 +2143,16 @@ fn progress_table(scope: &[&str]) -> Option<ProgressTable> {
     })
 }
 
-// Compiled once, like every pattern of this file: compiling the milestone patterns
-// per call was two thirds of the whole project parse (quick 261222-ih3).
+// Compiled once: compiling the milestone patterns per call costs two thirds of the whole project
+// parse.
 static MILESTONES_HEADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap());
 static MILESTONES_BOUNDARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#{1,2}[ \t]").unwrap());
 static BOLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*").unwrap());
 
-/// The in-progress milestone named in ROADMAP.md's `## Milestones` list.
-///
-/// GSD writes that list as `- 🚧 **<name>** - Phases 1-7 (in progress)`, with
-/// `✅` / `📋` for shipped and planned ones. The bold text of the first entry
-/// marked `🚧` or `(in progress)` is returned; `None` when the section is
-/// absent or nothing in it is marked in progress.
-///
-/// The fallback for a STATE.md without a `milestone:` key — a project whose
-/// roadmap names its milestone should not render an empty `Milestone:` field.
+/// The first `## Milestones` entry marked `🚧` or `(in progress)`; the fallback for a STATE.md
+/// without `milestone:`.
 pub fn active_milestone(content: &str) -> Option<String> {
     let mut in_section = false;
     for line in content.lines() {
@@ -2811,16 +2182,10 @@ pub fn active_milestone(content: &str) -> Option<String> {
     None
 }
 
-/// One milestone a ROADMAP.md names, with the phases it covers (quick
-/// 260923-md1). Display-only: the Roadmap graph's header band and row-end
-/// labels read it; no gate or action does.
+/// Display-only: no gate or action reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoadmapMilestone {
-    /// The label as written, e.g. `v2.0 Autonomous Orchestration`.
-    ///
-    /// **`Untrusted`, not `String`**: it is third-party text out of the
-    /// project's ROADMAP.md, so it reaches a cell only through `shown()`, and
-    /// `ProjectState` gains no free-string field.
+    /// As written. `Untrusted`: third-party text, reaches a cell only through `shown()`.
     pub label: crate::text::Untrusted,
     /// Inclusive declared range (`Phases A-B`), when numeric.
     pub first: Option<PhaseNum>,
@@ -2859,18 +2224,13 @@ impl RoadmapMilestone {
         (self.first.is_some() && self.last.is_some()) || !self.scoped_phases.is_empty()
     }
 
-    /// Whether this milestone holds `phase_id`, by range or heading scope.
     pub fn contains(&self, phase_id: &str) -> bool {
         self.range_contains(phase_id) || self.scoped_phases.contains(&phase_key(phase_id))
     }
 }
 
-/// The index of the milestone holding `phase_id`: the first whose declared
-/// range covers it exactly, else the first whose range covers it through the
-/// inserted-decimal rule, else the first whose heading scope does.
-///
-/// The exact pass comes first so an overlap resolves to the declared range:
-/// with `Phases 1-7` and `Phases 7.1-12`, `7.1` belongs to the second.
+/// Exact range first, then with inserted decimals, then heading scope: with `Phases 1-7` and
+/// `Phases 7.1-12`, `7.1` belongs to the second.
 pub fn milestone_index_of(ms: &[RoadmapMilestone], phase_id: &str) -> Option<usize> {
     ms.iter()
         .position(|m| m.strict_range_contains(phase_id))
@@ -2881,18 +2241,8 @@ pub fn milestone_index_of(ms: &[RoadmapMilestone], phase_id: &str) -> Option<usi
         })
 }
 
-/// The index of the milestone a LIVE phase (one the roadmap still lists outside
-/// its shipped collapses) belongs to, with `active` the active milestone.
-///
-/// A live phase needs its own lookup because GSD's `--reset-phase-numbers`
-/// gives milestones overlapping ranges, and the shipped one is listed first:
-/// [`milestone_index_of`] would put the open phase 1 of `v2.0 Phases 1-3` into
-/// `v1.0 Phases 1-4`. So the active milestone is asked first, then the active
-/// and the later ones (roadmaps list in order), then all of them.
-///
-/// The active milestone is asked for its exact range or its heading scope, not
-/// with [`RoadmapMilestone::contains`]: the inserted-decimal rule there would
-/// take phase 7.1 from a following milestone that declares `Phases 7.1-12`.
+/// `--reset-phase-numbers` makes ranges overlap with the shipped one listed first, so the active
+/// milestone is asked first (exact range or scope only), then later ones, then all.
 pub(crate) fn live_milestone_index_of(
     ms: &[RoadmapMilestone],
     active: Option<usize>,
@@ -2908,13 +2258,8 @@ pub(crate) fn live_milestone_index_of(
     from_active.or_else(|| milestone_index_of(ms, phase_id))
 }
 
-/// Whether the milestone labelled `label` is the one STATE.md's `milestone:`
-/// value `wanted` names: by the rule that merges two labels of one milestone
-/// ([`same_milestone`]), or, for a value of one word, by the label's first token
-/// ([`normalize_milestone_token`], so `v2.0`, `2.0` and `v2.0:` are one).
-///
-/// A value of several words is never compared by its first token: that token of
-/// `Milestone 2: B` is `Milestone`, which `Milestone 1: A` shares.
+/// Same milestone by [`same_milestone`], or a one-word value by the label's first token; several
+/// words never, as `Milestone 1` and `Milestone 2` share a first token.
 pub(super) fn label_names_milestone(label: &str, wanted: &str) -> bool {
     if same_milestone(label, wanted) {
         return true;
@@ -2999,21 +2344,8 @@ fn version_lower(a: &[u64], b: &[u64]) -> bool {
         .is_some_and(|o| o.is_lt())
 }
 
-/// Which milestones are shipped, one flag per milestone — the input to the
-/// Roadmap's collapsed shipped-milestones row (D-A07). Display-only.
-///
-/// A milestone qualifies only when it declares phases
-/// ([`RoadmapMilestone::declares_phases`]). A heading that only mentions a version, like a coverage
-/// section that ends `(v1.5)`, opens no milestone at all (gsd-core #6149), and
-/// a stray milestone without either is never shipped. Then:
-///
-/// 1. When [`active_milestone_index`] finds the active milestone at `a`, every
-///    qualifying milestone listed before it is shipped (roadmaps list in order).
-/// 2. Otherwise, when STATE.md's milestone starts with a version token
-///    (`v0.12`), a qualifying milestone whose short id is a version compared
-///    LOWER by numeric segments is shipped — never lexicographically, so
-///    `v0.9 < v0.11 < v0.12` (sentriq: no roadmap milestone is `v0.12`).
-/// 3. Otherwise nothing is.
+/// Shipped: declares phases and is listed before the active milestone; without one, its version is
+/// numerically below STATE.md's (`v0.9 < v0.11`, never lexical).
 pub fn shipped_milestones(ms: &[RoadmapMilestone], state_milestone: &str) -> Vec<bool> {
     if let Some(active) = active_milestone_index(ms, state_milestone) {
         return ms
@@ -3038,13 +2370,7 @@ pub fn shipped_milestones(ms: &[RoadmapMilestone], state_milestone: &str) -> Vec
         .collect()
 }
 
-/// How many phases a milestone declares: with a numeric range, the count of
-/// integer majors `last.major() - first.major() + 1` (`Phases 1-7.1` → 7);
-/// else the number of scoped phases; else 0.
-///
-/// A display-only approximation: inserted decimal phases (`7.1`) are not
-/// counted on top of their integer, because a range cannot say how many were
-/// inserted.
+/// Approximate, display-only: inserted decimals are not counted on top of their integer.
 pub fn declared_phase_count(m: &RoadmapMilestone) -> u32 {
     match (&m.first, &m.last) {
         (Some(first), Some(last)) if last.major() >= first.major() => {
@@ -3067,7 +2393,6 @@ fn is_version_like(short: &str) -> bool {
     }
 }
 
-/// Whether two raw labels name the same milestone (PI-7).
 fn same_milestone(a: &str, b: &str) -> bool {
     if a.trim().eq_ignore_ascii_case(b.trim()) {
         return true;
@@ -3077,57 +2402,14 @@ fn same_milestone(a: &str, b: &str) -> bool {
     is_version_like(&sa) && is_version_like(&sb) && sa.eq_ignore_ascii_case(&sb)
 }
 
-/// Every milestone a ROADMAP.md names, in roadmap order, deduped. Never fails;
-/// empty when nothing matches.
-///
-/// Sources (research §1): `## Milestones` bullets (label = the bold text),
-/// `<summary>` lines, and `##`-`####` headings that carry a version token or
-/// `Milestone <n>`. Each may declare `Phases A-B`; a `## Milestones` bullet
-/// may also declare a single `Phase N`. A milestone heading additionally
-/// opens a scope that collects the phase headers nested beneath it, closed by
-/// the next heading of the same or a higher level.
-///
-/// Under [`PhaseIdConvention::MilestonePrefixed`] the heading scope reads
-/// `M-NN` phase headings and checklist entries (`### Phase 3-01: Migrate to v2
-/// API` is a phase, never a `v2` milestone; upstream 30322c042
-/// `buildCurrentMilestoneRoadmapPhaseIdsField`). The milestone-list `range` /
-/// `single` regexes and the [`extract_phase_id`] endpoints keep the legacy
-/// token, because there is no `M-NN` milestone-list range grammar to port
-/// (quick-261105-fq6, musk M-0043 item 3 — not applicable):
-/// - gsd-core 1.20.1 has no milestone-list range reader. No `phases?\s+<id>`
-///   range reader exists in `src/roadmap-parser.cts`, `src/milestone.cts`,
-///   `src/roadmap.cts` or `src/init.cts`; the only `\bphases?\s+(` source is
-///   `PHASE_DEP_REF_SOURCE`, used for dependency lists only (`init.cts:3378`,
-///   `planning-inspect.cts:1071`). Current-milestone membership is heading
-///   scope, which this function reads under M-NN.
-/// - Its M-NN migrator (`src/roadmap-upgrade.cts`) never rewrites milestone
-///   bullets: it contains no `Phases` rewrite.
-/// - Its template (`templates/roadmap.md:145-152`) shows only legacy
-///   `Phases 1-4` bullets.
+/// From `## Milestones` bullets, `<summary>` lines and versioned or `Milestone <n>` headings, in
+/// order, deduped. Ranges keep the legacy token under `M-NN`: gsd-core has no such range grammar.
 pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapMilestone> {
     roadmap_milestones_in(content, mode, "")
 }
 
-/// [`roadmap_milestones`] with STATE.md's `milestone:` (`state_milestone`).
-///
-/// Only a bracket project reads it (D-08). Under [`PhaseIdConvention::Bracket`] a
-/// heading of level 2-3 that is a bracket followed by a **name**
-/// (`## [GSD.02] Foundation`, never a phase heading such as `### [GSD.02] 05:`)
-/// opens a milestone of its own, and its section runs to the next bracket
-/// milestone heading of another id ([`isBracketMilestoneBoundary`],
-/// `src/roadmap-parser.cts:502-514`, v1.24.0): a heading of the **same** id
-/// (`## [GSD.02] Foundation (Phase Details)`) continues it, and a bracket phase
-/// heading never ends it, at any level. Its scope is the qualified keys (and
-/// migration-window numeric ids) of the phases nested in it, so
-/// [`milestone_index_of`] tells `GSD.01-05` from `GSD.02-05`.
-///
-/// When no milestone is labelled by `state_milestone` (no `vX.Y` heading names
-/// it), the first name-only bracket milestone whose `MM` is STATE's major, padded
-/// to two digits, is the active one: port of `bracketFallbackHeadingMatches`
-/// (`src/roadmap-parser.cts:1450-1477`, v1.24.0). It is labelled
-/// `{STATE's first token} {its name}` (`v2.0 Foundation`) so STATE.md's
-/// `milestone: v2.0` finds it through [`active_milestone_index`] [inferred]: the
-/// label is the one handle that function matches on.
+/// Only bracket projects read `state_milestone`: name-only `## [GSD.02] Foundation` headings are
+/// milestones there, and STATE's major picks the active one when no `vX.Y` label does.
 pub fn roadmap_milestones_in(
     content: &str,
     mode: impl Into<ScanMode>,
@@ -3145,7 +2427,7 @@ fn scan_milestones(
 ) -> (Vec<RoadmapMilestone>, Vec<(usize, usize)>) {
     let mode = mode.into();
     let convention = mode.convention;
-    // The optional `(` reads sentriq's `## v0.11 Phases (4-7) — archived`.
+    // The optional `(` reads headings like `## v0.11 Phases (4-7) — archived`.
     static RANGE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             r"(?i)\bphases?\s+\(?({id})\s*[-\x{{2013}}\x{{2014}}]\s*({id})",
@@ -3157,13 +2439,8 @@ fn scan_milestones(
         LazyLock::new(|| Regex::new(&format!(r"(?i)\bphase\s+({id})", id = PHASE_ID)).unwrap());
     static ANY_HEADING: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)\s*$").unwrap());
-    // A build-phase heading (`#### Build phase 14 (Milestone 3): …`) counts as
-    // a phase heading here: otherwise its `(Milestone 3)` reads as a milestone
-    // of its own, and its id never joins the enclosing milestone's scope.
-    // A spaced-dash heading (`### Phase 2 - Migrate to v2 API`) is a phase
-    // heading too, never a `v2` milestone (quick 260926-fi9).
-    // Under bracket the `[Pp]hase ` lead is the bracket reader intro
-    // ([`BRACKET_INTRO`]); the other conventions keep their exact pattern.
+    // Build-phase and spaced-dash headings are phase headings too, else `(Milestone 3)` or `to v2
+    // API` reads as a milestone.
     let local_intro = match convention {
         PhaseIdConvention::Bracket => BRACKET_INTRO,
         PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => "[Pp]hase ",
@@ -3176,9 +2453,7 @@ fn scan_milestones(
             id = id
         )
     });
-    // The same entry opening as the phase parsers (#5763). Bold stays required
-    // here (I-10): widening the milestone scope to plain bullets is not part of
-    // this port.
+    // Bold stays required: plain bullets do not widen the milestone scope.
     static PHASE_CHECKLIST: [OnceLock<Regex>; 3] = [const { OnceLock::new() }; 3];
     let phase_checklist = per_convention(&PHASE_CHECKLIST, convention, |id| {
         format!(
@@ -3189,14 +2464,8 @@ fn scan_milestones(
             id = id
         )
     });
-    // A heading opens a milestone only when its version token LEADS its text
-    // (gsd-core #6149, de0eefe18 / PR #6416, v1.23.0: `MILESTONE_LEADING_PREFIX`
-    // in `src/roadmap-parser.cts`; quick task 261124-fox, I-fox-7). Before the
-    // token only whitespace, `✅ 📋 🚧`, `*`, the word `Roadmap` and a `[bracket
-    // id]` may stand, plus at most ONE bounded `… Milestone [N]:` label, so
-    // `## Requirement Coverage (v1.5)` mentions a version without being that
-    // milestone. This build keeps its local acceptance of a bare-major `v2`
-    // (`### 🚧 v2 Core engine`), which upstream's `v\d+\.\d+` does not read.
+    // A version opens a milestone only when it leads the heading (gsd-core #6149), so `##
+    // Requirement Coverage (v1.5)` does not. A bare `v2` is accepted, unlike upstream.
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         let filler = r"(?:[\s\x{2705}\x{1F4CB}\x{1F6A7}*]|Roadmap\b|\[[^\]\n]{0,64}\])*";
         Regex::new(&format!(
@@ -3211,9 +2480,7 @@ fn scan_milestones(
     let endpoint = |text: &str| {
         extract_phase_id(text, PhaseIdConvention::Legacy).and_then(|id| PhaseNum::parse(&id))
     };
-    // Under bracket a milestone heading may lead with its `[CODE.MM]` id
-    // (`## [GSD.02] v2.0`): the id is the section's identity, not its label, so
-    // the label is `v2.0` and STATE.md's `milestone: v2.0` finds it.
+    // A heading's `[CODE.MM]` is identity, not label, so STATE's `milestone: v2.0` finds it.
     static BRACKET_ID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*").unwrap()
     });
@@ -3269,18 +2536,14 @@ fn scan_milestones(
     let mut in_ms_section = false;
     // The open heading scope: (heading level, index into `raw`).
     let mut scope: Option<(usize, usize)> = None;
-    // Under bracket: the open name-only milestone as (its id `GSD.02`, heading
-    // level, index into `raw`), and every such milestone as (index into `raw`,
-    // its `MM` as written). It stays open while a version heading nested in it
-    // holds `scope`, and takes `scope` back when that one ends.
+    // The open name-only bracket milestone, and all of them with their `MM`; it takes `scope` back
+    // when a nested version heading ends.
     let mut scope_bracket: Option<(String, usize, usize)> = None;
     let mut bracket_milestones: Vec<(usize, String)> = Vec::new();
     static BRACKET_LEAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap()
     });
-    // `BRACKET_PHASE_TAIL_RE` (`src/roadmap-parser.cts:470-473`): a bracket phase
-    // heading is a bracket followed by a number-then-colon (`[GSD.02] 05:`,
-    // `[GSD.02] 05.03:`) or by a `Phase` label.
+    // A bracket phase heading: a number then a colon, or a `Phase` label.
     static BRACKET_PHASE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)^\[[A-Z][A-Z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+[\w][\w.-]*|[0-9][\w.-]*)(?:\s*\([^)\n]{0,200}\))?\s*:",
@@ -3290,9 +2553,8 @@ fn scan_milestones(
     let mut scoped: Vec<(usize, String)> = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
-    // Custom naming: a custom heading is a phase heading here too (so its
-    // `(Milestone 2)` tag is no milestone of its own), and a custom id declared
-    // under a milestone heading joins that milestone's scope (D-08).
+    // Custom headings are phase headings here too, so `(Milestone 2)` is no milestone, and their
+    // ids join the scope.
     let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
     for (idx, line) in lines.iter().copied().enumerate() {
         // A fenced example opens no milestone and scopes no phase (#5880).
@@ -3440,7 +2702,7 @@ fn scan_milestones(
         }
     }
 
-    // Dedupe (PI-7): keep the first entry's label and position.
+    // Dedupe: keep the first entry's label and position.
     let mut out: Vec<(String, RoadmapMilestone)> = Vec::new();
     let mut kept_at: Vec<usize> = Vec::new();
     for (label, m) in raw {
@@ -3496,7 +2758,7 @@ mod tests {
 
     #[test]
     fn a_zero_padded_detail_heading_merges_with_its_checklist_entry() {
-        // ttbook's shape: checklist `Phase 7.1`, details heading `Phase 07.1`.
+        // Checklist `Phase 7.1`, details heading `Phase 07.1`.
         let roadmap = "## Phases\n\n\
             - [x] **Phase 7: Consolidation** - c\n\
             - [ ] **Phase 7.1: Apply rulings (INSERTED)** - apply\n\n\
@@ -3596,8 +2858,6 @@ mod tests {
         );
     }
 
-    // ── quick 260926-gtl: letter-suffixed phase ids (gsd-core #2128 / #4830) ──
-
     #[test]
     fn letter_suffixed_phase_ids_parse_in_every_recognizer() {
         let roadmap = "## Phases\n\n\
@@ -3652,8 +2912,6 @@ mod tests {
             Some("letter-suffixed goal")
         );
     }
-
-    // ── Plan 20-03 Task 3: declared roadmap dependencies ──
 
     /// Parse a `## Phase Details` entry carrying `depends` as its dependency
     /// line, and return the phase's declared dependencies.
@@ -3727,8 +2985,6 @@ mod tests {
         assert!(depends_of("Nothing").is_empty());
     }
 
-    // ── quick 260926-gtl: gsd-core 1.15.0 PHASE_DEP_REF parity (#4764) ──
-
     /// Parse `### Phase {row}: X` carrying `text` as its dependency line and
     /// return the declared dependencies of the phase numbered `row`.
     fn depends_of_row(row: &str, text: &str) -> Vec<String> {
@@ -3742,8 +2998,7 @@ mod tests {
 
     #[test]
     fn depends_on_matches_gsd_1_15_dep_phases() {
-        // Every value MEASURED 2026-09-26 with the built 1.15.0 oracle's
-        // `init manager` dep_phases over a roadmap holding exactly this line.
+        // Every value is measured against gsd-core 1.15.0's `init manager` dep_phases.
         let rows: &[(&str, &str, &[&str])] = &[
             ("2", "phase 1", &["1"]),
             (
@@ -3807,9 +3062,8 @@ mod tests {
         );
     }
 
-    /// gsd-core v1.24.0 #6507: negation prose is read EXCEPT as a lead. Every
-    /// value here was MEASURED against the installed 1.24.0 `init.manager`
-    /// (`Phase 3, and blocks on nothing in Phases 9-11` keeps 3, 9 and 11).
+    /// Negation prose is read except as a lead (gsd-core #6507); every value is measured against
+    /// 1.24.0.
     #[test]
     fn depends_on_still_reads_negation_prose_after_a_dependency() {
         assert_eq!(
@@ -3820,9 +3074,8 @@ mod tests {
         );
     }
 
-    /// Quick task 261130-mh5 (gsd-core #6507, v1.24.0, I-mh5-4): a value that
-    /// LEADS with Nothing or None declares no dependencies; the boundary is the
-    /// word, not the prefix, and only the lead counts.
+    /// A Nothing/None lead declares nothing; the boundary is the whole word, and only the lead
+    /// counts.
     #[test]
     fn a_leading_nothing_or_none_declares_no_dependencies() {
         for text in [
@@ -3903,7 +3156,6 @@ mod tests {
         assert_eq!(phases[0].name, "Core Infrastructure");
         assert!(phases[2].completed);
         assert_eq!(phases[1].name, "Dashboard and Navigation");
-        // No plan items listed, so counts should be 0
         assert_eq!(phases[0].total_plans, 0);
         assert_eq!(phases[0].completed_plans, 0);
     }
@@ -4066,9 +3318,7 @@ Plans:
 
     #[test]
     fn test_parse_roadmap_dedupes_summary_and_details() {
-        // A standard GSD 1.8.0 roadmap describes each phase twice: once in the
-        // summary checklist near the top, once under `## Phase Details`. The two
-        // copies must merge into a single entry per phase number.
+        // The checklist and `## Phase Details` copies must merge into one entry per phase.
         let content = r#"# Roadmap
 
 - [x] **Phase 4: Visualization** - ASCII roadmap rendering
@@ -4260,7 +3510,7 @@ Plans:
 
     #[test]
     fn test_parse_roadmap_three_real_phases_unaffected() {
-        // A normal roadmap of 3 real phases is unchanged by the new filters.
+        // The sentinel filters leave a normal roadmap alone.
         let content = r#"- [ ] **Phase 1: One** - a
 - [x] **Phase 2: Two** - b
 - [ ] **Phase M-2: Three** - c
@@ -4309,9 +3559,7 @@ Plans:
 
     #[test]
     fn test_roadmap_progress_status_cell_leading_token_rule() {
-        // gsd-core #6170: `Complete` / `Completed` as the leading token, then
-        // the end of the cell or a non-word character; prose after it is
-        // ignored. `Done` keeps counting (gsdmm's own long-standing extra).
+        // Leading `Complete` / `Completed` counts (gsd-core #6170), and `Done`, a gsdmm extra.
         let table = |status: &str| {
             format!(
                 "## Progress\n\n| Phase | Plans Complete | Status |\n| --- | --- | --- |\n| 1. A | 1/1 | {status} |\n"
@@ -4480,11 +3728,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(roadmap_progress(content, ""), None);
     }
 
-    // ── quick 261103-em6: gsd-core #5165 milestone slice ───────────────────
-
-    /// The milestone-grouped Progress table the #5165 tests share: v1.0 has two
-    /// complete phases (5 plans), v1.1 one complete of two (1 of 3 plans), and a
-    /// v1.1 backlog sentinel row that is never counted.
+    /// v1.0 has two complete phases (5 plans), v1.1 one of two (1 of 3 plans) plus a backlog
+    /// sentinel row.
     const PROGRESS_5165: &str = "# Roadmap\n\n## Progress\n\n\
         | Phase | Milestone | Plans Complete | Status | Completed |\n\
         | --- | --- | --- | --- | --- |\n\
@@ -4574,8 +3819,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         let p = roadmap_progress(content, "v1.1").expect("table parses");
         assert_eq!(counts(&p), (2, 1, 4, 3));
     }
-
-    // ── Progress section and Phase cells of gsd-core 1.26.0 ────────────────
 
     const PROGRESS_HEAD: &str =
         "| Phase | Plans Complete | Status | Completed |\n| --- | --- | --- | --- |\n";
@@ -4721,8 +3964,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
     }
 
-    // ── quick 261103-em6: gsd-core #5761 Progress-section owner ────────────
-
     const TABLE_5761: &str = "| Phase | Plans Complete | Status | Completed |\n\
         | --- | --- | --- | --- |\n\
         | 1. Real | 1/2 | In Progress | |\n";
@@ -4780,8 +4021,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn progress_5761_first_table_with_required_columns_wins() {
-        // The wordoclock shape: a milestone summary table first, the per-phase
-        // table under a level-3 heading that does not end the section.
+        // A milestone summary table first, the per-phase table under a level-3 heading that does
+        // not end the section.
         let content = "## Progress\n\n\
             | Milestone | Phases | Plans | Status | Shipped |\n\
             | --- | --- | --- | --- | --- |\n\
@@ -4797,7 +4038,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn progress_5761_section_without_matching_table_does_not_fall_through() {
-        // #2012: the later `## Archive` table is a decoy, not the Progress table.
+        // The later `## Archive` table is a decoy.
         let content = format!(
             "## Progress\n\n\
             | Milestone | Phases | Status |\n| --- | --- | --- |\n| v1 | 3 | Shipped |\n\n\
@@ -4808,8 +4049,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn progress_5761_headingless_document_is_none() {
-        // Upstream scans a headingless document whole; this app returns None so
-        // the STATE.md counts stand (inferred, I-1).
+        // Upstream scans a headingless document whole; this app returns `None` so the STATE.md
+        // counts stand.
         assert_eq!(roadmap_progress(TABLE_5761, ""), None);
     }
 
@@ -4848,11 +4089,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             [false, false, true, true, true, true, false, true, true, true, false]
         );
     }
-
-    // ── quick 261103-em6: gsd-core #5763 phase-entry grammar ───────────────
-    //
-    // Upstream: `src/phase-entry-grammar.cts` and
-    // `docs/reference/roadmap-phase-entry.md` (readers #5763, writers #5764).
 
     fn one_phase(line: &str) -> RoadmapPhase {
         let phases = parse_roadmap_phases(line, PhaseIdConvention::Legacy);
@@ -4926,7 +4162,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn entry_grammar_5763_mid_line_mentions_are_not_entries() {
-        // Both were entries at HEAD through the unanchored R1.
         for line in [
             "text - [ ] **Phase 1: Mid** - d",
             "> - [ ] **Phase 2: Quoted** - d",
@@ -4942,7 +4177,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
     #[test]
     fn entry_grammar_5763_gapless_split_and_lone_star_forms_are_not_entries() {
         for line in [
-            // No marker gap: not a list item (#5764 row).
+            // No marker gap: not a list item.
             "-[ ] **Phase 1: A** - d",
             "-[ ] Phase 1: A",
             "*[x] **Phase 1: A**",
@@ -4988,8 +4223,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             .expect("the v2.0 Current milestone");
         assert_eq!(current.scoped_phases, [phase_key("9"), phase_key("10")]);
     }
-
-    // ── quick 260923-md1: milestone membership ─────────────────────────────
 
     fn labels(ms: &[RoadmapMilestone]) -> Vec<&str> {
         ms.iter().map(|m| m.label.as_raw_for_logic_only()).collect()
@@ -5198,14 +4431,10 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
     }
 
-    // ── Phase 24-01: vendored real-roadmap fixtures ─────────────────────────
-
     const TTBOOK_ROADMAP: &str = include_str!("../../tests/fixtures/roadmaps/ttbook-ROADMAP.md");
 
-    /// Characterisation guard (Pitfall 1): GSD's own heading grammar does not
-    /// recognise `#### Build phase N` headings, so the GSD-facing phase list
-    /// must not either. Pinned against the parser as it stood BEFORE build-phase
-    /// support landed; it must stay byte-identical.
+    /// GSD does not recognise `#### Build phase N` headings, so the GSD-facing list must not
+    /// either.
     #[test]
     fn ttbook_fixture_gsd_phase_list_is_unchanged_by_build_phase_support() {
         let phases = parse_roadmap_phases(TTBOOK_ROADMAP, PhaseIdConvention::Legacy);
@@ -5390,9 +4619,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(goals.len(), 1);
     }
 
-    // ── quick 260926-gtl: gsd-core 1.15.0 extractPhaseFieldMultiline parity
-    //    (#4731 / #4837). Every expected value MEASURED 2026-09-26 with the
-    //    built 1.15.0 oracle's `roadmap get-phase 1` over the same body. ──
+    // Expected values are measured against gsd-core 1.15.0's `roadmap get-phase 1` over the same
+    // body.
 
     /// The goal of phase 1 when `body` sits alone under `### Phase 1: T` — one
     /// roadmap string per case, so an unbalanced fence cannot leak across.
@@ -5403,7 +4631,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn a_hard_wrapped_goal_reads_past_the_line_break() {
-        // This repository's own ROADMAP `999.4` goal, verbatim.
+        // This repository's own ROADMAP goal, verbatim.
         let body = "**Goal:** Decide whether the `COVERAGE.md` sub-stage should be read as a *state* parsed\n\
             from frontmatter rather than as a *presence bit*, and change the Pipeline drill-down\n\
             rendering if so.\n\
@@ -5519,8 +4747,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             }
         }
     }
-
-    // ── Phase 24-01 Task 3: shipped-milestone facts ──
 
     #[test]
     fn daily_vow_shipped_milestones_are_the_five_before_v1_5() {
@@ -5686,9 +4912,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
     }
 
-    /// T-24-03: the fixtures are excerpts of PRIVATE roadmaps shipped in a
-    /// public crate. Every goal body must stay replaced, and no fixture may
-    /// carry an absolute home path (see `tests/fixtures/roadmaps/README.md`).
+    /// Fixtures are excerpts of private roadmaps in a public crate: every goal body stays replaced,
+    /// and none may carry an absolute home path.
     #[test]
     fn vendored_roadmap_fixtures_are_sanitised() {
         let fixtures = [
@@ -5743,8 +4968,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             "the guard saw every fixture goal"
         );
     }
-
-    // --- phase_section (debug backlog-content-empty) -----------------------
 
     #[test]
     fn a_phase_section_keeps_deeper_sub_headings_and_ends_at_a_sibling() {
@@ -5978,8 +5201,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(phase_section("", "999.1"), None);
     }
 
-    /// quick-260924-drx: the editor jumps to the heading the pane displays —
-    /// 1-based, fence-aware, and by phase key like `phase_section`.
+    /// The editor jumps to the heading the pane displays: 1-based, fence-aware, by phase key.
     #[test]
     fn a_phase_section_line_is_the_one_based_line_of_its_heading() {
         let roadmap = "# Roadmap\n\n## Backlog\n\n\
@@ -6013,8 +5235,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             );
         }
     }
-
-    // ── quick 260926-fi9: shipped-milestone collapses ───────────────────────
 
     #[test]
     fn ttbook_shipped_v1_lines_parse_as_shipped_phases() {
@@ -6121,8 +5341,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(live.len(), 1);
         assert_eq!((live[0].completed_plans, live[0].total_plans), (0, 0));
     }
-
-    // ── quick 260926-fi9 Task 2: every observed shape, both channels ───────
 
     const V1_ERA_ROADMAP: &str =
         include_str!("../../tests/fixtures/roadmap-shapes/v1-era-ROADMAP.md");
@@ -6372,8 +5590,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(bare[0].name, "Name");
         assert_eq!(bare[0].description, "");
 
-        // A `--` tail is the existing grammar's: it keeps the second dash, as
-        // it always has.
+        // A `--` tail keeps its second dash.
         let dashed = parse_roadmap_phases(
             "- [x] **Phase 3: Three** -- desc\n",
             PhaseIdConvention::Legacy,
@@ -6402,8 +5619,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert!(retired.is_empty());
     }
 
-    // --- quick-261105-e7v: gsd-core's milestone-prefixed `M-NN` ids ---------
-
     const MP: PhaseIdConvention = PhaseIdConvention::MilestonePrefixed;
 
     #[test]
@@ -6429,7 +5644,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
         assert_eq!(merged.len(), 1);
 
-        // Everything that is not an M-NN id reads as before.
+        // Ids that are not `M-NN` read as usual.
         let mixed = parse_roadmap_phases("### Phase 3: Gamma\n### Phase 07.1: X\n", MP);
         let numbers: Vec<&str> = mixed.iter().map(|p| p.number.as_str()).collect();
         assert_eq!(numbers, ["3", "07.1"]);
@@ -6491,9 +5706,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn milestone_prefixed_depends_on_keeps_upstream_range_endpoints() {
-        // gsd-core 1.20.1 reads `Phase 3-01` as the endpoints `3` and `01`
-        // (oracle `dep_phases ["3","01"]`, `deps_satisfied` false): a
-        // deliberate, fail-closed non-change pinned here (upstream 30322c042).
+        // `Phase 3-01` reads as the endpoints `3` and `01`, as in gsd-core: deliberately
+        // fail-closed.
         let content = "### Phase 3-02: Beta\n\n**Depends on**: Phase 3-01\n";
         let phases = parse_roadmap_phases(content, MP);
         assert_eq!(phases.len(), 1);
@@ -6521,8 +5735,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert!(section.contains("ship the alpha"));
         assert!(!section.contains("Beta"));
     }
-
-    // ---- custom naming (`phase_naming: "custom"`) ----------------------------
 
     const CUSTOM: ScanMode = ScanMode {
         convention: PhaseIdConvention::Legacy,
@@ -6721,13 +5933,10 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(numbers(&parse_shipped_phases(roadmap, CUSTOM)), ["OLD"]);
     }
 
-    // ---- bracket ids (ADR-612) ------------------------------------------------
-
     const BRACKET: PhaseIdConvention = PhaseIdConvention::Bracket;
 
-    /// The pattern strings the Legacy and `M-NN` slots compiled before the
-    /// bracket slot existed, written out literally: the bracket work widened the
-    /// caches to three slots and must not have moved either of these two.
+    /// The Legacy and `M-NN` pattern strings, written out literally: the bracket cache slot must
+    /// not move them.
     #[test]
     fn the_legacy_and_milestone_prefixed_slots_compile_their_original_patterns() {
         const LEGACY_ID: &str = r"(?:[A-Za-z]{1,4}-)?[0-9][0-9.]*[A-Za-z]?(?:\.[0-9]+)*";
@@ -6770,10 +5979,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
 
     #[test]
     fn a_bracket_heading_is_the_qualified_phase_of_its_intro() {
-        // gsd-core's reader intros (`[ID] PP:`, `[ID]PP:`, `[ID] Phase PP:`, a
-        // bare `Phase PP:` in the migration window) are phases; the writer-side
-        // declaration scans (`Phase [ID] PP:`, `[ID] PP - Name`), a non-canonical
-        // milestone or phase width and a letter suffix are not (D-03, C1).
+        // Reader intros and a bare `Phase PP:` are phases; writer-side scan forms, non-canonical
+        // widths and letter suffixes are not.
         let roadmap = "## [GSD.02] v2.0\n\n\
             ### [GSD.02] Phase 01: Word form\n\n\
             ### Phase [GSD.02] 02: Word first\n\n\
@@ -6887,8 +6094,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(phase_section(roadmap, "GSD.03-05"), None);
     }
 
-    // ---- bracket dependencies (RESEARCH M2) ------------------------------------
-
     /// The dependencies a bracket phase `GSD.02-NN` declares in `value`.
     fn bracket_deps(own: &str, value: &str) -> Vec<String> {
         let roadmap =
@@ -6954,8 +6159,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             ["GSD.01-05", "GSD.01-06"]
         );
     }
-
-    // ---- bracket readers in full (RESEARCH M4) ---------------------------------
 
     #[test]
     fn the_measured_m4_heading_table_reads_as_the_oracle_does() {
@@ -7039,8 +6242,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         // `[GSD.02] 999` is tagged milestone 02, so a real phase; a bare `0` is
         // a real phase under bracket; a leading `999` is a sentinel.
         assert_eq!(numbers(&phases), ["GSD.02-999", "0", "GSD.02-01"]);
-        // The same ROADMAP under Legacy reads no bracket phase, and `0` is a
-        // sentinel there (unchanged).
+        // Under Legacy the same ROADMAP reads no bracket phase, and `0` is a sentinel.
         assert_eq!(
             numbers(&parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy)),
             Vec::<&str>::new()
@@ -7057,7 +6259,6 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         let bracket = roadmap_progress_in(progress, "", BRACKET).unwrap();
         assert_eq!(bracket.total_phases, 2, "the real phase and the bare zero");
         assert_eq!(bracket.completed_phases, 1);
-        // Every other convention reads the table exactly as before.
         let legacy = roadmap_progress(progress, "").unwrap();
         assert_eq!(legacy.total_phases, 3);
     }
@@ -7216,8 +6417,8 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             let phases = parse_roadmap_phases(roadmap, convention);
             assert_eq!(phases[0].depends_on, ["3", "4"]);
         }
-        // Under bracket a legacy numeric phase (the migration window) keeps its
-        // legacy tokens as written: it has no milestone to qualify them with.
+        // Under bracket a legacy numeric phase keeps its tokens as written: it has no milestone to
+        // qualify them with.
         let phases = parse_roadmap_phases(roadmap, BRACKET);
         assert_eq!(phases[0].depends_on, ["3", "4"]);
     }

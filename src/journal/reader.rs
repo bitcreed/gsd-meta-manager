@@ -1,90 +1,39 @@
-//! Byte-offset tail (OBS-01, OBS-06, D-13).
-//!
-//! **Phase 31 trimmed this file to the tail.** The tolerant NDJSON record parse
-//! (`JournalRecord`, `parse_line`, `read_all`, the `seq` gap check) read the
-//! legacy `drive` run journal, which is deleted. What stays is the byte-offset
-//! tail the Driver tab uses to follow a launcher run's `LOG.md`.
-//!
-//! The tail is **tolerant by construction and never fatal**: every line arriving
-//! here comes from a file an untrusted agent's output shaped. A non-UTF-8
-//! fragment is skipped, a torn trailing line is left for the next read, and no
-//! panicking accessor exists in the non-test region of this file. Serde's strict
-//! unknown-field rejection attribute is never opted into anywhere under `src/`
-//! (`tests/spawn_seam_guard.rs::no_executable_line_in_src_opts_into_strict_unknown_field_rejection`).
-//!
-//! ## Why the tail splits on bytes
-//!
-//! The standard line-iterating reader wrapper (`BufReader::lines()`) treats
-//! end-of-file as a line terminator, so it yields a **torn** trailing line as if
-//! it were complete. That turns a self-healing torn write into a permanently
-//! lost event — the exact failure D-13 forbids. Measured against a file whose
-//! last line was torn:
-//!
-//! ```text
-//! BufReader::lines  -> ["{\"a\":1}", "{\"b\":2}", "{\"c\":tor"]   <-- yields the TORN line
-//! tail_file         -> ["{\"a\":1}", "{\"b\":2}"]                 <-- leaves it for next read
-//! ```
-//!
-//! So the tail reads bytes, stops at the last `\n`, and leaves any trailing
-//! partial line unconsumed to be re-read once the writer finishes it.
-//!
-//! ## What the tail notices about the file, and what the caller must
-//!
-//! [`tail_file`] detects **truncation only**: a file shorter than the cursor. It
-//! works on a handle and cannot tell that the path now names another file. The
-//! caller owns that check, as `read_log_delta` does by comparing `(dev, ino)`:
-//! without it, a longer file put in place of the log would be read from the middle.
+//! Byte-offset tail for a launcher run's `LOG.md`; never fatal, since untrusted agent output shapes
+//! the file.
+//! Not `BufReader::lines()`, which yields a torn last line as complete and so loses it.
+//! [`tail_file`] detects only truncation: the caller must detect a replaced file, as
+//! `read_log_delta` does by `(dev, ino)`.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use super::MAX_TAIL_BYTES;
 
-/// How far into a log a reader has already consumed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TailCursor {
     /// Byte offset of the first unconsumed byte.
     pub offset: u64,
 }
 
-/// The result of one tail read.
 #[derive(Debug, Default)]
 pub struct TailRead {
     /// Complete, newline-terminated lines only.
     pub lines: Vec<String>,
     /// Advance the caller's stored cursor to this.
     pub cursor: TailCursor,
-    /// The file is shorter than the cursor, so it was read from the start: whatever
-    /// the caller gathered before is stale, and it starts its ring over.
+    /// The file is shorter than the cursor, so it was read from the start: drop what was gathered
+    /// before.
     pub restarted: bool,
-    /// A line exceeded [`MAX_TAIL_BYTES`] and was stepped over. Diagnostic.
-    ///
-    /// This branch is **pure defence against a corrupted file** - no line a
-    /// launcher run's log legitimately holds can approach the bound, so reaching
-    /// it means the bytes on disk are not bytes a well-behaved writer wrote.
-    ///
-    /// **The cursor advancing past the offending region is the entire point.**
-    /// The alternative — leaving the cursor parked, as an ordinary torn line
-    /// does — is not a smaller failure but a permanent one: a line that cannot
-    /// complete never completes, so the offset never moves again and *every
-    /// later event in the run becomes invisible forever*. Stepping over loses one
-    /// unparseable region; not stepping over loses the rest of the run.
+    /// A line over [`MAX_TAIL_BYTES`] (a corrupted file) was stepped over: a parked cursor would
+    /// hide every later line forever.
     pub skipped_oversize: bool,
 }
 
-/// Read every complete line of `f` after `cursor`, leaving a torn tail unconsumed.
-///
-/// Three edge cases are handled deliberately, each marked at its branch: a file
-/// shorter than the cursor, a file growing during the read, and a non-UTF-8 fragment.
-///
-/// It takes a file the caller already opened: one that must vet the handle itself
-/// (type, `(dev, ino)`) opens the file once, checks it, and tails that handle, so no
-/// check is separated from the read by a second open of the path (T-30-24). The
-/// handle's position is moved.
+/// Read complete lines after `cursor`, leaving a torn tail. Takes an open file so a caller can vet
+/// the handle and tail that same handle; moves its position.
 pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
     let len = f.metadata()?.len();
 
-    // (a) Truncation: the file is shorter than where we left off.
     let mut restarted = false;
     if len < cursor.offset {
         cursor.offset = 0;
@@ -100,10 +49,8 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
 
     f.seek(SeekFrom::Start(cursor.offset))?;
 
-    // (b) Another process may be appending RIGHT NOW. Reading to end rather than
-    //     reading exactly `len - offset` bytes is what tolerates the file having
-    //     grown since the metadata call, and cannot fail if it shrank. `.take()`
-    //     bounds the read.
+    // Read to end, not exactly `len - offset`, so a concurrent append or shrink cannot fail it;
+    // `.take()` bounds it.
     let mut buf = Vec::new();
     f.take(MAX_TAIL_BYTES).read_to_end(&mut buf)?;
 
@@ -112,10 +59,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
             let lines = buf[..=idx]
                 .split(|&b| b == b'\n')
                 .filter(|s| !s.is_empty())
-                // (c) A non-UTF-8 fragment is skipped, never lossily mangled: a
-                //     lossy conversion would silently inject U+FFFD into a
-                //     payload and the corruption would be indistinguishable from
-                //     content.
+                // Skipped, not lossily converted: U+FFFD would be indistinguishable from content.
                 .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_owned))
                 .collect();
             Ok(TailRead {
@@ -127,9 +71,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
                 skipped_oversize: false,
             })
         }
-        // A full buffer with no newline anywhere: the line cannot complete
-        // within our bound. Step over it and report, or the cursor never
-        // advances again and every later event is invisible forever.
+        // The line cannot complete within the bound: step over it, or the cursor never advances.
         None if buf.len() as u64 >= MAX_TAIL_BYTES => Ok(TailRead {
             lines: Vec::new(),
             cursor: TailCursor {
@@ -138,8 +80,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
             restarted,
             skipped_oversize: true,
         }),
-        // An ordinary trailing partial line: consume nothing, leave the cursor
-        // where it was, and re-read it once the writer has finished it.
+        // An ordinary partial line: consume nothing and re-read it once the writer finishes.
         None => Ok(TailRead {
             lines: Vec::new(),
             cursor,
@@ -155,11 +96,7 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
 
-    // Every tail test below runs against a **real file** in a real temporary
-    // directory, never an in-memory buffer. The property under test is about
-    // file offsets, file length and end-of-file semantics; a fake would test the
-    // fake. The expected values are RESEARCH §2.3's executed table, so these
-    // tests transcribe a measurement rather than guess an outcome.
+    // Real files, not buffers: the property under test is offsets, length and EOF semantics.
 
     fn append(path: &Path, text: &str) {
         append_bytes(path, text.as_bytes());
@@ -174,7 +111,6 @@ mod tests {
         f.write_all(bytes).expect("write");
     }
 
-    /// One tail read of the file at `path`, over a handle of its own.
     fn tail(path: &Path, cursor: TailCursor) -> TailRead {
         tail_file(&mut File::open(path).expect("open"), cursor).expect("tail")
     }
@@ -215,8 +151,7 @@ mod tests {
 
         let read = tail(&journal, TailCursor::default());
         assert_eq!(read.lines, vec!["{\"seq\":1}", "{\"seq\":2}"]);
-        // Two 10-byte lines: the next unconsumed byte is byte 20, one past the
-        // final newline — and exactly the file's length, since nothing is torn.
+        // Two 10-byte lines: byte 20 is the file length, since nothing is torn.
         assert_eq!(read.cursor.offset, 20);
         assert_eq!(read.cursor.offset, journal.metadata().expect("stat").len());
         assert!(!read.restarted);
@@ -225,15 +160,8 @@ mod tests {
 
     #[test]
     fn a_partial_trailing_line_is_not_consumed_and_completes_on_the_next_read() {
-        // THE most important test in this file, and the reason the tail splits on
-        // bytes rather than using the standard line-iterating reader: that reader
-        // treats end-of-file as a line terminator and therefore yields a TORN
-        // line as if it were complete. A torn write would then be a *lost event*
-        // instead of a self-healing condition — the exact failure D-13 forbids
-        // and the one RESEARCH §2.1 demonstrated by measurement. The assertions
-        // are written so they fail against that implementation: the torn line
-        // must be absent from the first read, and must arrive complete and
-        // exactly once from the second.
+        // Why the tail splits on bytes: a line iterator treats EOF as a terminator and yields a
+        // torn line as complete, losing the event.
         let dir = tempfile::tempdir().expect("temp dir");
         let journal = dir.path().join("journal.jsonl");
 
@@ -288,10 +216,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let journal = dir.path().join("journal.jsonl");
 
-        // A region that fills the whole tail bound with no newline anywhere. No
-        // line a run's log legitimately holds can reach this size,
-        // so this only happens to a corrupted file — and the cursor MUST still
-        // move, or every later event in the run is invisible forever.
+        // A corrupted region filling the whole bound with no newline: the cursor must still move.
         let oversize = vec![b'x'; MAX_TAIL_BYTES as usize];
         append_bytes(&journal, &oversize);
 

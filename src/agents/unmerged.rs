@@ -1,30 +1,9 @@
-//! Completed-but-unmerged worktree work (quick 260929-szq).
-//!
-//! **Read-only, names only.** This module lists directory entries with
-//! `std::fs::read_dir` and nothing else: no file is written, created or
-//! opened for its contents, no process is spawned and no git is run. The only
-//! git facts it uses (commits ahead, dirty paths) come from the existing
-//! [`worktrees::worktree_counts`], which goes through `git_ops` with no
-//! optional lock, and only for a worktree that holds unmerged work (I-3).
-//!
-//! **The signal is path-level (I-1).** A plan is unmerged when a linked
-//! worktree's `.planning/phases/*/` holds its `*-SUMMARY.md` and main's
-//! `.planning/phases/*/` and `.planning/milestones/*-phases/*/` do not. A quick
-//! task is unmerged when a worktree's `.planning/quick/<id>-<slug>/` holds a
-//! `*-SUMMARY.md` and main's dir of the same name does not (I-5), neither in
-//! `.planning/quick/` nor in the archive `.planning/milestones/*-quick/`. The whole
-//! name is compared, because two sessions can draw the same id (gsd-core #6530). Commit
-//! ancestry is never consulted: a squash- or rebase-merged branch stays
-//! "ahead" of main forever, while a SUMMARY that reached main — however it got
-//! there — clears the item.
-//!
-//! In a bracket project the plan belongs to the milestone its directory names
-//! (`GSD.01-05-old`), because the file name (`05-01-SUMMARY.md`) says none.
-//!
-//! **Known limits (I-6).** A SUMMARY main deleted outright (rather than
-//! archiving it) still flags in a stale worktree, and a renumbered phase whose
-//! key collides with an archived one reads as merged, unless the directories
-//! name their milestones. A quick dir renamed on main reads as unmerged.
+//! Completed-but-unmerged worktree work. Read-only, directory names only.
+//! A plan or quick task is unmerged when a linked worktree holds its SUMMARY and main (live or
+//! archived) does not; commit ancestry is not used, as squash-merged branches stay "ahead" forever.
+//! Quick dirs compare by whole name: two sessions can draw one id (gsd-core #6530).
+//! Limits: a SUMMARY main deleted still flags, a renumbered phase colliding with an archived key
+//! reads as merged, and a quick dir renamed on main reads as unmerged.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,19 +18,17 @@ use crate::text::Untrusted;
 pub const GLYPH_UNMERGED: &str = "\u{2206}";
 /// The word every surface pairs with [`GLYPH_UNMERGED`].
 pub const LABEL_UNMERGED: &str = "unmerged";
-/// The word the Waves pane appends when the holder worktree is still in use
-/// ([`UnmergedState::InProgress`], I-13).
+/// Appended while the holder worktree is still in use.
 pub const LABEL_ACTIVE: &str = "active";
 
-/// What finished on a worktree: a plan, or a quick task by the name of its directory,
-/// `YYMMDD-xxx-<slug>`. That name comes from the project and no surface draws it.
+/// A plan, or a quick task by its directory name (from the project, never drawn).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnmergedKey {
     Plan(PlanRef),
     Quick(String),
 }
 
-/// Whether the worktree holding unmerged work is still in use (I-4).
+/// Whether the worktree holding unmerged work is still in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnmergedState {
     /// Unlocked (or its lock is stale) and no live agent: waiting to merge.
@@ -65,9 +42,8 @@ pub enum UnmergedState {
 pub struct UnmergedItem {
     pub key: UnmergedKey,
     pub worktree: PathBuf,
-    /// The worktree's branch short name, as git reported it.
     pub branch: Option<Untrusted>,
-    /// The display ref ([`short_ref`]); drawn only through `shown()`.
+    /// Drawn only through `shown()`.
     pub short_ref: Untrusted,
     pub commits_ahead: Option<u32>,
     pub dirty: Option<u32>,
@@ -100,8 +76,7 @@ pub(super) fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The stem of a SUMMARY file name that can complete a plan. FIX and GAPCLOSURE
-/// summaries are never plan partners — `worktree_holds_summary`'s exclusion.
+/// FIX and GAPCLOSURE summaries never complete a plan.
 pub(super) fn summary_stem(name: &str) -> Option<&str> {
     if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
         return None;
@@ -109,16 +84,13 @@ pub(super) fn summary_stem(name: &str) -> Option<&str> {
     name.strip_suffix("-SUMMARY.md")
 }
 
-/// The plan a SUMMARY file name completes ([`summary_stem`]). A phase-level or
-/// remediation summary has no plan index.
+/// A phase-level or remediation summary has no plan index.
 #[cfg(test)]
 fn summary_plan(name: &str) -> Option<PlanRef> {
     summary_plan_with(name, &IdentityContext::default())
 }
 
-/// [`summary_plan`] under the project's identity: a custom `PRODUCT-BOUNDARY-01`
-/// summary is plan 1 of `PRODUCT-BOUNDARY`, a bracket `05-01` one of the active
-/// milestone's `05` (D-16); a numeric project reads the stem exactly as before.
+/// [`summary_plan`] under the project's identity (custom and bracket ids).
 pub(super) fn summary_plan_with(name: &str, identity: &IdentityContext) -> Option<PlanRef> {
     plan_ref_of_stem(identity, summary_stem(name)?)
 }
@@ -131,8 +103,7 @@ fn bracket_summary_plan(name: &str, key: &str) -> Option<PlanRef> {
     })
 }
 
-/// Whether a quick dir name starts with a `YYMMDD-xxx` id: six digits, a dash, three
-/// `[a-z0-9]`, then the end or a dash (I-5).
+/// Six digits, a dash, three `[a-z0-9]`, then the end or a dash.
 fn is_quick_dir(dir_name: &str) -> bool {
     let b = dir_name.as_bytes();
     b.len() >= 10
@@ -144,14 +115,11 @@ fn is_quick_dir(dir_name: &str) -> bool {
         && (b.len() == 10 || b[10] == b'-')
 }
 
-/// Whether a quick dir holds any `*-SUMMARY.md`.
 fn holds_summary(dir: &Path) -> bool {
     names(dir).iter().any(|n| n.ends_with("-SUMMARY.md"))
 }
 
-/// The plan keys every SUMMARY in `phases_root/*/` completes. A bracket directory's
-/// own key decides the milestone of the summaries of its phase: gsd-core names those
-/// without it, and the identity alone would read each as one of the active milestone.
+/// A bracket directory's key decides the milestone: gsd-core names its summaries without it.
 fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &IdentityContext) {
     for (dir_name, dir) in subdirs(phases_root) {
         let key = identity
@@ -173,7 +141,6 @@ fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &Id
     }
 }
 
-/// The quick tasks in `quick_root/<id>-<slug>/` that hold a SUMMARY.
 fn quick_keys(quick_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
     for (name, dir) in subdirs(quick_root) {
         if is_quick_dir(&name) && holds_summary(&dir) {
@@ -182,15 +149,12 @@ fn quick_keys(quick_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
     }
 }
 
-/// Main's done keys: plan SUMMARYs under `phases/*/` and
-/// `milestones/*-phases/*/`, and the quick tasks whose dir under `quick/` or
-/// `milestones/*-quick/`, where gsd-core archives them, holds a SUMMARY (I-1, I-5,
-/// I-6).
+/// Includes gsd-core's archives (`milestones/*-phases/`, `*-quick/`).
 pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
     main_done_keys_with(main_planning, &IdentityContext::default())
 }
 
-/// [`main_done_keys`] under the project's identity (D-15, D-16).
+/// [`main_done_keys`] under the project's identity.
 pub fn main_done_keys_with(
     main_planning: &Path,
     identity: &IdentityContext,
@@ -208,9 +172,7 @@ pub fn main_done_keys_with(
     keys
 }
 
-/// A worktree's done keys that `main` does not hold, sorted and distinct.
-/// Only `phases/*/` and `quick/*/` are read; a quick dir that main already
-/// holds is skipped without listing it (I-5's cost prune).
+/// A quick dir main already holds is skipped without listing it.
 pub fn worktree_done_keys(wt_planning: &Path, main: &BTreeSet<UnmergedKey>) -> Vec<UnmergedKey> {
     worktree_done_keys_with(wt_planning, main, &IdentityContext::default())
 }
@@ -249,10 +211,8 @@ fn unique_prefix<'a>(id: &'a str, agent_ids: &[&str]) -> &'a str {
     &id[..n]
 }
 
-/// The display ref of a worktree (I-10): the branch with `refs/heads/`,
-/// `worktree-` and `gsd/` stripped (the directory name for a detached HEAD);
-/// an `agent-<id>` name becomes the id's first 7 chars, extended until unique
-/// among `agent_ids`. Stored untrusted: a hostile clone chooses the name.
+/// Branch with `refs/heads/`, `worktree-` and `gsd/` stripped (directory name if detached);
+/// `agent-<id>` becomes a unique prefix of at least 7. Untrusted: a hostile clone chooses it.
 pub fn short_ref(branch: Option<&Untrusted>, worktree: &Path, agent_ids: &[&str]) -> Untrusted {
     let name = match branch {
         Some(b) => {
@@ -273,9 +233,8 @@ pub fn short_ref(branch: Option<&Untrusted>, worktree: &Path, agent_ids: &[&str]
     Untrusted::from_untrusted_source(name)
 }
 
-/// The state one holder worktree's agent row implies (I-4): a running agent,
-/// or a lock whose owner is not `Ended`, is `InProgress`; anything else —
-/// including a worktree with no agent row, locked or not — awaits merge.
+/// `InProgress` for a running agent or a lock whose owner is not `Ended`; anything else awaits
+/// merge.
 pub(super) fn item_state(row: Option<&AgentRow>) -> UnmergedState {
     match row {
         Some(r) if r.liveness.is_running() => UnmergedState::InProgress,
@@ -284,14 +243,8 @@ pub(super) fn item_state(row: Option<&AgentRow>) -> UnmergedState {
     }
 }
 
-/// Every unmerged key across a project's non-prunable linked worktrees, one
-/// item per key, sorted by key.
-///
-/// Empty — without reading main — when no such worktree exists (I-2). Main is
-/// `core.main_worktree`, else `project_root`. The item's worktree is the first
-/// holder by path; its state is `InProgress` when ANY holder is (I-4). Counts
-/// come from the holder's agent row, else from one `worktree_counts` call per
-/// holder that is not an agent row (I-3).
+/// `InProgress` when any holder is; the item's worktree is the first by path. Without linked
+/// worktrees main is not read.
 pub fn detect(
     core: &worktrees::CoreScan,
     rows: &[AgentRow],
@@ -300,11 +253,7 @@ pub fn detect(
     detect_in(core, rows, project_root, Path::new(".planning"))
 }
 
-/// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the project's folder in the main root and in each worktree
-/// ([`worktrees::CoreScan::in_checkout`]), so `.planning` is the
-/// project and `.planning/workstreams/<name>` one workstream (quick
-/// 261023-05i). The same rules apply inside a workstream's planning directory.
+/// [`detect`] for one scope: `planning_rel` is `.planning` or `.planning/workstreams/<name>`.
 pub fn detect_in(
     core: &worktrees::CoreScan,
     rows: &[AgentRow],
@@ -318,7 +267,7 @@ pub fn detect_in(
     }
     live.sort_by(|a, b| a.path.cmp(&b.path));
     let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
-    // One identity read per scan (T-40-11), the main project's.
+    // One identity read per scan, the main project's.
     let main_planning = core.in_checkout(main_root, planning_rel);
     let identity = IdentityContext::load(&main_planning);
     let main = main_done_keys_with(&main_planning, &identity);
@@ -362,7 +311,7 @@ pub fn detect_in(
     }
     items.sort_by(|a, b| a.key.cmp(&b.key));
     if !items.is_empty() {
-        // Counts only: never a branch, path or directory name (D-C13).
+        // Counts only: never a branch, path or directory name.
         tracing::debug!(items = items.len(), "unmerged worktree work detected");
     }
     items
@@ -575,7 +524,6 @@ mod tests {
         assert_eq!(item_state(None), AwaitingMerge);
     }
 
-    /// Name-only fixtures in a temp dir (std::fs in test code; no spawn).
     #[test]
     fn main_and_worktree_key_sets_read_names_only() {
         let tmp = tempfile::tempdir().expect("temp dir");

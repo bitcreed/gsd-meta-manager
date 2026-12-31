@@ -1,9 +1,6 @@
-//! What the tabs of the detail view read from disk, off the UI thread.
-//!
-//! An answer goes into the view cache of the project it was read for, also when another
-//! tab or project is shown by then, unless the alias stands for another folder by then.
-//! Where a tab shows one directory or file at a time, the answer is dropped if the user
-//! has gone on to another one.
+//! What the detail view's tabs read from disk, off the UI thread.
+//! Answers go to the view cache of their project even if another is shown, unless the alias now
+//! names another folder; a tab showing one directory or file drops stale answers.
 
 use super::{AppContext, DefaultsEditTarget, ProjectViewCache, ScreenAction};
 use crate::archive::ArchiveDepth;
@@ -19,12 +16,10 @@ const BACKLOG: Job = Job::read("list backlog");
 pub(super) const BACKLOG_ITEM: Job = Job::read("read backlog item");
 const DOCS: Job = Job::read("list docs");
 const FILE: Job = Job::read("read file to show");
-/// In order with the writes, so that it reads what the edits before it have saved and no older
-/// answer replaces theirs.
+/// Ordered with the writes, so it reads what earlier edits saved.
 pub(super) const CONFIG: Job = Job::read_in_order("read settings");
 
-/// The folder `alias` stands for. An answer is dropped when this is no longer what it was
-/// at the request.
+/// An answer is dropped when the alias's folder changed since the request.
 fn folder(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
     Some(ctx.config.projects.get(alias)?.path.clone())
 }
@@ -33,11 +28,8 @@ fn planning_dir(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
     Some(folder(ctx, alias)?.join(".planning"))
 }
 
-/// Whether `alias` has a `.planning/` directory, as far as its last read knows.
-///
-/// A project without a state counts as having one: nobody knows yet, and asking the disk
-/// here would block. So the job behind the key has to look for itself, as
-/// `queue_md::save_queue` does, which refuses and creates nothing.
+/// A project without a state counts as having one (no blocking disk check), so the job behind the
+/// key must check itself.
 pub(super) fn has_planning(ctx: &AppContext, alias: &str) -> bool {
     ctx.config.projects.contains_key(alias)
         && ctx
@@ -46,15 +38,13 @@ pub(super) fn has_planning(ctx: &AppContext, alias: &str) -> bool {
             .is_none_or(|state| state.presence == ProjectPresence::Present)
 }
 
-/// Whether the last read of `alias` found its folder, but no `.planning/` in it: GSD has
-/// not started there yet. Not so for a missing folder, nor before the first read.
+/// False for a missing folder and before the first read.
 pub(super) fn is_new_to_gsd(ctx: &AppContext, alias: &str) -> bool {
     ctx.project_states
         .get(alias)
         .is_some_and(|state| state.presence == ProjectPresence::NoPlanning)
 }
 
-/// Do `read` in the background and `put` what it found into the view cache of `alias`.
 fn fill<T: Send + 'static>(
     ctx: &mut AppContext,
     alias: &str,
@@ -79,8 +69,7 @@ fn fill<T: Send + 'static>(
     });
 }
 
-/// Read the Backlog tab's list, unless that is under way. The present one stays on screen
-/// until the answer.
+/// The present list stays on screen until the answer.
 pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
     let planning = planning_dir(ctx, alias);
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
@@ -115,7 +104,7 @@ pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
         })
     });
     if let ScreenAction::SetStatusMessage(why) = refused {
-        // No answer will come, so the next request has to start a read of its own.
+        // No answer will come, so the next request starts its own read.
         if let Some(cache) = ctx.view_cache.get_mut(alias) {
             cache.loading_backlog = false;
         }
@@ -123,8 +112,7 @@ pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
     }
 }
 
-/// The project changed: read its Backlog again if the tab was opened. A change during a
-/// read may have come too late for it, so another one follows.
+/// A change during a read may be missed by it, so another read follows.
 pub(super) fn reload_backlog(ctx: &mut AppContext, alias: &str) {
     match ctx.view_cache.get_mut(alias) {
         Some(cache) if cache.loading_backlog => cache.reload_backlog = true,
@@ -133,8 +121,7 @@ pub(super) fn reload_backlog(ctx: &mut AppContext, alias: &str) {
     }
 }
 
-/// Put a new list on the tab, with the cursor on the item it was on. That item keeps its
-/// old text until the new one is read. When the item is gone, its pane closes.
+/// The cursor stays on its item; the pane closes if the item is gone.
 fn show_backlog(cache: &mut ProjectViewCache, mut items: Vec<BacklogItem>) {
     let old = cache.backlog_items.get_mut(cache.backlog_selected);
     let same = old.and_then(|old| {
@@ -152,8 +139,6 @@ fn show_backlog(cache: &mut ProjectViewCache, mut items: Vec<BacklogItem>) {
     cache.backlog_items = items;
 }
 
-/// Read the text of the backlog item under the cursor. The present one stays until the
-/// answer.
 pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
     let Some(planning) = planning_dir(ctx, alias) else {
         return;
@@ -172,10 +157,9 @@ pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
         ctx,
         alias,
         BACKLOG_ITEM,
-        // A PATH SEGMENT, so the raw bytes are what the filesystem needs.
         move || backlog::load_backlog_content(&planning, name.as_raw_for_logic_only()),
         move |cache, content| {
-            // These reads run side by side, and only the last one is sure to be current.
+            // Reads run side by side; only the last is sure to be current.
             if cache.backlog_text_reads != read {
                 return;
             }
@@ -184,14 +168,12 @@ pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
                 .iter_mut()
                 .find(|item| item.dir_name == dir);
             if let Some(item) = item {
-                // A file BODY read off disk; the carrier travels with it.
                 item.content = content.map(Untrusted::from_untrusted_source);
             }
         },
     );
 }
 
-/// Where the Files browser is: its directory, and the open file at the View depth.
 fn docs_place(cache: &ProjectViewCache) -> (Option<PathBuf>, Option<PathBuf>) {
     let file = cache
         .browser_file_path
@@ -200,9 +182,8 @@ fn docs_place(cache: &ProjectViewCache) -> (Option<PathBuf>, Option<PathBuf>) {
     (cache.browser_current_dir.clone(), file)
 }
 
-/// The Files browser on its first visit: the active phase's directory, or the planning
-/// root when there is none. Later visits keep the place the user left. A project without
-/// `.planning/` has no place to keep: the state that brings the folder opens it.
+/// First visit: the active phase's directory, else the planning root; later visits keep the user's
+/// place.
 pub(super) fn open_docs(ctx: &mut AppContext, alias: &str) {
     if is_new_to_gsd(ctx, alias) {
         return;
@@ -232,8 +213,6 @@ pub(super) fn open_docs(ctx: &mut AppContext, alias: &str) {
     );
 }
 
-/// Go to `dir` in the Files browser. The present listing stays until the new one is
-/// there.
 pub(super) fn open_docs_dir(ctx: &mut AppContext, alias: &str, dir: PathBuf) {
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
     let root = cache.browser_root.clone();
@@ -261,7 +240,6 @@ fn show_docs_dir(cache: &mut ProjectViewCache, dir: PathBuf, entries: Vec<Browse
     cache.browser_file_name = None;
 }
 
-/// Open the file `entry` in the Files browser.
 pub(super) fn open_docs_file(ctx: &mut AppContext, alias: &str, entry: BrowserEntry) {
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
     cache.browser_file_content = None;
@@ -284,7 +262,6 @@ pub(super) fn open_docs_file(ctx: &mut AppContext, alias: &str, entry: BrowserEn
     );
 }
 
-/// Read the milestone file `path`, which the Milestones tab was just switched to.
 pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf) {
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
     cache.archive_file_content = None;
@@ -305,8 +282,7 @@ pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf
     );
 }
 
-/// Which file of `scope` the last load could not use, and why, for the empty tab and the
-/// status line alike. Not escaped: whoever draws it does that.
+/// Not escaped; the drawer does that.
 pub(super) fn config_problem(
     cache: &ProjectViewCache,
     scope: DefaultsEditTarget,
@@ -321,13 +297,10 @@ pub(super) fn config_problem(
     Some(format!("{file} {}", reason.as_deref()?))
 }
 
-/// The two files behind the Config tab, and then `done` in the status line, or the reason
-/// why the file of the scope on screen cannot be used.
 pub(super) fn open_settings(ctx: &mut AppContext, alias: &str, done: Option<&'static str>) {
     open_settings_with(ctx, alias, config_json::user_defaults_path(), done);
 }
 
-/// [`open_settings`] with `user` as the global file.
 fn open_settings_with(
     ctx: &mut AppContext,
     alias: &str,
@@ -336,8 +309,7 @@ fn open_settings_with(
 ) {
     let project = planning_dir(ctx, alias).map(|planning| planning.join("config.json"));
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-    // The global file is resolved once and stored, so the file the tab loads is the file
-    // it writes.
+    // Resolved once and stored, so the file loaded is the file written.
     cache.defaults_user_path = user.clone();
     let had_user = cache.defaults_user_config.is_some();
     let asked = folder(ctx, alias);
@@ -356,7 +328,7 @@ fn open_settings_with(
                         cache.defaults_config = project.ok().flatten();
                     }
                     cache.defaults_user_config_error = user.as_ref().err().cloned();
-                    // Without a file, the empty one that `g` made up meanwhile stays.
+                    // Keep the empty one that `g` made up meanwhile.
                     if !matches!(user, Ok(None)) || had_user {
                         cache.defaults_user_config = user.ok().flatten();
                     }
@@ -384,7 +356,6 @@ mod tests {
 
     const ALIAS: &str = "alpha";
 
-    /// A project with `.planning/{config.json,one.md,docs/two.md,phases/999.1-idea/}`.
     fn project() -> (AppContext, PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let planning = dir.path().join(".planning");
@@ -445,8 +416,6 @@ mod tests {
         assert!(!cache.browser_entries.is_empty());
     }
 
-    /// The list is asked for on the Backlog tab and arrives when the user is elsewhere:
-    /// the tab he is on stays, the list is there when he comes back.
     #[tokio::test]
     async fn an_answer_for_a_tab_the_user_left_fills_only_its_own_cache() {
         use crate::app::DetailSubView;
@@ -456,7 +425,6 @@ mod tests {
         tabs.insert(ALIAS.to_string(), DetailSubView::Backlog);
         load_backlog(&mut ctx, ALIAS);
         assert!(ctx.view_cache[ALIAS].loading_backlog);
-        // Coming back before the answer asks no second time.
         load_backlog(&mut ctx, ALIAS);
         let tabs = &mut ctx.detail_sub_view_per_project;
         tabs.insert(ALIAS.to_string(), DetailSubView::Queue);
@@ -604,7 +572,6 @@ mod tests {
         fresh.projects.get_mut(ALIAS).unwrap().path = elsewhere.path().to_path_buf();
         ctx.adopt_config(fresh);
         let cache = ctx.view_cache.entry(ALIAS.to_string()).or_default();
-        // As when the same file is asked for again and the backlog is being read.
         cache.browser_depth = BrowserDepth::View;
         cache.browser_file_path = Some(planning.join("one.md"));
         cache.loading_backlog = true;
@@ -635,7 +602,6 @@ mod tests {
         assert!(ctx.view_cache.is_empty());
     }
 
-    /// A reload that comes in while a row is being edited: the editor stays on its key.
     #[tokio::test]
     async fn reloading_the_settings_keeps_the_cursor_on_its_row() {
         let (mut ctx, planning, _dir) = project();
@@ -718,7 +684,6 @@ mod tests {
             assert_eq!(status.as_deref(), Some("Config reloaded"));
         }
 
-        // The other file has its own scope to complain in.
         ctx.view_cache.get_mut(ALIAS).unwrap().defaults_edit_target = Project;
         std::fs::write(&global, TRAILING_COMMA).unwrap();
         open_settings_with(&mut ctx, ALIAS, Some(global), Some("Config reloaded"));

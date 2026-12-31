@@ -1,23 +1,8 @@
-//! The Owner inbox screen (37-03, OWN-20, D-01..D-05).
-//!
-//! `i` on the dashboard opens one list of what waits on the owner across every
-//! registered project: TEST that closes a phase, TEST that leaves the phase open,
-//! DECIDE and FIX. `v` runs the selected group's GSD command in its project
-//! ([`super::owner_actions`]). 37-04 completed the layout: the narrowing grid with
-//! the FIX Command column, the header, fold-line and footer ladders, the lane
-//! filters and the empty states; the expansion, opening the folds and the scroll
-//! hint are 37-05.
-//!
-//! **Pure and in-memory (36 D-02, OWN-12).** Every frame is built from
-//! `ctx.owner_digests` and `ctx.project_states`; nothing on the render path reads,
-//! stats or parses a file. The rows are the Owner block's own rows
-//! ([`owner_block::current_sources`], [`owner_block::row_cells`]), so the two
-//! surfaces cannot disagree about what a row says.
-//!
-//! **The cursor is an identity (D-10).** It is the (alias, [`owner_block::GroupKey`])
-//! of the selected row, resolved against the current rows on every frame and key,
-//! so a digest refresh moves the selection to a neighbor instead of leaving it on
-//! whatever row now sits at the old index.
+//! The Owner inbox screen (`i`): what waits on the owner across every registered project.
+//! Pure and in-memory: nothing on the render path reads or parses a file. Rows are the Owner
+//! block's own, so the two surfaces agree.
+//! The cursor is an identity (alias, group key), so a digest refresh moves it to a neighbor, not to
+//! whatever sits at the old index.
 
 use super::ack_confirm::AckHost;
 use super::detail::{fit_cells, fit_spans, shown};
@@ -58,9 +43,8 @@ pub enum InboxStop {
     FoldLine,
 }
 
-/// Which lanes the inbox lists (D-03): the default is the four actionable
-/// sections; `1`-`4` narrow to one lane and `a` adds BLOCKED. Pressing the active
-/// key again returns to the default.
+/// The default is the four actionable sections; `1`-`4` narrow to one lane, `a` adds BLOCKED, and
+/// the active key again returns to the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LaneFilter {
     #[default]
@@ -73,7 +57,6 @@ pub enum LaneFilter {
 }
 
 impl LaneFilter {
-    /// Whether `section` is listed under this filter.
     fn shows(self, section: Section) -> bool {
         match self {
             LaneFilter::Default => section != Section::Blocked,
@@ -85,8 +68,7 @@ impl LaneFilter {
         }
     }
 
-    /// The index of the header token this filter highlights; `None` for the
-    /// default, which is silent.
+    /// `None` for the default, which highlights nothing.
     fn token(self) -> Option<usize> {
         match self {
             LaneFilter::Default => None,
@@ -134,36 +116,29 @@ impl LaneFilter {
     }
 }
 
-/// The inbox's view state: identities and offsets, never row indices alone.
+/// Identities and offsets, never row indices alone.
 #[derive(Debug, Clone, Default)]
 pub struct InboxViewState {
-    /// The lanes listed (D-03); in memory only.
+    /// In memory only.
     pub filter: LaneFilter,
-    /// The stop the cursor rests on; `None` until the first key (the first row).
+    /// `None` until the first key (the first row).
     pub cursor: Option<InboxStop>,
     /// The cursor's last index, so a vanished row clamps to its neighbor.
     pub cursor_index: usize,
-    /// The first body line drawn.
     pub offset: usize,
-    /// Groups whose lines are shown under their row (D-06); identities, never
-    /// indices, in memory only.
+    /// Identities, never indices; in memory only.
     pub expanded: HashSet<InboxKey>,
-    /// Open folds (D-02); Triage never opens.
+    /// Triage never opens.
     pub open_folds: HashSet<Fold>,
-    /// The fold the fold line's sub-cursor rests on.
     pub fold_cursor: Option<Fold>,
-    /// The item sub-cursor inside the cursor row's expansion (39-02, D-04): an
-    /// `OwnerItem::id`, identity and never an index. `None` while the cursor rests
-    /// on the row itself.
+    /// An `OwnerItem::id`, never an index; `None` while the cursor rests on the row itself.
     pub item_cursor: Option<String>,
-    /// The `file PATH` line the sub-cursor rests on (quick 261118-u4e, I-1): the
-    /// path as the group carries it. Never set together with `item_cursor`;
-    /// written only through [`SubStop::store`] ([`set_sub_stop`](Self::set_sub_stop)).
+    /// The path as the group carries it. Never set together with `item_cursor`; written only
+    /// through [`SubStop::store`] ([`set_sub_stop`](Self::set_sub_stop)).
     pub file_cursor: Option<String>,
 }
 
 impl InboxViewState {
-    /// The sub-stop the sub-cursor rests on, if any.
     pub(crate) fn sub_stop(&self) -> Option<SubStop> {
         SubStop::of(&self.item_cursor, &self.file_cursor)
     }
@@ -174,7 +149,6 @@ impl InboxViewState {
     }
 }
 
-/// The sections in D-02 order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Section {
     TestCloses,
@@ -207,13 +181,12 @@ impl Section {
     }
 }
 
-/// One group row before layout.
 #[derive(Clone)]
 pub(crate) struct InboxRow {
     pub alias: String,
     pub src: RowSrc,
     pub section: Section,
-    /// The project's phase progress, `(done, total)`.
+    /// `(done, total)`
     pub progress: (u32, u32),
     /// Open current-milestone phases with plans (`closes_after.phases_open`).
     pub phases_open: usize,
@@ -231,7 +204,7 @@ impl InboxRow {
     }
 }
 
-/// The project's phase progress, `(done, total)`; `(0, 0)` without a state.
+/// `(done, total)`; `(0, 0)` without a state.
 fn alias_progress(ctx: &AppContext, alias: &str) -> (u32, u32) {
     ctx.project_states
         .get(alias)
@@ -242,20 +215,13 @@ fn alias_progress(ctx: &AppContext, alias: &str) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
-/// Every current row, unsorted.
 #[cfg(test)]
 pub(crate) fn inbox_rows(ctx: &AppContext) -> Vec<InboxRow> {
     inbox_halves(ctx).0
 }
 
-/// The current rows and the rows of the Stale fold, of every registered project that
-/// has a digest, both unsorted. Together, because building either one triages every
-/// project's digest.
-///
-/// Built from [`owner_block::inbox_sources`] (the triage model the CLI uses): a
-/// same-phase UAT and VERIFICATION pair is one row (D-08) and a phase older than
-/// `preferences.owner.fold_days` is in the Stale fold (D-09). A project with no digest
-/// yet (or whose folder is gone) has no rows: absent data is not clean data.
+/// Built together because either one triages every project's digest. A project with no digest yet
+/// has no rows: absent data is not clean data.
 fn inbox_halves(ctx: &AppContext) -> (Vec<InboxRow>, Vec<InboxRow>) {
     let fold_days = ctx.config.preferences.owner_fold_days();
     let mut aliases: Vec<&String> = ctx.config.projects.keys().collect();
@@ -286,7 +252,6 @@ fn inbox_halves(ctx: &AppContext) -> (Vec<InboxRow>, Vec<InboxRow>) {
     (rows, stale)
 }
 
-/// The row of `src` in the open `fold`.
 fn fold_row(alias: &str, src: RowSrc, fold: Fold) -> InboxRow {
     InboxRow {
         alias: alias.to_owned(),
@@ -308,8 +273,7 @@ fn by_age(a: Option<i64>, b: Option<i64>) -> Ordering {
     }
 }
 
-/// Highest progress ratio first, by cross-multiplication (no float); a project
-/// with no phases counts as ratio 0.
+/// By cross-multiplication (no float); a project with no phases counts as ratio 0.
 fn by_progress(a: (u32, u32), b: (u32, u32)) -> Ordering {
     let norm = |(done, total): (u32, u32)| {
         if total == 0 {
@@ -323,17 +287,13 @@ fn by_progress(a: (u32, u32), b: (u32, u32)) -> Ordering {
     (bd * at).cmp(&(ad * bt))
 }
 
-/// D-05, one pure function: the sections in D-02 order; inside TEST the project
-/// closest to its milestone close first (ties: fewer open phases), then oldest;
-/// inside DECIDE, FIX and BLOCKED oldest first; every tie ends in alias, phase
-/// key, kind, file and workstream, so the order is **total**: every permutation
-/// of the same rows sorts to the same sequence.
+/// Sections in display order; inside TEST the project closest to milestone close first, then
+/// oldest; elsewhere oldest first. Ties end in identity fields, so the order is total.
 pub(crate) fn sort_groups(rows: &mut [InboxRow]) {
     rows.sort_by(row_order);
 }
 
-/// The comparator [`sort_groups`] sorts by, named so a lingering row of a finished
-/// settle can be placed among the rows it left (quick 261118-v6l, I-8).
+/// Named so a lingering settled row can be placed among the rows it left.
 fn row_order(a: &InboxRow, b: &InboxRow) -> Ordering {
     let test = matches!(a.section, Section::TestCloses | Section::TestOpen);
     a.section
@@ -354,14 +314,12 @@ fn row_order(a: &InboxRow, b: &InboxRow) -> Ordering {
         .then_with(|| a.src.key.scope_label.cmp(&b.src.key.scope_label))
 }
 
-/// The rows the screen lists, sorted and filtered.
 #[cfg(test)]
 pub(crate) fn visible_rows(ctx: &AppContext) -> Vec<InboxRow> {
     listed_rows(ctx, inbox_halves(ctx).0)
 }
 
-/// The current `rows` as the screen lists them, sorted and filtered: BLOCKED is not
-/// shown by default (D-03).
+/// BLOCKED is not shown by default.
 fn listed_rows(ctx: &AppContext, mut rows: Vec<InboxRow>) -> Vec<InboxRow> {
     sort_groups(&mut rows);
     let filter = ctx.inbox_view.filter;
@@ -369,15 +327,12 @@ fn listed_rows(ctx: &AppContext, mut rows: Vec<InboxRow>) -> Vec<InboxRow> {
     rows
 }
 
-/// The folds the fold line offers now ([`FoldTotals::folds`]).
 pub(crate) fn fleet_folds(ctx: &AppContext) -> Vec<Fold> {
     fold_totals(ctx).folds()
 }
 
-/// The rows an open Old debt or Acknowledged `fold` lists over every project that has
-/// a digest: Old debt by milestone (rank, then label) with each project's lane order
-/// inside, the Acknowledged rows by project. Triage lists nothing, and the Stale rows
-/// come from [`inbox_halves`].
+/// Old debt by milestone with each project's lane order inside, Acknowledged by project. Triage
+/// lists nothing; Stale rows come from [`inbox_halves`].
 fn fold_rows(ctx: &AppContext, fold: Fold) -> Vec<InboxRow> {
     let mut aliases: Vec<&String> = ctx.config.projects.keys().collect();
     aliases.sort();
@@ -405,13 +360,11 @@ fn fold_rows(ctx: &AppContext, fold: Fold) -> Vec<InboxRow> {
     rows
 }
 
-/// Every cursor stop that is a group row, in body order: the listed current rows,
-/// then the rows of the open folds (D-02).
+/// Listed current rows, then the rows of open folds.
 pub(crate) fn stop_rows(ctx: &AppContext) -> Vec<InboxRow> {
     stop_rows_of(ctx, inbox_halves(ctx), &fleet_folds(ctx))
 }
 
-/// [`stop_rows`] from the two halves of [`inbox_halves`] and the offered `folds`.
 fn stop_rows_of(
     ctx: &AppContext,
     (current, mut stale): (Vec<InboxRow>, Vec<InboxRow>),
@@ -432,15 +385,12 @@ fn stop_rows_of(
     rows
 }
 
-/// The cursor as an index over the stops: `0..rows.len()` for a group row,
-/// `rows.len()` for the fold line (present when a fold is selectable). A vanished
-/// identity falls to the row that took its index, else the one before (D-10); no
-/// cursor yet is the first stop. `None` when there is no stop at all.
+/// Index over the stops: the group rows, then the fold line. A vanished identity falls to the row
+/// that took its index, else the one before; `None` when there is no stop.
 pub(crate) fn cursor_pos(ctx: &AppContext, rows: &[InboxRow]) -> Option<usize> {
     cursor_pos_of(ctx, rows, !fleet_folds(ctx).is_empty())
 }
 
-/// [`cursor_pos`], told whether a fold is offered.
 fn cursor_pos_of(ctx: &AppContext, rows: &[InboxRow], has_fold: bool) -> Option<usize> {
     let count = rows.len() + usize::from(has_fold);
     if count == 0 {
@@ -449,8 +399,8 @@ fn cursor_pos_of(ctx: &AppContext, rows: &[InboxRow], has_fold: bool) -> Option<
     let view = &ctx.inbox_view;
     Some(match &view.cursor {
         Some(InboxStop::FoldLine) => count - 1,
-        // A vanished row falls to the row that took its index, else the one
-        // before it; the fold line only when no row is left (D-10).
+        // A vanished row falls to the one at its index, else before; the fold line only when no row
+        // is left.
         Some(InboxStop::Row(key)) => rows
             .iter()
             .position(|row| row.key() == *key)
@@ -465,7 +415,6 @@ fn cursor_pos_of(ctx: &AppContext, rows: &[InboxRow], has_fold: bool) -> Option<
     })
 }
 
-/// Put the cursor on stop `to` (clamped): the row's identity, or the fold line.
 fn set_cursor(ctx: &mut AppContext, rows: &[InboxRow], to: usize) {
     ctx.inbox_view.set_sub_stop(None);
     let folds = fleet_folds(ctx);
@@ -497,7 +446,6 @@ fn sub_cursor(ctx: &AppContext) -> Option<Fold> {
     sub_cursor_of(ctx, &fleet_folds(ctx))
 }
 
-/// [`sub_cursor`] over the offered `folds`.
 fn sub_cursor_of(ctx: &AppContext, folds: &[Fold]) -> Option<Fold> {
     ctx.inbox_view
         .fold_cursor
@@ -505,9 +453,8 @@ fn sub_cursor_of(ctx: &AppContext, folds: &[Fold]) -> Option<Fold> {
         .or_else(|| folds.first().copied())
 }
 
-/// D-10: forget what a refresh made vanish. An expanded identity that no digest
-/// lists any more leaves the set (even one a filter or a closed fold hides now,
-/// which stays expanded while it exists); a fold with no content is closed.
+/// An expanded group hidden by a filter or closed fold stays expanded while it exists; a fold with
+/// no content is closed.
 fn prune_view(ctx: &mut AppContext) {
     let (current, stale) = inbox_halves(ctx);
     let mut live: HashSet<InboxKey> = current.iter().chain(&stale).map(InboxRow::key).collect();
@@ -526,8 +473,8 @@ fn prune_view(ctx: &mut AppContext) {
     {
         ctx.inbox_view.fold_cursor = None;
     }
-    // D-04, T-39-11: the sub-cursor (a check, or a file line) survives only while
-    // its row is the cursor row, still expanded, and still draws that stop.
+    // The sub-cursor survives only while its row is the cursor row, expanded, and still draws that
+    // stop.
     if let Some(stop) = ctx.inbox_view.sub_stop() {
         let keep = match ctx.inbox_view.cursor.clone() {
             Some(InboxStop::Row(key)) if ctx.inbox_view.expanded.contains(&key) => stop_rows(ctx)
@@ -542,12 +489,8 @@ fn prune_view(ctx: &mut AppContext) {
     }
 }
 
-/// After a digest update (a watcher refresh, a first fill, a failure) move the
-/// cursor's identity onto what resolves now (D-10, SC3): the group itself when it
-/// survives, else the row that took its place (the next one), else the previous
-/// one, else the fold line, else nothing. Expansion and open folds of surviving
-/// groups stay. Without a cursor there is nothing to anchor: the first stop is
-/// implicit.
+/// After a digest update: the same group if it survives, else the next row, else the previous, else
+/// the fold line. Without a cursor there is nothing to anchor.
 pub(crate) fn reanchor(ctx: &mut AppContext) {
     prune_view(ctx);
     if ctx.inbox_view.cursor.is_none() {
@@ -571,12 +514,9 @@ pub(crate) fn reanchor(ctx: &mut AppContext) {
     }
 }
 
-/// What the screen knows about one registered project's owner data (37-04,
-/// coordinator directive 2): absent data is either still expected or never
-/// coming, and is never counted as clean.
+/// Absent data is either still expected or never coming, and is never counted as clean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DigestState {
-    /// A digest is held.
     Loaded,
     /// No digest yet; the first fill or the reparse is still expected.
     Loading,
@@ -595,8 +535,7 @@ pub(crate) fn digest_state(ctx: &AppContext, alias: &str) -> DigestState {
     }
 }
 
-/// How many registered projects are in each [`DigestState`]: `(loaded, loading,
-/// unreadable)`.
+/// `(loaded, loading, unreadable)`
 fn state_counts(ctx: &AppContext) -> (usize, usize, usize) {
     let (mut loaded, mut loading, mut unreadable) = (0, 0, 0);
     for alias in ctx.config.projects.keys() {
@@ -609,41 +548,32 @@ fn state_counts(ctx: &AppContext) -> (usize, usize, usize) {
     (loaded, loading, unreadable)
 }
 
-// ---------------------------------------------------------------------------
-// Layout
-// ---------------------------------------------------------------------------
-
 /// Narrowest the Checks column gets (`12 checks`); `120 checks` widens it.
 const CHECKS_W: usize = 9;
 /// Cells of the unit in a checks cell (` checks`): the digits take the rest.
 const CHECKS_UNIT_W: usize = 7;
 /// Width of the Age column (`203 d stale`).
 const AGE_W: usize = 11;
-/// The Age column shows from this width up (UI-SPEC narrowing order, step 2).
+/// Narrowing drops the Age column below this width.
 const AGE_MIN_W: usize = 80;
-/// The FIX Command column's floor and cap (UI-SPEC "Row grid").
 const COMMAND_MIN_W: usize = 12;
 const COMMAND_MAX_W: usize = 44;
 /// Cursor, marker and the space after them.
 const GUTTER_W: usize = 3;
-/// The phrase column's floor and cap (UI-SPEC "Row grid").
 const PHRASE_MIN_W: usize = 12;
 const PHRASE_MAX_W: usize = 32;
 /// The cells a phrase keeps beside its extras before an extra gives way.
 const PHRASE_KEEP_W: usize = 8;
-/// The name column's cap where it does not grow.
 const NAME_MAX_W: usize = 32;
-/// The widest terminal at which [`NAME_MAX_W`] holds: on a wider one the names also
-/// take the unused columns and those only a few long phrases need.
+/// Wider terminals let names also take unused columns and those only a few long phrases need.
 const NAME_CAPPED_TO_W: usize = 100;
 
-/// One row's cells, escaped, for layout.
 struct Cells {
     alias: String,
     section: Section,
     cells: RowCells,
-    /// The checks count when the row's checks cell is drawn (aligned over the
-    /// column by [`inbox::checks_cell`](crate::inbox::checks_cell)).
+    /// `Some` when the row's checks cell is drawn (aligned by
+    /// [`inbox::checks_cell`](crate::inbox::checks_cell)).
     checks_n: Option<usize>,
 }
 
@@ -663,8 +593,7 @@ fn cells_of(ctx: &AppContext, row: &InboxRow) -> Option<Cells> {
     })
 }
 
-/// The cells a pending settle's badge takes the place of: phrase, extras, age and
-/// command (quick 261118-v6l, I-6).
+/// The cells a pending settle's badge takes the place of.
 fn clear_phrase_cells(c: &mut Cells) {
     c.cells.phrase.clear();
     c.cells.extras.clear();
@@ -672,7 +601,6 @@ fn clear_phrase_cells(c: &mut Cells) {
     c.cells.command.clear();
 }
 
-/// The column widths of one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Grid {
     pub alias_w: usize,
@@ -725,20 +653,13 @@ impl Grid {
     }
 }
 
-/// The widths over **every** current row, filtered or not, so a later filter or an
-/// expansion never reflows the columns. Natural widths, then the UI-SPEC narrowing
-/// order (D-04): the FIX Command column only when it fits without squeezing any
-/// other column, Age by width, then the phrase toward the room its extras need
-/// (38-UI-REVIEW fix 3: `2 files` and label counts stay whole), the alias toward
-/// 8, the name toward 8 and the phase cell toward its floor, the phrase toward 12,
-/// the phase cell toward 5; whatever is still too wide is cut by `fit_spans` per
-/// row. Above [`NAME_CAPPED_TO_W`] a cut name then takes the unused columns, and
-/// after them those of the phrase column that most rows leave blank, never at the
-/// cost of the command, a label or another column.
+/// Widths over every current row, so a filter or expansion never reflows. The FIX command column
+/// shows only if it squeezes nothing; then phrase, alias, name and phase cell give way in turn.
+/// Above [`NAME_CAPPED_TO_W`] a cut name takes only columns nothing else needs.
 fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
     let widest = |f: &dyn Fn(&Cells) -> usize| all.iter().map(f).max().unwrap_or(0);
     let phrase_nat = widest(&|c| phrase_cell_w(c));
-    // Without the BLOCKED rows, whose tally spills over the columns to its right.
+    // BLOCKED rows are left out: their tally spills over the columns to the right.
     let name_nat = all
         .iter()
         .filter(|c| c.section != Section::Blocked)
@@ -768,8 +689,8 @@ fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
         .unwrap_or(0);
     if command_natural > 0 && grid.age_w > 0 {
         let natural = command_natural.clamp(COMMAND_MIN_W, COMMAND_MAX_W);
-        // Measured with the phrase column at its pre-extras cap, so a row's labels
-        // never cost the FIX rows their command.
+        // Phrase column measured at its pre-extras cap, so a row's labels never cost the FIX rows
+        // their command.
         let capped = Grid {
             phrase_w: grid.phrase_w.min(PHRASE_MAX_W),
             ..grid
@@ -778,10 +699,8 @@ fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
             grid.command_w = natural;
         }
     }
-    // Phase identity outranks the other cells: the phase text must stay whole, so
-    // the alias and the name give way before the phase cell does, and the phase
-    // cell gives up workstream-name cells (never the phase number) before it
-    // drops below the floor of 5.
+    // The phase text must stay whole: alias and name give way first, then workstream-name cells
+    // (never the phase number).
     let floor = |keep: usize| {
         all.iter()
             .map(|c| c.cells.phase_cell_floor(keep))
@@ -791,8 +710,8 @@ fn grid_for_inbox(all: &[Cells], width: usize) -> Grid {
     };
     // (alias floor, name floor, workstream-name cells the phase cell keeps)
     let steps: [(usize, usize, usize); 4] = [(10, 16, 12), (8, 12, 8), (8, 8, 4), (8, 8, 2)];
-    // The extras (`2 files`, label counts) keep their room until the other
-    // columns have given way; only then does the phrase drop to its floor.
+    // Extras keep their room until the other columns have given way; only then does the phrase drop
+    // to its floor.
     let extras_nat = widest(&|c| extras_floor_w(c));
     let extras_floor = extras_nat.clamp(PHRASE_MIN_W, PHRASE_MAX_W);
     while grid.total() > width && grid.phrase_w > extras_floor {
@@ -837,8 +756,6 @@ fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
-/// The phrase column's natural width: the phrase (capped at [`PHRASE_MAX_W`]),
-/// then two cells and the extras (`2 files`, label counts) when the row has any.
 fn phrase_cell_w(c: &Cells) -> usize {
     let extras = cells(&c.cells.extras);
     let phrase = cells(&c.cells.phrase).min(PHRASE_MAX_W);
@@ -851,8 +768,7 @@ fn phrase_cell_w(c: &Cells) -> usize {
     }
 }
 
-/// The narrowest phrase column that shows the phrase cells of more than half of the
-/// rows whole. The BLOCKED rows draw no such cell and do not count.
+/// BLOCKED rows draw no phrase cell and do not count.
 fn majority_phrase_w(all: &[Cells]) -> usize {
     let mut widths: Vec<usize> = all
         .iter()
@@ -875,12 +791,8 @@ fn extras_floor_w(c: &Cells) -> usize {
     }
 }
 
-/// A row's phrase cell in `w` cells: the phrase, then the extras that fit
-/// **whole** (`2 files` first, then each label count), the phrase cut to the
-/// rest. An extra that does not fit is dropped, never cut mid-label, and leaves
-/// ` · …` after the last whole one (the expanded row lists each item's label);
-/// the phrase keeps at least [`PHRASE_KEEP_W`] cells (or all of it) before an
-/// extra gives way. Returns `(phrase, extras)`.
+/// Extras are dropped whole, never cut mid-label, and leave a trace; the phrase keeps
+/// [`PHRASE_KEEP_W`] cells before an extra gives way. Returns `(phrase, extras)`.
 fn phrase_and_extras(c: &Cells, w: usize) -> (String, String) {
     let phrase = &c.cells.phrase;
     if c.cells.extras.is_empty() {
@@ -893,7 +805,6 @@ fn phrase_and_extras(c: &Cells, w: usize) -> (String, String) {
         (phrase_w.min(PHRASE_KEEP_W), 2)
     };
     let parts: Vec<&str> = c.cells.extras.split(OWNER_SEP).collect();
-    // A dropped extra leaves a trace: ` · …` after the last whole one.
     let extras = (1..=parts.len())
         .rev()
         .map(|n| {
@@ -913,7 +824,6 @@ fn phrase_and_extras(c: &Cells, w: usize) -> (String, String) {
     (fit_cells(phrase, room), extras)
 }
 
-/// One group row as spans, cut to `width`, the cursor row Cyan + BOLD throughout.
 fn row_line(c: &Cells, grid: &Grid, width: usize, cursor: bool, expanded: bool) -> Line<'static> {
     let plain = owner_block::style_for(&c.cells, Style::default());
     let mut spans: Vec<Span<'static>> = vec![
@@ -956,8 +866,6 @@ fn row_line(c: &Cells, grid: &Grid, width: usize, cursor: bool, expanded: bool) 
         spans.push(Span::styled(pad(&checks, grid.checks_w, true), plain));
         if grid.phrase_w > 0 {
             spans.push(Span::raw("  "));
-            // The phrase, then its extras (`2 files`, label counts) DIM; the
-            // extras are kept whole and the phrase gives way first.
             let (phrase, extras) = phrase_and_extras(c, grid.phrase_w);
             let mut used = cells(&phrase);
             spans.push(Span::styled(phrase, plain));
@@ -989,7 +897,6 @@ fn row_line(c: &Cells, grid: &Grid, width: usize, cursor: bool, expanded: bool) 
             ));
         }
     }
-    // Trailing blanks carry no meaning and are not drawn.
     while spans
         .last()
         .is_some_and(|span| span.content.trim().is_empty())
@@ -1008,8 +915,6 @@ fn row_line(c: &Cells, grid: &Grid, width: usize, cursor: bool, expanded: bool) 
     fit_spans(spans, width)
 }
 
-/// A section title: BOLD (DIM for BLOCKED). The first title also carries the DIM
-/// column heads `checks` and `age`, when they fit after it.
 fn title_line(section: Section, heads: Option<&Grid>, width: usize) -> Line<'static> {
     let style = if section == Section::Blocked {
         dim()
@@ -1033,35 +938,26 @@ fn title_line(section: Section, heads: Option<&Grid>, width: usize) -> Line<'sta
     fit_spans(spans, width)
 }
 
-/// One line of the body: a section title, a milestone sub-header, the row with
-/// that index (over the stop rows), a line under an expanded row, or a lingering
-/// row of a finished settle (an index over the ghosts, drawn only).
+/// The row index is over the stop rows; a lingering row's index is over the ghosts, which are drawn
+/// only.
 #[derive(Debug, Clone, PartialEq)]
 enum BodyItem {
     Title(Section),
-    /// The heading above rows of an open fold (DIM): an archived milestone's label
-    /// in Old debt (escaped), the fold's name for Stale and Acknowledged.
     Sub(String),
     Row(usize),
     Extra(Line<'static>),
-    /// A row whose settle just finished: `✓ phase 01 skipped` for about two
-    /// seconds. Never a cursor stop (quick 261118-v6l, I-8).
+    /// A just-settled row, shown for about two seconds. Never a cursor stop.
     Ghost(usize),
 }
 
-/// A row that is already gone from the digest and still drawn for [`LINGER`], with
-/// the settle that finished it.
-///
-/// [`LINGER`]: settle_pending::LINGER
+/// A row already gone from the digest, still drawn for [`settle_pending::LINGER`].
 struct Ghost {
     row: InboxRow,
     entry: settle_pending::PendingSettle,
 }
 
-/// The lingering rows of every project with a finished settle, as inbox rows (I-8):
-/// each snapshot taken at Yes whose identity no current row has, kept when the lane
-/// filter shows its section. A row in an open fold never lingers (only the
-/// unfolded rows are snapshotted).
+/// One per snapshot taken at Yes whose identity no current row has, if the lane filter shows its
+/// section. Rows in open folds never linger.
 fn ghost_rows(ctx: &AppContext) -> Vec<Ghost> {
     let fold_days = ctx.config.preferences.owner_fold_days();
     let mut aliases: Vec<&String> = ctx.config.projects.keys().collect();
@@ -1103,8 +999,7 @@ fn ghost_rows(ctx: &AppContext) -> Vec<Ghost> {
     out
 }
 
-/// The line of a lingering row: the row's cells without phrase, extras, age and
-/// command, DIM, then the `✓` badge (not dimmed) from the phrase column. Never the
+/// The row without phrase, extras, age and command, DIM, then the undimmed done badge. Never the
 /// cursor, never expanded.
 fn ghost_line(ctx: &AppContext, ghost: &Ghost, grid: &Grid, width: usize) -> Line<'static> {
     let Some(mut c) = cells_of(ctx, &ghost.row) else {
@@ -1124,7 +1019,6 @@ fn ghost_line(ctx: &AppContext, ghost: &Ghost, grid: &Grid, width: usize) -> Lin
     )
 }
 
-/// A section's title in front of its first row, unless it is already the last.
 fn push_title(plan: &mut Vec<BodyItem>, last: &mut Option<Section>, section: Section) {
     if *last != Some(section) {
         plan.push(BodyItem::Title(section));
@@ -1132,11 +1026,8 @@ fn push_title(plan: &mut Vec<BodyItem>, last: &mut Option<Section>, section: Sec
     }
 }
 
-/// The body's lines over the stop rows: titles in front of each section, a
-/// sub-header in front of each Old debt milestone and of the Stale (older than
-/// `fold_days`) and Acknowledged rows, `extra(row)` under a row, and
-/// the lingering `ghosts` merged into the current rows in [`row_order`] (never into
-/// the folds), each with its section title when no stop row opens that section.
+/// Titles and sub-headers over the stop rows, `extra(row)` under a row; ghosts merge into the
+/// current rows in [`row_order`], never into the folds.
 fn build_plan(
     rows: &[InboxRow],
     ghosts: &[Ghost],
@@ -1195,15 +1086,13 @@ fn build_plan(
     plan
 }
 
-/// The body's lines with nothing expanded.
 #[cfg(test)]
 fn body_plan(rows: &[InboxRow]) -> Vec<BodyItem> {
     build_plan(rows, &[], 90, &mut |_| Vec::new())
 }
 
-/// The lines under an expanded row (D-06): the Owner block's own formatter one
-/// cell further right (the inbox gutter is three cells), then, inbox only, the
-/// exact command `v` would launch.
+/// The Owner block's formatter one cell further right (the inbox gutter is three), then the exact
+/// command `v` would launch.
 fn expansion_for(ctx: &AppContext, row: &InboxRow, width: usize) -> Vec<Line<'static>> {
     let (mut lines, map) = owner_block::inbox_expansion_lines_mapped(&row.src, width, 1);
     let group = owner_row_actions::row_group(ctx, &row.alias, &row.src);
@@ -1221,8 +1110,7 @@ fn expansion_for(ctx: &AppContext, row: &InboxRow, width: usize) -> Vec<Line<'st
             }
         }
     }
-    // D-04: the selected check or file line is highlighted in place, no gutter,
-    // no new line, no change of text.
+    // Highlighted in place: no gutter, no new line, no change of text.
     if let Some(at) = selected_sub_line(ctx, row, &map) {
         for span in &mut lines[at].spans {
             span.style = span.style.patch(owner_block::cursor_style());
@@ -1231,8 +1119,6 @@ fn expansion_for(ctx: &AppContext, row: &InboxRow, width: usize) -> Vec<Line<'st
     lines
 }
 
-/// The expansion line of the sub-stop the sub-cursor rests on, when `row` is the
-/// cursor row and draws that stop.
 fn selected_sub_line(ctx: &AppContext, row: &InboxRow, map: &[(usize, SubStop)]) -> Option<usize> {
     let stop = ctx.inbox_view.sub_stop()?;
     match &ctx.inbox_view.cursor {
@@ -1284,12 +1170,10 @@ fn scroll_to_item(
         .min(plan.len().saturating_sub(height))
 }
 
-/// [`build_plan`] with the expanded rows' lines at `width`.
 fn full_plan(ctx: &AppContext, rows: &[InboxRow], width: usize) -> Vec<BodyItem> {
     full_plan_with(ctx, rows, &ghost_rows(ctx), width)
 }
 
-/// [`full_plan`] over lingering rows the caller already built.
 fn full_plan_with(
     ctx: &AppContext,
     rows: &[InboxRow],
@@ -1306,9 +1190,8 @@ fn full_plan_with(
     })
 }
 
-/// The first body line drawn so the cursor row is visible, keeping `offset` when
-/// it already is. A row that opens its section (or milestone) brings its title
-/// with it, and its expansion stays in view when it fits.
+/// Keeps `offset` when the cursor row is visible; a row opening its section brings the title, and
+/// its expansion stays in view when it fits.
 fn scroll_for(offset: usize, plan: &[BodyItem], cursor_row: usize, height: usize) -> usize {
     if height == 0 {
         return 0;
@@ -1340,8 +1223,6 @@ fn scroll_for(offset: usize, plan: &[BodyItem], cursor_row: usize, height: usize
     offset.min(plan.len().saturating_sub(height))
 }
 
-/// The header's left text (D-02) over every registered project that has a digest.
-/// The degenerate states have their own words: no project, or no digest at all.
 fn header_left(ctx: &AppContext, with_projects: bool, with_blocked: bool) -> String {
     let count = ctx.config.projects.len();
     let projects = format!(
@@ -1393,8 +1274,7 @@ fn header_left(ctx: &AppContext, with_projects: bool, with_blocked: bool) -> Str
     )
 }
 
-/// The lane keys on the right: `[n]` BOLD, the name plain; the active token
-/// REVERSED (D-03).
+/// `[n]` BOLD; the active token REVERSED.
 fn lane_keys(short: bool, active: Option<usize>) -> Vec<Span<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let names: [(&str, &str, &str); 5] = [
@@ -1423,9 +1303,8 @@ fn lane_keys(short: bool, active: Option<usize>) -> Vec<Span<'static>> {
     spans
 }
 
-/// The header (UI-SPEC "Header ladder", six rungs): the first rung that fits
-/// wins. A rung first drops the DIM ` · {U} unreadable` clause, then
-/// ` · {M} loading`, before the next rung is tried.
+/// The first rung that fits wins; each rung drops the unreadable clause, then the loading one,
+/// before the next is tried.
 fn header_line(ctx: &AppContext, width: usize, active: Option<usize>) -> Line<'static> {
     let (_, loading, unreadable) = state_counts(ctx);
     let clause = |n: usize, word: &str| {
@@ -1477,8 +1356,7 @@ fn header_line(ctx: &AppContext, width: usize, active: Option<usize>) -> Line<'s
     fit_spans(vec![Span::raw(header_left(ctx, false, false))], width)
 }
 
-/// The body copy while no row is listed (UI-SPEC "Empty, loading and error
-/// states"), all DIM. Absent data is `loading` or `unreadable`, never clean.
+/// All DIM. Absent data is `loading` or `unreadable`, never clean.
 fn empty_copy(ctx: &AppContext) -> String {
     let (loaded, loading, unreadable) = state_counts(ctx);
     if ctx.config.projects.is_empty() {
@@ -1503,7 +1381,6 @@ fn empty_copy(ctx: &AppContext) -> String {
     }
 }
 
-/// [`footer_line_at`] for the view as it is now.
 #[cfg(test)]
 fn footer_line(ctx: &AppContext, width: usize) -> Line<'static> {
     let (rows, folds) = (stop_rows(ctx), fleet_folds(ctx));
@@ -1511,10 +1388,8 @@ fn footer_line(ctx: &AppContext, width: usize) -> Line<'static> {
     footer_line_at(ctx, width, &rows, &folds, cursor)
 }
 
-/// The footer: the status message while one is live, else the hints of the row
-/// the cursor rests on: only keys that act on it, from the shared row action model,
-/// cut to `width` by its fit order. With no stop at all (an empty inbox) only `[Esc]`
-/// and `[?]` remain. `rows`, `folds` and `cursor` are the frame's.
+/// The status message while one is live, else hints for only the keys that act on the cursor row;
+/// with no stop only `[Esc]` and `[?]`.
 fn footer_line_at(
     ctx: &AppContext,
     width: usize,
@@ -1537,7 +1412,6 @@ fn footer_line_at(
         ]);
     };
     let Some(row) = rows.get(at) else {
-        // The fold line.
         let fold = sub_cursor_of(ctx, folds);
         let open = fold.is_some_and(|fold| ctx.inbox_view.open_folds.contains(&fold));
         let enter = match fold {
@@ -1573,19 +1447,14 @@ fn footer_line_at(
     owner_row_actions::footer_spans(Host::Inbox, &actions, enter, false, Chrome::Back, width)
 }
 
-// ---------------------------------------------------------------------------
-// Fold line (D-02, D-19), collapsed
-// ---------------------------------------------------------------------------
-
-/// The fleet totals behind the pinned fold line, over every registered project
-/// that has a digest: what the CLI's folds count (`inbox::render_text`).
+/// Counts what the CLI's folds count (`inbox::render_text`).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FoldTotals {
     old_debt: usize,
     old_projects: usize,
     /// Archived open questions are not checks: `items` once any are counted.
     old_unit_items: bool,
-    /// The entries older than `fold_days`, summed over every project (D-09).
+    /// Summed over every project.
     stale: StaleTotals,
     acknowledged: usize,
     todos: usize,
@@ -1616,9 +1485,8 @@ fn fold_totals(ctx: &AppContext) -> FoldTotals {
 }
 
 impl FoldTotals {
-    /// The folds with content, in line order (D-02, D-19): Triage when todos were
-    /// counted or could not be read (it is a stop so a refusal can reach it, but it
-    /// never opens). Empty means there is no fold line.
+    /// Triage is a stop, when todos were counted or unreadable, so a refusal can reach it, but it
+    /// never opens. Empty means no fold line.
     fn folds(&self) -> Vec<Fold> {
         [
             (Fold::OldDebt, self.old_debt > 0),
@@ -1632,17 +1500,13 @@ impl FoldTotals {
     }
 }
 
-/// [`fold_line_at`] without the cursor.
 #[cfg(test)]
 fn fold_line(ctx: &AppContext, width: usize) -> Option<Line<'static>> {
     fold_line_at(ctx, width, &fold_totals(ctx), None)
 }
 
-/// The pinned fold line (UI-SPEC "Fold-line ladder"): the first of three rungs
-/// that fits, folds without content omitted, then `fit_cells` on the shortest.
-/// `None` when no fold has content. An open fold's marker is the down triangle. When
-/// the cursor rests on the line (`cursor` is the sub-cursor's fold) it has the `>`
-/// gutter and the sub-cursor's fold is Cyan + BOLD.
+/// The first of three rungs that fits, folds without content omitted; `None` when no fold has
+/// content.
 fn fold_line_at(
     ctx: &AppContext,
     width: usize,
@@ -1697,7 +1561,7 @@ fn fold_line_at(
                             if t.stale.non_check { "items" } else { "checks" }
                         )
                     ),
-                    // Items, as Old debt counts checks (38-UI-REVIEW fix 6).
+                    // Items, as Old debt counts checks.
                     _ => format!("Stale ({})", t.stale.items),
                 },
                 false,
@@ -1772,33 +1636,23 @@ fn fold_line_at(
     Some(fit_spans(build(rung(2)), width))
 }
 
-// ---------------------------------------------------------------------------
-// The screen
-// ---------------------------------------------------------------------------
-
-/// The Owner inbox.
 pub struct InboxScreen {
-    /// The body height of the last frame, for `PageUp`/`PageDown` and the scroll.
     viewport: Cell<usize>,
     /// The width of the last frame: expansion lines are cut to it, the scroll
     /// counts them, and the help opened over this screen wraps to it.
     width: Cell<usize>,
-    /// The open action menu (Enter on a group or debug row, quick 261119-f5b).
-    /// Only the target and the selection live here; the entries are recomputed from
-    /// the shared model every frame and every key.
+    /// Holds only target and selection; entries are recomputed from the shared model every frame
+    /// and key.
     menu: RefCell<Option<ActionMenu>>,
     /// The cursor row's cells in the last frame: where the menu hangs from.
     anchor: Cell<Option<Rect>>,
 }
 
-/// What a frame draws from the digests. `render` computes it once and every part
-/// reads it from here: building it copies every project's groups.
+/// Computed once per `render`: building it copies every project's groups.
 struct Drawn {
     totals: FoldTotals,
     folds: Vec<Fold>,
-    /// The cursor stops ([`stop_rows`]).
     rows: Vec<InboxRow>,
-    /// [`cursor_pos`] over `rows`.
     cursor: Option<usize>,
 }
 
@@ -1809,20 +1663,17 @@ impl Drawn {
     }
 }
 
-/// The rows under the body.
 #[derive(Clone)]
 struct Pinned {
     rule: Rect,
     fold: Rect,
     footer: Rect,
-    /// The cursor rests on the fold line.
     on_fold: bool,
     /// ` {first}-{last} of {total}` while body rows are clipped.
     hint: Option<String>,
 }
 
 impl InboxScreen {
-    /// The open action menu, on top of everything else (drawn last).
     fn render_menu(&self, frame: &mut Frame, area: Rect, ctx: &AppContext, drawn: &Drawn) {
         let actions = self
             .menu
@@ -1832,7 +1683,6 @@ impl InboxScreen {
         owner_row_actions::render_open_menu(frame, area, self.anchor.get(), &self.menu, actions);
     }
 
-    /// The rule row, the pinned fold line and the footer under the body.
     fn render_pinned(
         &self,
         frame: &mut Frame,
@@ -1880,15 +1730,14 @@ impl InboxScreen {
         }
     }
 
-    /// The entries of the open menu, `None` when its row no longer resolves or the
-    /// cursor left it (a refresh dropped it, I-9): the menu is then dropped.
+    /// `None` when a refresh dropped the menu's row or the cursor left it; the menu is then
+    /// dropped.
     fn menu_actions(menu: &ActionMenu, ctx: &AppContext) -> Option<Vec<RowAction>> {
         let rows = stop_rows(ctx);
         let row = cursor_pos(ctx, &rows).and_then(|at| rows.get(at));
         Self::menu_actions_on(menu, ctx, row)
     }
 
-    /// [`Self::menu_actions`] with the `row` under the cursor.
     fn menu_actions_on(
         menu: &ActionMenu,
         ctx: &AppContext,
@@ -1909,7 +1758,6 @@ impl InboxScreen {
         ))
     }
 
-    /// Enter on a group or debug row: open its action menu.
     fn open_menu(&mut self, ctx: &mut AppContext, row: &InboxRow) {
         let expanded = ctx.inbox_view.expanded.contains(&row.key());
         let actions =
@@ -1918,9 +1766,8 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// `Right` / `l` expand and `Left` / `h` collapse the row under the cursor (a
-    /// collapse from a check or `file PATH` line puts the cursor back on the row,
-    /// as Space does); on the fold line they step between the folds (I-3, I-4).
+    /// A collapse from a check or `file PATH` line returns the cursor to the row; on the fold line
+    /// the keys step between folds.
     fn expand_key(&self, ctx: &mut AppContext, expand: bool) {
         let rows = stop_rows(ctx);
         let Some(at) = cursor_pos(ctx, &rows) else {
@@ -1944,8 +1791,7 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// Scroll so the row at stop `at` (with its expansion) is in view; the fold
-    /// line is pinned and never scrolls.
+    /// The fold line is pinned and never scrolls.
     fn follow(&self, ctx: &mut AppContext, rows: &[InboxRow], at: usize) {
         if at >= rows.len() {
             return;
@@ -1957,16 +1803,14 @@ impl InboxScreen {
             scroll_to_item(offset, ctx, &plan, rows, at, self.width.get(), height);
     }
 
-    /// Move the cursor to stop `to` (clamped) and keep it in view.
     fn move_to(&self, ctx: &mut AppContext, rows: &[InboxRow], to: usize) {
         set_cursor(ctx, rows, to);
         let at = ctx.inbox_view.cursor_index;
         self.follow(ctx, rows, at);
     }
 
-    /// `1`-`4` and `a` (D-03): the same key again returns to the default lanes.
-    /// The cursor keeps its identity when its row is still listed, else falls to
-    /// the neighbor that took its index.
+    /// The same key again returns to the default lanes; the cursor keeps its identity when its row
+    /// is still listed.
     fn filter_key(&self, ctx: &mut AppContext, key: char) {
         let Some(pressed) = LaneFilter::of_key(key) else {
             return;
@@ -1981,9 +1825,8 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// `j`/`k` (39-02, D-04; quick 261118-u4e, I-1): walk the drawn check lines and
-    /// `file PATH` lines of an expanded cursor row first, then the rows. Leaving a
-    /// row backward onto an expanded row lands on that row's last sub-stop.
+    /// Walks the check and `file PATH` lines of an expanded cursor row first; entering an expanded
+    /// row backward lands on its last sub-stop.
     fn step_items(&self, ctx: &mut AppContext, forward: bool) {
         let rows = stop_rows(ctx);
         let Some(at) = cursor_pos(ctx, &rows) else {
@@ -2014,8 +1857,7 @@ impl InboxScreen {
                     return;
                 }
                 owner_block::SubStep::Leave => {
-                    // Nothing below the last stop: the press is a no-op, so the
-                    // sub-stop stays selected (the Detail host's `PastLast` rule).
+                    // Nothing below the last stop: a no-op, so the sub-stop stays selected.
                     let count = rows.len() + usize::from(!fleet_folds(ctx).is_empty());
                     if forward && at + 1 >= count {
                         return;
@@ -2051,8 +1893,7 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// The group row under the cursor, `Ok(None)` when the cursor is on the fold
-    /// line, `Err(())` when there is no stop (the key is then ignored).
+    /// `Ok(None)` on the fold line, `Err(())` when there is no stop.
     fn selected(ctx: &AppContext) -> Result<Option<InboxRow>, ()> {
         let rows = stop_rows(ctx);
         match cursor_pos(ctx, &rows) {
@@ -2066,19 +1907,13 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// `Enter` (quick 261118-u4e, I-2, I-3): on a check line of the cursor row,
-    /// open that file in the read-only viewer at the check; on a `file PATH` line,
-    /// open that file at the group's place (its first listed check, else the phase
-    /// heading, else the top); on a group or debug row it opens the action menu
-    /// (quick 261119-f5b) and on the fold line it is
-    /// [`toggle_key`](Self::toggle_key). A stop that a refresh made vanish falls
-    /// back to the row's file (`o`). Opens the in-app viewer only, never an editor
-    /// (T-37-16).
+    /// Opens the in-app viewer only, never an editor. A check line opens its file at the check, a
+    /// `file PATH` line at the group's place; a group row opens the action menu, the fold line
+    /// toggles.
     fn enter_key(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let rows = stop_rows(ctx);
         let row = cursor_pos(ctx, &rows).and_then(|at| rows.get(at));
         let (Some(row), Some(stop)) = (row, ctx.inbox_view.sub_stop()) else {
-            // A group or debug row opens its action menu; the fold line toggles.
             match row.cloned() {
                 Some(row) => self.open_menu(ctx, &row),
                 None => self.toggle_key(ctx),
@@ -2111,10 +1946,8 @@ impl InboxScreen {
         }
     }
 
-    /// `Space` (D-06): toggle the group row's expansion; on the fold line, where
-    /// `Enter` does the same, open or close the fold under the sub-cursor (Triage is
-    /// refused). It never launches anything and never moves the cursor; an opened
-    /// fold is scrolled to.
+    /// Never launches anything or moves the cursor; on the fold line it opens or closes the fold
+    /// (Triage is refused).
     fn toggle_key(&self, ctx: &mut AppContext) {
         let rows = stop_rows(ctx);
         let Some(at) = cursor_pos(ctx, &rows) else {
@@ -2147,8 +1980,7 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// Scroll to the first row of the open `fold`, with the heading above it. The
-    /// cursor stays on the pinned fold line, so nothing else brings the rows in view.
+    /// The cursor stays on the pinned fold line, so nothing else brings the rows into view.
     fn show_fold(&self, ctx: &mut AppContext, fold: Fold) {
         let rows = stop_rows(ctx);
         let plan = full_plan(ctx, &rows, self.width.get());
@@ -2162,8 +1994,6 @@ impl InboxScreen {
         }
     }
 
-    /// `Left` / `Right` on the fold line: move the sub-cursor between the
-    /// folds; on a group row they are swallowed.
     fn fold_step(&self, ctx: &mut AppContext, forward: bool) {
         let rows = stop_rows(ctx);
         let Some(at) = cursor_pos(ctx, &rows) else {
@@ -2183,8 +2013,6 @@ impl InboxScreen {
         ctx.needs_redraw = true;
     }
 
-    /// `o` (D-08): the group's source file in the read-only viewer. No stop, no
-    /// message; the fold line says what to select.
     fn open_key(&self, ctx: &mut AppContext) -> ScreenAction {
         let row = match Self::selected(ctx) {
             Err(()) => return ScreenAction::None,
@@ -2206,8 +2034,7 @@ impl InboxScreen {
         }
     }
 
-    /// `A` (D-14, D-16): the confirm popup for the group's file, or the status
-    /// line that says why not. Nothing is written until Yes.
+    /// Nothing is written until Yes.
     fn ack_key(&self, ctx: &mut AppContext) -> ScreenAction {
         let row = match Self::selected(ctx) {
             Err(()) => return ScreenAction::None,
@@ -2217,14 +2044,14 @@ impl InboxScreen {
             }
             Ok(Some(row)) => row,
         };
-        // A same-phase merged row stands for several files (D-08): acknowledging
-        // is file-level, so it never picks one for the owner (T-38-09).
+        // A merged row stands for several files and acknowledging is per file, so it never picks
+        // one for the owner.
         if row.src.parts.len() > 1 {
             Self::say(ctx, owner_actions::merged_ack_refusal(row.src.parts.len()));
             return ScreenAction::None;
         }
-        // A BLOCKED aggregate has no single group: its row's own group stands in
-        // and the request path refuses it by lane.
+        // A BLOCKED aggregate has no single group: the row's own group stands in and the request
+        // path refuses it by lane.
         let group = owner_row_actions::row_group(ctx, &row.alias, &row.src);
         match owner_actions::ack_open(ctx, &row.alias, &group, AckHost::Inbox) {
             Ok(job) => {
@@ -2238,9 +2065,8 @@ impl InboxScreen {
         }
     }
 
-    /// `x` (39, D-05): the settle chooser for the selected row, or the status line
-    /// that says why not. Nothing starts until Yes in the popup. Merged rows are
-    /// accepted (D-03): the phase target names every file's checks.
+    /// Nothing starts until Yes. Merged rows are accepted: the phase target names every file's
+    /// checks.
     fn settle_key(&self, ctx: &mut AppContext) -> ScreenAction {
         let row = match Self::selected(ctx) {
             Err(()) => return ScreenAction::None,
@@ -2265,8 +2091,7 @@ impl InboxScreen {
             }
             _ => {}
         }
-        // A row whose settle is still running offers to stop waiting (quick
-        // 261125-khh, D-04): a default-No confirm, the entry the model lists.
+        // A row still settling offers to stop waiting instead (default No).
         if let Some(words) = owner_row_actions::pending_settle(ctx, &row.alias, &row.src)
             .map(|entry| entry.words.clone())
         {
@@ -2278,7 +2103,7 @@ impl InboxScreen {
                 words,
             )));
         }
-        // D-04: on an item line `x` settles that one check; on the row, the phase.
+        // On an item line `x` settles that one check; on the row, the phase.
         let item = ctx.inbox_view.item_cursor.as_deref();
         match owner_settle::settle_open(ctx, &row.alias, &row.src.key, item, AckHost::Inbox) {
             Ok(job) => {
@@ -2292,9 +2117,8 @@ impl InboxScreen {
         }
     }
 
-    /// The 37 copy path (D-09): the checklist of the groups behind `row`, looked up
-    /// by identity as the key is pressed; a BLOCKED aggregate covers every group of
-    /// its (workstream, phase).
+    /// Groups are looked up by identity as the key is pressed; a BLOCKED aggregate covers every
+    /// group of its (workstream, phase).
     fn copy_groups(ctx: &mut AppContext, row: &InboxRow) -> Result<ScreenAction, String> {
         let mut groups = ctx
             .owner_digest(&row.alias)
@@ -2311,9 +2135,8 @@ impl InboxScreen {
             .map(|(text, lines)| owner_actions::copy(ctx, text, lines))
     }
 
-    /// `y` (D-09): copy the selected group's checklist, exactly the lines
-    /// `gsd-meta-manager inbox` prints for it. On the fold line Old debt copies its
-    /// checklist and the other folds say why not; an empty inbox ignores the key.
+    /// Copies exactly the lines `gsd-meta-manager inbox` prints for the group; on the fold line
+    /// only Old debt copies.
     fn copy_key(&self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = match Self::selected(ctx) {
             Err(()) => return ScreenAction::None,
@@ -2322,8 +2145,8 @@ impl InboxScreen {
                 if matches!(row.fold, None | Some(Fold::Stale))
                     && row.src.group.lane != Lane::Blocked =>
             {
-                // The entry is looked up by identity as the key is pressed and
-                // copies the lines `inbox ALIAS` prints for it (38, D-08).
+                // Looked up by identity as the key is pressed; copies the lines `inbox ALIAS`
+                // prints.
                 let fold_days = ctx.config.preferences.owner_fold_days();
                 let found = ctx.owner_digest(&row.alias).map(|digest| {
                     (
@@ -2351,12 +2174,8 @@ impl InboxScreen {
         }
     }
 
-    /// `g` (D-07): the project's detail view on the Phases tab with the Owner
-    /// block on the same group. The inbox pushes the screen itself: the App's
-    /// project-open helper refuses once more than the dashboard is on the stack.
-    /// The dashboard table is re-selected to the project when it is listed there,
-    /// so the dashboard below shows the same project when the owner comes back
-    /// all the way (RESEARCH Pitfall 6).
+    /// Pushes the screen itself: the App's project-open helper refuses once more than the dashboard
+    /// is on the stack. Also re-selects the project on the dashboard.
     fn goto_key(&self, ctx: &mut AppContext) -> ScreenAction {
         let row = match Self::selected(ctx) {
             Err(()) => return ScreenAction::None,
@@ -2370,7 +2189,7 @@ impl InboxScreen {
             ctx.table_state.select(Some(index));
         }
         ctx.needs_redraw = true;
-        // A merged row opens the Owner block on its first file's group (D-08).
+        // A merged row opens on its first file's group.
         let key = row
             .src
             .parts
@@ -2383,8 +2202,7 @@ impl InboxScreen {
         )))
     }
 
-    /// `v` (D-11, D-12): run the selected group's command through `launch`. No
-    /// stop, no message, no action; on the fold line the status says what to do.
+    /// Runs through `launch`; on the fold line the status says what to do.
     pub(crate) fn run_key(
         &self,
         ctx: &mut AppContext,
@@ -2398,9 +2216,8 @@ impl InboxScreen {
             }
             Ok(Some(row)) => row,
         };
-        // The group is looked up by its identity as the key is pressed; a BLOCKED
-        // aggregate has no single group, so its row's own group stands in and the
-        // run path refuses it by lane.
+        // Looked up by identity as the key is pressed; a BLOCKED aggregate's own group stands in
+        // and the run path refuses it by lane.
         let group = owner_row_actions::row_group(ctx, &row.alias, &row.src);
         let message = owner_actions::run_group(ctx, &row.alias, &group, launch);
         Self::say(ctx, message);
@@ -2437,10 +2254,8 @@ impl Screen for InboxScreen {
         modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
-        // An open action menu owns every key (quick 261119-f5b): a letter or Enter
-        // closes it and is handled below as if typed, so a menu entry runs the exact
-        // hotkey path; Esc and `q` only close it. A menu whose row vanished is
-        // dropped and the key acts normally.
+        // An open menu owns every key: a letter or Enter closes it and runs the exact hotkey path;
+        // Esc and `q` only close. A menu whose row vanished is dropped.
         if let Some(mut menu) = self.menu.get_mut().take() {
             if let Some(actions) = Self::menu_actions(&menu, ctx) {
                 ctx.needs_redraw = true;
@@ -2454,8 +2269,8 @@ impl Screen for InboxScreen {
                 };
             }
         }
-        // The side-effecting letters act only unchorded (WR-01): Ctrl-V is the
-        // paste reflex and arrives as `Char('v')` with CONTROL.
+        // Side-effecting letters act only unchorded: Ctrl-V is the paste reflex and arrives as
+        // `Char('v')` with CONTROL.
         let plain = owner_actions::is_plain_action_key(modifiers);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -2478,9 +2293,7 @@ impl Screen for InboxScreen {
             KeyCode::Char('y') if plain => self.copy_key(ctx),
             KeyCode::Char('x') if plain => self.settle_key(ctx),
             KeyCode::Char('g') if plain => self.goto_key(ctx),
-            // Enter opens the row's action menu, or the file on a check line, or
-            // toggles the fold; Space always toggles, so a check line can still
-            // collapse its group (I-3).
+            // Space always toggles, so a check line can still collapse its group.
             KeyCode::Enter => self.enter_key(ctx),
             KeyCode::Char(' ') => {
                 self.toggle_key(ctx);
@@ -2551,7 +2364,7 @@ impl Screen for InboxScreen {
         let totals = fold_totals(ctx);
         let folds = totals.folds();
         let spacer = u16::from(area.height >= 7);
-        // The spacer goes first on a short screen, then the fold line (UI-SPEC).
+        // On a short screen the spacer goes first, then the fold line.
         let fold_height = u16::from(area.height >= 6 && !folds.is_empty());
         let [header, _, body, rule, fold, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -2652,7 +2465,7 @@ impl Screen for InboxScreen {
                     match cells_of(ctx, row) {
                         Some(mut c) => {
                             let expanded = ctx.inbox_view.expanded.contains(&row.key());
-                            // D-04: a selected item takes the cursor from its row.
+                            // A selected item takes the cursor from its row.
                             let on_row =
                                 cursor == Some(*index) && ctx.inbox_view.sub_stop().is_none();
                             let pending = ctx.settle_pending.for_row(&row.alias, &row.src);
@@ -2860,7 +2673,6 @@ mod tests {
         ctx
     }
 
-    /// The UI-SPEC "Fixture fleet": nine synthetic projects.
     pub(crate) fn inbox_fleet_ctx() -> AppContext {
         let aliases = [
             "alder-api",
@@ -2874,9 +2686,7 @@ mod tests {
             "lime-bug",
         ];
         let mut ctx = ctx_with_aliases(&aliases);
-        // The fleet's oldest rows are 203 and 182 days old: a fold at 365 days keeps
-        // them in their lanes, so the 37 snapshots keep their meaning. The fold has
-        // its own context, `inbox_triage_ctx`, at the default 90.
+        // Folds at 365 days, so the oldest rows (203 and 182 days) stay in their lanes.
         ctx.config
             .preferences
             .extra
@@ -3013,8 +2823,7 @@ mod tests {
         ctx
     }
 
-    /// A real-shaped synthetic fleet: one long alias, many workstream rows with
-    /// long names, decimal phases and long titles. No real project text.
+    /// Synthetic but real-shaped: long names, decimal phases, long titles. No real project text.
     pub(crate) fn realistic_fleet_ctx() -> AppContext {
         let aliases = [
             "alpha-lab",
@@ -3062,7 +2871,6 @@ mod tests {
         ctx
     }
 
-    /// Phase numbers of every workstream row stay readable at 100 and 80 columns.
     #[test]
     fn phase_identity_survives_on_a_realistic_fleet() {
         let ctx = realistic_fleet_ctx();
@@ -3085,7 +2893,6 @@ mod tests {
         }
     }
 
-    /// The identities of the rows as `alias phase` in order, for the ordering tests.
     fn order(rows: &[InboxRow]) -> Vec<String> {
         rows.iter()
             .map(|r| format!("{} {}", r.alias, r.src.group.phase))
@@ -3128,7 +2935,6 @@ mod tests {
                 Section::Blocked,
             ]
         );
-        // Every permutation sorts to the same sequence (a total order).
         let want = order(&rows);
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         for _ in 0..200 {
@@ -3151,8 +2957,6 @@ mod tests {
             .into_iter()
             .find(|r| r.alias == "dune-app")
             .expect("dune-app row");
-        // Two rows equal in progress, open phases and age: alias decides, then
-        // phase key, then kind and file.
         let mut a = base.clone();
         a.alias = "zeta".to_owned();
         let mut b = base.clone();
@@ -3211,8 +3015,6 @@ mod tests {
         assert_eq!(rows[1].alias, "aaa");
     }
 
-    // --- rendering --------------------------------------------------------
-
     fn draw(ctx: &AppContext, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("backend");
         let screen = InboxScreen::new();
@@ -3225,7 +3027,6 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
-    /// Every terminal row as plain text, one char per cell.
     pub(crate) fn render_inbox_text(ctx: &AppContext, width: u16, height: u16) -> Vec<String> {
         let buffer = draw(ctx, width, height);
         (0..height)
@@ -3276,7 +3077,6 @@ mod tests {
         let fix = line("FIX \u{2014} code needed");
         assert!(closes < open && open < decide && decide < fix);
         assert!(!text.join("\n").contains("BLOCKED"), "BLOCKED is hidden");
-        // The first row starts with `>` and carries the marker.
         assert!(
             text[closes + 1].starts_with(">\u{25b8} dune-app"),
             "{:?}",
@@ -3289,7 +3089,6 @@ mod tests {
             text[29].trim_end(),
             "  [Enter]actions  [v]run /gsd-verify-work 24  [x]settle  [o]pen  [A]ck  [y]copy  [g]oto  [?]help"
         );
-        // The first row is Cyan + BOLD, every cell of it.
         let buffer = draw(&ctx, 100, 30);
         let y = (closes + 1) as u16;
         for x in 0..20u16 {
@@ -3334,9 +3133,6 @@ mod tests {
         }
     }
 
-    // --- loading, unreadable and the live cursor (37-04) --------------------
-
-    /// The x of `needle` in terminal row `y` of a rendered buffer.
     fn x_of(text: &[String], y: usize, needle: &str) -> usize {
         let at = text[y]
             .find(needle)
@@ -3347,7 +3143,6 @@ mod tests {
     #[test]
     fn a_failed_digest_reads_unreadable_not_loading() {
         let mut ctx = inbox_fleet_ctx();
-        // One project is still loading, one will never load.
         ctx.owner_digests.remove("holly-pics");
         ctx.owner_digests.remove("iris-gate");
         ctx.owner_digest_failed.insert("iris-gate".to_owned());
@@ -3367,10 +3162,9 @@ mod tests {
             let cell = buffer.cell((at as u16, 0)).expect("cell");
             assert!(cell.modifier.contains(Modifier::DIM), "x={at}");
         }
-        // The failed project is not counted as loading, and the numbers stay
-        // plain: a project with no digest is never counted as clean.
+        // A failed project is not counted as loading, and a project with no digest is never counted
+        // as clean.
         assert!(!text[0].contains("2 loading"));
-        // The unreadable clause is the first thing a narrow header drops.
         let narrow = render_inbox_text(&ctx, 100, 30);
         assert!(narrow[0].contains("1 loading"), "{:?}", narrow[0]);
         assert!(!narrow[0].contains("unreadable"), "{:?}", narrow[0]);
@@ -3413,7 +3207,6 @@ mod tests {
             "no numbers while nothing loaded"
         );
         assert_eq!(text[2].trim(), "Loading...");
-        // One failed, one still loading: still `Loading...`, the failure is named.
         let mut ctx = ctx;
         ctx.owner_digest_failed.insert("birch-cli".to_owned());
         let text = render_inbox_text(&ctx, 100, 30);
@@ -3421,7 +3214,6 @@ mod tests {
         assert_eq!(text[2].trim(), "Loading...");
     }
 
-    /// Select the row of `alias` in `ctx`, as a key press would.
     fn select(ctx: &mut AppContext, alias: &str) {
         let rows = visible_rows(ctx);
         let at = rows
@@ -3432,8 +3224,8 @@ mod tests {
         ctx.inbox_view.cursor_index = at;
     }
 
-    /// The alias under the cursor, read through the production `cursor_pos`
-    /// (the fold line is `"<fold line>"`, no stop at all is `None`).
+    /// Read through the production `cursor_pos`; the fold line is `"<fold line>"`, no stop is
+    /// `None`.
     fn cursor_alias(ctx: &AppContext) -> Option<String> {
         let rows = stop_rows(ctx);
         cursor_pos(ctx, &rows).map(|at| {
@@ -3449,17 +3241,14 @@ mod tests {
                 .insert(alias.to_owned(), OwnerDigest::default());
             reanchor(ctx);
         };
-        // The middle row vanishes: the next one takes the cursor.
         let mut ctx = inbox_fleet_ctx();
         select(&mut ctx, "alder-api");
         empty(&mut ctx, "alder-api");
         assert_eq!(cursor_alias(&ctx).as_deref(), Some("birch-cli"));
-        // It is a real identity now: a later refresh that reorders keeps it.
         assert_eq!(
             ctx.inbox_view.cursor,
             Some(InboxStop::Row(visible_rows(&ctx)[1].key()))
         );
-        // The last row vanishes: the previous one.
         let mut ctx = inbox_fleet_ctx();
         let rows = visible_rows(&ctx);
         let last = rows.last().expect("rows");
@@ -3472,7 +3261,6 @@ mod tests {
             cursor_alias(&ctx).as_deref(),
             Some(rows.last().expect("rows").alias.as_str())
         );
-        // Every row vanishes: no cursor, no stop, no panic.
         let mut ctx = inbox_fleet_ctx();
         select(&mut ctx, "dune-app");
         for alias in ctx.config.projects.keys().cloned().collect::<Vec<_>>() {
@@ -3488,15 +3276,12 @@ mod tests {
     fn a_refresh_for_one_project_keeps_the_cursor_on_its_group() {
         let mut ctx = inbox_fleet_ctx();
         select(&mut ctx, "birch-cli");
-        // Project B (alder-api) gets one more check and a new age: its rows
-        // change, A's group keeps the cursor, wherever it now sits.
         let mut changed = ctx.owner_digests["alder-api"].clone();
         changed.groups[0].counts.checks = 9;
         changed.groups[0].age_days = Some(400);
         ctx.owner_digests.insert("alder-api".to_owned(), changed);
         reanchor(&mut ctx);
         assert_eq!(cursor_alias(&ctx).as_deref(), Some("birch-cli"));
-        // Updates in any order, an empty stop list and a 0x0 area never panic.
         for alias in ["dune-app", "alder-api", "birch-cli", "cedar-web"] {
             ctx.owner_digests
                 .insert(alias.to_owned(), OwnerDigest::default());
@@ -3504,11 +3289,8 @@ mod tests {
             let _ = render_inbox_text(&ctx, 100, 30);
             let _ = render_inbox_text(&ctx, 0, 0);
         }
-        // fir-sync, lime-bug and elm-shop still hold rows; the cursor sits on one.
         assert!(cursor_alias(&ctx).is_some());
     }
-
-    // --- the layout contract (37-04, D-02, D-03, D-04, D-22) --------------------
 
     fn every_cells(ctx: &AppContext) -> Vec<Cells> {
         inbox_rows(ctx)
@@ -3521,7 +3303,6 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// `ctx` with `keys` pressed on a fresh inbox screen.
     fn press(ctx: &mut AppContext, keys: &str) {
         let mut screen = InboxScreen::new();
         for key in keys.chars() {
@@ -3529,8 +3310,6 @@ mod tests {
         }
     }
 
-    /// The body rows of a render: the group rows, which carry the `>`/space
-    /// cursor column and the marker.
     fn group_rows(text: &[String]) -> Vec<usize> {
         let rule = text
             .iter()
@@ -3569,15 +3348,13 @@ mod tests {
         let g80 = grid(80);
         assert_eq!((g80.phrase_w, g80.name_w, g80.age_w), (13, 18, 11));
         assert_eq!(g80.total(), 80);
-        // 79: Age is gone, so the phrase has room again (UI-SPEC: "shrinks as
-        // needed"); the plan's "12" at 79 is not what the arithmetic gives.
+        // 79: Age is gone, so the phrase has room again.
         let g79 = grid(79);
         assert_eq!((g79.age_w, g79.name_w), (0, 18));
         assert_eq!(g79.phrase_w, 25);
         assert_eq!(g79.total(), 79);
-        // Narrower: phrase to 12, alias and name, the phase cell only down to its
-        // phase text (fix 37-UI-REVIEW #1), then 5 as the last resort; always
-        // within W, the name floored at 8.
+        // Narrower: phrase to 12, alias and name, the phase cell to its phase text, then 5 as last
+        // resort; the name is floored at 8.
         let g60 = grid(60);
         assert_eq!(g60.phrase_w, 12);
         assert!(g60.total() <= 60 && g60.name_w >= 8 && g60.name_w < 18);
@@ -3587,7 +3364,6 @@ mod tests {
             (g20.phrase_w, g20.phase_w, g20.alias_w, g20.name_w),
             (12, 5, 8, 8)
         );
-        // No FIX row, no Command column, whatever the width.
         let mut no_fix = inbox_fleet_ctx();
         no_fix.owner_digests.remove("elm-shop");
         no_fix.owner_digests.remove("cedar-web");
@@ -3646,14 +3422,12 @@ mod tests {
         ctx
     }
 
-    /// The fixture fleet, phrases and commands included, with one name of 45 cells.
     fn long_name_fleet_ctx() -> AppContext {
         let mut ctx = inbox_fleet_ctx();
         rename_group(&mut ctx, "dune-app", NAME_OF_45);
         ctx
     }
 
-    /// Gives the first group of `alias` the name `name`.
     fn rename_group(ctx: &mut AppContext, alias: &str, name: &str) {
         let digest = ctx.owner_digests.get_mut(alias).expect("a digest");
         digest.groups[0].phase_name = name.to_owned();
@@ -3747,7 +3521,6 @@ mod tests {
         );
         let text = render_inbox_text(&ctx, 140, 40);
         let (long, row) = line_of(&text, &format!("{NAME_OF_45}   6 checks"));
-        // Only the text of the long phrase is cut; its label and the command are whole.
         let (fix, fix_row) = line_of(&text, "10 fail\u{2026}  1 decision?");
         assert!(
             fix_row.contains("/gsd-plan-phase 26 --gaps"),
@@ -3755,7 +3528,6 @@ mod tests {
         );
         assert_eq!(x_of(&text, long, "2 d"), x_of(&text, fix, "6 d"));
         assert_eq!(x_of(&text, long, "6 checks"), x_of(&text, fix, "2 checks"));
-        // With room for everything nothing is cut.
         let text = render_inbox_text(&ctx, 160, 40);
         line_of(&text, NAME_OF_45);
         line_of(&text, "10 failed checks, 14 gaps  1 decision?");
@@ -3796,7 +3568,6 @@ mod tests {
             let every = every_cells(&ctx);
             let drawn = || every.iter().filter(|c| c.section != Section::Blocked);
             assert_eq!(drawn().map(|c| cells(&c.cells.name)).max(), Some(widest));
-            // The same cells with names that cannot grow.
             let mut cut = every_cells(&ctx);
             for c in &mut cut {
                 c.cells.name = c.cells.name.chars().take(NAME_MAX_W).collect();
@@ -3866,7 +3637,6 @@ mod tests {
                     assert!(header.contains("fix 2 phases"));
                 }
             }
-            // Fold rung.
             match w {
                 140 => assert!(
                     fold.contains(
@@ -3895,7 +3665,6 @@ mod tests {
                 ),
             }
             assert!(footer.contains("[?]help"), "{footer:?}");
-            // Command column: FIX rows at 140 only.
             let commands = text
                 .iter()
                 .filter(|l| l.contains("/gsd-plan-phase"))
@@ -3905,7 +3674,6 @@ mod tests {
                 assert!(text.iter().any(|l| l.contains("/gsd-plan-phase 16 --gaps")));
                 assert!(text.iter().any(|l| l.contains("/gsd-plan-phase 05 --gaps")));
             }
-            // Age at all four widths, and every column starts where the grid says.
             let grid = grid_for_inbox(&every, width);
             assert!(grid.age_w > 0);
             assert!(text.iter().any(|l| l.contains("203 d stale")), "W {w}");
@@ -3916,7 +3684,6 @@ mod tests {
                 let at = |x: usize, n: usize| -> String {
                     chars.iter().skip(x).take(n).collect::<String>()
                 };
-                // Checks right-aligned: the cell ends with `check(s)` or is blank.
                 let checks = at(grid.checks_x(), CHECKS_W);
                 assert!(
                     checks.trim().is_empty()
@@ -3925,14 +3692,11 @@ mod tests {
                     "W {w} row {y}: {checks:?}"
                 );
                 assert_eq!(checks.chars().count(), CHECKS_W.min(checks.chars().count()));
-                // Age starts with its digits at the grid's x.
                 let age = at(grid.age_x(), 3);
                 let digits = age.chars().next().is_some_and(|c| c.is_ascii_digit());
                 assert!(digits || age.trim().is_empty(), "W {w} row {y}: {age:?}");
             }
         }
-        // The footer follows the selected row (quick 261119-f5b); the whole strings
-        // are asserted by `footer_ladder_matches_the_ui_spec`.
         let ctx = inbox_fleet_ctx();
         let footer = |w: usize| line_text(&footer_line(&ctx, w));
         assert!(
@@ -3946,7 +3710,6 @@ mod tests {
             "  [?]help",
             "the lead and [?]help are never dropped"
         );
-        // The cursor on the fold line has its own hints.
         let mut on_fold = inbox_fleet_ctx();
         let rows = stop_rows(&on_fold);
         set_cursor(&mut on_fold, &rows, rows.len());
@@ -3966,8 +3729,6 @@ mod tests {
         );
     }
 
-    /// The footer's goldens: the first TEST row of the fixture (dune-app, phase 24),
-    /// at the widths the screen is laid out for.
     #[test]
     fn footer_ladder_matches_the_ui_spec() {
         let ctx = inbox_fleet_ctx_with_milestones();
@@ -4070,7 +3831,6 @@ mod tests {
             screen.handle_key(code, KeyModifiers::NONE, ctx)
         };
         key(&mut screen, &mut ctx, KeyCode::End);
-        // Old debt first: the OLD DEBT lines the CLI prints.
         key(&mut screen, &mut ctx, KeyCode::Char('y'));
         let mut want = String::from("OLD DEBT\n");
         for line in crate::inbox::group_checklist(
@@ -4085,7 +3845,6 @@ mod tests {
         assert_eq!(ran.len(), 1);
         assert_eq!(ran[0].1, want);
         assert_eq!(ran[0].2, 4, "heading, group line, two checks");
-        // Acknowledged, then Triage: refusals, nothing more copied.
         key(&mut screen, &mut ctx, KeyCode::Right);
         key(&mut screen, &mut ctx, KeyCode::Char('y'));
         assert_eq!(
@@ -4103,7 +3862,6 @@ mod tests {
     fn sc2_legible_at_100x30() {
         let ctx = inbox_fleet_ctx();
         let text = render_inbox_text(&ctx, 100, 30);
-        // The body: from the title row to the rule row.
         let rule = text
             .iter()
             .position(|l| l.starts_with('\u{2500}'))
@@ -4115,7 +3873,6 @@ mod tests {
         let grid = grid_for_inbox(&every, 100);
         let rows = group_rows(&text);
         assert_eq!(rows.len(), 9);
-        // Every group row has its columns at the same x.
         for y in &rows {
             let chars: Vec<char> = text[*y].chars().collect();
             assert_ne!(chars[3], ' ', "the alias starts here, row {y}");
@@ -4123,7 +3880,6 @@ mod tests {
             assert_eq!(chars[grid.checks_x() - 1], ' ', "row {y}");
             assert_eq!(chars[grid.checks_x() - 2], ' ', "row {y}");
         }
-        // Titles in D-02 order, with the DIM heads on the first title.
         let first_title = text
             .iter()
             .position(|l| l.contains("TEST \u{2014} closes a phase"))
@@ -4142,7 +3898,6 @@ mod tests {
             let cell = buffer.cell((x as u16, first_title as u16)).expect("cell");
             assert!(cell.modifier.contains(Modifier::DIM), "x={x}");
         }
-        // The second title carries no heads.
         let second = text
             .iter()
             .position(|l| l.contains("phase stays open"))
@@ -4169,8 +3924,7 @@ mod tests {
             let text = render_inbox_text(&ctx, w, h);
             assert_eq!(text.len(), usize::from(h));
         }
-        // The lines themselves, before the buffer clips them: never wider than W,
-        // and no Age below 80 columns.
+        // Checked on the lines, before the buffer clips them.
         let every = every_cells(&ctx);
         let rows = visible_rows(&ctx);
         for w in 0..=150usize {
@@ -4267,14 +4021,12 @@ mod tests {
                 let got = text.iter().skip(2).any(|l| l.contains(title));
                 assert_eq!(got, want, "keys {keys:?} title {title}");
             }
-            // Header numbers and column starts never move with the filter.
             assert_eq!(left_of(&text), numbers, "keys {keys:?}");
             for probe in probes {
                 if let (Some(a), Some(b)) = (pos(&text, probe), pos(&reference, probe)) {
                     assert_eq!(a, b, "keys {keys:?} probe {probe:?}");
                 }
             }
-            // Exactly one REVERSED token, and none for the default.
             let buffer = draw(&ctx, 140, 40);
             let reversed: String = (0..140u16)
                 .filter_map(|x| buffer.cell((x, 0)))
@@ -4295,7 +4047,6 @@ mod tests {
                 }
             }
         }
-        // BLOCKED: one DIM row per project and phase, the tally from the name column.
         let mut ctx = inbox_fleet_ctx();
         // A second blocked project, sorted first, takes the cursor: the iris-gate
         // row is then a plain DIM row.
@@ -4325,16 +4076,12 @@ mod tests {
             .unwrap()
             .modifier
             .contains(Modifier::DIM));
-        // The same key twice returns to the default.
         let mut ctx = inbox_fleet_ctx();
         press(&mut ctx, "22");
         assert_eq!(ctx.inbox_view.filter, LaneFilter::Default);
         press(&mut ctx, "3a");
         assert_eq!(ctx.inbox_view.filter, LaneFilter::All);
-        // A lane key is a filter, not a run: nothing is launched or messaged.
         assert!(ctx.status_message.is_none());
-        // The cursor row survives a filter that still lists it, and falls to a
-        // neighbor otherwise.
         let mut ctx = inbox_fleet_ctx();
         select(&mut ctx, "elm-shop");
         press(&mut ctx, "3");
@@ -4352,7 +4099,6 @@ mod tests {
                 .modifier
                 .contains(Modifier::DIM)
         };
-        // No registered project.
         let ctx = ctx_with_aliases(&[]);
         let text = render_inbox_text(&ctx, 100, 30);
         assert!(text[0].starts_with(" Owner inbox \u{2500}\u{2500} 0 projects"));
@@ -4363,7 +4109,6 @@ mod tests {
         assert!(dimmed(&ctx, 2, 3));
         assert_eq!(text[29].trim(), "[Esc]back  [?]help");
 
-        // Partial: some digests missing; the rest renders and is counted.
         let mut partial = inbox_fleet_ctx();
         partial.owner_digests.remove("lime-bug");
         let text = render_inbox_text(&partial, 140, 30);
@@ -4371,7 +4116,6 @@ mod tests {
         assert!(text.iter().any(|l| l.contains("dune-app")));
         assert!(text[0].contains("decide 2"), "absent data is not counted");
 
-        // Loaded and clean: `No owner work`, and the folds are still drawn.
         let mut clean = ctx_with_aliases(&["alder-api"]);
         let mut digest = OwnerDigest::default();
         digest.hidden.todos = 1;
@@ -4385,7 +4129,6 @@ mod tests {
             "{:?}",
             text[28]
         );
-        // An empty lane says so, and which key brings the default back.
         for (keys, copy) in [
             (
                 "1",
@@ -4412,7 +4155,6 @@ mod tests {
             assert_eq!(text[2].trim(), copy, "keys {keys:?}");
             assert!(dimmed(&ctx, 2, 3));
         }
-        // A lane that is empty while another is not.
         let mut ctx = inbox_fleet_ctx();
         ctx.owner_digests.remove("iris-gate");
         press(&mut ctx, "4");
@@ -4512,7 +4254,6 @@ mod tests {
                     }
                 }
             }
-            // Cyan: only on the cursor row, on every visible character of it.
             assert!(cyan.iter().all(|&(_, y)| usize::from(y) == cursor_y));
             let row: Vec<char> = text[cursor_y].chars().collect();
             for (x, ch) in row.iter().enumerate() {
@@ -4520,7 +4261,6 @@ mod tests {
                     assert!(cyan.contains(&(x as u16, cursor_y as u16)), "x={x} {ch}");
                 }
             }
-            // Yellow: exactly the `stale` words of the other rows.
             let mut want_yellow = Vec::new();
             let mut want_magenta = Vec::new();
             for (y, line) in text.iter().enumerate() {
@@ -4572,7 +4312,6 @@ mod tests {
             Some(20),
             "the last rung is cut to W"
         );
-        // The Triage fold is DIM, the others are not.
         let line = fold_line(&ctx, 140).expect("a fold line");
         let styles: Vec<bool> = line
             .spans
@@ -4582,7 +4321,6 @@ mod tests {
             .collect();
         assert_eq!(styles, [false, false, true]);
 
-        // A fold with no content is omitted; none at all, no line.
         let mut some = inbox_fleet_ctx();
         some.owner_digests
             .get_mut("elm-shop")
@@ -4603,7 +4341,6 @@ mod tests {
         assert!(text[28].starts_with('\u{2500}'), "the rule, no fold line");
         assert!(text[29].contains("[Esc]back"));
 
-        // Archived open questions are not checks: `items`, as the CLI says.
         let mut items = inbox_fleet_ctx();
         items
             .owner_digests
@@ -4642,7 +4379,6 @@ mod tests {
         owe(&mut all, "alder-api", digest);
         assert_eq!(at(&all, 140).as_deref(), Some(" \u{25b8} Triage: ?"));
         assert_eq!(at(&all, 5).as_deref().map(cells), Some(5));
-        // Only one pending todo in one project.
         let mut single = ctx_with_aliases(&["alder-api"]);
         let mut digest = OwnerDigest::default();
         digest.hidden.todos = 1;
@@ -4657,9 +4393,6 @@ mod tests {
         );
     }
 
-    // --- keys -------------------------------------------------------------
-
-    /// A backend that records the opens it receives.
     struct Recorder {
         opened: Mutex<Vec<(PathBuf, Vec<String>)>>,
     }
@@ -4713,7 +4446,6 @@ mod tests {
         )
     }
 
-    /// Dashboard `i`, then the keys, then `v`: the screen the `i` arm pushed.
     fn open_inbox_and(ctx: &mut AppContext, keys: &[KeyCode]) -> Box<dyn Screen> {
         let mut normal = NormalScreen::new();
         let ScreenAction::Push(mut screen) =
@@ -4809,13 +4541,11 @@ mod tests {
     fn the_cursor_follows_its_row_through_a_digest_refresh() {
         let mut ctx = inbox_fleet_ctx();
         let mut screen = open_inbox_and(&mut ctx, &[KeyCode::Char('j')]);
-        // The cursor is on alder-api. A refresh removes the row above it.
         ctx.owner_digests
             .insert("dune-app".to_owned(), OwnerDigest::default());
         let rows = visible_rows(&ctx);
         let at = cursor_pos(&ctx, &rows).expect("a cursor");
         assert_eq!(rows[at].alias, "alder-api");
-        // The row under the cursor vanishes: the selection clamps to a neighbor.
         ctx.owner_digests
             .insert("alder-api".to_owned(), OwnerDigest::default());
         let rows = visible_rows(&ctx);
@@ -4831,7 +4561,6 @@ mod tests {
         let rows = stop_rows(&ctx);
         let at = |ctx: &AppContext| cursor_pos(ctx, &rows).unwrap();
         assert_eq!(at(&ctx), 0);
-        // The fold line is the last stop: `End` and `j` past the last row reach it.
         screen.handle_key(KeyCode::End, KeyModifiers::NONE, &mut ctx);
         assert_eq!(at(&ctx), rows.len(), "End lands on the fold line");
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
@@ -4863,7 +4592,6 @@ mod tests {
     fn the_scroll_keeps_the_cursor_and_its_section_title_in_view() {
         let rows = visible_rows(&inbox_fleet_ctx());
         let plan = body_plan(&rows);
-        // Titles and rows interleave: 4 titles + 9 rows... never panics, always in view.
         for height in 1..plan.len() + 2 {
             for (cursor, start) in
                 (0..rows.len()).flat_map(|c| [0, plan.len() / 2, plan.len()].map(|s| (c, s)))
@@ -4887,10 +4615,7 @@ mod tests {
         }
     }
 
-    // --- drill-in: expand, folds, scroll, `o`, `g` (37-05) -------------------
-
-    /// Draw `screen` itself (so it learns the width and the body height, as in the
-    /// app, where a frame always precedes a key) and return the rows as text.
+    /// Renders the screen first, as the app always draws a frame before a key.
     fn render_with(screen: &dyn Screen, ctx: &AppContext, w: u16, h: u16) -> Vec<String> {
         let buffer = draw_screen(screen, ctx, (w, h));
         (0..h)
@@ -4902,7 +4627,6 @@ mod tests {
             .collect()
     }
 
-    /// Each key after a frame, as the app delivers them.
     fn keys_on(
         screen: &mut dyn Screen,
         ctx: &mut AppContext,
@@ -4925,7 +4649,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no row with {needle:?} in {text:#?}"))
     }
 
-    /// The fleet plus archived and acknowledged groups, so the folds have rows.
     fn fleet_with_folds() -> AppContext {
         let mut ctx = inbox_fleet_ctx();
         let archived = |phase: &'static str, name: &'static str, label: &str, rank: usize| {
@@ -4972,17 +4695,13 @@ mod tests {
         InboxScreen::new().handle_key(code, KeyModifiers::NONE, ctx)
     }
 
-    /// `x` on the fold line, an Old debt row and an Acknowledged row says why not
-    /// and pushes nothing (39 D-03).
     #[test]
     fn x_refuses_the_fold_line_and_the_folds_rows() {
         let mut ctx = fleet_with_folds();
-        // The fold line.
         ctx.inbox_view.cursor = Some(InboxStop::FoldLine);
         let action = press_key(&mut ctx, KeyCode::Char('x'));
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(status(&ctx), "Select a check or a group row to settle it");
-        // An Old debt row and an Acknowledged row, with their folds open.
         for (fold, want) in [
             (
                 Fold::OldDebt,
@@ -5008,8 +4727,6 @@ mod tests {
         }
     }
 
-    /// A current row opens the chooser; `v`, `o`, `A`, `y` and `g` keep their
-    /// own behavior on it and never reach settle.
     #[test]
     fn x_opens_the_chooser_and_leaves_the_other_keys_alone() {
         let mut ctx = inbox_fleet_ctx();
@@ -5029,7 +4746,6 @@ mod tests {
                 "{key}: {said}"
             );
         }
-        // Ctrl-x and Alt-x do nothing.
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             let action = InboxScreen::new().handle_key(KeyCode::Char('x'), modifiers, &mut ctx);
             assert!(matches!(action, ScreenAction::None));
@@ -5045,8 +4761,6 @@ mod tests {
         let text = render_with(&*screen, &ctx, size.0, size.1);
         let (at, row) = line_of(&text, "dune-app");
         assert!(row.starts_with(">\u{25be} dune-app"), "{row:?}");
-        // Items at column 5, five of six, then `... 1 more`; the file and the
-        // command at column 5.
         for i in 0..5 {
             assert_eq!(text[at + 1 + i].trim_end(), format!("     check {i}"));
         }
@@ -5058,7 +4772,6 @@ mod tests {
             "{:?}",
             text[at + 9]
         );
-        // Everything under the row but the items is DIM.
         let buffer = draw_screen(&*screen, &ctx, size);
         let dim_at = |y: usize| {
             buffer
@@ -5069,13 +4782,10 @@ mod tests {
         };
         assert!(!dim_at(at + 1), "the item line is not DIM");
         assert!(dim_at(at + 6) && dim_at(at + 7) && dim_at(at + 8));
-        // The cursor stays on the row; `j` walks the five item lines (D-04) and
-        // then moves into the next group row.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
         assert_eq!(item_of(&ctx).as_deref(), Some("check 0"));
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j'); 4], size);
         assert_eq!(item_of(&ctx).as_deref(), Some("check 4"));
-        // The sixth stop is the group's `file PATH` line (quick 261118-u4e).
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
         assert_eq!(item_of(&ctx), None);
         assert!(ctx.inbox_view.file_cursor.is_some());
@@ -5089,8 +4799,6 @@ mod tests {
         assert!(line_of(&text, "dune-app")
             .1
             .starts_with(" \u{25be} dune-app"));
-        // `Space` toggles on the row (Enter opens the action menu there and the
-        // file on a check line, quick 261118-u4e); collapsing shows nothing under it.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('k'); 7], size);
         assert_eq!(item_of(&ctx), None);
         assert!(ctx.inbox_view.file_cursor.is_none());
@@ -5158,13 +4866,11 @@ mod tests {
         let mut ctx = fleet_with_folds();
         let mut screen = open_inbox_and(&mut ctx, &[]);
         let size = (100, 40);
-        // Expand dune-app and alder-api, open Old debt from the fold line.
         keys_on(
             &mut *screen,
             &mut ctx,
             &[
                 KeyCode::Char(' '),
-                // Five item lines, the file line, then the next row (D-04).
                 KeyCode::Char('j'),
                 KeyCode::Char('j'),
                 KeyCode::Char('j'),
@@ -5183,7 +4889,6 @@ mod tests {
         assert_eq!(ctx.inbox_view.expanded.len(), 2);
         assert!(ctx.inbox_view.open_folds.contains(&Fold::OldDebt));
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
-        // dune-app's group vanishes on a refresh: it leaves the set, the rest stays.
         ctx.owner_digests
             .insert("dune-app".to_owned(), OwnerDigest::default());
         reanchor(&mut ctx);
@@ -5192,7 +4897,6 @@ mod tests {
         assert!(ctx.inbox_view.open_folds.contains(&Fold::OldDebt));
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
         let _ = render_with(&*screen, &ctx, size.0, size.1);
-        // The same group coming back is not expanded again.
         ctx.owner_digests.insert(
             "dune-app".to_owned(),
             digest(vec![test_group(
@@ -5206,8 +4910,6 @@ mod tests {
         );
         reanchor(&mut ctx);
         assert!(!ctx.inbox_view.expanded.contains(&dune));
-        // A fold whose content vanishes is closed, and the cursor leaves the fold
-        // line only when no fold is left at all.
         ctx.owner_digests
             .insert("holly-pics".to_owned(), OwnerDigest::default());
         reanchor(&mut ctx);
@@ -5227,7 +4929,6 @@ mod tests {
         let mut ctx = fleet_with_folds();
         let mut screen = open_inbox_and(&mut ctx, &[]);
         let size = (100, 44);
-        // `j` past the last group reaches the fold line, sub-cursor on Old debt.
         let rows = stop_rows(&ctx).len();
         let downs = vec![KeyCode::Char('j'); rows];
         keys_on(&mut *screen, &mut ctx, &downs, size);
@@ -5236,7 +4937,6 @@ mod tests {
         let text = render_with(&*screen, &ctx, size.0, size.1);
         let (_, fold) = line_of(&text, "Old debt");
         assert!(fold.starts_with(">\u{25b8} Old debt"), "{fold:?}");
-        // `\u{2192}` and `\u{2190}` move the sub-cursor and clamp at the ends.
         let seen: Vec<Option<Fold>> = [
             KeyCode::Right,
             KeyCode::Right,
@@ -5262,7 +4962,6 @@ mod tests {
                 Some(Fold::OldDebt),
             ]
         );
-        // Enter opens Old debt: archived rows under DIM milestone sub-headers.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Enter], size);
         let text = render_with(&*screen, &ctx, size.0, size.1);
         let v10 = line_of(&text, "  v1.0").0;
@@ -5277,13 +4976,10 @@ mod tests {
             .unwrap()
             .modifier
             .contains(Modifier::DIM));
-        // The fold rows are stops: `k` from the fold line lands on the last.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('k')], size);
         let last = stop_rows(&ctx).last().unwrap().key();
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(last)));
         assert_eq!(last_alias(&ctx), "holly-pics");
-        // Expanding a fold row shows its lines; `j` walks them (D-04) and then
-        // returns to the fold line.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char(' ')], size);
         for _ in 0..8 {
             if ctx.inbox_view.cursor == Some(InboxStop::FoldLine) {
@@ -5292,13 +4988,11 @@ mod tests {
             keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
         }
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
-        // Enter again closes Old debt.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Enter], size);
         assert!(ctx.inbox_view.open_folds.is_empty());
         assert!(!render_with(&*screen, &ctx, size.0, size.1)
             .join("\n")
             .contains("v1.0"));
-        // Acknowledged: all rows DIM.
         keys_on(
             &mut *screen,
             &mut ctx,
@@ -5327,8 +5021,6 @@ mod tests {
         line_of(&text, "\u{25be} Acknowledged");
     }
 
-    /// Every fold's rows stand under a heading: a milestone label inside Old debt,
-    /// the fold's name for Stale and Acknowledged.
     #[test]
     fn the_rows_of_an_open_fold_stand_under_a_heading_that_names_it() {
         let mut ctx = fleet_with_folds();
@@ -5354,7 +5046,6 @@ mod tests {
         };
         assert_eq!(subs(&ctx), [], "a closed fold has no heading");
         ctx.inbox_view.open_folds = [Fold::OldDebt, Fold::Stale, Fold::Acknowledged].into();
-        // The heading and the fold line name the same age.
         let totals = StaleTotals::default();
         let line = crate::inbox::stale_fold_text(&totals, 90);
         let age = &line[line.find("older than").expect("the age clause")..];
@@ -5367,7 +5058,6 @@ mod tests {
                 ("Acknowledged".to_owned(), Some(Fold::Acknowledged)),
             ]
         );
-        // The configured days, and a fold that is open and empty.
         ctx.inbox_view.open_folds.remove(&Fold::OldDebt);
         fold_after(&mut ctx, 60);
         assert_eq!(subs(&ctx)[0].0, "Stale (older than 60 d)");
@@ -5403,7 +5093,6 @@ mod tests {
             );
             assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
             assert_eq!(sub_cursor(&ctx), Some(fold));
-            // Closing it leaves a full body.
             keys_on(&mut *screen, &mut ctx, &[KeyCode::Enter], size);
             let text = render_with(&*screen, &ctx, size.0, size.1);
             assert!(text.iter().any(|l| l.ends_with(" 5-13 of 13")), "{text:#?}");
@@ -5433,7 +5122,6 @@ mod tests {
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Todos are only counted here: see gsd-meta-manager inbox --include todos")
         );
-        // `Space` is refused the same way; `v`, `o` and `g` name what to select.
         for (key, want) in [
             ('v', "Select a group row to run its command"),
             ('o', "Select a group row to open its file"),
@@ -5460,9 +5148,7 @@ mod tests {
         let rule = text.iter().position(|l| l.starts_with('\u{2500}')).unwrap();
         assert!(text[rule].ends_with(" 1-9 of 13"), "{:?}", text[rule]);
         assert!(text[rule].starts_with("\u{2500}\u{2500}"));
-        // The fold line is pinned under the rule, whatever scrolls.
         assert!(text[rule + 1].contains("Old debt"));
-        // Walking down scrolls whole rows; the cursor row is always drawn.
         for step in 0..8 {
             keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
             let text = render_with(&*screen, &ctx, size.0, size.1);
@@ -5479,14 +5165,12 @@ mod tests {
         let text = render_with(&*screen, &ctx, size.0, size.1);
         let rule = text.iter().position(|l| l.starts_with('\u{2500}')).unwrap();
         assert!(text[rule].ends_with(" 5-13 of 13"), "{:?}", text[rule]);
-        // Home brings the first section's title back with the first row.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Home], size);
         let text = render_with(&*screen, &ctx, size.0, size.1);
         assert!(text
             .iter()
             .any(|l| l.contains("TEST \u{2014} closes a phase")));
         assert_eq!(ctx.inbox_view.offset, 0);
-        // A section's first row brings its own title along.
         put_cursor_on(&mut ctx, "cedar-web", "07");
         keys_on(
             &mut *screen,
@@ -5508,17 +5192,12 @@ mod tests {
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
         keys_on(&mut *screen, &mut ctx, &[KeyCode::PageUp], size);
         assert_eq!(ctx.inbox_view.cursor_index, 1);
-        // No hint when nothing is clipped; zero-height and zero-stop never panic.
         let text = render_with(&*screen, &ctx, 100, 40);
         assert!(!text.iter().any(|l| l.contains(" of ")));
         let empty = ctx_with_aliases(&["alder-api"]);
         let _ = render_with(&*screen, &empty, 100, 3);
     }
 
-    // --- `o` and `g` ----------------------------------------------------------
-
-    /// `dune-app`'s project folder is a real temp dir holding its UAT file, and
-    /// its group points at it.
     fn with_real_uat(ctx: &mut AppContext) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let phase = dir.path().join(".planning/phases/24-clock");
@@ -5530,10 +5209,8 @@ mod tests {
         dir
     }
 
-    /// WR-01: Ctrl or Alt with an action letter (Ctrl-V is the paste reflex, and
-    /// a terminal in raw mode delivers it as `Char('v')` with CONTROL) is not the
-    /// action: nothing opens, starts or says anything. Shift stays allowed because
-    /// `A` arrives shifted.
+    /// Ctrl or Alt with an action letter is not the action: Ctrl-V, the paste reflex, arrives as
+    /// `Char('v')` with CONTROL. Shift stays allowed because `A` arrives shifted.
     #[test]
     fn a_control_or_alt_chord_is_not_an_action_key() {
         let mut ctx = inbox_fleet_ctx();
@@ -5553,7 +5230,6 @@ mod tests {
                 assert!(ctx.status_message.is_none(), "{modifiers:?}+{key}");
             }
         }
-        // The plain key still works, and so does a shifted one.
         let action = screen.handle_key(KeyCode::Char('o'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::Push(_)));
         let action = screen.handle_key(KeyCode::Char('g'), KeyModifiers::SHIFT, &mut ctx);
@@ -5579,11 +5255,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Phase 24 UAT"));
-        // `Esc` returns; the inbox cursor is where it was.
         let back = viewer.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx);
         assert!(matches!(back, ScreenAction::Pop));
         assert_eq!(ctx.inbox_view.cursor, before);
-        // A missing file is a status line, no push.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('o')], size).remove(0);
         let action = said(&mut ctx, action);
@@ -5592,7 +5266,6 @@ mod tests {
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Cannot open phases/10/10-UAT.md: not readable")
         );
-        // An empty inbox ignores the key and says nothing.
         let mut empty = ctx_with_aliases(&["alder-api"]);
         let mut screen = open_inbox_and(&mut empty, &[]);
         let action = keys_on(&mut *screen, &mut empty, &[KeyCode::Char('o')], size).remove(0);
@@ -5600,22 +5273,18 @@ mod tests {
         assert!(empty.status_message.is_none());
     }
 
-    /// `A` (37-06): a refusal is a status line, a good row opens the confirm popup
-    /// (nothing runs), and the fold line says what to select.
     #[test]
     fn a_opens_the_acknowledge_popup_and_refuses_in_the_status_line() {
         let mut ctx = inbox_fleet_ctx();
         owner_actions::force_launcher(Some(owner_actions::test_launcher()));
         let mut screen = open_inbox_and(&mut ctx, &[]);
         let size = (100, 30);
-        // No milestone version: refused, no popup.
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Cannot acknowledge: dune-app has no known milestone version")
         );
-        // With one: the popup, and no status message.
         ctx.project_states.get_mut("dune-app").unwrap().milestone = "v2.0".to_owned();
         ctx.status_message = None;
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
@@ -5625,7 +5294,6 @@ mod tests {
         assert_eq!(popup.name(), "ack_confirm");
         assert!(ctx.status_message.is_none(), "opening the popup is silent");
         assert!(ctx.owner_ack_busy.is_empty(), "nothing runs before Yes");
-        // A busy file is never offered again.
         ctx.owner_ack_busy
             .insert(("dune-app".to_owned(), "phases/24/24-UAT.md".to_owned()));
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
@@ -5635,7 +5303,6 @@ mod tests {
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Already acknowledging 24-UAT.md")
         );
-        // The fold line is not a group.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::End], size);
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
         assert!(matches!(action, ScreenAction::None));
@@ -5643,7 +5310,6 @@ mod tests {
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Select a group row to acknowledge it")
         );
-        // An empty inbox ignores the key and says nothing.
         let mut empty = ctx_with_aliases(&["alder-api"]);
         let mut screen = open_inbox_and(&mut empty, &[]);
         let action = keys_on(&mut *screen, &mut empty, &[KeyCode::Char('A')], size).remove(0);
@@ -5711,14 +5377,12 @@ mod tests {
             Some(Stop::Row(fix_key.key.clone()))
         );
         assert!(ctx.status_message.is_none());
-        // The detail view holds the keyboard on the Owner block.
         let opened = super::super::detail::DetailScreen::opened_on_owner(
             "cedar-web".to_owned(),
             &fix_key.key,
             &mut ctx,
         );
         assert!(opened.owner_focused());
-        // A project the dashboard filter hides still opens, and the table stays.
         ctx.filtered_aliases = vec!["alder-api".to_owned()];
         ctx.table_state.select(Some(0));
         put_cursor_on(&mut ctx, "dune-app", "24");
@@ -5730,7 +5394,6 @@ mod tests {
     #[test]
     fn g_on_a_group_the_block_does_not_list_lands_on_the_tab_top() {
         let mut ctx = fleet_with_folds();
-        // holly-pics' archived group is not a stop while its Old debt fold is closed.
         let key = key_of_all(&ctx, "holly-pics", "03");
         let opened = super::super::detail::DetailScreen::opened_on_owner(
             "holly-pics".to_owned(),
@@ -5739,7 +5402,6 @@ mod tests {
         );
         assert!(!opened.owner_focused(), "the tab top, focus on the content");
         assert_eq!(ctx.view_cache["holly-pics"].owner_block.cursor, None);
-        // An alias with no digest at all opens the same way.
         let none = super::super::detail::DetailScreen::opened_on_owner(
             "alder-api".to_owned(),
             &key,
@@ -5768,7 +5430,6 @@ mod tests {
         };
         stack.push(inbox);
         let size = (120, 40);
-        // Move to the third row, then `g`.
         for code in [KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('g')] {
             let _ = render_with(&**stack.last().unwrap(), &ctx, size.0, size.1);
             match stack
@@ -5855,12 +5516,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Phase 38: the triage model in the TUI (D-06, D-08, D-09)
-    // -----------------------------------------------------------------------
-
-    /// A Test-lane group of `phase` in workstream `market`, `kind` UAT or
-    /// VERIFICATION, with its own file and item names.
     fn market_group(kind: Kind, checks: usize, age: i64) -> OwnerGroup {
         let mut g = group(G {
             lane: Lane::Test,
@@ -5893,9 +5548,8 @@ mod tests {
         g
     }
 
-    /// `inbox_triage_ctx` (default fold of 90 days): `market-app` holds a UAT and a
-    /// VERIFICATION of one phase and workstream; `ledger` one group 120 days old and
-    /// one 5 days old; `script` one UAT of 51 checks.
+    /// Fold of 90 days. `market-app`: UAT and VERIFICATION of one phase and workstream; `ledger`:
+    /// groups 120 and 5 days old; `script`: one UAT of 51 checks.
     fn inbox_triage_ctx() -> AppContext {
         let mut ctx = ctx_with_aliases(&["ledger", "market-app", "script"]);
         owe(
@@ -5939,7 +5593,6 @@ mod tests {
         let text = render_inbox_text(&ctx, 120, 40);
         let (_, row) = line_of(&text, "market-app");
         assert!(row.contains("3 checks"), "{row:?}");
-        // Space lists each file's items under its own sub-heading.
         ctx.inbox_view.expanded.insert(rows[0].key());
         let text = render_inbox_text(&ctx, 120, 40);
         let at = |needle: &str| line_of(&text, needle).0;
@@ -5948,9 +5601,6 @@ mod tests {
         assert!(at("file phases/43/43-VERIFICATION.md") < at("VERIFICATION item 0"));
     }
 
-    /// Walking the checks of a merged row that is taller than the body keeps each
-    /// selected check on screen with its `expected:` and `why:` lines, and the
-    /// row's `run` line with the last one.
     #[test]
     fn a_selected_check_is_on_screen_with_its_detail_lines() {
         let long = |kind: Kind| {
@@ -6012,7 +5662,6 @@ mod tests {
             line.contains("Stale: 2 checks in 1 phase older than 90 d"),
             "{line:?}"
         );
-        // The narrow rung counts checks like Old debt, not phases.
         let narrow = line_text(&fold_line(&ctx, 12).expect("a fold line"));
         assert_eq!(narrow, " \u{25b8} Stale (2)");
         ctx.inbox_view.open_folds.insert(Fold::Stale);
@@ -6020,7 +5669,6 @@ mod tests {
         assert_eq!(rows.len(), 2, "the open fold lists the 120-day row");
         assert_eq!(rows[1].src.group.phase, "11");
         assert_eq!(rows[1].fold, Some(Fold::Stale));
-        // The header numbers stay those of the digest.
         let closed = inbox_triage_ctx();
         let mut wide = inbox_triage_ctx();
         wide.config
@@ -6143,7 +5791,6 @@ mod tests {
         assert_eq!(ran.last().expect("a copy").1, want);
         assert!(want.contains("file 43-UAT.md") && want.contains("file 43-VERIFICATION.md"));
         owner_actions::force_clipboard(None);
-        // `o` keeps its refusal.
         let action =
             InboxScreen::new().handle_key(KeyCode::Char('o'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::None));
@@ -6187,7 +5834,6 @@ mod tests {
         let rows = stop_rows(&ctx);
         assert_eq!(rows.len(), 1);
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(rows[0].key())));
-        // And back: the merge vanishes, the cursor rests on the row that took its index.
         owe(
             &mut ctx,
             "market-app",
@@ -6289,7 +5935,6 @@ mod tests {
         }
         let text = render_inbox_text(&ctx, 140, 40);
         assert!(text.iter().any(|l| l.contains("120 checks")), "uncut");
-        // The digit before the unit sits in one column for every row.
         let digit_x = |alias: &str, unit: &str| {
             let (_, line) = line_of(&text, alias);
             line[..line.find(unit).unwrap()].chars().count() - 1
@@ -6303,21 +5948,18 @@ mod tests {
         .map(|(a, u)| digit_x(a, u))
         .collect();
         assert!(xs.iter().all(|x| *x == xs[0]), "{xs:?}");
-        // `120 checks` pushes its digits left of the others, unit-aligned: the
-        // unit's first letter is in the same column on every row.
+        // Unit-aligned: the unit starts in the same column on every row.
         let unit_x = |alias: &str, unit: &str| {
             let (_, line) = line_of(&text, alias);
             line[..line.find(unit).unwrap()].chars().count()
         };
         assert_eq!(unit_x("p-one", " check "), unit_x("p-many", " checks"));
-        // The `checks` head ends where the cells end.
         let (_, head) = line_of(&text, "checks  ");
         let head_end = head[..head.find("checks").unwrap()].chars().count() + "checks".len();
         let many_end = unit_x("p-many", " checks") + " checks".len();
         assert_eq!(head_end, many_end, "{head:?}");
     }
 
-    /// Whether the buffer cell at `(x, y)` is drawn DIM.
     fn dim_at(buffer: &ratatui::buffer::Buffer, x: usize, y: usize) -> bool {
         buffer
             .cell((x as u16, y as u16))
@@ -6327,9 +5969,8 @@ mod tests {
             .contains(Modifier::DIM)
     }
 
-    /// `inbox_triage_ctx` plus `fix-labels`, a FIX row whose phrase and two labels
-    /// compete for the phrase column, with the Stale fold open: the 38-UI-REVIEW
-    /// fix 3 fleet.
+    /// `inbox_triage_ctx` plus a FIX row whose phrase and two labels compete for the phrase column,
+    /// Stale fold open.
     fn narrow_extras_ctx() -> AppContext {
         let mut ctx = inbox_triage_ctx();
         let mut fix = group(G {
@@ -6375,21 +6016,18 @@ mod tests {
                 assert!(line.chars().count() <= w as usize, "{w}: {line:?}");
                 no_cut_label(line);
             }
-            // The merged row keeps `2 files` whole, its age on the age column.
             let (_, merged) = line_of(&text, "market-");
             assert!(merged.contains("3 checks  2 files"), "{w}: {merged:?}");
             let age_x = |row: &str, age: &str| row[..row.find(age).unwrap()].chars().count();
             let (_, fix) = line_of(&text, "fix-lab");
             assert_eq!(age_x(merged, "4 d"), age_x(fix, "6 d"), "{w}:\n{all}");
             assert!(fix.contains("1 failed check"), "{w}: {fix:?}");
-            // The open Stale fold lists its row and the fold line stays pinned.
             assert!(
                 line_of(&text, "ph 11").1.contains("2 checks"),
                 "{w}:\n{all}"
             );
             assert!(all.contains("\u{25be} Stale"), "{w}:\n{all}");
             if w >= 100 {
-                // One label whole, the dropped one traced by ` · …`.
                 assert!(fix.contains("1 decision? \u{b7} \u{2026}"), "{fix:?}");
                 let buffer = draw(&ctx, w, h);
                 let (y, _) = line_of(&text, "fix-lab");
@@ -6397,7 +6035,6 @@ mod tests {
                 assert!(dim_at(&buffer, x, y), "the label count is DIM");
             }
         }
-        // With room for both, both labels show and no trace is drawn.
         let text = render_inbox_text(&narrow_extras_ctx(), 140, 30);
         let (_, fix) = line_of(&text, "fix-lab");
         assert!(
@@ -6451,7 +6088,6 @@ mod tests {
         let x = row[..row.find("1 decision?").unwrap()].chars().count();
         assert!(dim_at(&buffer, x, y), "the label count is DIM");
         assert!(!render_inbox_text(&plain, 120, 40)[y].contains("decision?"));
-        // An expanded item line ends in its DIM `(label)`.
         let key = rows_of(&labeled, "lab-a")[0].key();
         labeled.inbox_view.expanded.insert(key);
         let text = render_inbox_text(&labeled, 120, 40);
@@ -6466,11 +6102,8 @@ mod tests {
             .ends_with("(looks resolved)"));
     }
 
-    // ── The item sub-cursor (39-02, D-04) ───────────────────────────────────
-
     use crate::ui::screens::owner_settle::test_support::{fixture_ctx, temp_fixture};
 
-    /// A context over a throwaway copy of fixture `name`, registered as `alias`.
     fn walk_ctx(name: &str, alias: &str) -> (tempfile::TempDir, AppContext) {
         let (dir, root) = temp_fixture(name);
         let ctx = fixture_ctx(&root, alias);
@@ -6507,28 +6140,22 @@ mod tests {
             assert_eq!(item_of(&ctx), Some(format!("01-UAT.md#{n}")));
             assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(first.key())));
         }
-        // The sixth `j` lands on the row's `file PATH` line (quick 261118-u4e), a
-        // sub-stop of its own: the file cursor is set, the item cursor is not.
         press(&mut screen, &mut ctx, KeyCode::Char('j'));
         let file = ".planning/phases/01-pricing/01-UAT.md".to_owned();
         assert_eq!(item_of(&ctx), None);
         assert_eq!(ctx.inbox_view.file_cursor.as_deref(), Some(file.as_str()));
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(first.key())));
-        // The seventh leaves for the next row (the 6th and 7th checks are only
-        // reachable through the phase-level `x`).
+        // The 6th and 7th checks are reachable only through the phase-level `x`.
         press(&mut screen, &mut ctx, KeyCode::Char('j'));
         assert_eq!(item_of(&ctx), None);
         assert_eq!(ctx.inbox_view.file_cursor, None);
         assert_ne!(ctx.inbox_view.cursor, Some(InboxStop::Row(first.key())));
-        // `k` from there lands on the expanded row's last sub-stop, its file
-        // line, and `k` again on the last drawn item.
         press(&mut screen, &mut ctx, KeyCode::Char('k'));
         assert_eq!(item_of(&ctx), None);
         assert_eq!(ctx.inbox_view.file_cursor.as_deref(), Some(file.as_str()));
         press(&mut screen, &mut ctx, KeyCode::Char('k'));
         assert_eq!(item_of(&ctx), Some("01-UAT.md#5".to_owned()));
         assert_eq!(ctx.inbox_view.file_cursor, None);
-        // From the first item `k` goes to its own row, and `k` again leaves up.
         for _ in 0..4 {
             press(&mut screen, &mut ctx, KeyCode::Up);
         }
@@ -6536,8 +6163,6 @@ mod tests {
         press(&mut screen, &mut ctx, KeyCode::Char('k'));
         assert_eq!(item_of(&ctx), None);
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(first.key())));
-        // Home, End, PgUp, PgDn clear an item; so does Space on the item line
-        // (Enter opens the file there instead, quick 261118-u4e).
         for code in [
             KeyCode::Home,
             KeyCode::End,
@@ -6568,12 +6193,9 @@ mod tests {
         let rows = stop_rows(&ctx);
         assert!(rows.len() >= 2);
         let mut screen = InboxScreen::new();
-        // Collapsed: row to row, no item.
         screen.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut ctx);
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(rows[1].key())));
         assert_eq!(item_of(&ctx), None);
-        // Expanded but without a drawn check: its `file PATH` line is its only
-        // sub-stop (quick 261118-u4e), then the walk moves on, both ways.
         let digest = ctx.owner_digests.get_mut("pricing-app").unwrap();
         for group in &mut digest.groups {
             if group.phase == rows[1].src.group.phase && group.lane == rows[1].src.group.lane {
@@ -6612,7 +6234,6 @@ mod tests {
         let want = owner_block::inbox_sub_stops(&merged.src);
         let items = owner_block::inbox_item_ids(&merged.src);
         assert!(items.len() >= 2, "{items:?}");
-        // The ids come part by part, each file's own.
         let files: Vec<&str> = items
             .iter()
             .map(|id| id.split('#').next().unwrap())
@@ -6621,7 +6242,6 @@ mod tests {
             files.iter().any(|f| f.contains("UAT"))
                 && files.iter().any(|f| f.contains("VERIFICATION"))
         );
-        // Each part's file line comes before that part's checks (I-1).
         assert!(matches!(&want[0], SubStop::File(f) if f.contains("UAT")));
         assert!(want
             .iter()
@@ -6637,8 +6257,6 @@ mod tests {
         assert_eq!(seen, want);
     }
 
-    /// What a row key left behind: the action, the status line, the commands `v`
-    /// ran, what reached the clipboard seam, and the cursor.
     type RowKeyOutcome = (
         String,
         String,
@@ -6647,8 +6265,6 @@ mod tests {
         Option<InboxStop>,
     );
 
-    /// Press `code` on the expanded first row of a fresh context, with the
-    /// sub-cursor on `sub`, or on the row itself.
     fn row_key_outcome(code: char, sub: Option<SubStop>) -> RowKeyOutcome {
         let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
         let row = stop_rows(&ctx).remove(0);
@@ -6677,7 +6293,6 @@ mod tests {
         )
     }
 
-    /// Every row key does the same on the sub-stop `sub` as on its row.
     fn row_keys_act_on_the_parent_from(sub: &SubStop) {
         for code in ['v', 'o', 'A', 'y', 'g', 'x'] {
             let on_row = row_key_outcome(code, None);
@@ -6690,8 +6305,6 @@ mod tests {
         }
     }
 
-    /// D-04: on an item line `v`, `o`, `A`, `y`, `g` and `x` act on the parent group
-    /// exactly as on the row: same action, same status, same seam record.
     #[test]
     fn row_keys_on_an_item_act_on_the_parent() {
         row_keys_act_on_the_parent_from(&SubStop::Item("01-UAT.md#2".to_owned()));
@@ -6713,12 +6326,10 @@ mod tests {
                 .collect()
         };
         let mut row_y = None;
-        // The footer (the last row) names the selected line's keys: it is the one
-        // row that may differ in text.
+        // The footer (last row) names the selected line's keys, so it may differ.
         for y in 0..29u16 {
             let (a, b) = (rows(&on_row, y), rows(&on_item, y));
             if a != b {
-                // Only the row's `> ` gutter differs.
                 assert_eq!(
                     a.chars().skip(2).collect::<String>(),
                     b.chars().skip(2).collect::<String>(),
@@ -6729,7 +6340,6 @@ mod tests {
         }
         let row_y = row_y.expect("the row line lost its gutter");
         assert!(on_row[(0, row_y)].symbol() == ">" && on_item[(0, row_y)].symbol() == " ");
-        // The item line is the one whose cells are Cyan and BOLD.
         let cyan: Vec<u16> = (0..30u16)
             .filter(|y| {
                 *y != row_y
@@ -6759,7 +6369,6 @@ mod tests {
         ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
         ctx.inbox_view.expanded.insert(row.key());
         let mut screen = InboxScreen::new();
-        // A short terminal: the header, a few body rows and the pinned footer.
         let (w, h) = (100, 12);
         for n in 1..=5 {
             let _ = render_with(&screen, &ctx, w, h);
@@ -6775,9 +6384,6 @@ mod tests {
         }
     }
 
-    /// Quick 261118-u4e (I-2, I-5): Enter on a selected check line opens the
-    /// read-only viewer on that check's heading, marked in the gutter and in
-    /// REVERSED+BOLD, and the inbox keeps its cursor, sub-cursor and expansion.
     #[test]
     fn enter_on_a_check_line_opens_the_viewer_at_that_check() {
         let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
@@ -6832,13 +6438,10 @@ mod tests {
         assert!(ctx.inbox_view.expanded.contains(&row.key()));
     }
 
-    /// The viewer drawn at 80x24, as rows of text.
     fn viewer_rows(viewer: &dyn Screen, ctx: &AppContext) -> Vec<String> {
         render_with(viewer, ctx, 80, 24)
     }
 
-    /// Quick 261118-u4e (I-1, I-2): the sixth `j` selects the `file PATH` line and
-    /// Enter opens that file marked on the group's first check.
     #[test]
     fn enter_on_a_file_line_opens_the_file_at_the_groups_first_check() {
         let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
@@ -6865,18 +6468,14 @@ mod tests {
             "{line:?}"
         );
         assert_eq!(text.iter().filter(|l| l.contains(marker)).count(), 1);
-        // Nothing changed in the inbox.
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(row.key())));
         assert!(ctx.inbox_view.file_cursor.is_some());
         assert!(ctx.inbox_view.expanded.contains(&row.key()));
-        // Space on the file line still collapses the group.
         keys_on(&mut screen, &mut ctx, &[KeyCode::Char(' ')], size);
         assert!(!ctx.inbox_view.expanded.contains(&row.key()));
         assert_eq!(ctx.inbox_view.sub_stop(), None);
     }
 
-    /// Merged rows draw each file before its checks; Enter on the second file
-    /// line opens the VERIFICATION file.
     #[test]
     fn enter_on_a_merged_rows_second_file_line_opens_that_file() {
         let (_dir, mut ctx) = walk_ctx("same-phase-merge", "market-app");
@@ -6912,7 +6511,6 @@ mod tests {
         assert!(text[0].contains("43-VERIFICATION.md"), "{}", text[0]);
     }
 
-    /// Selecting a file line only re-styles that line.
     #[test]
     fn a_selected_file_line_changes_no_text_and_stays_in_view() {
         let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
@@ -6938,7 +6536,6 @@ mod tests {
         assert!(ctx.inbox_view.file_cursor.is_some());
         let on_file = draw(&screen, &ctx);
         let (before, after) = (rows(&on_row), rows(&on_file));
-        // The footer (the last row) names the selected line's keys, so it may differ.
         let body = usize::from(h) - 1;
         for (y, (a, b)) in before.iter().zip(&after).enumerate().take(body) {
             let skip = if a == b { 0 } else { 2 };
@@ -6961,7 +6558,6 @@ mod tests {
             after[cyan[0]]
         );
         assert!(!after[cyan[0]].starts_with('>'), "no gutter on a sub-stop");
-        // A short terminal keeps the selected file line in view.
         let (w, h) = (100u16, 12u16);
         let mut short = InboxScreen::new();
         let mut ctx2 = walk_ctx("heuristic-labels", "pricing-app");
@@ -6977,7 +6573,6 @@ mod tests {
         );
     }
 
-    /// `v o A y g` and `x` on a file line act on the parent row, as on a check.
     #[test]
     fn row_keys_on_a_file_line_act_on_the_parent() {
         let (_dir, ctx) = walk_ctx("heuristic-labels", "pricing-app");
@@ -6989,7 +6584,6 @@ mod tests {
         row_keys_act_on_the_parent_from(&file);
     }
 
-    /// A refresh that drops the file, or a collapse, clears the file cursor.
     #[test]
     fn a_vanished_file_line_falls_back_to_its_row() {
         let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
@@ -7023,24 +6617,19 @@ mod tests {
             screen.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut ctx);
         }
         assert_eq!(item_of(&ctx), Some("01-UAT.md#3".to_owned()));
-        // A refresh that keeps the item keeps it.
         reanchor(&mut ctx);
         assert_eq!(item_of(&ctx), Some("01-UAT.md#3".to_owned()));
-        // A refresh that drops it: the cursor stays on the row and `x` settles it.
         for group in &mut ctx.owner_digests.get_mut("pricing-app").unwrap().groups {
             group.items.retain(|i| i.id != "01-UAT.md#3");
         }
         reanchor(&mut ctx);
         assert_eq!(item_of(&ctx), None);
         assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(row.key())));
-        // A collapse removes it as well.
         ctx.inbox_view.item_cursor = Some("01-UAT.md#2".to_owned());
         ctx.inbox_view.expanded.remove(&row.key());
         reanchor(&mut ctx);
         assert_eq!(item_of(&ctx), None);
     }
-
-    // ── Row action footer and hotkeys (quick 261119-f5b) ───────────────────────
 
     use crate::ui::screens::owner_row_actions::{
         self as row_actions, fixture, ActionId, Availability,
@@ -7058,7 +6647,6 @@ mod tests {
         ctx
     }
 
-    /// Put the cursor on `row`, expanded or not, and on `sub` when given.
     fn park(ctx: &mut AppContext, row: &InboxRow, expanded: bool, sub: Option<SubStop>) {
         let rows = stop_rows(ctx);
         let at = rows.iter().position(|r| r.key() == row.key()).expect("row");
@@ -7071,7 +6659,6 @@ mod tests {
         ctx.inbox_view.set_sub_stop(sub);
     }
 
-    /// The `[key]` tokens a footer draws, in order.
     fn drawn_keys(footer: &str) -> Vec<String> {
         let mut keys = Vec::new();
         let mut rest = footer;
@@ -7085,8 +6672,7 @@ mod tests {
         keys
     }
 
-    /// The letter keys of the ready actions of `row` (Space is named by its own
-    /// token and is not a letter).
+    /// Space is named by its own token, not a letter.
     fn ready_letters(
         ctx: &AppContext,
         row: &InboxRow,
@@ -7107,16 +6693,12 @@ mod tests {
             .collect()
     }
 
-    /// Every row kind and sub-stop of the fixture: the footer names exactly the
-    /// ready actions (no blocked or never-applicable key), the Enter word of what
-    /// Enter does there, and ends with `[?]help`.
     #[test]
     fn the_footer_names_exactly_what_works_on_every_row() {
         let mut ctx = actions_ctx();
         let rows = stop_rows(&ctx);
         assert!(rows.len() >= 10, "{}", rows.len());
         for row in &rows {
-            // Collapsed: Enter opens the menu, Space expands.
             park(&mut ctx, row, false, None);
             let footer = line_text(&footer_line(&ctx, 250));
             let keys = drawn_keys(&footer);
@@ -7130,8 +6712,6 @@ mod tests {
             assert!(footer.contains("[Enter]actions"), "{footer}");
             assert!(footer.contains("[Space]expand"), "{footer}");
             assert!(footer.ends_with("[?]help"), "{footer}");
-            // Expanded: Enter still opens the menu, Space collapses; a check and a
-            // file line view.
             park(&mut ctx, row, true, None);
             let footer = line_text(&footer_line(&ctx, 250));
             assert!(footer.contains("[Enter]actions"), "{footer}");
@@ -7151,8 +6731,6 @@ mod tests {
         }
     }
 
-    /// At 100 and 80 columns the footer fits, ends with `[?]help` and names only
-    /// ready keys; `v`'s command is shown at 100 and dropped at 80 for a TEST row.
     #[test]
     fn the_footer_fits_100_and_80_columns_on_every_row() {
         let mut ctx = actions_ctx();
@@ -7210,8 +6788,6 @@ mod tests {
         }
     }
 
-    /// Every blocked cell the fixture produces: the hotkey prints exactly the
-    /// reason the model carries, and pushes nothing.
     #[test]
     fn a_blocked_reason_is_what_the_hotkey_prints() {
         let mut ctx = actions_ctx();
@@ -7262,9 +6838,6 @@ mod tests {
         }
     }
 
-    /// Quick 261125-khh, D-04: `x` on a row that shows the settling badge opens the
-    /// stop-waiting confirm and starts nothing; the footer lists `[x]stop waiting`;
-    /// once the settle is done (or gone) it opens the chooser again.
     #[test]
     fn x_on_a_settling_row_offers_stop_waiting() {
         use crate::ui::screens::settle_pending::{PendingSettle, Stage};
@@ -7291,7 +6864,6 @@ mod tests {
         assert!(status(&ctx).is_empty(), "nothing is said before Yes");
         assert!(owner_settle::take_settle_launches().is_empty());
         assert_eq!(ctx.settle_pending.len(), 1, "nothing is dropped before Yes");
-        // Done (or gone): the chooser opens again.
         entry.stage = Stage::Done {
             since: std::time::Instant::now(),
         };
@@ -7307,7 +6879,6 @@ mod tests {
         assert!(matches!(action, ScreenAction::Push(_)), "the chooser");
     }
 
-    /// `v` through the key arm records the plan under test and launches nothing.
     #[test]
     fn v_through_the_key_arm_records_the_plan() {
         owner_actions::take_run_launches();
@@ -7324,11 +6895,6 @@ mod tests {
         assert_eq!(status(&ctx), "Launched /gsd-verify-work 24 in dune-app");
     }
 
-    // -----------------------------------------------------------------
-    // The Enter action menu (quick 261119-f5b)
-    // -----------------------------------------------------------------
-
-    /// Everything a key sequence left behind that a menu entry must reproduce.
     #[derive(Debug, PartialEq)]
     struct Left {
         action: String,
@@ -7350,7 +6916,6 @@ mod tests {
         }
     }
 
-    /// A context parked on the TEST row of phase 24, collapsed, nothing pending.
     fn parked_24() -> (AppContext, InboxRow) {
         let mut ctx = actions_ctx();
         if let Some(state) = ctx.project_states.get_mut(fixture::ALIAS) {
@@ -7364,7 +6929,6 @@ mod tests {
         (ctx, row)
     }
 
-    /// Press `keys` one frame at a time on a fresh context and report what is left.
     fn left_by(keys: &[KeyCode]) -> Left {
         owner_actions::take_run_launches();
         owner_settle::take_settle_launches();
@@ -7399,8 +6963,6 @@ mod tests {
         }
     }
 
-    /// Quick 261119-f5b: Enter opens the menu on a group row, expands nothing and
-    /// draws its box; Esc closes only the menu.
     #[test]
     fn enter_opens_the_menu_without_expanding_and_esc_closes_only_it() {
         let (mut ctx, row) = parked_24();
@@ -7422,7 +6984,6 @@ mod tests {
         ] {
             assert!(joined.contains(want), "{want}: {joined}");
         }
-        // Every drawn row stays inside the 80 columns.
         assert!(text.iter().all(|line| line.chars().count() <= 80));
         let action = keys_on(&mut screen, &mut ctx, &[KeyCode::Esc], size).remove(0);
         assert!(matches!(action, ScreenAction::None), "Esc did not pop");
@@ -7430,16 +6991,13 @@ mod tests {
         assert!(!render_with(&screen, &ctx, size.0, size.1)
             .join("\n")
             .contains(" Actions "));
-        // `q` closes the menu too and does not leave the screen.
         keys_on(&mut screen, &mut ctx, &[KeyCode::Enter], size);
         let action = keys_on(&mut screen, &mut ctx, &[KeyCode::Char('q')], size).remove(0);
         assert!(matches!(action, ScreenAction::None));
         assert!(screen.menu.borrow().is_none());
     }
 
-    /// A menu entry is the hotkey: for every action the letter in the menu leaves
-    /// exactly what the typed key leaves (action variant, pushed screen, status,
-    /// launches, clipboard, expansion), and so does `j`..`Enter` onto it.
+    /// A menu entry must leave exactly what its typed hotkey leaves, as must `j`..`Enter` onto it.
     #[test]
     fn a_menu_entry_is_the_hotkey_path() {
         let menu = KeyCode::Enter;
@@ -7463,7 +7021,6 @@ mod tests {
         );
         assert_eq!(left_by(&[menu, KeyCode::Char('g')]).action, "push:detail");
         assert_eq!(left_by(&[menu, KeyCode::Char(' ')]).expanded, 1);
-        // j/k + Enter reaches the same entries: v x o A y g Space in order.
         let down = |n: usize| {
             let mut keys = vec![menu];
             keys.extend(std::iter::repeat_n(KeyCode::Char('j'), n));
@@ -7477,7 +7034,6 @@ mod tests {
                 "{n} x j then Enter is {letter:?}"
             );
         }
-        // `k` walks back up.
         assert_eq!(
             left_by(&[
                 menu,
@@ -7512,8 +7068,6 @@ mod tests {
             .contains(" Actions "));
     }
 
-    /// A blocked entry's letter closes the menu and prints exactly the reason the
-    /// menu drew; `j`/`k` never land on it.
     #[test]
     fn a_blocked_menu_entry_prints_the_reason_the_menu_drew() {
         let mut ctx = actions_ctx();
@@ -7535,7 +7089,6 @@ mod tests {
         assert_eq!(menu_at(&screen), Some(ActionId::Settle));
         keys_on(&mut screen, &mut ctx, &[KeyCode::Char('j')], size);
         assert_eq!(menu_at(&screen), Some(ActionId::Copy));
-        // The letter of a blocked entry runs the hotkey, which prints the reason.
         let reason = "2 files behind this row: press g to pick a file in the Owner block, then A";
         let action = keys_on(&mut screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
         assert!(matches!(action, ScreenAction::None));
@@ -7543,7 +7096,6 @@ mod tests {
         assert_eq!(status(&ctx), reason);
     }
 
-    /// An open menu swallows everything that would act under it.
     #[test]
     fn an_open_menu_swallows_filters_help_and_navigation() {
         let (mut ctx, row) = parked_24();
@@ -7595,8 +7147,6 @@ mod tests {
         assert!(owner_actions::take_run_launches().is_empty());
     }
 
-    /// A refresh that drops the menu's row closes it silently; the next key acts
-    /// as if no menu had been open.
     #[test]
     fn a_refresh_that_drops_the_target_closes_the_menu_silently() {
         let (mut ctx, _) = parked_24();
@@ -7616,8 +7166,7 @@ mod tests {
             .contains(" Actions "));
     }
 
-    /// Review WR-04: a frame over a menu whose row vanished clears the menu, so it
-    /// never draws again when the row comes back and the next key is not swallowed.
+    /// A frame over a menu whose row vanished clears it, so it never redraws when the row returns.
     #[test]
     fn a_frame_clears_a_menu_whose_row_vanished_for_good() {
         let (mut ctx, _) = parked_24();
@@ -7631,18 +7180,16 @@ mod tests {
         let drawn = render_with(&screen, &ctx, size.0, size.1).join("\n");
         assert!(!drawn.contains(" Actions "), "{drawn}");
         assert!(screen.menu.borrow().is_none(), "the frame dropped the menu");
-        // The row comes back under the cursor: no menu, no stale selection.
         ctx.owner_digests.insert(fixture::ALIAS.to_owned(), digest);
         let drawn = render_with(&screen, &ctx, size.0, size.1).join("\n");
         assert!(!drawn.contains(" Actions "), "{drawn}");
-        // The next key acts on the screen at once: `q` leaves it, nothing is swallowed.
         owner_actions::take_run_launches();
         let action = screen.handle_key(KeyCode::Char('q'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::Pop), "q is the screen's own");
     }
 
-    /// Review WR-02: when a refresh removed the selected entry, the frame draws the
-    /// marker on the nearest ready entry and Enter runs that one.
+    /// When a refresh removed the selected entry, the frame marks the nearest ready one and Enter
+    /// runs that one.
     #[test]
     fn enter_runs_the_marked_entry_after_the_selected_one_vanished() {
         let (mut ctx, _) = parked_24();
@@ -7653,7 +7200,6 @@ mod tests {
             screen.menu.borrow().as_ref().map(ActionMenu::selected),
             Some(ActionId::Run)
         );
-        // The group loses its command: `v` leaves the menu.
         let mut digest = ctx.owner_digests[fixture::ALIAS].clone();
         for group in &mut digest.groups {
             if group.phase == "24" {
@@ -7674,8 +7220,6 @@ mod tests {
         assert_eq!(popup.name(), "settle_chooser");
     }
 
-    /// Right/`l` expand, Left/`h` collapse a row (from a check line too); on the
-    /// fold line they step between folds (I-3, I-4).
     #[test]
     fn right_and_left_expand_and_collapse_rows_and_step_folds() {
         for (expand, collapse) in [
@@ -7685,21 +7229,18 @@ mod tests {
             let (mut ctx, row) = parked_24();
             let mut screen = InboxScreen::new();
             let size = (100, 30);
-            // Left on a collapsed row, Right on an expanded one: nothing happens.
             keys_on(&mut screen, &mut ctx, &[collapse], size);
             assert!(ctx.inbox_view.expanded.is_empty(), "{collapse:?}");
             keys_on(&mut screen, &mut ctx, &[expand], size);
             assert!(ctx.inbox_view.expanded.contains(&row.key()), "{expand:?}");
             keys_on(&mut screen, &mut ctx, &[expand], size);
             assert!(ctx.inbox_view.expanded.contains(&row.key()));
-            // From a check line, collapse puts the cursor back on the row.
             keys_on(&mut screen, &mut ctx, &[KeyCode::Char('j')], size);
             assert!(ctx.inbox_view.sub_stop().is_some());
             keys_on(&mut screen, &mut ctx, &[collapse], size);
             assert!(ctx.inbox_view.expanded.is_empty());
             assert_eq!(ctx.inbox_view.sub_stop(), None);
             assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::Row(row.key())));
-            // On the fold line they step folds and never expand anything.
             keys_on(&mut screen, &mut ctx, &[KeyCode::End], size);
             assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
             let folds = fleet_folds(&ctx);
@@ -7712,8 +7253,6 @@ mod tests {
         }
     }
 
-    /// Enter on the fold line still opens and closes the fold, and never opens a
-    /// menu.
     #[test]
     fn enter_on_the_fold_line_toggles_the_fold_not_a_menu() {
         let (mut ctx, _) = parked_24();
@@ -7726,8 +7265,6 @@ mod tests {
         assert_ne!(ctx.inbox_view.open_folds.len(), was_open);
     }
 
-    /// For every row kind of the fixture the menu at 80x24 stays inside the frame,
-    /// shows each entry's key and label unclipped, and its footer row is intact.
     #[test]
     fn the_menu_fits_80x24_on_every_row() {
         let mut ctx = actions_ctx();
@@ -7771,11 +7308,9 @@ mod tests {
                 assert_eq!(now == here, same, "{keys:?}: {here} and {now}");
             }
         };
-        // The row, the lane and the menu.
         check(&mut ctx, &[Char('j')], &[Char('k')]);
         check(&mut ctx, &[Char('2')], &[Char('2'), KeyCode::Home]);
         check(&mut ctx, &[Enter], &[Esc]);
-        // A check of an open row, and the fold line at the end.
         check(&mut ctx, &[Right, Char('j')], &[Char('k')]);
         check(&mut ctx, &[KeyCode::End], &[KeyCode::Home]);
         check(&mut ctx, &[Char('j')], &[Left]);
