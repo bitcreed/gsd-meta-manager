@@ -1387,12 +1387,16 @@ pub(crate) struct CollapsedGrid {
     age: usize,
 }
 
-/// Each column takes its widest cell (name at most 20); an empty column is left out.
+/// Each column takes its widest cell (name at most 20); an empty column is left out. The name
+/// gives up cells, down to 8, where the rows then show more parts of their phrases: the phase
+/// number still says which phase it is.
 pub(crate) fn collapsed_grid<'a>(rows: impl IntoIterator<Item = &'a Collapsed>) -> CollapsedGrid {
     const NAME_CAP: usize = 20;
+    const NAME_MIN: usize = 8;
+    let rows: Vec<&Collapsed> = rows.into_iter().collect();
     let mut grid = CollapsedGrid::default();
     let mut max_count = 0;
-    for row in rows {
+    for row in &rows {
         grid.alias = grid.alias.max(cell_width(&row.alias));
         grid.lane = grid.lane.max(cell_width(&row.lane));
         grid.phase = grid.phase.max(cell_width(&row.phase));
@@ -1404,36 +1408,57 @@ pub(crate) fn collapsed_grid<'a>(rows: impl IntoIterator<Item = &'a Collapsed>) 
         }
     }
     grid.digits = count_digits(max_count);
+    let parts_shown = |name: usize| -> usize {
+        let grid = CollapsedGrid { name, ..grid };
+        rows.iter()
+            .filter(|row| !row.phrase.is_empty())
+            .map(|row| whole_parts(&row.phrase, phrase_room(&collapsed_head(row, &grid))))
+            .sum()
+    };
+    // The last of equal maxima wins, so the name keeps every cell that shows no more parts.
+    grid.name = (grid.name.min(NAME_MIN)..=grid.name)
+        .max_by_key(|&name| parts_shown(name))
+        .unwrap_or(grid.name);
     grid
+}
+
+/// A collapsed line up to its command.
+fn collapsed_head(row: &Collapsed, grid: &CollapsedGrid) -> String {
+    let mut cols = vec![pad_cells(&row.alias, grid.alias, false)];
+    if grid.lane > 0 {
+        cols.push(pad_cells(&row.lane, grid.lane, false));
+    }
+    cols.push(pad_cells(&row.phase, grid.phase, false));
+    if grid.name > 0 {
+        cols.push(pad_cells(&row.name, grid.name, false));
+    }
+    if grid.has_count {
+        cols.push(row.count.map_or_else(
+            || " ".repeat(grid.digits + 1 + 6),
+            |n| checks_cell(n, grid.digits),
+        ));
+    }
+    if grid.age > 0 {
+        cols.push(pad_cells(&row.age, grid.age, false));
+    }
+    if !row.command.is_empty() {
+        cols.push(row.command.clone());
+    }
+    format!("  {}", cols.join("  ")).trim_end().to_owned()
+}
+
+/// The cells left for the phrase behind `head` and two spaces.
+fn phrase_room(head: &str) -> usize {
+    COLLAPSED_MAX_CELLS.saturating_sub(cell_width(head) + 2)
 }
 
 /// Padded columns, then the command, then the unpadded phrase cut to fit [`COLLAPSED_MAX_CELLS`].
 pub(crate) fn collapsed_lines(rows: &[Collapsed], grid: &CollapsedGrid) -> Vec<String> {
     rows.iter()
         .map(|row| {
-            let mut cols = vec![pad_cells(&row.alias, grid.alias, false)];
-            if grid.lane > 0 {
-                cols.push(pad_cells(&row.lane, grid.lane, false));
-            }
-            cols.push(pad_cells(&row.phase, grid.phase, false));
-            if grid.name > 0 {
-                cols.push(pad_cells(&row.name, grid.name, false));
-            }
-            if grid.has_count {
-                cols.push(row.count.map_or_else(
-                    || " ".repeat(grid.digits + 1 + 6),
-                    |n| checks_cell(n, grid.digits),
-                ));
-            }
-            if grid.age > 0 {
-                cols.push(pad_cells(&row.age, grid.age, false));
-            }
-            if !row.command.is_empty() {
-                cols.push(row.command.clone());
-            }
-            let mut line = format!("  {}", cols.join("  ")).trim_end().to_owned();
+            let mut line = collapsed_head(row, grid);
             if !row.phrase.is_empty() {
-                let room = COLLAPSED_MAX_CELLS.saturating_sub(cell_width(&line) + 2);
+                let room = phrase_room(&line);
                 line.push_str("  ");
                 line.push_str(&fit_phrase(&row.phrase, room));
             }
@@ -1442,27 +1467,34 @@ pub(crate) fn collapsed_lines(rows: &[Collapsed], grid: &CollapsedGrid) -> Vec<S
         .collect()
 }
 
+/// How many of the phrase's ` · ` parts fit whole into `room`.
+fn whole_parts(phrase: &str, room: usize) -> usize {
+    const SEP: &str = " \u{b7} ";
+    if cell_width(phrase) <= room {
+        return phrase.split(SEP).count();
+    }
+    // 4 cells: the ` · …` that marks the parts left out.
+    let mut used = 4;
+    phrase
+        .split(SEP)
+        .enumerate()
+        .take_while(|(at, part)| {
+            used += cell_width(part) + if *at > 0 { 3 } else { 0 };
+            used <= room
+        })
+        .count()
+}
+
 /// Whole ` · ` parts while they fit, then ` · …`; a first part that does not fit is cut if 8 cells
 /// or more are left, else it is a lone `…`.
 fn fit_phrase(phrase: &str, room: usize) -> String {
     if cell_width(phrase) <= room {
         return phrase.to_owned();
     }
-    let mut kept = String::new();
-    for part in phrase.split(" \u{b7} ") {
-        let next = if kept.is_empty() {
-            part.to_owned()
-        } else {
-            format!("{kept} \u{b7} {part}")
-        };
-        // 4 cells: the ` · …` that marks the parts left out.
-        if cell_width(&next) + 4 > room {
-            break;
-        }
-        kept = next;
-    }
-    if !kept.is_empty() {
-        format!("{kept} \u{b7} \u{2026}")
+    let whole = whole_parts(phrase, room);
+    if whole > 0 {
+        let kept: Vec<&str> = phrase.split(" \u{b7} ").take(whole).collect();
+        format!("{} \u{b7} \u{2026}", kept.join(" \u{b7} "))
     } else if room >= 8 {
         pad_cells(phrase, room, false).trim_end().to_owned()
     } else {
@@ -2485,6 +2517,39 @@ mod tests {
         );
         assert_eq!(fit_phrase(phrase, 10), "1 failed \u{2026}");
         assert_eq!(fit_phrase(phrase, 4), "\u{2026}");
+    }
+
+    #[test]
+    fn a_long_name_gives_way_to_the_phrase_only_where_that_shows_more_of_it() {
+        let row = |command: &str, phrase: &str| Collapsed {
+            alias: "my-project".into(),
+            lane: "test".into(),
+            phase: "ph 42".into(),
+            name: "Synchronization of offline edits".into(),
+            count: Some(3),
+            phrase: phrase.into(),
+            age: "4 d".into(),
+            command: command.into(),
+        };
+        const WHOLE_CAP: &str = "  Synchronization of \u{2026}  ";
+        let closes = "\u{2192} closes phase";
+
+        // The reason fits once the name is shorter; the columns stay in line.
+        let lines = collapsed_block(&[
+            row("/gsd-verify-work 42 --ws app", closes),
+            row("/gsd-verify-work 42", ""),
+        ]);
+        assert!(lines[0].ends_with(closes), "{lines:?}");
+        assert!(lines[0].contains("  Synchro"), "{lines:?}");
+        assert!(cell_width(&lines[0]) <= COLLAPSED_MAX_CELLS, "{lines:?}");
+        assert_eq!(lines[0].find("/gsd"), lines[1].find("/gsd"), "{lines:?}");
+
+        // It fits beside the name, or no name is short enough: the name keeps its cells.
+        let long = format!("/gsd-verify-work 42 --ws {}", "w".repeat(40));
+        for (command, phrase) in [("/gsd-verify-work 42", closes), (&long, closes)] {
+            let lines = collapsed_block(&[row(command, phrase)]);
+            assert!(lines[0].contains(WHOLE_CAP), "{lines:?}");
+        }
     }
 
     #[test]
