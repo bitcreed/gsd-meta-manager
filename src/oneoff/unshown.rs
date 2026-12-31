@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::launcher::push;
 use crate::launcher::push::planted::plain::{self, Kind};
 
@@ -236,7 +238,8 @@ const FILES_PER_CALL: usize = 200;
 /// written out once more, into a folder in `holder`, and compared. A file that differs
 /// passes when it is the blob itself, or the content of an LFS object the project has.
 ///
-/// This comes last, when git has said that no tracked file was changed.
+/// This comes last, when git has said that no tracked file was changed, or only that one holds
+/// the content of its LFS pointer ([`is_lfs_content`]).
 pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Result<(), String> {
     let place = &tree.place;
     let mut tracked = index_of(tree)?;
@@ -331,6 +334,51 @@ pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Res
         names.len(),
         some_of(&names)
     ))
+}
+
+/// Whether the entry `line` of `git status --porcelain=v2` is a file of `tree` that holds the
+/// content of the LFS object its pointer in the index names, with nothing else changed. A clone
+/// made where git-lfs is set up has such files, and no filter runs for the git that looks at
+/// them here: it reads one again when its time or size is not what the index has, and calls it
+/// changed. Whether the project has the object is asked by [`refuse_contents`].
+pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
+    let fields: Vec<&str> = line.splitn(9, ' ').collect();
+    let ["1", ".M", "N...", _, mode, found, _, id, name] = fields[..] else {
+        return Ok(false);
+    };
+    let path = tree.path.join(name);
+    let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+    if mode != found || !mode.starts_with("100") || is_garbled(name) || !is_file {
+        return Ok(false);
+    }
+    let size = read_tree(tree, &["cat-file", "-s", id])?;
+    if !size
+        .trim()
+        .parse()
+        .is_ok_and(|size: u64| size <= MAX_POINTER)
+    {
+        return Ok(false);
+    }
+    let Some(object) = object_of(&read_tree(tree, &["cat-file", "blob", id])?) else {
+        return Ok(false);
+    };
+    let unreadable = |e: io::Error| format!("could not read {}: {e}", path.display());
+    Ok(object.ends_with(&sha256_of(&path).map_err(unreadable)?))
+}
+
+/// The sha256 of the bytes of `path`, in hex.
+fn sha256_of(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let (mut hash, mut block) = (Sha256::new(), vec![0; 64 * 1024]);
+    loop {
+        match file.read(&mut block) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&block[..read]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The LFS object that the file `path`, as git writes it, is a pointer to.
@@ -593,6 +641,46 @@ mod tests {
         assert!(work.is_dir(), "gone: {said}");
         let reason = "1 tracked file(s) in the clone differ from what is committed: img.bin";
         assert!(said.contains(reason), "{said}");
+    }
+
+    /// A clone made where git-lfs is set up has the contents of its LFS files, and the git
+    /// that looks at it runs without the filter. It reads such a file again when its time or
+    /// size is not what the index has.
+    #[test]
+    fn an_lfs_file_with_the_content_of_its_pointer_is_not_an_uncommitted_change() {
+        let cases = [
+            ("old\n", 0o644, false),
+            ("olD\n", 0o644, true),
+            // A mode that changed is a change, whatever the content is.
+            ("old\n", 0o755, true),
+        ];
+        for (content, mode, kept) in cases {
+            let world = World::with_lfs();
+            // No filter runs in this project: what is committed is the pointer itself.
+            let id = Sha256::digest(b"old\n")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let object = format!(".git/lfs/objects/{}/{}/{id}", &id[..2], &id[2..4]);
+            put(&world.project, &object, "old\n");
+            let version = "version https://git-lfs.github.com/spec/v1";
+            let pointer = format!("{version}\noid sha256:{id}\nsize 4\n");
+            commit(&world.project, "old.bin", &pointer);
+            let (work, _) = world.finished_run(RUN);
+            git(&work, &["worktree", "add", "-q", "--detach", "build/wt"]);
+            put(&work, "old.bin", content);
+            put(&work, "build/wt/old.bin", content);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(work.join("old.bin"), mode).unwrap();
+            for tree in [work.clone(), work.join("build/wt")] {
+                let status = git(&tree, &["status", "--porcelain", "--untracked-files=no"]);
+                assert_eq!(status, "M old.bin", "git sees a change");
+            }
+            let said = land(&world);
+            assert_eq!(work.is_dir(), kept, "{said}");
+            let reason = "1 uncommitted change(s) in the clone: old.bin";
+            assert_eq!(said.contains(reason), kept, "{said}");
+        }
     }
 
     // -------------------------------------------------------- contents of tracked files

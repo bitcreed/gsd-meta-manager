@@ -895,7 +895,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
   same bytes. A landing brings those that its commits name (see "Files in Git LFS" above), so an
   object keeps the clone only when it could not be brought or when no landed commit names it.
 - Nothing is uncommitted: no changed, staged or untracked file, in the clone and in each
-  worktree in it, whatever its name is.
+  worktree in it, whatever its name is. A file in Git LFS that holds the content of the object
+  its pointer names is not changed by that; the next point decides about it.
 - Every tracked file has the bytes that the project can give back: what git writes for the
   commit, the committed blob itself, or an LFS object the project has. The time and size by
   which git calls a file clean are not enough.
