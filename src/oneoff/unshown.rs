@@ -165,7 +165,6 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
 
 // ------------------------------------------------------------------------ LFS objects
 
-/// Where the project keeps its LFS objects.
 /// Whether `finding` is about a hook of the clone that the project has under the same name with
 /// the same bytes, as git-lfs writes its own into every repository it works in. Nothing is lost
 /// with such a file, and no git of the proof starts a hook.
@@ -185,6 +184,7 @@ pub(super) fn is_a_hook_of_the_project(project: &Path, clone: &Path, finding: &F
     is_file(&ours) && is_file(&theirs) && same_bytes(&ours, &theirs) == Ok(true)
 }
 
+/// Where the project keeps its LFS objects.
 fn lfs_store(project: &Path) -> Result<PathBuf, String> {
     Ok(common_dir(project)?.join("lfs/objects"))
 }
