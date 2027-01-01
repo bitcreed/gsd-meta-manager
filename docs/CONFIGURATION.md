@@ -665,9 +665,10 @@ need it. It runs in a repository made for this one push. Your global git configu
 does.
 
 The objects go to the address that the push mirror has recorded (see below), and without one to the address
-that git-lfs derives from the push URL. A `.lfsconfig` is never followed. When your project's git config
-(`lfs.pushurl`, `lfs.url`, `remote.origin.lfspushurl`, `remote.origin.lfsurl`), or the `.lfsconfig` of the
-commit the run started from, names an address and none is recorded, the push is refused, and the message
+that git-lfs derives from the push URL. A `.lfsconfig` is never followed. When the git config that git reads
+for your project, your global one included (`lfs.pushurl`, `lfs.url`, `remote.origin.lfspushurl`,
+`remote.origin.lfsurl`), or the `.lfsconfig` of the commit the run started from, names an address and none
+is recorded, the push is refused, and the message
 names the address and the command that records one. A `.lfsconfig` that only the run added or changed is
 ignored.
 

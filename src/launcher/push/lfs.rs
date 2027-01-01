@@ -162,7 +162,7 @@ fn named_address(
 ) -> Result<Option<Named>, String> {
     let named = |(key, value), place| Named { key, value, place };
     if let Some(set) = first_set(project, &ADDRESS_KEYS)? {
-        return Ok(Some(named(set, "the project's git config")));
+        return Ok(Some(named(set, "your git config, project or global")));
     }
     let Some(start) = start else {
         return Ok(None);
@@ -1091,7 +1091,12 @@ mod tests {
 
         let image = bench.commit("img.bin", b"an image\n");
         store(&bench.store_of_the_project(), &image, b"an image\n");
-        assert_goes_once_recorded(&bench, &image, "lfs.url", "the project's git config");
+        assert_goes_once_recorded(
+            &bench,
+            &image,
+            "lfs.url",
+            "your git config, project or global",
+        );
         assert_eq!(server.connections(), 0);
     }
 
