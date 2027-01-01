@@ -478,8 +478,12 @@ fn upload(
         }
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // git-lfs lists an object that the remote wants and that is not in the scratch repository.
-    let wanted: Vec<&str> = stdout.lines().filter(|l| l.contains("(missing)")).collect();
+    // An object that the remote wants and that is not in the scratch repository: git-lfs lists it
+    // on stdout, an older version (3.4.1) names it on stderr.
+    let listed = stdout.lines().filter(|l| l.contains("(missing)"));
+    let named = lines.iter().map(String::as_str);
+    let named = named.filter(|l| l.contains("Unable to find source for object"));
+    let wanted: Vec<&str> = listed.chain(named).collect();
     let missing: Vec<String> = pointers
         .iter()
         .zip(copied)
