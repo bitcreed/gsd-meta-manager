@@ -38,6 +38,12 @@ use tempfile::TempDir;
 /// The run id every launcher test uses.
 pub const RUN_ID: &str = "r28";
 
+/// Whether git-lfs is where [`Fixture::hermetic_command`] has the program look for it.
+pub fn host_has_git_lfs() -> bool {
+    let mut folders = ["/usr/bin", "/bin"].iter();
+    folders.any(|folder| Path::new(folder).join("git-lfs").is_file())
+}
+
 /// The registry alias of the fixture project.
 pub const ALIAS: &str = "p28";
 
@@ -400,6 +406,22 @@ impl Fixture {
             .env("ANTHROPIC_API_KEY", "sk-ant-fake-host-key")
             .stdin(Stdio::null());
         cmd
+    }
+
+    /// The `PATH` of [`hermetic_command`](Self::hermetic_command) without git-lfs.
+    pub fn path_without_git_lfs(&self) -> String {
+        let folder = self.scratch.path().join("no-lfs");
+        fs::create_dir_all(&folder).expect("folder");
+        for from in ["/usr/bin", "/bin"] {
+            for entry in fs::read_dir(from).expect("programs") {
+                let name = entry.expect("entry").file_name();
+                let at = folder.join(&name);
+                if name != "git-lfs" && fs::symlink_metadata(&at).is_err() {
+                    std::os::unix::fs::symlink(Path::new(from).join(&name), at).expect("link");
+                }
+            }
+        }
+        format!("{}:{}", self.shims().display(), folder.display())
     }
 
     /// The `driver launch` command, not yet run: the real binary under a

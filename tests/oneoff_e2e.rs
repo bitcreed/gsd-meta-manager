@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use gsd_meta_manager::driverctl::serve::hash8;
 use gsd_meta_manager::state_reader::driver_frontmatter::DRIVER_RUNS_REL;
-use launcher_support::{misstate_commit, wait_until, write_executable, Fixture, ALIAS};
+use launcher_support::{
+    host_has_git_lfs, misstate_commit, wait_until, write_executable, Fixture, ALIAS,
+};
 use serde_json::Value;
 
 const TODO: &str = "2026-11-03-demo.md";
@@ -2330,6 +2332,103 @@ fn a_resolved_merge_brings_the_lfs_objects_of_the_run_and_of_the_resolver() {
     assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
     let said = String::from_utf8_lossy(&merged.stdout);
     assert!(!said.contains("LFS"), "{said}");
+}
+
+/// A finished run on a project with the returned `origin`, whose one commit has what the shell
+/// lines `stages` staged.
+fn run_to_push(fx: &Fixture, stages: &str) -> (PathBuf, String) {
+    let origin = with_origin(fx);
+    fx.write_scenario(&format!(
+        r#"
+set -e
+G="git -c user.name=t -c user.email=t@example.com"
+{stages}
+$G commit -qm "files"
+gsd-meta-manager taskctl report --status done --headline "Added it" --verified "true: ok"
+{ENDS}
+"#
+    ));
+    let out = run(fx, &["run", ALIAS, "--text", "add the files"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let id = started_id(&out);
+    let done = wait_run_finished(fx, &id);
+    assert_eq!(done["record"]["commits"], 1, "{done}");
+    (origin, id)
+}
+
+#[test]
+fn a_push_sends_the_lfs_objects_of_the_run_before_its_branch() {
+    let fx = fixture();
+    let (origin, id) = run_to_push(&fx, &stages_with_lfs("img.bin", "an image\n"));
+    let (object, _) = lfs_object("an image\n");
+    assert!(
+        !fx.project().join(".git/lfs").exists(),
+        "only the clone has it"
+    );
+
+    let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+    let sent = origin.join("lfs/objects").join(object);
+    if !host_has_git_lfs() {
+        assert_refused_without_git_lfs(&pushed, &origin);
+        return;
+    }
+    assert_eq!(pushed.status.code(), Some(0), "{pushed:?}");
+    let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+    assert_eq!(
+        git_text(&origin, &["for-each-ref", "--format=%(refname)"]),
+        dest
+    );
+    let there = fs::read_to_string(&sent).unwrap_or_else(|e| panic!("{}: {e}", sent.display()));
+    assert_eq!(there, "an image\n");
+}
+
+/// The push of a run that added `img.bin` was refused, and the remote has nothing of it.
+fn assert_refused_without_git_lfs(pushed: &Output, origin: &Path) {
+    assert_eq!(pushed.status.code(), Some(1), "{pushed:?}");
+    let said = String::from_utf8_lossy(&pushed.stderr);
+    for part in [
+        "nothing was pushed",
+        "img.bin",
+        "git-lfs was not found",
+        "install it",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(git_text(origin, &["for-each-ref"]), "");
+    assert!(!origin.join("lfs").exists());
+}
+
+#[test]
+fn a_push_without_git_lfs_on_the_host_is_refused_only_with_lfs_files() {
+    let fx = fixture();
+    let (origin, id) = run_to_push(&fx, &stages_with_lfs("img.bin", "an image\n"));
+    let push = |fx: &Fixture, id: &str| {
+        let mut push = task(fx, &["land", "push", ALIAS, id]);
+        push.env("PATH", fx.path_without_git_lfs());
+        push.output().unwrap()
+    };
+    assert_refused_without_git_lfs(&push(&fx, &id), &origin);
+    assert!(run_dir(&fx, &id).join("work").is_dir());
+
+    // The output is the same with and without git-lfs, apart from the ids.
+    let said = [false, true].map(|is_there| {
+        let fx = fixture();
+        let (origin, id) = run_to_push(&fx, "echo x > x.txt\n$G add x.txt\n");
+        let pushed = match is_there {
+            true => run(&fx, &["land", "push", ALIAS, &id]),
+            false => push(&fx, &id),
+        };
+        assert_eq!(pushed.status.code(), Some(0), "{pushed:?}");
+        let dest = format!("refs/heads/gsd-auto/{ALIAS}/{id}");
+        let head = git_text(&origin, &["rev-parse", &dest]);
+        let text = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes).replace(&id, "<id>");
+            text.replace(&head[..12], "<head>")
+        };
+        (text(&pushed.stdout), text(&pushed.stderr))
+    });
+    assert_eq!(said[0], said[1]);
+    assert!(said[0].0.contains("pushed <head>"), "{said:?}");
 }
 
 #[test]

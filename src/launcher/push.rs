@@ -8,6 +8,7 @@
 
 pub(crate) mod agent_clone;
 mod history;
+mod lfs;
 pub(crate) mod own_git;
 pub mod planted;
 mod remote;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 pub(crate) use agent_clone::git_in_clone;
 use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
+use lfs::NotSent;
 use own_git::{own_project_data, OwnGitData, UPLOAD_PACK_OF_PROJECT};
 use regex::Regex;
 use remote::Remote;
@@ -46,6 +48,7 @@ use crate::envelope::policy::{
 };
 use crate::envelope::scan::{scan_with_external, ScanLimits, ScanReport, SkipCounts};
 use crate::error::LockError;
+use crate::oneoff::lfs::Source;
 use crate::state_reader::driver_frontmatter::RunStatus;
 use crate::state_reader::git_host_dir::HostGitDir;
 use crate::state_reader::git_ops::{GIT_HARDENING, GIT_REPO_ENV};
@@ -67,6 +70,11 @@ const MAX_CAPTURED_LINE_CHARS: usize = 512;
 
 /// `ext::` (run a command) is deliberately not one.
 const ALLOWED_PROTOCOLS: &str = "file:git:http:https:ssh";
+
+const TRANSPORT_ENV: [(&str, &str); 2] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS),
+];
 
 /// Reads and local writes (`config`, `rev-parse`, `init`, `worktree`).
 pub(crate) const GIT_QUICK: Duration = Duration::from_secs(30);
@@ -420,10 +428,7 @@ fn git_call<'a>(
     args: Vec<OsString>,
     more_env: &[(&'a str, &'a str)],
 ) -> Result<GitCall<'a>, GitRun> {
-    let mut env: Vec<(&str, &str)> = vec![
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS),
-    ];
+    let mut env: Vec<(&str, &str)> = TRANSPORT_ENV.to_vec();
     env.extend_from_slice(COMMITS_AS_THEY_ARE);
     env.extend_from_slice(more_env);
     let project = read_project(&args).filter(|_| more_env.is_empty());
@@ -856,9 +861,10 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     }
 
     let source = || project_as_source(ctx);
-    if let Err(not_served) = source() {
-        return refuse_source(store, not_served);
-    }
+    let lfs_sources = match source() {
+        Ok(own) => [Source::of_git_dir(&own.common_dir)],
+        Err(not_served) => return refuse_source(store, not_served),
+    };
     let (planted, may_complete_itself) = planted_in(ctx);
     if !planted.is_empty() {
         show_findings("planted", &planted);
@@ -903,6 +909,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         scan_base: start_sha.as_deref(),
         prior_pushed_sha: prior_pushed.as_deref(),
         scan_dir: &scan_dir,
+        lfs_sources: &lfs_sources,
     }) {
         TipPushed::Pushed { sha, not_scanned } => (sha, not_scanned),
         TipPushed::NothingToPush => {
@@ -951,6 +958,10 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
                 REASON_SECRET_DETECTED,
                 format!("{}; the run is parked", found.refusal()),
             );
+        }
+        TipPushed::LfsNotSent { detail } => {
+            let reason = "lfs_objects_not_sent";
+            return refuse_source(store, NotServed { reason, detail });
         }
         TipPushed::PushFailed { detail } => {
             log_event(
@@ -1111,6 +1122,8 @@ pub(crate) struct TipPush<'a> {
     pub prior_pushed_sha: Option<&'a str>,
     /// Where the SAFE-03 scan materializes the tip.
     pub scan_dir: &'a Path,
+    /// Where the LFS objects that the commits name are looked for, in this order.
+    pub lfs_sources: &'a [Source],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1131,6 +1144,8 @@ pub(crate) enum TipPushed {
     FetchFailed { detail: String },
     /// The tip or its commits could not be read for the scan (the full message).
     ScanFailed { detail: String },
+    /// An LFS object could not be sent, so nothing was pushed (the full message).
+    LfsNotSent { detail: String },
     /// `git push` failed, or the remote could not be asked what it has; `detail` ends in
     /// git's last line with URL userinfo removed.
     PushFailed { detail: String },
@@ -1225,7 +1240,7 @@ impl SecretFound {
 }
 
 /// Look up the tip, ask the remote, fetch into the private ref, scan the tree and missing history,
-/// push one refspec without force. Stops early when nothing is new; a remote that cannot be asked
+/// send the LFS objects, push one refspec without force. Stops early when nothing is new; a remote that cannot be asked
 /// gets nothing. The destination check is the caller's.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let source = match (req.source)() {
@@ -1313,12 +1328,26 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let report = scan_with_external(scan_dir, ScanLimits::default());
     remove_scan_dir(mirror, scan_dir);
     // Also with findings in the tip, so one refusal names everything there is to fix.
-    let (commits, not_fetched) = match scan_added(req, &tip, &mut remote, deadline, temp_dir) {
+    let (mut commits, not_fetched) = match scan_added(req, &tip, &mut remote, deadline, temp_dir) {
         Ok(scanned) => scanned,
         Err(detail) => return commits_unread(detail),
     };
+    let secrets = |commits: &ScanReport| {
+        TipPushed::SecretFound(SecretFound::of(&report, commits, not_fetched))
+    };
     if !report.is_clean() || !commits.is_clean() {
-        return TipPushed::SecretFound(SecretFound::of(&report, &commits, not_fetched));
+        return secrets(&commits);
+    }
+    match lfs::send(req, &remote, &tip, temp_dir) {
+        Ok(objects) => lfs::add_report(&mut commits, objects),
+        Err(NotSent::NotServed(not_served)) => return TipPushed::NotServed(not_served),
+        Err(NotSent::Because(why)) => {
+            let detail = format!("nothing was pushed: {why}");
+            return TipPushed::LfsNotSent { detail };
+        }
+    }
+    if !commits.is_clean() {
+        return secrets(&commits);
     }
 
     // A fixed refspec, no force, from the mirror, to the pinned URL.
@@ -1799,12 +1828,12 @@ mod tests {
     use crate::state_reader::git_ops::CommandRepo;
 
     /// Goes through `process.rs`: the launcher spawns only from there, tests included.
-    fn git_ok(dir: &Path, args: &[&str]) {
+    pub(super) fn git_ok(dir: &Path, args: &[&str]) {
         let run = git_in(dir, args, GIT_QUICK);
         assert!(run.success, "git {args:?}: {}", run.last_error);
     }
 
-    fn git_says(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn git_says(dir: &Path, args: &[&str]) -> String {
         let run = git_in(dir, args, GIT_QUICK);
         assert!(run.success, "git {args:?}: {}", run.last_error);
         run.stdout
@@ -1980,16 +2009,16 @@ mod tests {
     }
 
     /// A project with one commit on `work`, the bare remote that has it, and the mirror.
-    struct PushSetup {
-        dir: tempfile::TempDir,
-        start: String,
-        mirror: PathBuf,
+    pub(super) struct PushSetup {
+        pub dir: tempfile::TempDir,
+        pub start: String,
+        pub mirror: PathBuf,
     }
 
-    const RUN_REF: &str = "refs/heads/gsd-auto/a/r";
+    pub(super) const RUN_REF: &str = "refs/heads/gsd-auto/a/r";
 
     impl PushSetup {
-        fn new() -> PushSetup {
+        pub fn new() -> PushSetup {
             let dir = tempfile::tempdir().expect("dir");
             let remote = dir.path().join("remote.git");
             git_ok(dir.path(), &["init", "--bare", "--quiet", "remote.git"]);
@@ -2004,22 +2033,22 @@ mod tests {
             PushSetup { dir, start, mirror }
         }
 
-        fn identify(repo: &Path) {
+        pub fn identify(repo: &Path) {
             git_ok(repo, &["config", "user.name", "t"]);
             git_ok(repo, &["config", "user.email", "t@example.invalid"]);
             git_ok(repo, &["config", "commit.gpgsign", "false"]);
         }
 
-        fn project(&self) -> PathBuf {
+        pub fn project(&self) -> PathBuf {
             self.dir.path().join("project")
         }
 
-        fn remote(&self) -> PathBuf {
+        pub fn remote(&self) -> PathBuf {
             self.dir.path().join("remote.git")
         }
 
         /// Add a file called `name` to `repo` and return the commit.
-        fn commit(repo: &Path, name: &str) -> String {
+        pub fn commit(repo: &Path, name: &str) -> String {
             fs::write(repo.join(name), format!("{name}\n")).expect("file");
             git_ok(repo, &["add", name]);
             git_ok(repo, &["commit", "--quiet", "-m", name]);
@@ -2044,6 +2073,18 @@ mod tests {
         }
 
         fn push(&self, branch: &str, prior: Option<&str>) -> TipPushed {
+            self.push_with_objects_of(&[], branch, prior)
+        }
+
+        /// The LFS objects come from `clones`, then from the project.
+        pub fn push_with_objects_of(
+            &self,
+            clones: &[PathBuf],
+            branch: &str,
+            prior: Option<&str>,
+        ) -> TipPushed {
+            let mut lfs_sources: Vec<Source> = clones.iter().map(|c| Source::of_clone(c)).collect();
+            lfs_sources.push(Source::of_git_dir(&self.project().join(".git")));
             push_tip(&TipPush {
                 mirror: &self.mirror,
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
@@ -2057,6 +2098,7 @@ mod tests {
                 scan_base: Some(&self.start),
                 prior_pushed_sha: prior,
                 scan_dir: &self.mirror.with_file_name("scan-r"),
+                lfs_sources: &lfs_sources,
             })
         }
 
@@ -2298,6 +2340,7 @@ mod tests {
                 scan_base: None,
                 prior_pushed_sha: None,
                 scan_dir: &mirror.with_file_name("scan"),
+                lfs_sources: &[],
             };
             let run = git_with_env(
                 args(&req, &source),

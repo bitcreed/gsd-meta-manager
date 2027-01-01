@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use launcher_support::{Fixture, ALIAS, RUN_ID};
+use launcher_support::{host_has_git_lfs, Fixture, ALIAS, RUN_ID};
 
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -3213,13 +3213,10 @@ fn a_project_record_that_cannot_be_written_is_a_warning() {
     assert_eq!(origin.branch("gsd-auto/p28/r28"), Some(tip), "{said}");
 }
 
-/// git-lfs is not needed: a stand-in for its filter makes the pointer, and the scenario
-/// writes the files in git-lfs's layout.
-#[test]
-fn a_project_with_large_files_is_pushed() {
-    let fx = Fixture::new();
-    let origin = Remote::new(&fx, "origin.git");
-    init_project(&fx, &origin.url());
+/// The project gets a stand-in for the filter of git-lfs, which makes the pointer, and git-lfs's
+/// hooks and attributes. The driver adds `a.bin` and writes the files in git-lfs's layout.
+/// Returns where its object is below `lfs/objects`.
+fn with_a_large_file(fx: &Fixture) -> String {
     let p = fx.project();
     let filter = launcher_support::write_executable(
         fx.scratch.path(),
@@ -3250,8 +3247,93 @@ fn a_project_with_large_files_is_pushed() {
          echo x > .git/lfs/lockcache.db; echo x > .git/lfs/logs/20260102T030405.678.log\n\
          git add a.bin",
     ));
+    use sha2::{Digest, Sha256};
+    let sum = Sha256::digest(b"large\n");
+    let id: String = sum.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}/{}/{id}", &id[..2], &id[2..4])
+}
+
+/// A push of the finished run without git-lfs is refused, and the run stays as it was.
+fn assert_refused_without_git_lfs(fx: &Fixture, origin: &Remote) {
+    let mut push = push_command(fx);
+    push.env("PATH", fx.path_without_git_lfs());
+    let pushed = push.output().expect("spawn driver push");
+    let said = stderr(&pushed);
+    assert_eq!(pushed.status.code(), Some(1), "{said}");
+    for part in ["a.bin", "git-lfs was not found", "install it"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let log = fx.log();
+    let refused = lines_of(&log, "push-refused");
+    let last = refused.last().unwrap_or_else(|| panic!("{log}"));
+    assert!(last.contains("reason=lfs_objects_not_sent"), "{last}");
+    let state = fx.state_json();
+    assert_eq!(state["status"], "done", "{state}");
+    assert_eq!(origin.refs(), "");
+    assert!(!origin.path.join("lfs").exists());
+}
+
+/// A finished run whose own push went nowhere, and the remote that its mirror names since. A run
+/// cannot be launched on a PATH without git-lfs: the sandbox hides the folder of this fixture.
+fn run_to_push(fx: &Fixture, scenario: impl Fn(&Fixture)) -> Remote {
+    let origin = Remote::new(fx, "origin.git");
+    init_project(fx, "file:///no/such/place.git");
+    scenario(fx);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let mirror = fx.state_dir().with_file_name("mirror.git");
+    git(&mirror, &["config", "gsdmm.pushUrl", &origin.url()]);
+    origin
+}
+
+#[test]
+fn a_project_with_large_files_is_pushed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let object = with_a_large_file(&fx);
+    if !host_has_git_lfs() {
+        let launched = fx.launch(&[]);
+        assert!(launched.status.success(), "{}", stderr(&launched));
+        assert_refused_without_git_lfs(&fx, &origin);
+        return;
+    }
     assert_pushed_with_nothing_listed(&fx, &origin);
-    assert!(git(p, &["show", "work:a.bin"]).starts_with("version https://git-lfs"));
+    let pointer = git(fx.project(), &["show", "work:a.bin"]);
+    assert!(pointer.starts_with("version https://git-lfs"));
+    let sent = fs::read(origin.path.join("lfs/objects").join(object));
+    assert_eq!(sent.expect("the object is there"), b"large\n");
+}
+
+#[test]
+fn a_push_without_git_lfs_on_the_host_is_refused_only_with_lfs_files() {
+    let fx = Fixture::new();
+    let origin = run_to_push(&fx, |fx| _ = with_a_large_file(fx));
+    assert_refused_without_git_lfs(&fx, &origin);
+    if host_has_git_lfs() {
+        let pushed = run_push(&fx);
+        assert!(pushed.status.success(), "{}", stderr(&pushed));
+        assert!(origin.branch("gsd-auto/p28/r28").is_some());
+    }
+
+    // The output is the same with and without git-lfs, apart from the ids.
+    let said = [false, true].map(|is_there| {
+        let fx = Fixture::new();
+        let origin = run_to_push(&fx, |fx| fx.write_scenario(COMMIT_AND_END));
+        let mut push = push_command(&fx);
+        if !is_there {
+            push.env("PATH", fx.path_without_git_lfs());
+        }
+        let pushed = push.output().expect("spawn driver push");
+        assert!(pushed.status.success(), "{}", stderr(&pushed));
+        let tip = origin.branch("gsd-auto/p28/r28").expect("pushed");
+        (
+            stdout(&pushed).replace(&tip[..12], "<tip>"),
+            stderr(&pushed),
+        )
+    });
+    assert_eq!(said[0], said[1]);
+    assert!(said[0].0.contains("pushed <tip>"), "{said:?}");
 }
 
 #[test]

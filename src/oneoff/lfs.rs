@@ -1,7 +1,8 @@
 //! LFS objects of landed commits, copied into the project (no fetch brings them). An agent wrote
 //! the clone: no git or git-lfs starts there, only pointers read in the project say what is looked
 //! for, and each object is a regular file reached without a link, checked for size and sha256.
-//! In the project nothing is replaced or written behind a link.
+//! In the project nothing is replaced or written behind a link. A push takes the objects it sends
+//! in the same way, out of the clones and the project.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -59,19 +60,21 @@ const NAMED_MISSING: usize = 2;
 /// The folders to the LFS objects, below a git directory.
 const OBJECTS: [&str; 2] = ["lfs", "objects"];
 
-/// An LFS object that a landed commit names.
+/// An LFS object that a landed or pushed commit names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Pointer {
+pub(crate) struct Pointer {
     /// Its sha256, as 64 hexadecimal digits.
-    id: String,
-    size: u64,
+    pub(crate) id: String,
+    pub(crate) size: u64,
     /// A file it is the content of.
-    file: String,
+    pub(crate) file: String,
 }
 
 impl Pointer {
+    pub(crate) const MAX_BYTES: u64 = MAX_POINTER;
+
     /// What the blob `bytes` of `file` says, when it is a pointer with a size.
-    fn read(bytes: &[u8], file: &str) -> Option<Pointer> {
+    pub(crate) fn read(bytes: &[u8], file: &str) -> Option<Pointer> {
         if bytes.len() as u64 > MAX_POINTER {
             return None;
         }
@@ -89,6 +92,40 @@ impl Pointer {
     /// The two folders below `lfs/objects` it lies in.
     fn folders(&self) -> [&str; 2] {
         [&self.id[..2], &self.id[2..4]]
+    }
+}
+
+/// A git directory that may have LFS objects: `names` below `root`, none of them a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Source {
+    root: PathBuf,
+    names: &'static [&'static str],
+}
+
+impl Source {
+    pub(crate) fn of_clone(clone: &Path) -> Source {
+        Source {
+            root: clone.to_owned(),
+            names: &[".git"],
+        }
+    }
+
+    pub(crate) fn of_git_dir(git_dir: &Path) -> Source {
+        Source {
+            root: git_dir.to_owned(),
+            names: &[],
+        }
+    }
+
+    /// The file that is at the place of the object, with its size.
+    fn object(&self, pointer: &Pointer) -> Result<Option<(File, u64)>, String> {
+        let [two, four] = pointer.folders();
+        let names = [self.names, &[OBJECTS[0], OBJECTS[1], two, four]].concat();
+        match folder(&self.root, &names, Absent::Tell)? {
+            Some(at) => regular_file(&at, &pointer.id)
+                .map_err(|why| format!("in {}: {why}", self.root.display())),
+            None => Ok(None),
+        }
     }
 }
 
@@ -530,35 +567,71 @@ fn bring(
             return Ok(());
         }
     }
+    // An entry that leads elsewhere may have come since the last answer.
+    let target = || Ok(own_project(project)?.common_dir);
+    let sources = sources.iter().map(|clone| Source::of_clone(clone));
+    take(sources, pointer, &target, limits).map(drop)
+}
+
+/// Put the first good copy of the object that `sources` have into the git directory `target`.
+/// `false` when none has one; a bad copy is an error only without a good one.
+fn take(
+    sources: impl Iterator<Item = Source>,
+    pointer: &Pointer,
+    target: &dyn Fn() -> Result<PathBuf, String>,
+    limits: Limits<'_>,
+) -> Result<bool, Not> {
     let mut first_reason = None;
     for source in sources {
-        let folders = [".git", OBJECTS[0], OBJECTS[1], two, four];
-        let found = folder(source, &folders, Absent::Tell).and_then(|at| match at {
-            Some(at) => regular_file(&at, &pointer.id)
-                .map_err(|why| format!("in {}: {why}", source.display())),
-            None => Ok(None),
-        });
-        let put = match found {
+        let put = match source.object(pointer) {
             Ok(None) => continue,
             Ok(Some((file, size))) if size == pointer.size => {
-                // An entry that leads elsewhere may have come since the last answer.
-                let own = own_project(project)?;
-                put(&own.common_dir, pointer, &file, limits)
+                put(&target()?, pointer, &file, limits)
             }
             Ok(Some((_, size))) => Err(Not::Put(wrong_size(size, pointer))),
             Err(why) => Err(Not::Put(why)),
         };
         match put {
             Err(Not::Put(why)) => _ = first_reason.get_or_insert(why),
-            done => return done,
+            done => return done.map(|()| true),
         }
     }
-    first_reason.map_or(Ok(()), |why| Err(Not::Put(why)))
+    first_reason.map_or(Ok(false), |why| Err(Not::Put(why)))
+}
+
+/// The time was over before every object was copied.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OutOfTime;
+
+/// Copy the objects of `pointers` into the git directory `to`, where nothing but this writes.
+/// Says for each why it is not there, if so.
+pub(crate) fn copy(
+    sources: &[Source],
+    pointers: &[Pointer],
+    to: &Path,
+    end: Instant,
+) -> Result<Vec<Result<(), String>>, OutOfTime> {
+    let limits = Limits {
+        stop: &|| None,
+        end,
+    };
+    let target = || Ok(to.to_owned());
+    let copied = pointers.iter().map(|pointer| {
+        match take(sources.iter().cloned(), pointer, &target, limits) {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Ok(Err(
+                "neither the run's clone nor the project has it".to_owned()
+            )),
+            Err(Not::Put(why)) => Ok(Err(why)),
+            Err(Not::InTime | Not::Stopped(_)) => Err(OutOfTime),
+        }
+    });
+    copied.collect()
 }
 
 fn wrong_size(found: u64, pointer: &Pointer) -> String {
     let named = pointer.size;
-    format!("the clone's file has {found} byte(s), and the pointer says {named}")
+    format!("the file found for it has {found} byte(s), and the pointer says {named}")
 }
 
 /// Whether the object is in the folder `at` of the project. One with other bytes is an error: it
@@ -630,7 +703,7 @@ fn put(common: &Path, pointer: &Pointer, from: &File, limits: Limits<'_>) -> Res
             return Err(Not::Put(wrong_size(read, pointer)));
         }
         if id != pointer.id {
-            return Err(Not::Put("the clone's file has other bytes".to_owned()));
+            return Err(Not::Put("the file found for it has other bytes".to_owned()));
         }
         let synced = file.sync_all();
         synced.map_err(|e| format!("could not write it to the disk: {e}"))?;
@@ -1502,5 +1575,52 @@ mod tests {
         let unknown = "0".repeat(40);
         let why = pointers_of_commits(project, &unknown, "main").map(|found| found.len());
         assert!(why.expect_err("git fails").starts_with("git log failed: "));
+    }
+
+    #[test]
+    fn a_pushed_run_sends_the_objects_of_the_run_it_continues() {
+        let world = World::with_lfs();
+        let (project, driver_root) = (&world.project, world.driver_root());
+        let origin = world.root.path().join("origin.git");
+        git(
+            world.root.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        let url = format!("file://{}", origin.display());
+        git(project, &["remote", "add", "origin", &url]);
+        push::prepare_mirror(&driver_root, project).unwrap();
+        let (_, object) = world.run_with_an_image();
+        let next = "oneoff-20260101-110000";
+        let work = world.dead_run(next);
+        let head = world.record(RUN).head.unwrap();
+        git(&work, &["reset", "-q", "--hard", &head]);
+        commit(&work, "more.txt", "more\n");
+        world.edit(next, |r| {
+            r.base = Some(head);
+            r.resumed_from = Some(RUN.to_owned());
+        });
+        world.edit(RUN, |r| r.resumed_by = Some(next.to_owned()));
+        world.finish(next);
+        assert!(
+            !work.join(".git/lfs").exists() && !project.join(".git/lfs").exists(),
+            "only the old clone has it"
+        );
+
+        let said = crate::oneoff::land::push(project, "p", next, &driver_root);
+        let refs = git(&origin, &["for-each-ref", "--format=%(refname)"]);
+        let has_lfs = run_bounded("git-lfs", &["version".into()], None, &[], push::GIT_QUICK);
+        if !has_lfs.is_some_and(|out| out.status.success()) {
+            let why = said.expect_err("it cannot be sent");
+            assert!(
+                why.contains("img.bin") && why.contains("git-lfs was not found"),
+                "{why}"
+            );
+            assert_eq!(refs, "");
+            return;
+        }
+        said.unwrap();
+        assert_eq!(refs, format!("refs/heads/gsd-auto/p/{next}"));
+        let sent = fs::read(origin.join("lfs/objects").join(object)).unwrap();
+        assert_eq!(sent, b"an image\n");
     }
 }

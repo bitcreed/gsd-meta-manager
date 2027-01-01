@@ -34,6 +34,7 @@ use crate::launcher::push::{
 
 use super::cancel::StopKind;
 use super::hooks::{own_project, ForMerge, MERGE_ENV};
+use super::lfs::Source;
 use super::occupants::{probe_scope, refuse_scope, InUse, Run};
 use super::removal::{
     finish_run_removals, first_of, give_names_back, has_clone, is_garbled, is_there, judge,
@@ -2493,7 +2494,7 @@ fn push_locked(
     }
     check_destination(&dest, alias).map_err(|reason| format!("{dest} is refused: {reason}"))?;
     let head = record.head.clone().unwrap_or_default();
-    own_project_data(driver_root, project)?;
+    let own = own_project_data(driver_root, project)?;
     let source = run_source(project, &view, &head)?;
     let findings = note_findings_in_source(&mut view, &source);
     let record = &view.record;
@@ -2514,6 +2515,9 @@ fn push_locked(
         RunSource::Clone(clone) => Some(upload_pack_of_clone(clone).map_err(not_readable)?),
         RunSource::Tracked => None,
     };
+    let clones = clones_with_lfs_objects(project, record, &source);
+    let mut lfs_sources: Vec<Source> = clones.iter().map(|c| Source::of_clone(c)).collect();
+    lfs_sources.push(Source::of_git_dir(&own.common_dir));
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
     let scan_dir = mirror
@@ -2535,6 +2539,7 @@ fn push_locked(
             scan_base: scan_base(record),
             prior_pushed_sha: prior.as_deref(),
             scan_dir: &scan_dir,
+            lfs_sources: &lfs_sources,
         })
     };
     let mut pushed = push_from(&own_git, upload_pack.as_deref());
@@ -2593,6 +2598,7 @@ fn push_locked(
         TipPushed::NotServed(NotServed { detail, .. })
         | TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
+        | TipPushed::LfsNotSent { detail }
         | TipPushed::PushFailed { detail } => return Err(detail),
     };
     lines.extend(findings);
