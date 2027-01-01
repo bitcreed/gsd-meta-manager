@@ -19,13 +19,25 @@ use super::{
 use crate::bounded_output::{BoundedFailure, BoundedOutput};
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
 use crate::launcher::config_dir::shell_quote;
-use crate::launcher::process::try_run_bounded_with_stderr_env;
+use crate::launcher::process::try_run_bounded_with_stderr_tail;
 use crate::oneoff::lfs::{self, OutOfTime, Pointer};
 use crate::state_reader::git_ops::GIT_REPO_ENV;
 
 /// For all objects of a push together, to copy them and to upload them.
 const COPY_BUDGET: Duration = Duration::from_secs(600);
 const UPLOAD_BUDGET: Duration = Duration::from_secs(600);
+
+/// [`COPY_BUDGET`] and [`UPLOAD_BUDGET`], or what a test set.
+#[cfg(not(test))]
+fn budgets() -> (Duration, Duration) {
+    (COPY_BUDGET, UPLOAD_BUDGET)
+}
+
+#[cfg(test)]
+fn budgets() -> (Duration, Duration) {
+    let all = (COPY_BUDGET, UPLOAD_BUDGET);
+    tests::LESS_TIME.get().unwrap_or(all)
+}
 
 /// Where a project can name the address of its LFS objects, in the order git-lfs asks for a push.
 pub(super) const ADDRESS_KEYS: [&str; 4] = [
@@ -34,6 +46,10 @@ pub(super) const ADDRESS_KEYS: [&str; 4] = [
     "remote.origin.lfspushurl",
     "remote.origin.lfsurl",
 ];
+
+/// With literal placeholders: a file name is an agent's, and no command may hold one.
+const UPLOAD_BY_HAND: &str =
+    "upload each from where it is with `git lfs push --object-id <remote> <id>`";
 
 /// How many files a message names.
 const NAMED: usize = 3;
@@ -71,12 +87,16 @@ pub(super) fn send(
     (req.source)().map_err(NotSent::NotServed)?;
 
     let scratch = Scratch::new(req.scan_dir)?;
-    let end = Instant::now() + COPY_BUDGET;
+    let (copying, sending) = budgets();
+    let end = Instant::now() + copying;
     let copied = match lfs::copy(req.lfs_sources, &pointers, &scratch.git_dir(), end) {
         Ok(copied) => copied,
         Err(OutOfTime) => {
-            let minutes = COPY_BUDGET.as_secs() / 60;
-            let why = format!("{adds}, and copying the objects took more than {minutes} minutes");
+            let seconds = copying.as_secs();
+            let why = format!(
+                "{adds}, and copying the objects did not end within {seconds} seconds; push again \
+                 when the host has less to do, or {UPLOAD_BY_HAND}, then push again"
+            );
             return Err(why.into());
         }
     };
@@ -86,7 +106,7 @@ pub(super) fn send(
     }
     scratch.add_commit(req.dest, &pointers, temp_dir)?;
     scratch.configure(remote.destination(), address)?;
-    upload(&scratch, req.dest, &pointers, &copied)?;
+    upload(&scratch, req.dest, &pointers, &copied, sending)?;
     Ok(report)
 }
 
@@ -211,7 +231,7 @@ fn files_of<'a>(pointers: impl ExactSizeIterator<Item = &'a Pointer>) -> String 
 fn find_git_lfs(any_dir: &Path) -> Result<(), String> {
     match git_lfs(&["version"], any_dir, GIT_QUICK) {
         Ok((out, _)) if out.status.success() => Ok(()),
-        Ok((_, line)) => Err(format!("`git-lfs version` failed: {}", shown(&line))),
+        Ok((out, lines)) => Err(format!("`git-lfs version` failed: {}", fault(&out, &lines))),
         Err(BoundedFailure::Spawn(io::ErrorKind::NotFound)) => Err(
             "git-lfs was not found on the PATH of this host; install it, then push again"
                 .to_owned(),
@@ -229,6 +249,17 @@ fn said_by(failure: BoundedFailure) -> String {
     }
 }
 
+/// What git-lfs gives as the reason: its last line, unless the note about its log follows.
+fn reason(lines: &[String]) -> Option<&str> {
+    let logged = lines.iter().position(|l| l.starts_with("Errors logged to"));
+    let before = logged.and_then(|at| lines[..at].last());
+    before.or(lines.last()).map(String::as_str)
+}
+
+fn fault(out: &BoundedOutput, lines: &[String]) -> String {
+    reason(lines).map_or_else(|| out.status.to_string(), shown)
+}
+
 /// Text of git-lfs or a server, fit for a terminal and a log.
 fn shown(text: &str) -> String {
     printable(&redact_captured(text))
@@ -241,10 +272,10 @@ fn git_lfs(
     args: &[&str],
     cwd: &Path,
     budget: Duration,
-) -> Result<(BoundedOutput, String), BoundedFailure> {
+) -> Result<(BoundedOutput, Vec<String>), BoundedFailure> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let env = [&TRANSPORT_ENV[..], &[("LC_ALL", "C")], more_env()].concat();
-    try_run_bounded_with_stderr_env("git-lfs", &args, Some(cwd), GIT_REPO_ENV, &env, budget)
+    try_run_bounded_with_stderr_tail("git-lfs", &args, Some(cwd), GIT_REPO_ENV, &env, budget)
 }
 
 /// More variables for what reads the configuration of the host, which a test sets.
@@ -424,46 +455,60 @@ fn upload(
     reference: &str,
     pointers: &[Pointer],
     copied: &[Result<(), String>],
+    budget: Duration,
 ) -> Result<(), String> {
-    let (out, line) = match git_lfs(&["push", REMOTE_NAME, reference], &scratch.0, UPLOAD_BUDGET) {
+    let all = || files_of(pointers.iter());
+    let (out, lines) = match git_lfs(&["push", REMOTE_NAME, reference], &scratch.0, budget) {
+        Ok((out, _)) if out.status.success() => return Ok(()),
         Ok(ended) => ended,
+        Err(BoundedFailure::TimedOut) => {
+            return Err(format!(
+                "sending the LFS object(s) of {} did not end within {} seconds; what arrived \
+                 stays on the remote, so push again to go on",
+                all(),
+                budget.as_secs()
+            ));
+        }
         Err(failure) => {
-            let files = files_of(pointers.iter());
             let why = said_by(failure);
-            return Err(format!("the LFS object(s) of {files} were not sent: {why}"));
+            return Err(format!(
+                "git-lfs could not send the object(s) of {}: {why}; push again",
+                all()
+            ));
         }
     };
-    if out.status.success() {
-        return Ok(());
-    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     // git-lfs lists an object that the remote wants and that is not in the scratch repository.
-    let is_missing = |pointer: &Pointer| {
-        let mut lines = stdout.lines().filter(|line| line.contains("(missing)"));
-        lines.any(|line| line.contains(&pointer.id))
-    };
+    let wanted: Vec<&str> = stdout.lines().filter(|l| l.contains("(missing)")).collect();
     let missing: Vec<String> = pointers
         .iter()
         .zip(copied)
-        .filter(|(pointer, _)| is_missing(pointer))
+        .filter(|(pointer, _)| wanted.iter().any(|line| line.contains(&pointer.id)))
         .map(|(pointer, copied)| {
             let why = copied.as_ref().err().map_or("it is gone", String::as_str);
             format!("{} ({}): {}", pointer.file, pointer.id, shown(why))
         })
         .collect();
-    if missing.is_empty() {
-        let files = files_of(pointers.iter());
-        let why = shown(&line);
-        return Err(format!("the LFS object(s) of {files} were not sent: {why}"));
+    if !missing.is_empty() {
+        let more = match missing.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        let named = missing[..missing.len().min(NAMED)].join("; ");
+        return Err(format!(
+            "the remote lacks LFS object(s) that cannot be sent: {named}{more}. Get each into the \
+             project with `git lfs fetch` there, or {UPLOAD_BY_HAND}, then push again"
+        ));
     }
-    let more = match missing.len().saturating_sub(NAMED) {
-        0 => String::new(),
-        more => format!("; and {more} more"),
+    let is_named = |pointer: &&Pointer| lines.iter().any(|line| line.contains(&pointer.id));
+    let refused: Vec<&Pointer> = pointers.iter().filter(is_named).collect();
+    let files = match refused.is_empty() {
+        true => all(),
+        false => files_of(refused.into_iter()),
     };
-    let named: Vec<String> = missing.into_iter().take(NAMED).collect();
     Err(format!(
-        "the remote lacks LFS object(s) that cannot be sent: {}{more}",
-        named.join("; ")
+        "the LFS object(s) of {files} were not sent: {}; solve that, then push again",
+        fault(&out, &lines)
     ))
 }
 
@@ -484,6 +529,8 @@ mod tests {
     use crate::launcher::process::run_bounded;
 
     thread_local! {
+        /// Stands in for `COPY_BUDGET` and `UPLOAD_BUDGET`.
+        pub(super) static LESS_TIME: Cell<Option<(Duration, Duration)>> = const { Cell::new(None) };
         /// More variables for git-lfs, and for git when it is asked which rules of the host apply.
         pub(super) static MORE_ENV: Cell<&'static [(&'static str, &'static str)]> =
             const { Cell::new(&[]) };
@@ -776,6 +823,10 @@ mod tests {
 
         fn connections(&self) -> usize {
             self.seen.connections.load(Ordering::SeqCst)
+        }
+
+        fn uploads(&self) -> Vec<(String, Vec<u8>)> {
+            self.seen.uploads.lock().expect("uploads").clone()
         }
     }
 
@@ -1116,5 +1167,236 @@ mod tests {
             git_ok(&bench.0.remote(), &["update-ref", "-d", RUN_REF]);
             fs::remove_dir_all(bench.0.remote().join("lfs")).expect("remove");
         }
+    }
+
+    /// The answer of a server to the question what to do with the objects of `body`: `says` has
+    /// it for each id.
+    fn batch(body: &[u8], says: impl Fn(&str) -> serde_json::Value) -> Option<(u16, String)> {
+        let asked: serde_json::Value = serde_json::from_slice(body).expect("a question");
+        let objects = asked["objects"].as_array().expect("objects").iter();
+        let objects: Vec<_> = objects
+            .map(|object| {
+                let id = object["oid"].as_str().expect("an id");
+                let mut answer = says(id);
+                answer["oid"] = object["oid"].clone();
+                answer["size"] = object["size"].clone();
+                answer
+            })
+            .collect();
+        let answer = serde_json::json!({"transfer": "basic", "objects": objects});
+        Some((200, answer.to_string()))
+    }
+
+    /// The server wants every object, and takes each at a path that ends with its id.
+    fn takes_all(at: &str, path: &str, body: &[u8]) -> Option<(u16, String)> {
+        if !path.ends_with("/batch") {
+            return Some((200, "{}".to_owned()));
+        }
+        batch(body, |id| {
+            let to = format!("{at}/{id}");
+            serde_json::json!({"actions": {"upload": {"href": to}}})
+        })
+    }
+
+    impl Bench {
+        /// Record the address of `server`.
+        fn records(&self, server: &Server) {
+            git_ok(&self.0.mirror, &["config", LFS_URL_KEY, &server.url()]);
+        }
+
+        /// Why the push was refused. `None` without git-lfs, where the reason is another.
+        fn refused(&self) -> Option<String> {
+            self.push(&[]).map(|pushed| self.refusal(pushed))
+        }
+    }
+
+    #[test]
+    fn the_branch_moves_only_after_the_server_has_the_object() {
+        let bench = Bench::new();
+        let image = bench.commit("img.bin", b"an image\n");
+        store(&bench.store_of_the_project(), &image, b"an image\n");
+        let remote = bench.0.remote();
+        let early = Arc::new(AtomicBool::new(false));
+        let note = Arc::clone(&early);
+        let at = Arc::new(Mutex::new(String::new()));
+        let own = Arc::clone(&at);
+        let server = Server::new(move |path, body| {
+            let refs = git_says(&remote, &["for-each-ref", RUN_REF]);
+            note.fetch_or(!refs.is_empty(), Ordering::SeqCst);
+            takes_all(&own.lock().expect("address"), path, body)
+        });
+        *at.lock().expect("address") = server.url();
+        bench.records(&server);
+        let Some(pushed) = bench.push(&[]) else {
+            return;
+        };
+        bench.assert_pushed(&pushed);
+        assert!(!early.load(Ordering::SeqCst));
+        let path = format!("/lfs/{}", image.id);
+        assert_eq!(server.uploads(), [(path, b"an image\n".to_vec())]);
+        assert_eq!(bench.sent(&image), None, "the remote itself got none");
+    }
+
+    #[test]
+    fn an_object_that_nobody_here_has_is_needed_only_when_the_server_lacks_it() {
+        for has_it in [true, false] {
+            let bench = Bench::new();
+            let image = bench.commit("img.bin", b"an image\n");
+            let server = Server::new(move |path, body| match has_it {
+                true => batch(body, |_| serde_json::json!({})),
+                false => takes_all("http://127.0.0.1:9", path, body),
+            });
+            bench.records(&server);
+            let clone = bench.0.dir.path().join("clone");
+            fs::create_dir_all(clone.join(".git")).expect("folders");
+            let Some(pushed) = bench.push(&[clone]) else {
+                continue;
+            };
+            assert!(server.uploads().is_empty());
+            if has_it {
+                bench.assert_pushed(&pushed);
+                continue;
+            }
+            let why = bench.refusal(pushed);
+            for part in [
+                format!("img.bin ({})", image.id).as_str(),
+                "neither the run's clone nor the project has it",
+                "`git lfs fetch`",
+                "`git lfs push --object-id <remote> <id>`",
+                "then push again",
+            ] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_server_is_told_in_its_words() {
+        // Assembled here so this file holds no token-shaped literal.
+        let token = format!("ghp_{}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+        for status in [403, 500] {
+            let bench = Bench::new();
+            let image = bench.commit("img.bin", b"an image\n");
+            store(&bench.store_of_the_project(), &image, b"an image\n");
+            let text = format!("no room \u{1b}[31m for {token}");
+            let answer = serde_json::json!({ "message": text }).to_string();
+            let server = Server::new(move |_, _| Some((status, answer.clone())));
+            bench.records(&server);
+            let Some(why) = bench.refused() else {
+                continue;
+            };
+            for part in ["img.bin", "no room ?[31m for [REDACTED", "then push again"] {
+                assert!(why.contains(part), "{status}: {part}: {why}");
+            }
+            for part in [token.as_str(), "\u{1b}", "lfs logs last", "Errors logged"] {
+                assert!(!why.contains(part), "{status}: {part}: {why}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_object_that_the_server_refuses_is_named() {
+        let bench = Bench::new();
+        for (file, bytes) in [("good.bin", b"good\n"), ("evil.bin", b"evil\n")] {
+            let pointer = bench.commit(file, bytes);
+            store(&bench.store_of_the_project(), &pointer, bytes);
+        }
+        let refused = pointer_to("evil.bin", b"evil\n").id;
+        let server = Server::new(move |path, body| match path.ends_with("/batch") {
+            false => Some((200, "{}".to_owned())),
+            true => batch(body, |id| match id == refused {
+                false => serde_json::json!({}),
+                true => serde_json::json!({"error": {"code": 422, "message": "not this one"}}),
+            }),
+        });
+        bench.records(&server);
+        let Some(why) = bench.refused() else {
+            return;
+        };
+        assert!(
+            why.contains("evil.bin") && why.contains("not this one"),
+            "{why}"
+        );
+        assert!(!why.contains("good.bin"), "{why}");
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_left_when_the_time_is_over() {
+        let bench = Bench::new();
+        let image = bench.commit("img.bin", b"an image\n");
+        store(&bench.store_of_the_project(), &image, b"an image\n");
+        let server = Server::new(|_, _| None);
+        bench.records(&server);
+        LESS_TIME.set(Some((COPY_BUDGET, Duration::from_secs(2))));
+        let why = bench.refused();
+        LESS_TIME.set(None);
+        let Some(why) = why else {
+            return;
+        };
+        for part in ["img.bin", "within 2 seconds", "push again to go on"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        // git-lfs held the connection, so it is gone as well.
+        let end = Instant::now() + Duration::from_secs(20);
+        while server.seen.given_up.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < end, "git-lfs still runs");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_server_that_wants_a_login_is_not_waited_for() {
+        let bench = Bench::new();
+        let image = bench.commit("img.bin", b"an image\n");
+        store(&bench.store_of_the_project(), &image, b"an image\n");
+        let server = Server::new(|_, _| Some((401, "{}".to_owned())));
+        bench.records(&server);
+        // A host may have a program that asks its owner.
+        MORE_ENV.set(&[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_ASKPASS", ""),
+            ("SSH_ASKPASS", ""),
+        ]);
+        let began = Instant::now();
+        let why = bench.refused();
+        MORE_ENV.set(&[]);
+        assert!(began.elapsed() < UPLOAD_BUDGET / 2);
+        let Some(why) = why else {
+            return;
+        };
+        assert!(
+            why.contains("img.bin") && why.contains("credentials"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_takes_too_long_refuses_the_push() {
+        let bench = Bench::new();
+        let image = bench.commit("img.bin", b"an image\n");
+        store(&bench.store_of_the_project(), &image, b"an image\n");
+        LESS_TIME.set(Some((Duration::ZERO, UPLOAD_BUDGET)));
+        let why = bench.refused();
+        LESS_TIME.set(None);
+        let Some(why) = why else {
+            return;
+        };
+        for part in ["img.bin", "copying", "within 0 seconds"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_reason_is_what_stands_before_the_hint_about_the_log() {
+        let lines = |text: &str| -> Vec<String> { text.lines().map(str::to_owned).collect() };
+        let logged = "first\nno room\nErrors logged to '/x.log'.\nUse `git lfs logs last`";
+        assert_eq!(reason(&lines(logged)), Some("no room"));
+        assert_eq!(reason(&lines("first\nlast")), Some("last"));
+        assert_eq!(
+            reason(&lines("Errors logged to '/x.log'.\nend")),
+            Some("end")
+        );
+        assert_eq!(reason(&[]), None);
     }
 }

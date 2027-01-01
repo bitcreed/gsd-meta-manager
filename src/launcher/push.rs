@@ -1265,8 +1265,8 @@ impl SecretFound {
 }
 
 /// Look up the tip, ask the remote, fetch into the private ref, scan the tree and missing history,
-/// send the LFS objects, push one refspec without force. Stops early when nothing is new; a remote that cannot be asked
-/// gets nothing. The destination check is the caller's.
+/// send the LFS objects, push one refspec without force. Stops early when nothing is new; a remote
+/// that cannot be asked gets nothing. The destination check is the caller's.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let source = match (req.source)() {
         Ok(source) => source,

@@ -285,28 +285,22 @@ const STDERR_TAIL_BYTES: u64 = 4096;
 /// A fixed note, never a fragment of the line, which could be a half token.
 const OVERLONG_STDERR_NOTE: &str = "(the last stderr line was too long to keep and is not shown)";
 
-/// With `window_cut` the first line is a fragment and is discarded: a token cut there lost the
-/// prefix redaction anchors on. No whole line gives [`OVERLONG_STDERR_NOTE`].
-fn last_line_of_tail(tail: &[u8], window_cut: bool) -> String {
-    let whole = if window_cut {
-        match tail.iter().position(|b| *b == b'\n') {
-            Some(at) => &tail[at + 1..],
-            None => return OVERLONG_STDERR_NOTE.to_owned(),
-        }
-    } else {
-        tail
+/// The whole lines in order, without empty ones. With `window_cut` the first line is a fragment and
+/// is discarded: a token cut there lost the prefix redaction anchors on. No whole line then gives
+/// [`OVERLONG_STDERR_NOTE`].
+fn lines_of_tail(tail: &[u8], window_cut: bool) -> Vec<String> {
+    let whole = match tail.iter().position(|b| *b == b'\n') {
+        Some(at) if window_cut => &tail[at + 1..],
+        None if window_cut => &[],
+        _ => tail,
     };
-    let line = String::from_utf8_lossy(whole)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_owned();
-    if window_cut && line.is_empty() {
-        return OVERLONG_STDERR_NOTE.to_owned();
+    let text = String::from_utf8_lossy(whole);
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut lines: Vec<String> = lines.map(str::to_owned).collect();
+    if window_cut && lines.is_empty() {
+        lines.push(OVERLONG_STDERR_NOTE.to_owned());
     }
-    line
+    lines
 }
 
 /// stderr goes to a temporary file (a pipe could fill and block). The returned line can carry a URL
@@ -344,14 +338,29 @@ pub fn try_run_bounded_with_stderr_env(
     extra_env: &[(&str, &str)],
     budget: Duration,
 ) -> Result<(BoundedOutput, String), BoundedFailure> {
+    let (output, mut lines) =
+        try_run_bounded_with_stderr_tail(program, args, cwd, remove_env, extra_env, budget)?;
+    Ok((output, lines.pop().unwrap_or_default()))
+}
+
+/// The same with the last lines of stderr instead of one, for a program that does not end with its
+/// reason.
+pub fn try_run_bounded_with_stderr_tail(
+    program: &str,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    remove_env: &[&str],
+    extra_env: &[(&str, &str)],
+    budget: Duration,
+) -> Result<(BoundedOutput, Vec<String>), BoundedFailure> {
     let mut sink = tempfile::tempfile().map_err(|err| BoundedFailure::Sink(err.kind()))?;
     let stderr = sink
         .try_clone()
         .map_err(|err| BoundedFailure::Sink(err.kind()))?;
     let mut cmd = host_command(program, args, cwd, remove_env, extra_env);
     let output = try_stdout_within_with_stderr(&mut cmd, budget, Stdio::from(stderr))?;
-    let line = stderr_line_of(&mut sink);
-    Ok((output, line))
+    let lines = stderr_lines_of(&mut sink);
+    Ok((output, lines))
 }
 
 #[derive(Debug)]
@@ -393,21 +402,22 @@ fn host_command(
 }
 
 fn stderr_line_of(sink: &mut File) -> String {
+    stderr_lines_of(sink).pop().unwrap_or_default()
+}
+
+fn stderr_lines_of(sink: &mut File) -> Vec<String> {
     use std::io::{Seek, SeekFrom};
-    let Ok(len) = sink.seek(SeekFrom::End(0)) else {
-        return String::new();
-    };
-    if sink
-        .seek(SeekFrom::Start(len.saturating_sub(STDERR_TAIL_BYTES)))
-        .is_err()
-    {
-        return String::new();
-    }
     let mut tail = Vec::new();
-    if sink.take(STDERR_TAIL_BYTES).read_to_end(&mut tail).is_err() {
-        return String::new();
+    let mut read = || -> std::io::Result<bool> {
+        let len = sink.seek(SeekFrom::End(0))?;
+        sink.seek(SeekFrom::Start(len.saturating_sub(STDERR_TAIL_BYTES)))?;
+        sink.take(STDERR_TAIL_BYTES).read_to_end(&mut tail)?;
+        Ok(len > STDERR_TAIL_BYTES)
+    };
+    match read() {
+        Ok(window_cut) => lines_of_tail(&tail, window_cut),
+        Err(_) => Vec::new(),
     }
-    last_line_of_tail(&tail, len > STDERR_TAIL_BYTES)
 }
 
 /// Returns the bytes kept and whether more followed; output exactly at the cap is not truncated.
@@ -722,6 +732,10 @@ mod tests {
         );
     }
 
+    fn last_line_of_tail(tail: &[u8], window_cut: bool) -> String {
+        lines_of_tail(tail, window_cut).pop().unwrap_or_default()
+    }
+
     /// A token-shaped secret, assembled at runtime so this file holds no literal.
     const SECRET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 
@@ -753,6 +767,23 @@ mod tests {
         // No line break at all is a whole line when the window was not cut.
         assert_eq!(last_line_of_tail(b"only", false), "only");
         assert_eq!(last_line_of_tail(b"", false), "");
+    }
+
+    #[test]
+    fn the_tail_of_stderr_has_its_last_whole_lines_in_order() {
+        let tail_of = |script: &str| {
+            let args = ["-c".into(), script.into()];
+            let budget = Duration::from_secs(30);
+            let ended = try_run_bounded_with_stderr_tail("sh", &args, None, &[], &[], budget);
+            ended.expect("it ends").1
+        };
+        assert_eq!(tail_of("printf 'one\\n\\n two\\n' >&2"), ["one", "two"]);
+        assert!(tail_of(":").is_empty());
+        let long = "i=0; while [ $i -lt 2000 ]; do echo \"line $i\"; i=$((i + 1)); done >&2";
+        let lines = tail_of(long);
+        let first = 2000 - lines.len();
+        let wanted: Vec<String> = (first..2000).map(|n| format!("line {n}")).collect();
+        assert!(lines.len() > 100 && lines == wanted, "{lines:?}");
     }
 
     #[test]

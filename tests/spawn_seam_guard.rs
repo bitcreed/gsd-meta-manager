@@ -1132,7 +1132,7 @@ fn the_host_git_scan_sees_one_line_and_split_calls() {
             "    ) {}",
             "}",
             "fn lfs() {",
-            "    try_run_bounded_with_stderr_env(\"git-lfs\", &args);",
+            "    try_run_bounded_with_stderr_tail(\"git-lfs\", &args);",
             "}",
             "fn harmless() {",
             "    let dirs = config_home.join(\"git\");",

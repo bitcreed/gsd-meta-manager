@@ -94,6 +94,13 @@ cargo test -- --test-threads=1
 cargo test --no-fail-fast
 ```
 
+### Tests that use git-lfs
+
+The tests of a push with LFS files (in `launcher::push::lfs`, `oneoff::lfs`, `tests/launcher_push.rs` and
+`tests/oneoff_e2e.rs`) use the real git-lfs when the host has it, against a `file://` remote or a stand-in
+server on `127.0.0.1`, and look at what the remote then holds. Without git-lfs they check that the push is
+refused, so run them once in each environment after a change there.
+
 ### Ignored tests
 
 Tests that need a live service, a sandbox tool or real model spend are marked `#[ignore]` with

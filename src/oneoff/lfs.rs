@@ -616,12 +616,14 @@ pub(crate) fn copy(
         end,
     };
     let target = || Ok(to.to_owned());
+    let nobody = match sources.len() {
+        1 => "the project does not have it",
+        _ => "neither the run's clone nor the project has it",
+    };
     let copied = pointers.iter().map(|pointer| {
         match take(sources.iter().cloned(), pointer, &target, limits) {
             Ok(true) => Ok(Ok(())),
-            Ok(false) => Ok(Err(
-                "neither the run's clone nor the project has it".to_owned()
-            )),
+            Ok(false) => Ok(Err(nobody.to_owned())),
             Err(Not::Put(why)) => Ok(Err(why)),
             Err(Not::InTime | Not::Stopped(_)) => Err(OutOfTime),
         }
