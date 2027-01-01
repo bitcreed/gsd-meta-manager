@@ -288,12 +288,19 @@ The steps that check out the agent's commits (the credential-scan worktree) addi
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
 
+When the commits add files in Git LFS, the push sends their objects first, with your git-lfs. It runs in a
+repository made for this push, with your global git configuration and none of the project's. The objects are
+taken from the project's `lfs/objects`, checked by size and sha256 and never through a link. They go to the
+address recorded beside the push URL, else to the one that follows from it; a `.lfsconfig` is not followed.
+See "Files in Git LFS at a push" in [CONFIGURATION.md](CONFIGURATION.md#one-off-tasks).
+
 **What still stops a push:** git data that is not the project's own, a scope of the run that is still up,
 or another driver run at work in the project or in one around it (all three under [Own git data](#own-git-data)), a
 credential in what it would send (see below), a destination outside
 `refs/heads/gsd-auto/<alias>/`, a run that is live or did not end as done, parked or stopped, no recorded
 branch (the first launch found a detached `HEAD`, or git data that is not the project's own), no pinned
-push URL, a remote that does not answer or refuses the push, and commits that cannot be fetched from the
+push URL, LFS objects that cannot be sent, a remote that does not answer or refuses the push, and commits
+that cannot be fetched from the
 project or read for the scan.
 
 **Accepting what runs left is optional** and is about hooks. Once you have looked at it:
@@ -314,7 +321,8 @@ past one.
 
 **The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
 launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
-messages included, and over the path of every file these commits add. What the push adds is
+messages included, and over the path of every file these commits add. LFS objects are scanned in the same
+way before they are sent. What the push adds is
 everything the remote does not have yet, whoever committed it and in whichever run, so commits of
 your own that you never pushed are scanned as well. The launcher therefore asks the remote for its
 branches and tags first; a remote that does not answer gets no push, and the push is reported as
@@ -426,7 +434,8 @@ the work from the project's own branch: it is refused, and the message names the
 repeat. Landings, new one-off runs and pushes from a run's clone do not wait for driver runs.
 
 A refused driver push is logged in `LOG.md` as `push-refused`, with the reason `git_data_not_own`,
-`run_scope_up` or `driver_run_live`. The run keeps its status, and the same command goes through once the
+`run_scope_up` or `driver_run_live`, or `lfs_objects_not_sent` when LFS objects could not be sent. The run
+keeps its status, and the same command goes through once the
 reason is gone.
 
 Some ordinary cases are refused as well, because nothing proves that the entry is yours or that the run is

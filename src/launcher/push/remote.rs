@@ -16,7 +16,7 @@ use super::{
 pub(super) const REMOTE_REFS: &str = "refs/gsdmm-remote";
 
 /// The remote of the mirror that is asked, and the key of its URL.
-const REMOTE_NAME: &str = "gsdmm";
+pub(super) const REMOTE_NAME: &str = "gsdmm";
 const REMOTE_URL_KEY: &str = "remote.gsdmm.url";
 
 /// Carries the resolved push URL into git's configuration.
@@ -125,6 +125,11 @@ impl Remote {
             listed.held = held;
         }
         Ok(())
+    }
+
+    /// Where the push goes, with the rewrite rules applied.
+    pub(super) fn destination(&self) -> &str {
+        &self.destination
     }
 
     pub(super) fn id_of(&self, name: &str) -> Option<&str> {

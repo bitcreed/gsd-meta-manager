@@ -334,7 +334,11 @@ builds those command lines as pure functions; `launcher::egress` is the per-run 
 sends a finished run's branch tip to `refs/heads/gsd-auto/<alias>/<run-id>`, and lists and logs what
 the planted-file check (`push/planted.rs`) finds in the checkout without stopping. Before it reads the
 checkout, the scope of the run has to be gone (`launcher/scope.rs`), no other driver run may be at work
-there or in a project around it, and the git data has to be the project's own (`push/own_git.rs`); `launcher::stop`
+there or in a project around it, and the git data has to be the project's own (`push/own_git.rs`). Before
+the branch moves, `push/lfs.rs`
+sends the LFS objects that the commits name; git-lfs takes its address and programs from the repository
+it runs in, so it runs in a scratch repository without anything an agent wrote but checked objects.
+`launcher::stop`
 implements `driver stop`. Inside the sandbox the driver reaches the store only through the
 `driverctl` shim. `src/driver/` keeps the pure pieces: `direction` / `steer` (DIRECTION.md
 parsing and atomic edits), `router` (picks the next GSD command with no model call; the contract
@@ -375,7 +379,7 @@ calls `launcher::run::launch`.
   per-file-summarized merge diff the TUI shows; `o` in that popup exports the full diff to a file).
   Before the target branch moves, the LFS objects that the landed commits name and the project lacks
   are copied from the clones into the project's `lfs/objects` (`lfs.rs`), each checked by size and
-  sha256; git-lfs is not started.
+  sha256; git-lfs is not started. A push takes the objects it sends through the same code.
   A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
   function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
   after the target ref was read back at the commit. A commit is fetched into the project by its id or
@@ -479,7 +483,7 @@ src/
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
 ├── oneoff/                  one-off runs: launch, hooks, session, inbox, stream, cancel, resume,
 │                            land, resolve, merge, store, report, runtime, prompt, todos,
-│                            lfs (the LFS objects of landed commits)
+│                            lfs (the LFS objects of landed commits, and the copies a push sends)
 └── ui/
     ├── mod.rs               ui::render entry point — delegates to top screen
     ├── roadmap_view.rs, roadmap_graph.rs   Roadmap tab widgets

@@ -643,6 +643,33 @@ it cannot, git's merge fails, and the message names the missing object and its f
 one landing together have ten minutes. When `lfs.storage` is set, the project keeps its objects
 elsewhere, and the landing writes nothing there.
 
+**Files in Git LFS at a push.** A `push` sends the LFS objects that its commits name before it moves the
+branch on the remote, so whoever checks the branch out gets the files. It looks at every pointer file
+among what the push adds, whatever `.gitattributes` says. Each object is taken from `.git/lfs/objects` of
+the run's clone, of the clones of the runs it continues, and else from `lfs/objects` of the project's git
+directory, and only as a regular file that no symbolic link leads to, with the size and the sha256 of the
+pointer. A project that keeps its objects elsewhere (`lfs.storage`) is not looked at there. Your git-lfs
+then sends what the remote lacks. It has to be on the `PATH` only for that: a push without LFS files does not
+need it. It runs in a repository made for this one push. Your global git configuration applies there
+(credential helper, proxy, `insteadOf`, a custom transfer), and neither the project's nor the clone's
+does.
+
+The objects go to the address that the push mirror has recorded (see below), and without one to the address
+that git-lfs derives from the push URL. A `.lfsconfig` is never followed. When your project's git config
+(`lfs.pushurl`, `lfs.url`, `remote.origin.lfspushurl`, `remote.origin.lfsurl`), or the `.lfsconfig` of the
+commit the run started from, names an address and none is recorded, the push is refused, and the message
+names the address and the command that records one. A `.lfsconfig` that only the run added or changed is
+ignored.
+
+The push is refused, and no branch moves, when git-lfs is missing, when the remote lacks an object that is
+in neither place, when the remote refuses an object or has no LFS, when a second `insteadOf` rule of yours
+would lead on from the address of the remote, and when the copying or the sending takes more than ten
+minutes. The message names the files, the reason and the way out. What arrived stays on the
+remote, so the next push goes on from there. An object that is in neither place can be uploaded by
+hand with `git lfs push --object-id <remote> <id>` from where it is; the next push finds it on the remote. A
+remote that is a folder (`file://` or a path) cannot be asked, so there the object has to be in one of the
+two places.
+
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
 `.gitattributes`, `.gitmodules`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `AGENTS.md`
@@ -655,11 +682,13 @@ only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror
 the credential scan; no pull request is opened. Findings of the planted-file check are listed and the
 push goes on. It refuses a live run, a run without a recorded head or commits, a clone that cannot be
 read, git data of the project or the clone that is not its own (see
-[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), a project without a pinned push URL and a
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#own-git-data)), a project without a pinned push URL, LFS objects
+that cannot be sent and a
 credential. When it takes the work from your project's own branch, it also refuses while a driver run is
 or may be at work there or in a project around it, and prints the command to repeat. The scan covers the files of the head and every commit the remote does not have yet, your own
 included, so a credential that a later commit removed still refuses the push, until the
-run's branch is rewritten. The remote is asked for its branches and tags first; when it
+run's branch is rewritten. The LFS objects a push sends are scanned as well, with the same limits. The
+remote is asked for its branches and tags first; when it
 does not answer, nothing is pushed. Objects over 1 MiB and what comes after 64 MiB are not
 read; the output then has a `not scanned: ...` line with the counts.
 
@@ -670,7 +699,11 @@ driver or one-off, and shared by both. It pins the URL to push to at that moment
 pushurl that is set but not usable pins nothing. The pin is never refreshed, because an
 agent may have changed the checkout since. So after a change of remote, or when a push is
 refused with `no push URL was pinned`, set the remote, delete that directory and launch
-again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
+again. The next launch reads the URL from the checkout, so look at `git remote -v` first. The address for
+LFS objects is recorded at the same moment and by the same rule, as
+`gsdmm.lfsUrl` in the mirror: the first that is set of `lfs.pushurl`, `lfs.url`,
+`remote.origin.lfspushurl` and `remote.origin.lfsurl` in your project's git config. To record or change it
+later, run `git --git-dir <mirror> config gsdmm.lfsUrl <address>`.
 A `driver push` of a run that was launched before the change then lists the edited `.git/config`
 and goes on. If you made the change while a driver run was open, it counts as left by that run, and no
 hook of the project starts at a landing until you accept it (see "Hooks at a landing").

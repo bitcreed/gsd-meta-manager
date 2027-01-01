@@ -55,7 +55,7 @@ pub(super) fn path_for_report(path: &str) -> String {
     printable(&credential_alternation().replace_all(path, "[REDACTED:credential]"))
 }
 
-fn label(id: &str, what: &str) -> PathBuf {
+pub(super) fn label(id: &str, what: &str) -> PathBuf {
     let short: String = id.chars().take(SHORT_ID_CHARS).collect();
     PathBuf::from(format!("{short}:{what}"))
 }
@@ -88,6 +88,35 @@ pub(super) fn scan_commits(
     scan_names(mirror, &added, temp_dir, &mut report)?;
     report.sort();
     Ok(report)
+}
+
+/// Calls `take` with the path, fit for a report, and the bytes of every blob of at most `max_bytes`
+/// that is reachable from `tip` but not from `known`. Blobs the mirror lacks are left out: git
+/// ends the push over them.
+pub(super) fn small_blobs(
+    mirror: &Path,
+    tip: &str,
+    known: &[String],
+    max_bytes: u64,
+    temp_dir: &Path,
+    mut take: impl FnMut(&str, &[u8]),
+) -> Result<(), String> {
+    let mut plan = Plan::new(ScanLimits {
+        max_file_bytes: max_bytes,
+        max_total_bytes: u64::MAX,
+    });
+    let listed = list_objects(mirror, &range(tip, known), temp_dir)?;
+    plan.pick(listed, false, &mut ScanReport::default())?;
+    plan.picked.retain(|object| !object.is_commit);
+    if plan.picked.is_empty() {
+        return Ok(());
+    }
+    let bodies = bodies_of(mirror, &plan.picked, temp_dir)?;
+    each_body(BufReader::new(bodies), &plan.picked, |blob, bytes| {
+        if let Some(bytes) = bytes {
+            take(&blob.path, bytes);
+        }
+    })
 }
 
 /// Revisions for git's stdin: a remote can have more refs than fit on a command line.
@@ -245,24 +274,49 @@ fn read_objects<'a>(
     temp_dir: &Path,
     report: &mut ScanReport,
 ) -> Result<Vec<(&'a Picked, Range<usize>)>, String> {
-    let bodies = run_into_temp(
+    let bodies = bodies_of(mirror, picked, temp_dir)?;
+    match_bodies(BufReader::new(bodies), picked, report)
+}
+
+/// The output of `git cat-file --batch` for `picked`.
+fn bodies_of(mirror: &Path, picked: &[Picked], temp_dir: &Path) -> Result<File, String> {
+    run_into_temp(
         mirror,
         &["cat-file", "--batch"],
         Some(lines_file(temp_dir, picked.iter().map(|o| &o.id))?),
         temp_dir,
         "read the added objects",
-    )?;
-
-    match_bodies(BufReader::new(bodies), picked, report)
+    )
 }
 
 /// [`read_objects`] on the output of `git cat-file --batch` for `picked`.
 fn match_bodies<'a>(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     picked: &'a [Picked],
     report: &mut ScanReport,
 ) -> Result<Vec<(&'a Picked, Range<usize>)>, String> {
     let mut hits = Vec::new();
+    each_body(reader, picked, |object, bytes| {
+        let Some(bytes) = bytes else {
+            report.skip(object.label(), missing());
+            return;
+        };
+        let before = report.findings.len();
+        scan_object(report, object.label(), bytes);
+        if report.findings.len() > before && !object.is_commit {
+            hits.push((object, before..report.findings.len()));
+        }
+    })?;
+    Ok(hits)
+}
+
+/// Calls `take` with each of `picked` and its bytes in `reader`, the output of `git cat-file
+/// --batch`. An object that is missing has none.
+fn each_body<'a>(
+    mut reader: impl BufRead,
+    picked: &'a [Picked],
+    mut take: impl FnMut(&'a Picked, Option<&[u8]>),
+) -> Result<(), String> {
     for object in picked {
         let mut header = String::new();
         reader
@@ -270,7 +324,7 @@ fn match_bodies<'a>(
             .map_err(|e| format!("read an added object: {e}"))?;
         let header = header.trim_end();
         if header == format!("{} missing", object.id) {
-            report.skip(object.label(), missing());
+            take(object, None);
             continue;
         }
         if header != format!("{} {} {}", object.id, object.kind(), object.size) {
@@ -287,13 +341,9 @@ fn match_bodies<'a>(
         if read as u64 != object.size || reader.read_exact(&mut end).is_err() || end != *b"\n" {
             return Err(format!("git returned only a part of {}", object.id));
         }
-        let before = report.findings.len();
-        scan_object(report, object.label(), &bytes);
-        if report.findings.len() > before && !object.is_commit {
-            hits.push((object, before..report.findings.len()));
-        }
+        take(object, Some(&bytes));
     }
-    Ok(hits)
+    Ok(())
 }
 
 /// Relabels up to [`MAX_COMMIT_LOOKUPS`] blobs with the commit that added each; a failed lookup

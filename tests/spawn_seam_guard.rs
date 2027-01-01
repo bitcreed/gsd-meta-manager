@@ -69,8 +69,8 @@ const SPAWN_ALLOWLIST: &[&str] = &[
     // `select-window` and `select-pane`, and the live direct-exec test. No agent.
     "src/multiplexer/tmux.rs",
     // The Phase 28 launcher: `systemd-run` (which runs `bwrap`, which runs the
-    // agent), `systemctl`, `git` for the push mirror, `claude setup-token` and
-    // `gh`. Every launcher spawn lives in this one file, so this is the one
+    // agent), `systemctl`, `git` and `git-lfs` for the push, `claude
+    // setup-token` and `gh`. Every launcher spawn lives in this one file, so this is the one
     // entry. The agent is reached only through `bwrap`, or through the explicit
     // degraded spawn of 28-04; nothing else in `src/launcher/` may spawn. It
     // also runs gsd-core's own acknowledge writer for the owner inbox (37
@@ -963,6 +963,13 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     ("src/launcher/push.rs", "git_capped", GitStart::Hardened),
     ("src/launcher/push.rs", "git_files", GitStart::Hardened),
     (
+        "src/launcher/push/lfs.rs",
+        "git_lfs",
+        GitStart::Exception(
+            "runs in a repository the launcher just made, whose settings are all its own",
+        ),
+    ),
+    (
         "src/oneoff/hooks.rs",
         "hooks_folder",
         GitStart::Exception(
@@ -1027,11 +1034,13 @@ fn production_functions(file: &SourceFile) -> Vec<(String, String)> {
     functions
 }
 
-/// How many processes `body` starts whose program is the literal `"git"`. The literal
-/// may sit on the line after the opening parenthesis.
+/// How many processes `body` starts whose program is the literal `"git"` or `"git-lfs"`. The
+/// literal may sit on the line after the opening parenthesis.
 fn git_starts_in(body: &str) -> usize {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    body.match_indices("\"git\"")
+    ["\"git\"", "\"git-lfs\""]
+        .iter()
+        .flat_map(|program| body.match_indices(program))
         .filter(|(at, _)| {
             let Some(callee) = body[..*at].trim_end().strip_suffix('(') else {
                 return false;
@@ -1122,6 +1131,9 @@ fn the_host_git_scan_sees_one_line_and_split_calls() {
             "        &args,",
             "    ) {}",
             "}",
+            "fn lfs() {",
+            "    try_run_bounded_with_stderr_tail(\"git-lfs\", &args);",
+            "}",
             "fn harmless() {",
             "    let dirs = config_home.join(\"git\");",
             "    run_bounded(\"gh\", &args);",
@@ -1138,6 +1150,7 @@ fn the_host_git_scan_sees_one_line_and_split_calls() {
     assert_eq!(
         found,
         [
+            ("src/planted.rs".to_string(), "lfs".to_string()),
             ("src/planted.rs".to_string(), "one_line".to_string()),
             ("src/planted.rs".to_string(), "split".to_string()),
         ]

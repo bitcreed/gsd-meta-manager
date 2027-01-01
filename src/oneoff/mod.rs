@@ -54,7 +54,7 @@ pub mod land;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod launch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod lfs;
+pub(crate) mod lfs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod occupants;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
