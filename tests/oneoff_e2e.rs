@@ -2249,21 +2249,25 @@ rm "$f"
     );
     fs::write(fx.home().join(".gitconfig"), config).unwrap();
 
-    let (object, pointer) = lfs_object("old\n");
+    fs::write(project.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    git(&project, &["add", ".gitattributes"]);
+    commit_with_lfs(&fx, "old.bin", "old\n");
+    fx
+}
+
+/// Commit `name` with the content `text` in the project, as an owner with git-lfs does.
+fn commit_with_lfs(fx: &Fixture, name: &str, text: &str) {
+    let project = fx.project();
+    let (object, pointer) = lfs_object(text);
     let stored = project.join(".git/lfs/objects").join(object);
     fs::create_dir_all(stored.parent().unwrap()).unwrap();
-    fs::write(stored, "old\n").unwrap();
-    fs::write(project.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
-    fs::write(project.join("old.bin"), pointer).unwrap();
-    git(&project, &["add", ".gitattributes", "old.bin"]);
-    git(&project, &["commit", "-qm", "large files"]);
-    fs::remove_file(project.join("old.bin")).unwrap();
-    owners_git(&fx, &["checkout", "--", "old.bin"]);
-    assert_eq!(
-        fs::read_to_string(project.join("old.bin")).unwrap(),
-        "old\n"
-    );
-    fx
+    fs::write(stored, text).unwrap();
+    fs::write(project.join(name), pointer).unwrap();
+    git(project, &["add", name]);
+    git(project, &["commit", "-qm", "a large file"]);
+    fs::remove_file(project.join(name)).unwrap();
+    owners_git(fx, &["checkout", "--", name]);
+    assert_eq!(fs::read_to_string(project.join(name)).unwrap(), text);
 }
 
 /// The file `name` of the project has the content `text`, and so has its LFS object.
@@ -3519,6 +3523,143 @@ fn a_resumed_run_finds_the_lfs_files_of_the_run_it_continues() {
     assert_has_lfs_file(&fx, "new.bin", "added\n");
     assert!(fx.project().join("more.txt").is_file());
     assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_resume_from_the_checkout_finds_the_lfs_files_of_both_sides() {
+    let fx = with_lfs(with_identity(fixture()));
+    let changes = stages_with_lfs("old.bin", "changed\n");
+    let adds = stages_with_lfs("new.bin", "added\n");
+    let (old, _) = paused_by(&fx, &pausing_after(&format!("{changes}{adds}")));
+    commit_with_lfs(&fx, "main.bin", "from main\n");
+    let (new, record) = resumed_with_a_look(&fx, &old, "master", "  :");
+    assert_eq!(record["resume_merge"]["how"], "merge", "{record}");
+    let files = [
+        ("old.bin", "changed\n"),
+        ("new.bin", "added\n"),
+        ("main.bin", "from main\n"),
+    ];
+    assert_found(&fx, &files);
+    assert!(!record["warnings"].to_string().contains("LFS"), "{record}");
+
+    land_resumed(&fx, &old, &new);
+    for (name, text) in files {
+        assert_has_lfs_file(&fx, name, text);
+    }
+    assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_resume_with_a_resolver_finds_its_lfs_files_too() {
+    for own in [None, Some(("resolver.bin", "from the resolver\n"))] {
+        let fx = with_lfs(conflict_fixture());
+        let old = paused_conflicting_run(&fx);
+        let stages = own.map(|(name, text)| stages_with_lfs(name, text));
+        let resolver = format!("{}{RESOLVES}", stages.unwrap_or_default());
+        let (new, record) = resumed_with_a_look(&fx, &old, "master", &resolver);
+        assert_eq!(record["resume_merge"]["how"], "resolved", "{record}");
+        let files: Vec<_> = [("old.bin", "old\n")].into_iter().chain(own).collect();
+        assert_found(&fx, &files);
+        assert!(!record["warnings"].to_string().contains("LFS"), "{record}");
+
+        land_resumed(&fx, &old, &new);
+        for (name, text) in files {
+            assert_has_lfs_file(&fx, name, text);
+        }
+    }
+}
+
+#[test]
+fn a_resume_without_the_lfs_filter_finds_pointers_and_keeps_the_objects() {
+    for from in ["branch", "master"] {
+        let fx = with_lfs(with_identity(fixture()));
+        fs::write(fx.home().join(".gitconfig"), "").unwrap();
+        owners_git(&fx, &["checkout", "--", "old.bin"]);
+        let changes = stages_with_lfs("old.bin", "changed\n");
+        let (old, _) = paused_by(&fx, &pausing_after(&changes));
+        fs::write(fx.project().join("other.txt"), "x").unwrap();
+        if from == "master" {
+            git(fx.project(), &["add", "other.txt"]);
+            git(fx.project(), &["commit", "-qm", "moved on"]);
+        } else {
+            fs::remove_file(fx.project().join("other.txt")).unwrap();
+        }
+        let (new, record) = resumed_with_a_look(&fx, &old, from, "  :");
+        let (object, pointer) = lfs_object("changed\n");
+        assert_found(&fx, &[("old.bin", &pointer)]);
+        assert!(!record["warnings"].to_string().contains("LFS"), "{record}");
+        let stored = Path::new(".git/lfs/objects").join(object);
+        let brought = run_dir(&fx, &new).join("work").join(&stored);
+        assert_eq!(fs::read_to_string(brought).unwrap(), "changed\n");
+
+        land_resumed(&fx, &old, &new);
+        let landed = fx.project().join(stored);
+        assert_eq!(fs::read_to_string(landed).unwrap(), "changed\n");
+    }
+}
+
+#[test]
+fn a_resumed_run_says_which_lfs_object_nobody_has() {
+    let fx = with_lfs(with_identity(fixture()));
+    let (object, pointer) = lfs_object("lost\n");
+    let adds = stages_with_lfs("lost.bin", "lost\n");
+    let loses = format!("{adds}rm .git/lfs/objects/{object}\n");
+    let (old, _) = paused_by(&fx, &pausing_after(&loses));
+    let (new, _) = resumed_with_a_look(&fx, &old, "branch", "  :");
+    assert_found(&fx, &[("old.bin", "old\n"), ("lost.bin", &pointer)]);
+    let id = object.rsplit('/').next().unwrap();
+    let said = stdout_of(&run(&fx, &["status", ALIAS, "--run-id", &new]));
+    let line = format!("LFS object {id} (lost.bin) was not put into the new clone: ");
+    assert!(said.contains(&line), "{said}");
+}
+
+#[test]
+fn a_resume_starts_nothing_that_the_lfs_settings_of_the_old_commits_name() {
+    for from in ["branch", "master"] {
+        let fx = with_lfs(with_identity(fixture()));
+        let mark = fx.scratch.path().join("mark");
+        // Once the session is there, only the agent's own git starts it.
+        let session = fx.rec_dir().join("agent-session");
+        let filter = format!(
+            "\"[ -e '{}' ] || touch '{}'; cat\"",
+            session.display(),
+            mark.display()
+        );
+        let config = fx.home().join(".gitconfig");
+        let marks = format!(
+            "{}[filter \"mark\"]\n\tsmudge = {filter}\n\tclean = {filter}\n",
+            fs::read_to_string(&config).unwrap()
+        );
+        fs::write(config, marks).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let adds = stages_with_lfs("new.bin", "added\n");
+        let names = format!(
+            "echo '*.txt filter=mark' >> .gitattributes\necho text > a.txt\n\
+             printf '[lfs]\\n\\turl = http://127.0.0.1:{port}/\\n' > .lfsconfig\n"
+        );
+        let (old, _) = paused_by(&fx, &pausing_after(&format!("{adds}{names}")));
+        if from == "master" {
+            commit_with_lfs(&fx, "main.bin", "from main\n");
+        }
+        fs::remove_file(&mark).expect("the agent's git started it");
+        let (new, _) = resumed_with_a_look(&fx, &old, from, "  :");
+        let found = fs::read_to_string(fx.rec_dir().join("found/new.bin")).unwrap();
+        assert_eq!(found, "added\n");
+        assert_eq!(fx.recorded("plain-status.txt"), "");
+        assert!(!mark.exists(), "{from}");
+        let asked = listener.accept().expect_err("nobody asks there");
+        assert_eq!(asked.kind(), std::io::ErrorKind::WouldBlock);
+
+        fs::remove_file(session).unwrap();
+        let merged = run(&fx, &["land", "merge", ALIAS, &new]);
+        assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+        assert!(
+            mark.exists(),
+            "the control: the owner's checkout has the filter"
+        );
+    }
 }
 
 #[test]

@@ -169,14 +169,13 @@ pub(super) fn carry(
         }
     }
     let mut lines = lines_of(&not_put, "the project");
-    lines.extend(late.map(|left| {
-        format!(
-            "{left} LFS object(s) of the landed commits were not looked at: the time for them, \
-             {} minutes, was over",
-            BUDGET.as_secs() / 60
-        )
-    }));
+    lines.extend(late.map(|left| too_late(left, "LFS object(s) of the landed commits")));
     Ok(lines)
+}
+
+fn too_late(left: usize, what: &str) -> String {
+    let minutes = BUDGET.as_secs() / 60;
+    format!("{left} {what} were not looked at: the time for them, {minutes} minutes, was over")
 }
 
 /// [`BUDGET`], or what a test set.
@@ -543,15 +542,19 @@ fn bring(
     pointer: &Pointer,
     limits: Limits<'_>,
 ) -> Result<(), Not> {
-    let [two, four] = pointer.folders();
-    if let Some(at) = folder(common, &[OBJECTS[0], OBJECTS[1], two, four], Absent::Tell)? {
-        if is_there(&at, pointer, limits)? {
-            return Ok(());
-        }
+    if has(common, pointer, limits)? {
+        return Ok(());
     }
     // An entry that leads elsewhere may have come since the last answer.
     let common = || Ok(own_project(project)?.common_dir);
     take(sources, pointer, common, limits).map(drop)
+}
+
+/// Whether the git directory `common` has the object of `pointer`.
+fn has(common: &Path, pointer: &Pointer, limits: Limits<'_>) -> Result<bool, Not> {
+    let [two, four] = pointer.folders();
+    let at = folder(common, &[OBJECTS[0], OBJECTS[1], two, four], Absent::Tell)?;
+    at.map_or(Ok(false), |at| is_there(&at, pointer, limits))
 }
 
 /// Put the object of `pointer` into the git directory `common` returns, from the first of the
@@ -827,6 +830,7 @@ fn gives_contents(process: Option<&str>, smudge: Option<&str>, skip: &str) -> bo
 /// Give the LFS files of a resumed run's new clone their contents, once the launcher's git has made
 /// its last commit there. The objects come from the clone itself, from `earlier`, the clones of the
 /// runs it continues, or from the project. Only a file whose bytes are a pointer is replaced.
+/// Without contents (the owner's git leaves pointers) only objects that the project lacks are brought.
 /// Returns what to say: a missing object is no reason not to go on.
 pub(super) fn supply(
     project: &Path,
@@ -835,9 +839,6 @@ pub(super) fn supply(
     with_contents: bool,
     stop: &dyn Fn() -> Option<StopKind>,
 ) -> Vec<String> {
-    if !with_contents {
-        return Vec::new();
-    }
     let not_looked_at = |why: String| {
         let why = clean_text(&why, 300);
         vec![format!(
@@ -878,21 +879,37 @@ pub(super) fn supply(
     };
     let mut written = Vec::new();
     let mut not_put = Vec::new();
-    for pointer in &pointers {
-        match supply.write_content(pointer) {
-            Ok(()) => written.push(pointer.file.as_str()),
+    let mut late = None;
+    for (n, pointer) in pointers.iter().enumerate() {
+        let done = if with_contents {
+            let wrote = supply.write_content(pointer);
+            wrote.map(|()| written.push(pointer.file.as_str()))
+        } else {
+            supply.bring_what_the_project_lacks(pointer)
+        };
+        match done {
+            Ok(()) => {}
             Err(Not::Put(why)) => not_put.push((pointer, why)),
-            Err(Not::Stopped(_) | Not::InTime) => break,
+            Err(Not::Stopped(_)) => break,
+            Err(Not::InTime) => {
+                late = Some(pointers.len() - n);
+                break;
+            }
         }
     }
     let mut lines = first_of(left, "LFS file(s) of the new clone were left as they are");
     lines.extend(lines_of(&not_put, "the new clone"));
+    lines.extend(late.map(|left| too_late(left, "LFS file(s) of the new clone")));
     lines.extend(note_as_unchanged(clone, &written));
     lines
 }
 
 /// The folders and the name of the tracked file `file` in its working tree.
 fn place_of(file: &str) -> Result<(Vec<&str>, &str), String> {
+    // What git printed was decoded with this character for bytes that are no text.
+    if file.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("its name is not valid UTF-8".to_owned());
+    }
     let mut names: Vec<&str> = file.split('/').collect();
     let leads_out =
         |name: &&str| ["", ".", ".."].contains(name) || name.eq_ignore_ascii_case(".git");
@@ -944,10 +961,25 @@ impl Supply<'_> {
         Err(Not::Put(why.to_owned()))
     }
 
+    /// One that nobody has is not missed: a first run finds no objects at all.
+    fn bring_what_the_project_lacks(&self, pointer: &Pointer) -> Result<(), Not> {
+        let at = pointer.place_in(&self.objects);
+        let in_project =
+            fs::metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == pointer.size);
+        if in_project || has(&self.git_dir, pointer, self.limits)? {
+            return Ok(());
+        }
+        self.take_from_clones(pointer).map(drop)
+    }
+
+    fn take_from_clones(&self, pointer: &Pointer) -> Result<bool, Not> {
+        let into = || Ok(self.git_dir.clone());
+        take(&self.earlier, pointer, into, self.limits)
+    }
+
     /// Put the object into the new clone. `false` when nobody has it.
     fn fetch(&self, pointer: &Pointer) -> Result<bool, Not> {
-        let into = || Ok(self.git_dir.clone());
-        let first_reason = match take(&self.earlier, pointer, into, self.limits) {
+        let first_reason = match self.take_from_clones(pointer) {
             Ok(false) => None,
             Err(Not::Put(why)) => Some(why),
             ended => return ended,
@@ -1915,18 +1947,15 @@ mod tests {
 
         /// What a git without any filter shows as changed.
         fn status(&self) -> String {
-            plain_status(&self.clone)
+            let args = ["status", "--porcelain"];
+            let run = push::git_in_clone(&self.clone, &args, push::GIT_QUICK);
+            assert!(run.success, "{}", run.last_error);
+            run.stdout
         }
 
         fn temporary(&self) -> usize {
             fs::read_dir(self.clone.join(".git/lfs/tmp")).map_or(0, |files| files.count())
         }
-    }
-
-    fn plain_status(clone: &Path) -> String {
-        let run = push::git_in_clone(clone, &["status", "--porcelain"], push::GIT_QUICK);
-        assert!(run.success, "{}", run.last_error);
-        run.stdout
     }
 
     #[test]
@@ -2249,5 +2278,221 @@ mod tests {
         fs::write(config, broken).unwrap();
         let why = host_fills(&clone).expect_err("git cannot read its configuration");
         assert!(why.contains("git config failed: "), "{why}");
+    }
+
+    /// Plain git in `dir`, with its own configuration and hooks. It may fail: the filters are no
+    /// real ones.
+    fn plain_git(dir: &Path, args: &[&str]) {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let env = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        let ended = run_bounded("git", &args, Some(dir), &env, Duration::from_secs(60));
+        assert!(ended.is_some(), "git {args:?}");
+    }
+
+    #[test]
+    fn no_program_that_the_clone_names_is_started() {
+        let new = NewClone::with(&[("img.bin", b"an image\n")]);
+        let (clone, base) = (&new.clone, new.world.main());
+        write(
+            clone,
+            ".gitattributes",
+            "*.bin filter=lfs -text\n*.txt filter=other\n",
+        );
+        write(clone, "img.bin", &text_of(&pointer_to(b"another\n")));
+        commit(clone, "a.txt", "changed\n");
+        let head = git(clone, &["rev-parse", "HEAD"]);
+        git(clone, &["switch", "-q", "--detach", &base]);
+        let marks = new.world.root.path().join("marks");
+        fs::create_dir(&marks).unwrap();
+        let leaves = |name: &str| format!("touch '{}/{name}'; cat", marks.display());
+        for key in [
+            "filter.lfs.clean",
+            "filter.lfs.smudge",
+            "filter.lfs.process",
+            "filter.other.clean",
+            "filter.other.smudge",
+            "core.fsmonitor",
+        ] {
+            git(clone, &["config", key, &leaves(key)]);
+        }
+        let hook = clone.join(".git/hooks/post-checkout");
+        write(
+            clone,
+            ".git/hooks/post-checkout",
+            &format!("#!/bin/sh\n{}\n", leaves("hook")),
+        );
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        NewClone::put(&new.earlier, b"another\n");
+        let copy = new.world.root.path().join("copy");
+        let args = ["-a".into(), clone.into(), copy.clone().into()];
+        let copied = run_bounded("cp", &args, None, &[], Duration::from_secs(60));
+        assert!(copied.unwrap().status.success());
+
+        fs::write(clone.join("img.bin"), "an image\n").unwrap();
+        assert_eq!(as_pointers(clone), Ok(()));
+        let args = ["switch", "--quiet", "-c", "next", &head];
+        let switched = push::git_in_clone(clone, &args, push::GIT_QUICK);
+        assert!(switched.success, "{}", switched.last_error);
+        assert_eq!(new.supply(), [""; 0]);
+        assert_eq!(new.read("img.bin"), b"another\n");
+        assert_eq!(new.status(), "");
+        let ran = || {
+            let marks = fs::read_dir(&marks).unwrap();
+            let name = |mark: fs::DirEntry| mark.file_name().into_string().unwrap();
+            let mut marks: Vec<String> = marks.map(|mark| name(mark.unwrap())).collect();
+            marks.sort();
+            marks
+        };
+        assert_eq!(ran(), [""; 0]);
+
+        // The control: a git that reads the configuration starts every one of them.
+        plain_git(&copy, &["switch", "-q", "-f", "-c", "next", &head]);
+        plain_git(&copy, &["config", "--unset", "filter.lfs.process"]);
+        plain_git(&copy, &["switch", "-q", "-f", "--detach", &base]);
+        plain_git(&copy, &["switch", "-q", "-f", "next"]);
+        for name in ["img.bin", "a.txt"] {
+            fs::write(copy.join(name), "x").unwrap();
+        }
+        plain_git(&copy, &["add", "-A"]);
+        let all = [
+            "core.fsmonitor",
+            "filter.lfs.clean",
+            "filter.lfs.process",
+            "filter.lfs.smudge",
+            "filter.other.clean",
+            "filter.other.smudge",
+            "hook",
+        ];
+        assert_eq!(ran(), all, "the control");
+    }
+
+    #[test]
+    fn without_contents_only_an_object_the_project_lacks_is_brought() {
+        let named = |name: &'static str| (name, name.as_bytes());
+        let files = ["both.bin", "earlier.bin", "nobody.bin", "project.bin"].map(named);
+        let new = NewClone::with(&files);
+        for name in ["both.bin", "project.bin"] {
+            NewClone::put(&new.world.project, name.as_bytes());
+        }
+        for name in ["both.bin", "earlier.bin"] {
+            NewClone::put(&new.earlier, name.as_bytes());
+        }
+        for _ in 0..2 {
+            assert_eq!(new.supply_with(false, &|| None), [""; 0]);
+            for (name, bytes) in &files {
+                assert!(new.is_pointer_to(name, bytes), "{name}");
+                assert_eq!(new.has_object(bytes), *name == "earlier.bin", "{name}");
+            }
+            assert_eq!(new.status(), "");
+        }
+        let at = NewClone::put(&new.earlier, b"nobody.bin");
+        make_bad("another size", &at, &at);
+        let said = new.supply_with(false, &|| None);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("(nobody.bin) was not put into the new clone: its file has"));
+    }
+
+    #[test]
+    fn a_few_missing_objects_are_named_and_the_rest_counted() {
+        let names = ["1.bin", "2\n.bin", "3.bin", "4.bin", "5.bin"];
+        let new = NewClone::with(&names.map(|name| (name, name.as_bytes())));
+        let said = new.supply();
+        assert_eq!(said.len(), 4, "{said:?}");
+        let id = pointer_to(b"1.bin").id;
+        let first = format!(
+            "LFS object {id} (1.bin) was not put into the new clone: neither the project nor an \
+             earlier clone of this work has it, so the file there is its pointer"
+        );
+        assert_eq!(said[0], first);
+        assert!(said[1].contains("(2 .bin)"), "{said:?}");
+        let rest = "2 more LFS object(s) were not put into the new clone";
+        assert_eq!(said[3], rest);
+    }
+
+    #[test]
+    fn a_stop_during_a_copy_leaves_the_pointer_and_what_was_written() {
+        let large = vec![7; 5_000_000];
+        for source in ["earlier", "clone"] {
+            let new = NewClone::with(&[("a.bin", b"first\n"), ("b.bin", &large)]);
+            let root = if source == "clone" {
+                &new.clone
+            } else {
+                &new.earlier
+            };
+            NewClone::put(root, b"first\n");
+            NewClone::put(root, &large);
+            let stop = || {
+                let is_second = new.read("a.bin") == b"first\n";
+                (is_second && new.temporary() > 0).then_some(StopKind::Hard)
+            };
+            assert_eq!(new.supply_with(true, &stop), [""; 0], "{source}");
+            assert_eq!(new.read("a.bin"), b"first\n", "{source}");
+            assert!(new.is_pointer_to("b.bin", &large), "{source}");
+            assert_eq!(new.temporary(), 0, "{source}");
+            assert_eq!(new.status(), "", "{source}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_time_says_how_many_files_are_left() {
+        let new = NewClone::with(&[("a.bin", b"a\n"), ("b.bin", b"b\n")]);
+        NewClone::put(&new.earlier, b"a\n");
+        LESS_TIME.set(Some(Duration::ZERO));
+        let said = [true, false].map(|contents| new.supply_with(contents, &|| None));
+        LESS_TIME.set(None);
+        let line = "2 LFS file(s) of the new clone were not looked at: the time for them, 10 \
+                    minutes, was over";
+        assert_eq!(said[0], [line]);
+        // Nothing is read for an object that is not there.
+        assert_eq!(said[1], [line]);
+        assert!(new.is_pointer_to("a.bin", b"a\n"));
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_said() {
+        for command in ["ls-files", "config"] {
+            let new = NewClone::with(&[("img.bin", b"an image\n")]);
+            NewClone::put(&new.earlier, b"an image\n");
+            let said = stops::failing(move |c| c == command, || new.supply());
+            let line = format!("the LFS files of the new clone were not looked at: git {command} ");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with(&line), "{said:?}");
+        }
+        let new = NewClone::with(&[("img.bin", b"an image\n")]);
+        let fails = || stops::failing(|c| c == "ls-files", || as_pointers(&new.clone));
+        assert!(fails().is_err());
+    }
+
+    #[test]
+    fn a_git_that_does_not_take_the_contents_for_unchanged_is_said() {
+        let new = NewClone::with(&[("img.bin", b"an image\n")]);
+        NewClone::put(&new.earlier, b"an image\n");
+        let said = stops::failing(|c| c == "update-index", || new.supply());
+        let line = "git may show 1 LFS file(s) of the new clone as changed: git update-index ";
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with(line), "{said:?}");
+        assert_eq!(new.read("img.bin"), b"an image\n");
+    }
+
+    /// Other systems do not store such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_no_text_is_named_and_left_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        let new = NewClone::with(&[("img.bin", b"an image\n")]);
+        NewClone::put(&new.earlier, b"an image\n");
+        let odd = new.clone.join(std::ffi::OsStr::from_bytes(b"\xff.bin"));
+        let text = text_of(&pointer_to(b"an image\n"));
+        fs::write(&odd, &text).unwrap();
+        git(&new.clone, &["add", "-A"]);
+        git(&new.clone, &["commit", "-qm", "odd"]);
+        let said = new.supply();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("its name is not valid UTF-8"), "{said:?}");
+        assert_eq!(fs::read_to_string(odd).unwrap(), text);
+        assert_eq!(new.read("img.bin"), b"an image\n");
     }
 }
