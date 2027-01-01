@@ -51,10 +51,11 @@ use super::cancel::{
 use super::hooks::own_project;
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    adopt, checked_out_branch, git_relevant_planted, landing_in_progress, no_baseline,
-    note_findings, push_in_progress, ref_commits_with, take_land_lock, track_branch, tracked_ref,
-    RUN_CLONE,
+    adopt, checked_out_branch, continued_clones, git_relevant_planted, landing_in_progress,
+    no_baseline, note_findings, push_in_progress, ref_commits_with, take_land_lock, track_branch,
+    tracked_ref, RUN_CLONE,
 };
+use super::lfs;
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::{refuse_scopes, Run};
 use super::removal::{judge, may_ask_git, Authority, Cleared, Subject};
@@ -384,6 +385,13 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     let root = driver_root().ok_or_else(|| "the data directory is unknown".to_owned());
     let cloned = root.and_then(|root| clone_project(&root, ctx.project, &work, CLONE_BUDGET));
     cloned.map_err(step("clone the project"))?;
+    // git works in the clone without the owner's filters, so LFS files wait as pointers.
+    let mut gets_lfs_contents = false;
+    if old.is_some() {
+        gets_lfs_contents =
+            lfs::host_fills(&work).map_err(step("look for your git's LFS filter"))?;
+        lfs::as_pointers(&work).map_err(step("prepare the clone's LFS files"))?;
+    }
     let branch = format!("{BRANCH_PREFIX}{}", ctx.run_id);
     let switch = push::git_in_clone(
         &work,
@@ -428,6 +436,17 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
                 return write_record(run_dir, record).map_err(|e| io_error("write run.json", e));
             }
         }
+    }
+
+    if old.is_some() {
+        let earlier = continued_clones(ctx.project, record);
+        // A pause waits for the agent; on the others the session ends itself.
+        let stop = || {
+            let kind = pending_stop(ctx)?.kind;
+            (kind != StopKind::Pause).then_some(kind)
+        };
+        let lines = lfs::supply(ctx.project, &work, &earlier, gets_lfs_contents, &stop);
+        record.warnings.extend(lines);
     }
 
     // Baseline before any session writes in the clone. A resolver of the merge above had it taken

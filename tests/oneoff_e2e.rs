@@ -2871,7 +2871,12 @@ done
 
 /// A run paused through the honouring scenario; returns its id and the finished status.
 fn paused_run(fx: &Fixture) -> (String, Value) {
-    let id = start_with_graces(fx, PAUSE_HONOURED_SCENARIO, "5", "60");
+    paused_by(fx, PAUSE_HONOURED_SCENARIO)
+}
+
+/// [`paused_run`] with the honouring scenario `scenario`.
+fn paused_by(fx: &Fixture, scenario: &str) -> (String, Value) {
+    let id = start_with_graces(fx, scenario, "5", "60");
     let paused = run(
         fx,
         &[
@@ -3442,6 +3447,78 @@ fn resumed_from_the_checkout(fx: &Fixture, old: &str, resolver: &str) -> (String
     assert_eq!(record["outcome"]["kind"], "finished", "{record}");
     assert_eq!(record["commits"], 1, "{record}");
     (new, record)
+}
+
+/// [`PAUSE_HONOURED_SCENARIO`] in which the agent runs the shell lines `work` instead of writing
+/// `wip.txt`.
+fn pausing_after(work: &str) -> String {
+    let writes = "      echo wip > wip.txt\n";
+    assert!(PAUSE_HONOURED_SCENARIO.contains(writes));
+    PAUSE_HONOURED_SCENARIO.replace(writes, work)
+}
+
+/// [`resumed_scenario`] in which the agent first keeps what it finds: its `.bin` files, and the
+/// status of a git without any filter.
+fn looking_scenario(resolver: &str) -> String {
+    let begins = "  touch \"$FAKE_CLAUDE_DIR/agent-session\"\n";
+    let looks = "  mkdir \"$FAKE_CLAUDE_DIR/found\"\n  cp ./*.bin \"$FAKE_CLAUDE_DIR/found\"\n  \
+                 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git status --porcelain \
+                 > \"$FAKE_CLAUDE_DIR/plain-status.txt\" 2>&1\n";
+    let scenario = resumed_scenario(resolver);
+    assert!(scenario.contains(begins));
+    scenario.replace(begins, &format!("{looks}{begins}"))
+}
+
+/// Resume the run `old` with [`looking_scenario`], and wait for the new run. Returns its id and
+/// record.
+fn resumed_with_a_look(fx: &Fixture, old: &str, from: &str, resolver: &str) -> (String, Value) {
+    fx.write_scenario(&looking_scenario(resolver));
+    fs::write(fx.rec_dir().join("release"), "").unwrap();
+    let args = ["resume", ALIAS, "--run-id", old, "--from", from, "--detach"];
+    let out = run(fx, &args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let new = resumed_id(&out);
+    let record = wait_run_finished(fx, &new)["record"].clone();
+    assert_eq!(record["outcome"]["kind"], "finished", "{record}");
+    (new, record)
+}
+
+/// The agent found the `.bin` files `expected` with these contents, and no changed file.
+fn assert_found(fx: &Fixture, expected: &[(&str, &str)]) {
+    let found = fx.rec_dir().join("found");
+    for (name, text) in expected {
+        let read = fs::read_to_string(found.join(name)).unwrap();
+        assert_eq!(read, *text, "{name}");
+    }
+    assert_eq!(fs::read_dir(&found).unwrap().count(), expected.len());
+    assert_eq!(fx.recorded("plain-status.txt"), "");
+}
+
+/// Land the run `new`, which continues `old`. Both clones go, which needs their objects in the
+/// project.
+fn land_resumed(fx: &Fixture, old: &str, new: &str) {
+    let merged = run(fx, &["land", "merge", ALIAS, new]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    for id in [old, new] {
+        assert!(!run_dir(fx, id).join("work").exists(), "{id}: {merged:?}");
+    }
+}
+
+#[test]
+fn a_resumed_run_finds_the_lfs_files_of_the_run_it_continues() {
+    let fx = with_lfs(with_identity(fixture()));
+    let changes = stages_with_lfs("old.bin", "changed\n");
+    let adds = stages_with_lfs("new.bin", "added\n");
+    let (old, _) = paused_by(&fx, &pausing_after(&format!("{changes}{adds}")));
+    let (new, record) = resumed_with_a_look(&fx, &old, "branch", "  :");
+    assert_found(&fx, &[("old.bin", "changed\n"), ("new.bin", "added\n")]);
+    assert!(!record["warnings"].to_string().contains("LFS"), "{record}");
+
+    land_resumed(&fx, &old, &new);
+    assert_has_lfs_file(&fx, "old.bin", "changed\n");
+    assert_has_lfs_file(&fx, "new.bin", "added\n");
+    assert!(fx.project().join("more.txt").is_file());
+    assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
 }
 
 #[test]
