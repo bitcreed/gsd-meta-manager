@@ -2202,6 +2202,21 @@ fn stages_with_lfs(name: &str, text: &str) -> String {
     )
 }
 
+/// A resolver that resolves with [`RESOLVES`] and adds `name` with the filter of the host, as
+/// git-lfs does: the file keeps its content. Its time is newer than the index, so a git without
+/// the filter reads it again.
+fn resolves_and_adds_with_the_filter(name: &str, text: &str) -> String {
+    let commits = "  $G commit -q --no-edit\n";
+    assert!(RESOLVES.contains(commits));
+    let (object, _) = lfs_object(text);
+    let at = format!(".git/lfs/objects/{object}");
+    let adds = format!(
+        "  mkdir -p \"$(dirname {at})\"\n  printf '%s' '{text}' > {at}\n  \
+         printf '%s' '{text}' > {name}\n  $G add {name}\n{commits}  touch {name}\n"
+    );
+    RESOLVES.replace(commits, &adds)
+}
+
 /// `git` in the project as its owner types it, with the configuration of his home.
 fn owners_git(fx: &Fixture, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -2334,6 +2349,31 @@ fn a_resolved_merge_brings_the_lfs_objects_of_the_run_and_of_the_resolver() {
     assert_eq!(owners_git(&fx, &["status", "--porcelain"]), "");
     let said = String::from_utf8_lossy(&merged.stdout);
     assert!(!said.contains("LFS"), "{said}");
+}
+
+#[test]
+fn a_resolver_that_adds_an_lfs_file_with_the_filter_left_no_changes() {
+    let fx = with_lfs(conflict_fixture());
+    let resolver = resolves_and_adds_with_the_filter("resolver.bin", "from the resolver\n");
+    let (id, _, _) = conflicting_run(&fx, &merge_scenario(&resolver));
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_has_lfs_file(&fx, "resolver.bin", "from the resolver\n");
+
+    // Another content than the committed one is a change.
+    let fx = with_lfs(conflict_fixture());
+    let commits = "  touch resolver.bin\n";
+    let changes = resolver.replace(commits, "  echo changed > resolver.bin\n");
+    assert_ne!(changes, resolver);
+    let (id, _, tip) = conflicting_run(&fx, &merge_scenario(&changes));
+    let refused = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), tip);
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        why.contains("left uncommitted or untracked changes"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -3551,11 +3591,16 @@ fn a_resume_from_the_checkout_finds_the_lfs_files_of_both_sides() {
 
 #[test]
 fn a_resume_with_a_resolver_finds_its_lfs_files_too() {
-    for own in [None, Some(("resolver.bin", "from the resolver\n"))] {
+    let (name, text) = ("resolver.bin", "from the resolver\n");
+    let as_pointer = format!("{}{RESOLVES}", stages_with_lfs(name, text));
+    let with_the_filter = resolves_and_adds_with_the_filter(name, text);
+    for (own, resolver) in [
+        (None, RESOLVES.to_owned()),
+        (Some((name, text)), as_pointer),
+        (Some((name, text)), with_the_filter),
+    ] {
         let fx = with_lfs(conflict_fixture());
         let old = paused_conflicting_run(&fx);
-        let stages = own.map(|(name, text)| stages_with_lfs(name, text));
-        let resolver = format!("{}{RESOLVES}", stages.unwrap_or_default());
         let (new, record) = resumed_with_a_look(&fx, &old, "master", &resolver);
         assert_eq!(record["resume_merge"]["how"], "resolved", "{record}");
         let files: Vec<_> = [("old.bin", "old\n")].into_iter().chain(own).collect();

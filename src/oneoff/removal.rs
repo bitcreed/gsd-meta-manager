@@ -1394,7 +1394,7 @@ pub(super) fn status_names(text: &str) -> Vec<&str> {
 }
 
 /// Each entry of such output with its path.
-fn status_names_with_entries(text: &str) -> Vec<(&str, &str)> {
+pub(super) fn status_names_with_entries(text: &str) -> Vec<(&str, &str)> {
     let name = |entry: &'_ str| -> Option<usize> {
         let fields_before = match entry.split_once(' ')?.0 {
             "?" => 1,

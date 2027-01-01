@@ -1091,17 +1091,9 @@ fn resolve_conflicts(
     if merge_of(&git, "HEAD", first, second)?.is_none() {
         return Err("the resolver did not commit a merge of the two heads it was given".to_owned());
     }
-    let status = push::git_in_clone(
-        work,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-        ],
-        push::GIT_QUICK,
-    );
-    if !status.success || !status.stdout.is_empty() {
+    let changed = super::lfs::changed(work, &["--untracked-files=all"])
+        .map_err(|why| format!("could not look for what the resolver left: {why}"))?;
+    if changed.beyond_lfs {
         return Err("the resolver left uncommitted or untracked changes".to_owned());
     }
     Ok(findings)

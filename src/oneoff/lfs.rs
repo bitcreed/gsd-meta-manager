@@ -26,9 +26,9 @@ use super::cancel::StopKind;
 use super::hooks::own_project;
 use super::land::{diff_args, DIFF_BUDGET};
 use super::merge::clean_text;
-use super::removal::{may_ask_git, step};
+use super::removal::{may_ask_git, status_names_with_entries, step};
 use super::resolve::CLONE_BUDGET;
-use super::unshown::{is_absent, object_of, MAX_POINTER};
+use super::unshown::{holds_lfs_content, is_absent, object_of, MAX_POINTER};
 
 /// How long the objects of one landing or one resume may take, together: as long as a clone of the
 /// project.
@@ -779,6 +779,46 @@ fn lfs_files(clone: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// What git, which has no filter in a clone, calls changed there.
+pub(super) struct Changed {
+    /// The LFS files that only have the content of the pointer they are committed as.
+    contents: Vec<String>,
+    /// Whether anything else is changed.
+    pub beyond_lfs: bool,
+}
+
+/// What `git status` with `options` calls changed in `clone`.
+pub(super) fn changed(clone: &Path, options: &[&str]) -> Result<Changed, String> {
+    let ask = |args: &[&str]| {
+        may_ask_git(args[0])?;
+        let run = push::git_in_clone(clone, args, DIFF_BUDGET);
+        let why = || {
+            format!(
+                "git {} failed: {}",
+                args[0],
+                push::redact_urls(&run.last_error)
+            )
+        };
+        run.success.then_some(run.stdout).ok_or_else(why)
+    };
+    let mut args = vec!["status", "--porcelain=v2", "-z", "--no-renames"];
+    args.push("--ignore-submodules=all");
+    args.extend(options);
+    let listed = ask(&args)?;
+    let mut changed = Changed {
+        contents: Vec::new(),
+        beyond_lfs: false,
+    };
+    for (entry, name) in status_names_with_entries(&listed) {
+        if holds_lfs_content(clone, entry, ask)? {
+            changed.contents.push(name.to_owned());
+        } else {
+            changed.beyond_lfs = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// Write the LFS files that git takes for changed back as pointers. git works in the clone without
 /// the host's filter, where a content is a change and keeps it from a switch or a merge. This
 /// overwrites, so it is only for a clone that no agent has worked in.
@@ -854,6 +894,11 @@ pub(super) fn supply(
         Ok(objects) => objects,
         Err(why) => return not_looked_at(why),
     };
+    // A resolver with git-lfs leaves such contents.
+    let contents = match changed(clone, &["--untracked-files=no", "--", IN_LFS]) {
+        Ok(changed) => changed.contents,
+        Err(why) => return not_looked_at(why),
+    };
     let mut left = Vec::new();
     let mut pointers = Vec::new();
     for file in &files {
@@ -877,7 +922,12 @@ pub(super) fn supply(
             end: Instant::now() + budget(),
         },
     };
-    let mut written = Vec::new();
+    let is_dated = |file: &&str| make_older(clone, file).is_ok();
+    let mut written: Vec<&str> = contents
+        .iter()
+        .map(String::as_str)
+        .filter(is_dated)
+        .collect();
     let mut not_put = Vec::new();
     let mut late = None;
     for (n, pointer) in pointers.iter().enumerate() {
@@ -936,6 +986,16 @@ fn pointer_in(clone: &Path, file: &str) -> Result<Option<Pointer>, String> {
     let read = from.take(MAX_POINTER + 1).read_to_end(&mut bytes);
     read.map_err(|e| format!("could not read it: {e}"))?;
     Ok(Pointer::read(&bytes, file))
+}
+
+/// Give the file the time that [`note_as_unchanged`] needs.
+fn make_older(clone: &Path, file: &str) -> Result<(), String> {
+    let (folders, name) = place_of(file)?;
+    let gone = || "it is gone".to_owned();
+    let at = folder(clone, &folders, Absent::Tell)?.ok_or_else(gone)?;
+    let (file, _) = regular_file(&at, name)?.ok_or_else(gone)?;
+    let dated = file.set_modified(SystemTime::now() - OLDER_THAN_THE_INDEX);
+    dated.map_err(|e| format!("could not set its time: {e}"))
 }
 
 /// Brings LFS objects into the new clone `clone` of a resumed run.
@@ -1051,7 +1111,8 @@ const OLDER_THAN_THE_INDEX: Duration = Duration::from_secs(10);
 
 const FILES_PER_CALL: usize = 200;
 
-/// Have git in `clone` take the LFS files `written` for unchanged, also a git without a filter.
+/// Have git in `clone` take the LFS files `written`, which have their contents, for unchanged, also
+/// a git without a filter.
 fn note_as_unchanged(clone: &Path, written: &[&str]) -> Option<String> {
     // It prints the committed pointer, so the blob stays and git notes only the size and the time.
     let clean = "filter.lfs.clean=git cat-file blob :0:%f";
@@ -2006,6 +2067,25 @@ mod tests {
     }
 
     #[test]
+    fn a_content_that_git_takes_for_a_change_is_noted_as_unchanged() {
+        let new = NewClone::with(&[("img.bin", b"an image\n")]);
+        for name in ["own.bin", "changed.bin"] {
+            add_with_lfs(&new.clone, &new.clone.join(".git"), name, "its content\n");
+        }
+        git(&new.clone, &["commit", "-qm", "by a resolver"]);
+        fs::write(new.clone.join("own.bin"), "its content\n").unwrap();
+        fs::write(new.clone.join("changed.bin"), "its c0ntent\n").unwrap();
+        NewClone::put(&new.earlier, b"an image\n");
+        assert_eq!(new.status(), "M changed.bin\n M own.bin", "the control");
+        for contents in [true, false] {
+            assert_eq!(new.supply_with(contents, &|| None), [""; 0]);
+            assert_eq!(new.status(), "M changed.bin");
+        }
+        assert_eq!(new.read("own.bin"), b"its content\n");
+        assert_eq!(new.read("changed.bin"), b"its c0ntent\n");
+    }
+
+    #[test]
     fn a_clone_without_lfs_files_stays_as_it_is() {
         let world = World::new();
         let clone = world.dead_run(RUN);
@@ -2453,7 +2533,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_looked_at_is_said() {
-        for command in ["ls-files", "config"] {
+        for command in ["ls-files", "config", "status"] {
             let new = NewClone::with(&[("img.bin", b"an image\n")]);
             NewClone::put(&new.earlier, b"an image\n");
             let said = stops::failing(move |c| c == command, || new.supply());
