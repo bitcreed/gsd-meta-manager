@@ -13480,9 +13480,19 @@ mod tests {
         app.ctx.adopt_config(registry(&[("last", &last)]));
         assert!(wait_for_change(&mut rx, &last).await);
         while rx.try_recv().is_ok() {}
-        std::fs::write(shared.join(".planning/STATE.md"), "x").unwrap();
+        // A file of its own: the report of an earlier write can still be on its way.
+        let new = shared.join(".planning/ROADMAP.md");
+        std::fs::write(&new, "x").unwrap();
+        let report_of_new = async {
+            while let Some(action) = rx.recv().await {
+                if matches!(&action, Action::FileChanged { changed_path, .. } if *changed_path == new)
+                {
+                    return;
+                }
+            }
+        };
         let limit = std::time::Duration::from_secs(1);
-        let reported = tokio::time::timeout(limit, change_of(&mut rx, &shared)).await;
+        let reported = tokio::time::timeout(limit, report_of_new).await;
         assert!(reported.is_err(), "nobody has this folder any more");
     }
 
