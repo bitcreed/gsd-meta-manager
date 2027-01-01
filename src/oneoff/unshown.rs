@@ -353,16 +353,25 @@ pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Res
 /// runs here, so git calls it changed once time or size differ. [`refuse_contents`] asks whether
 /// the project has the object.
 pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
+    holds_lfs_content(&tree.path, line, |args| read_tree(tree, args))
+}
+
+/// [`is_lfs_content`] in the working tree `root`, where `read` returns git's answers.
+pub(super) fn holds_lfs_content(
+    root: &Path,
+    line: &str,
+    read: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<bool, String> {
     let fields: Vec<&str> = line.splitn(9, ' ').collect();
     let ["1", ".M", "N...", _, mode, found, _, id, name] = fields[..] else {
         return Ok(false);
     };
-    let path = tree.path.join(name);
+    let path = root.join(name);
     let is_file = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
     if mode != found || !mode.starts_with("100") || is_garbled(name) || !is_file {
         return Ok(false);
     }
-    let size = read_tree(tree, &["cat-file", "-s", id])?;
+    let size = read(&["cat-file", "-s", id])?;
     if !size
         .trim()
         .parse()
@@ -370,7 +379,7 @@ pub(super) fn is_lfs_content(tree: &Tree, line: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let Some(object) = object_of(&read_tree(tree, &["cat-file", "blob", id])?) else {
+    let Some(object) = object_of(&read(&["cat-file", "blob", id])?) else {
         return Ok(false);
     };
     let unreadable = |e: io::Error| format!("could not read {}: {e}", path.display());

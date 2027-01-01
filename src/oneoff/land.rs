@@ -1953,11 +1953,17 @@ fn clones_with_lfs_objects(project: &Path, record: &RunRecord, source: &RunSourc
         RunSource::Clone(clone) => Some(clone.clone()),
         RunSource::Tracked => None,
     };
+    let continued = continued_clones(project, record);
+    own.into_iter().chain(continued).collect()
+}
+
+/// The clones of the runs that the run of `record` continues, the last one first.
+pub(super) fn continued_clones(project: &Path, record: &RunRecord) -> Vec<PathBuf> {
     let continued = project_dir_for(project)
         .map(|dir| resume_predecessors(&dir, record))
         .unwrap_or_default();
-    let continued = continued.iter().map(|view| view.run_dir.join(WORK_DIR));
-    own.into_iter().chain(continued).collect()
+    let clone = |view: &OneoffView| view.run_dir.join(WORK_DIR);
+    continued.iter().map(clone).collect()
 }
 
 /// Fast-forward, or a merge commit made in a private clone; never a rebase. A target not checked

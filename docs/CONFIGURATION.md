@@ -359,6 +359,16 @@ two resumes cannot interleave). For a run whose landing was paused, `task resume
 `--from`: it retries `task land merge`. `task status` shows `resumed:` and `resume:`
 lines, and `task list` ends the row with `resumed as <id>`.
 
+**Files in Git LFS in a resumed run.** When your git configuration has the LFS filter, the new
+clone has the contents of LFS files, as a first run has them. Without the filter, or with one that
+was installed to skip contents (`git lfs install --skip-smudge`, or `GIT_LFS_SKIP_SMUDGE`), it has
+their pointers, and gets the objects that only an earlier clone has. The contents come from the
+clones of the runs it continues and from the project, each checked by size and sha256. git-lfs is
+not started for the old run's commits, and nothing is fetched from a remote. An object that is
+nowhere is named with its file in a `warning:` line of `task status`; the file stays a pointer, and
+the run goes on. Only a file that is a pointer gets a content. The contents are written last, so the
+merge of `--from master` and its resolver work on the pointers of files that the commits change.
+
 **Live view and messages.** `v` in the `T` run list opens a full-screen view of the
 selected run (live or finished): it replays `stream.jsonl` from the start and then follows
 it, off the render thread, keeping at most the last 10,000 rendered lines. Each

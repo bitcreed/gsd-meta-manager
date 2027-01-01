@@ -372,6 +372,8 @@ calls `launcher::run::launch`.
   with a sandboxed resolver on conflict). The new session is fresh and primed with the old task,
   report and commit log; the records link via `resumed_by` / `resumed_from`. What the planted-file check
   compares the clone with is taken before the first session that writes there, the resolver included.
+  While the launcher's git works in the new clone, without the owner's filters, LFS files that it
+  would take for changed are pointers; `lfs.rs` writes the contents before the session.
 - *Landing* (`land.rs`, `resolve.rs`, `merge.rs`): merge, push or discard. A merge fast-forwards
   when possible; otherwise it is made in a private clone and conflicts go to one sandboxed resolver
   session, with the checkout changing only at the final fast-forward. `merge.rs` is the pure half
@@ -483,7 +485,8 @@ src/
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
 ├── oneoff/                  one-off runs: launch, hooks, session, inbox, stream, cancel, resume,
 │                            land, resolve, merge, store, report, runtime, prompt, todos,
-│                            lfs (the LFS objects of landed commits, and the copies a push sends)
+│                            lfs (the LFS objects of landed commits, the copies a push sends, the
+│                            LFS files of resumed clones)
 └── ui/
     ├── mod.rs               ui::render entry point — delegates to top screen
     ├── roadmap_view.rs, roadmap_graph.rs   Roadmap tab widgets
