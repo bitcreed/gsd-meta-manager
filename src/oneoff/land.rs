@@ -2528,6 +2528,7 @@ fn push_locked(
                      upload_pack: Option<&OsStr>| {
         push_tip(&TipPush {
             mirror: &mirror,
+            project,
             url: &url,
             source: own_git,
             may_complete_itself: false,

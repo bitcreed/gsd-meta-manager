@@ -2399,6 +2399,43 @@ fn assert_refused_without_git_lfs(pushed: &Output, origin: &Path) {
 }
 
 #[test]
+fn a_run_does_not_choose_where_its_lfs_objects_go() {
+    let fx = fixture();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/lfs", listener.local_addr().unwrap());
+    let stages = format!(
+        r#"{}
+for key in lfs.url lfs.pushurl remote.origin.lfsurl remote.gsdmm.lfsurl; do
+  git config --file .lfsconfig "$key" {url}
+  git config "$key" {url}
+done
+$G add .lfsconfig
+"#,
+        stages_with_lfs("img.bin", "an image\n")
+    );
+    let (origin, id) = run_to_push(&fx, &stages);
+    let clone = run_dir(&fx, &id).join("work");
+    assert_eq!(git_text(&clone, &["config", "lfs.url"]), url);
+    assert_eq!(
+        git_text(&clone, &["config", "--blob", "HEAD:.lfsconfig", "lfs.url"]),
+        url
+    );
+
+    let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+    let asked = listener.accept().map(|(_, from)| from);
+    assert_eq!(asked.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    if !host_has_git_lfs() {
+        assert_refused_without_git_lfs(&pushed, &origin);
+        return;
+    }
+    assert_eq!(pushed.status.code(), Some(0), "{pushed:?}");
+    let (object, _) = lfs_object("an image\n");
+    let sent = fs::read_to_string(origin.join("lfs/objects").join(object));
+    assert_eq!(sent.unwrap(), "an image\n");
+}
+
+#[test]
 fn a_push_without_git_lfs_on_the_host_is_refused_only_with_lfs_files() {
     let fx = fixture();
     let (origin, id) = run_to_push(&fx, &stages_with_lfs("img.bin", "an image\n"));

@@ -66,6 +66,9 @@ pub const KEY_LAUNCH_UNREAD: &str = "launch_git_data_unread";
 
 const PUSH_URL_KEY: &str = "gsdmm.pushUrl";
 
+/// Where the LFS objects of a push go, recorded and kept as the push URL is.
+const LFS_URL_KEY: &str = "gsdmm.lfsUrl";
+
 const MAX_CAPTURED_LINE_CHARS: usize = 512;
 
 /// `ext::` (run a command) is deliberately not one.
@@ -643,11 +646,19 @@ fn build_mirror(mirror: &Path, canonical_project: &Path) -> Result<(), LauncherE
             detail: format!("git init --bare {}: {}", staged.display(), init.last_error),
         });
     }
-    if let Some(url) = checkout_push_url(canonical_project)? {
-        let pinned = git_mirror(&staged, &["config", PUSH_URL_KEY, &url], GIT_QUICK);
+    for (record, keys) in [
+        (PUSH_URL_KEY, &PUSH_URL_SOURCES[..]),
+        (LFS_URL_KEY, &lfs::ADDRESS_KEYS[..]),
+    ] {
+        let set =
+            first_set(canonical_project, keys).map_err(|detail| LauncherError::Spawn { detail })?;
+        let Some((_, url)) = set.filter(|(_, url)| plausible_url(url)) else {
+            continue;
+        };
+        let pinned = git_mirror(&staged, &["config", record, &url], GIT_QUICK);
         if !pinned.success {
             return Err(LauncherError::Spawn {
-                detail: format!("pin the push URL: {}", pinned.last_error),
+                detail: format!("record {record}: {}", pinned.last_error),
             });
         }
     }
@@ -664,23 +675,34 @@ fn build_mirror(mirror: &Path, canonical_project: &Path) -> Result<(), LauncherE
         .map_err(|e| io_error(format!("install {} ({first})", mirror.display()), e))
 }
 
-/// `pushurl` (the last) else `url`; an unusable `pushurl` gives none, never the fetch URL. Read as
+const PUSH_URL_SOURCES: [&str; 2] = ["remote.origin.pushurl", "remote.origin.url"];
+
+/// The first of `keys` that is set in the project, with its value (the last). The caller looks at
+/// whether that is usable, and never takes a later key in place of an unusable one. Read as
 /// written: `insteadOf` can hold a credential and git applies it at push anyway. A failed read is
 /// an error.
-fn checkout_push_url(canonical_project: &Path) -> Result<Option<String>, LauncherError> {
-    for key in ["remote.origin.pushurl", "remote.origin.url"] {
-        let read = git_in(
-            canonical_project,
-            &["config", "--default", "", "--get", key],
-            GIT_QUICK,
-        );
-        if !read.success {
-            return Err(LauncherError::Spawn {
-                detail: format!("read {key} of the project: {}", read.last_error),
-            });
+fn first_set(
+    project: &Path,
+    keys: &[&'static str],
+) -> Result<Option<(&'static str, String)>, String> {
+    first_set_by(keys, "the project", |args| {
+        git_in(project, &[&["config"], args].concat(), GIT_QUICK)
+    })
+}
+
+/// `read` runs `git config` with more arguments. An error says that it was to read `place`.
+fn first_set_by(
+    keys: &[&'static str],
+    place: &str,
+    read: impl Fn(&[&str]) -> GitRun,
+) -> Result<Option<(&'static str, String)>, String> {
+    for key in keys.iter().copied() {
+        let value = read(&["--default", "", "--get", key]);
+        if !value.success {
+            return Err(format!("read {key} of {place}: {}", value.last_error));
         }
-        if !read.stdout.is_empty() {
-            return Ok(plausible_url(&read.stdout).then_some(read.stdout));
+        if !value.stdout.is_empty() {
+            return Ok(Some((key, value.stdout)));
         }
     }
     Ok(None)
@@ -898,6 +920,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     let prior_pr = prior.and_then(|(_, _, pr)| pr);
     let (tip, not_scanned) = match push_tip(&TipPush {
         mirror: &mirror,
+        project: &ctx.project,
         url: &url,
         source: &source,
         may_complete_itself,
@@ -1094,6 +1117,8 @@ pub(crate) fn missing_objects_hint(project: &Path, is_known: bool) -> String {
 /// A one-off run pushes through the same core.
 pub(crate) struct TipPush<'a> {
     pub mirror: &'a Path,
+    /// Only its git config is asked, for an LFS address.
+    pub project: &'a Path,
     /// The push URL pinned in the mirror before any sandbox existed.
     pub url: &'a str,
     /// `Err` if it may not be read. [`push_tip`] asks right before reading there and again before
@@ -2087,6 +2112,7 @@ mod tests {
             lfs_sources.push(Source::of_git_dir(&self.project().join(".git")));
             push_tip(&TipPush {
                 mirror: &self.mirror,
+                project: &self.project(),
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
                 source: &|| self.source(),
                 may_complete_itself: false,
@@ -2329,6 +2355,7 @@ mod tests {
         let run = |may_complete_itself: bool, args: Args| {
             let req = TipPush {
                 mirror: &mirror,
+                project: &partial.clone,
                 url: "file:///nowhere",
                 source: &|| Ok(source.clone()),
                 may_complete_itself,
